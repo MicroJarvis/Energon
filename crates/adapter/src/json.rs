@@ -99,6 +99,38 @@ impl<'a> Reader<'a> {
         self.0.is_empty().then_some(()).ok_or(BadArgs)
     }
 
+    /// Borrow an array until its enclosing object has been checked. This
+    /// only locates the boundary. The caller must parse the slice with
+    /// array() before accepting it, so nested errors keep their own step.
+    pub fn take_array(&mut self) -> Result<&'a str> {
+        self.space();
+        if !self.0.starts_with('[') {
+            return Err(BadArgs);
+        }
+        let mut depth = 0usize;
+        let mut quoted = false;
+        let mut bytes = self.0.bytes().enumerate();
+        while let Some((i, b)) = bytes.next() {
+            match b {
+                b'\\' if quoted => {
+                    bytes.next();
+                }
+                b'"' => quoted = !quoted,
+                b'[' if !quoted => depth += 1,
+                b']' if !quoted => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let (array, rest) = self.0.split_at(i + 1);
+                        self.0 = rest;
+                        return Ok(array);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(BadArgs)
+    }
+
     // Stream the outer batch so a late malformed token cannot mask a
     // rejection in an earlier operation.
     pub fn array(&mut self, mut visit: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<()> {

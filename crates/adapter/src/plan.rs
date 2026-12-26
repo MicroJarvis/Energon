@@ -408,49 +408,45 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
-    fn arguments(&mut self, r: &mut Reader, name: Option<&str>) -> Check<Vec<Value>> {
-        let parent = self.current;
-        let mut args = vec![];
-        r.array(|r, i| {
-            // JSON permits args before op. Only a conditional signature has
-            // a body, and only that parameter consumes protocol steps.
-            let mut candidates = registry::COMMANDS
-                .iter()
-                .filter(|c| name.is_none_or(|n| n == c.name) && i < c.parameters.len())
-                .peekable();
-            if candidates.peek().is_none() {
+    // Parse only after the enclosing step is closed and the command known.
+    // Keep at most one failing child beyond the remaining step budget.
+    fn body(&self, json: &str) -> Value {
+        let mut children = vec![];
+        let mut index = 0;
+        let result = Reader(json).array(|r, i| {
+            index = i;
+            if self.current + i + 1 > MAX_STEPS {
                 return Err(BadArgs);
             }
-            if r.0.starts_with('[')
-                && let Some(command) = candidates.find(|c| c.parameters[i] == Parameter::Body)
-            {
-                let mut body = vec![];
-                let result = r.array(|r, index| {
-                    self.current = parent + index + 1;
-                    if self.current > MAX_STEPS {
-                        return Err(BadArgs);
-                    }
-                    body.push(r.value(0)?);
-                    Ok(())
-                });
-                let last = self.current;
-                self.current = parent;
-                if let Err(code) = result {
-                    // Include the failing position in the guard's length.
-                    // A null op is invalid. Checking this prefix gives any
-                    // earlier rejection precedence over a syntax/limit error.
-                    body.resize_with(last - parent, || Value::Null);
-                    args.push(Value::Array(body));
-                    self.append(command.name, &args)?;
-                    self.current = last;
-                    return Err(code);
-                }
-                args.push(Value::Array(body));
-            } else {
-                args.push(r.value(0)?);
-            }
+            children.push(r.value(0)?);
+            Ok(())
+        });
+        if result.is_err() {
+            // A null operation is invalid. Retain the failed position so
+            // append checks the guard and all preceding children first.
+            children.truncate(index);
+            children.push(Value::Null);
+        }
+        Value::Array(children)
+    }
+
+    fn arguments(&self, name: &str, json: &str) -> Check<Vec<Value>> {
+        let mut r = Reader(json);
+        let mut args = vec![];
+        r.array(|r, i| {
+            let param = registry::COMMANDS
+                .iter()
+                .filter(|c| c.name == name)
+                .find_map(|c| c.parameters.get(i))
+                .ok_or(BadArgs)?;
+            args.push(match param {
+                Parameter::Body => self.body(r.take_array()?),
+                _ if r.0.starts_with(['[', '{']) => return Err(BadArgs),
+                _ => r.value(0)?,
+            });
             Ok(())
         })?;
+        r.end()?;
         Ok(args)
     }
 
@@ -461,24 +457,22 @@ impl<'a> Builder<'a> {
         r.object(|r, key| {
             match key.as_str() {
                 "op" => name = Some(r.value(0)?.text()?.to_owned()),
-                "args" => args = Some(self.arguments(r, name.as_deref())?),
+                "args" => args = Some(r.take_array()?),
                 _ => return Err(BadArgs),
             }
             Ok(())
         })?;
-        self.append(&name.ok_or(BadArgs)?, &args.ok_or(BadArgs)?)
+        let name = name.ok_or(BadArgs)?;
+        let args = self.arguments(&name, args.ok_or(BadArgs)?)?;
+        self.append(&name, &args)
     }
 
     /// Pipeline adapter: expand the object shorthand to on, then pass the
     /// literal argument array for each operation, with no textual substitution.
     pub fn push(mut self, name: &str, json_args: &str) -> Result<Self, Error> {
-        let mut r = Reader(json_args);
         self.begin()
-            .and_then(|()| self.arguments(&mut r, Some(name)))
-            .and_then(|args| {
-                r.end()?;
-                self.append(name, &args)
-            })
+            .and_then(|()| self.arguments(name, json_args))
+            .and_then(|args| self.append(name, &args))
             .map_err(|code| self.error(code))?;
         Ok(self)
     }
@@ -520,23 +514,28 @@ pub fn preflight(json: &str, context: &Context) -> Result<Prepared, Error> {
     Builder::new(context).compile(json)
 }
 
-/// Validate the eval arguments, excluding the outer transport/tool name.
-pub fn eval(json: &str, context: &Context) -> Result<(String, Prepared), Error> {
-    let mut builder = Builder::new(context);
+fn envelope(json: &str) -> Check<(String, &str)> {
     let mut key = None;
+    let mut batch = None;
     let mut r = Reader(json);
     r.object(|r, k| {
-        builder.current = 1;
         match k.as_str() {
             "key" => key = Some(r.value(0)?.text()?.to_owned()),
             "strict" if r.value(0)? == Value::Bool(true) => (),
-            "p" => builder.batch(r)?,
+            "p" => batch = Some(r.take_array()?),
             _ => return Err(BadArgs),
         }
-        builder.current = 1;
         Ok(())
-    })
-    .and_then(|()| r.end())
-    .map_err(|code| builder.error(code))?;
-    Ok((key.ok_or(builder.error(BadArgs))?, builder.finish()?))
+    })?;
+    r.end()?;
+    Ok((key.ok_or(BadArgs)?, batch.ok_or(BadArgs)?))
+}
+
+/// Validate the complete eval envelope before checking any operation.
+pub fn eval(json: &str, context: &Context) -> Result<(String, Prepared), Error> {
+    let (key, batch) = envelope(json).map_err(|code| Error {
+        code,
+        first_error_step: 1,
+    })?;
+    Ok((key, preflight(batch, context)?))
 }

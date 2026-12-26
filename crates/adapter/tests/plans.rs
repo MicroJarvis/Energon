@@ -150,6 +150,168 @@ fn eval_envelope_and_unicode_are_closed() {
     }
 }
 
+fn long_body(first: &str) -> String {
+    let mut children = [MOVE; 63];
+    children[0] = first;
+    batch(&children)
+}
+
+fn tint_key_orders(body: &str) {
+    let args = format!(r#"["vertices",">",0,{body}]"#);
+    for op in [
+        format!(r#"{{"op":"tint","args":{args}}}"#),
+        format!(r#"{{"args":{args},"op":"tint"}}"#),
+    ] {
+        reject(&batch(&[M, &op]), BadArgs, 2);
+    }
+}
+
+#[test]
+fn tint_never_compiles_a_conditional_body() {
+    tint_key_orders(&batch(&[PUBLISH]));
+    tint_key_orders(&long_body(PUBLISH));
+}
+
+#[test]
+fn tint_never_counts_array_elements_as_steps() {
+    tint_key_orders(&long_body(MOVE));
+}
+
+#[test]
+fn closed_step_precedes_child_failures() {
+    let args = format!(r#"["vertices",">",0,{}]"#, long_body(PUBLISH));
+    for key in [
+        r#""extra":1"#,
+        r#""op":"when""#,
+        r#""\u006fp":"when""#,
+        r#""args":[]"#,
+        r#""arg\u0073":[]"#,
+    ] {
+        for op in [
+            format!(r#"{{{key},"op":"when","args":{args}}}"#),
+            format!(r#"{{"op":"when","args":{args},{key}}}"#),
+            format!(r#"{{"args":{args},{key},"op":"when"}}"#),
+        ] {
+            reject(&batch(&[M, &op]), BadArgs, 2);
+        }
+    }
+    reject(&format!(r#"[{M},{{"args":{args}}}]"#), BadArgs, 2);
+}
+
+fn invalid_envelope(json: &str) {
+    assert_eq!(
+        plan::eval(json, &scene()).unwrap_err(),
+        Error {
+            code: BadArgs,
+            first_error_step: 1
+        },
+        "{json}"
+    );
+}
+
+#[test]
+fn strict_precedes_batch_failures_in_both_orders() {
+    let p = batch(&[M, PUBLISH]);
+    invalid_envelope(&format!(r#"{{"strict":false,"key":"k","p":{p}}}"#));
+    invalid_envelope(&format!(r#"{{"key":"k","p":{p},"strict":false}}"#));
+}
+
+#[test]
+fn complete_eval_envelope_precedes_batch_failures() {
+    for p in [
+        batch(&[M, PUBLISH]),
+        batch(&[G, MOVE]),
+        batch(&[M, &when(&long_body(PUBLISH))]),
+    ] {
+        invalid_envelope(&format!(r#"{{"p":{p}}}"#));
+        invalid_envelope(&format!(r#"{{"p":{p},"key":""}}"#));
+        invalid_envelope(&format!(r#"{{"p":{p},"key":false}}"#));
+        invalid_envelope(&format!(r#"{{"p":{p},"key":"k"}} trailing"#));
+        for field in [
+            r#""unknown":null"#,
+            r#""key":"k""#,
+            r#""\u006bey":"k""#,
+            r#""p":[]"#,
+            r#""\u0070":[]"#,
+            r#""stric\u0074":true"#,
+        ] {
+            invalid_envelope(&format!(r#"{{"key":"k","strict":true,"p":{p},{field}}}"#));
+        }
+    }
+}
+
+#[test]
+fn reordered_valid_envelopes_preserve_guard_and_child_positions() {
+    let ctx = scene();
+    let rename = r#"{"args":["椅子 ] [ } \" \\ "],"op":"rename"}"#;
+    let body = batch(&[rename, MOVE]);
+    let reversed = format!(r#"{{"args":["vertices",">",0,{body}],"op":"when"}}"#);
+    let p = batch(&[M, &reversed]);
+    let front = format!(r#"{{"p":{p},"strict":true,"key":"k"}}"#);
+    let back = format!(r#"{{"key":"k","p":{}}}"#, batch(&[M, &when(&body)]));
+    let ready = plan::eval(&front, &ctx).unwrap();
+    assert_eq!(ready, plan::eval(&back, &ctx).unwrap());
+    assert_eq!(ready.1.plan.steps().len(), 4);
+    for (p, code, step) in [
+        (String::from("[]"), BadArgs, 1),
+        (batch(&[M, &when(&long_body(MOVE))]), BadArgs, 65),
+        (batch(&[M, &when(&long_body(PUBLISH))]), NonAtomic, 3),
+        (batch(&[M, &when(&batch(&[MOVE, PUBLISH]))]), NonAtomic, 4),
+        (
+            batch(&[M, &when(&batch(&[MOVE, r#"{"op":"move_x","args":[NaN]}"#]))]),
+            BadArgs,
+            4,
+        ),
+        (
+            batch(&[M, &when(&batch(&[MOVE, &when(&body)]))]),
+            BadArgs,
+            4,
+        ),
+    ] {
+        let json = format!(r#"{{"p":{p},"key":"k"}}"#);
+        assert_eq!(
+            plan::eval(&json, &ctx).unwrap_err(),
+            Error {
+                code,
+                first_error_step: step
+            }
+        );
+    }
+    let full = batch(&[M, &when(&batch(&[MOVE; 62]))]);
+    assert_eq!(
+        plan::eval(&format!(r#"{{"p":{full},"key":"k"}}"#), &ctx)
+            .unwrap()
+            .1
+            .plan
+            .steps()
+            .len(),
+        64
+    );
+}
+
+#[test]
+fn deep_input_does_not_recurse_through_deferred_arrays() {
+    let deep = format!("{}0{}", "[".repeat(10_000), "]".repeat(10_000));
+    let p = format!(r#"[{M},{{"args":[{deep}],"op":"move_x"}}]"#);
+    reject(&p, BadArgs, 2);
+    let json = format!(r#"{{"p":{p},"key":"k"}}"#);
+    assert_eq!(
+        plan::eval(&json, &scene()).unwrap_err(),
+        Error {
+            code: BadArgs,
+            first_error_step: 2
+        }
+    );
+    invalid_envelope(&format!(r#"{{"p":{p},"strict":false,"key":"k"}}"#));
+
+    // Reach the depth guard in the strict child parser too. V1 allows
+    // steps inside when but forbids a second when inside that body.
+    let prefix = r#"{"args":["vertices",">",0,["#.repeat(10_000);
+    let suffix = r#"]],"op":"when"}"#.repeat(10_000);
+    let malicious = format!("[{M},{prefix}{MOVE}{suffix}]");
+    reject(&malicious, BadArgs, 3);
+}
+
 #[test]
 fn syntax_duplicates_unknown_fields_and_numbers_are_local() {
     for op in [
