@@ -1,4 +1,7 @@
 //! Canonical IR and shared compiler for JSON and pipeline front ends.
+mod pipe;
+pub use pipe::{parse_pipe, preflight_pipe};
+
 use crate::json::{Reader, Result as Check, Value, field, finite};
 use crate::registry::{
     self, Command, Domain, Kind, Limit, MAX_STEPS, METRICS, Metric, Parameter, Scope,
@@ -10,6 +13,9 @@ use energon_domain::LengthUnit;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Code {
     BadArgs,
+    AssertFailed,
+    Indeterminate,
+    UndefinedMetric,
     Unsupported,
     NonAtomic,
     StaleRev,
@@ -25,6 +31,9 @@ impl Code {
     pub fn as_str(self) -> &'static str {
         match self {
             BadArgs => "bad_args",
+            AssertFailed => "assert_failed",
+            Indeterminate => "indeterminate",
+            UndefinedMetric => "undefined_metric",
             Unsupported => "unsupported",
             NonAtomic => "non_atomic",
             StaleRev => "stale_rev",
@@ -432,8 +441,20 @@ impl<'a> Builder<'a> {
 
     fn arguments(&self, name: &str, json: &str) -> Check<Vec<Value>> {
         let mut r = Reader(json);
+        let args = self.argument_list(name, &mut r, "[", "]")?;
+        r.end()?;
+        Ok(args)
+    }
+
+    fn argument_list(
+        &self,
+        name: &str,
+        r: &mut Reader,
+        open: &str,
+        close: &str,
+    ) -> Check<Vec<Value>> {
         let mut args = vec![];
-        r.array(|r, i| {
+        r.list(open, close, |r, i| {
             let param = registry::COMMANDS
                 .iter()
                 .filter(|c| c.name == name)
@@ -446,7 +467,6 @@ impl<'a> Builder<'a> {
             });
             Ok(())
         })?;
-        r.end()?;
         Ok(args)
     }
 
@@ -514,7 +534,12 @@ pub fn preflight(json: &str, context: &Context) -> Result<Prepared, Error> {
     Builder::new(context).compile(json)
 }
 
-fn envelope(json: &str) -> Check<(String, &str)> {
+enum Batch<'a> {
+    Array(&'a str),
+    Pipe(String),
+}
+
+fn envelope(json: &str) -> Check<(String, Batch<'_>)> {
     let mut key = None;
     let mut batch = None;
     let mut r = Reader(json);
@@ -522,7 +547,8 @@ fn envelope(json: &str) -> Check<(String, &str)> {
         match k.as_str() {
             "key" => key = Some(r.value(0)?.text()?.to_owned()),
             "strict" if r.value(0)? == Value::Bool(true) => (),
-            "p" => batch = Some(r.take_array()?),
+            "p" if r.0.starts_with('"') => batch = Some(Batch::Pipe(r.string()?)),
+            "p" => batch = Some(Batch::Array(r.take_array()?)),
             _ => return Err(BadArgs),
         }
         Ok(())
@@ -537,5 +563,9 @@ pub fn eval(json: &str, context: &Context) -> Result<(String, Prepared), Error> 
         code,
         first_error_step: 1,
     })?;
-    Ok((key, preflight(batch, context)?))
+    let ready = match batch {
+        Batch::Array(json) => preflight(json, context)?,
+        Batch::Pipe(pipe) => preflight_pipe(&pipe, context)?,
+    };
+    Ok((key, ready))
 }

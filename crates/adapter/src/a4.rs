@@ -1,5 +1,7 @@
 //! Read the frozen plan itself. Only the fixture wrapper is removed, never
 //! an op field. A negative execution vector can be a valid D1 plan.
+mod changes;
+
 use crate::{
     json::{Object as Fields, Reader, Value},
     plan::{self, Code, Error},
@@ -99,6 +101,32 @@ fn call(args: &Fields, ctx: &Context) -> Result<request::Request, Error> {
     request::preflight(text(args, "tool"), &format!("{{{json}}}"), ctx)
 }
 
+// Only PV1 has frozen DSL text (including the empty string). For the
+// remaining eval cases spell the input operations as positional calls.
+fn expressions(req: &Fields) -> (String, String) {
+    if let Some(Value::String(dsl)) = req.get("dsl") {
+        return (literal(&req["json"]), dsl.clone());
+    }
+    let p = &req["p"];
+    let pipe = p
+        .array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let op = v.object().unwrap();
+            let args = op["args"]
+                .array()
+                .unwrap()
+                .iter()
+                .map(literal)
+                .collect::<Vec<_>>();
+            format!("{}({})", text(op, "op"), args.join(","))
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    (literal(p), pipe)
+}
+
 #[test]
 fn frozen_plan_all_nine_groups() {
     let mut r = Reader(include_str!("../../../benchmarks/m0/protocol/plan.json"));
@@ -153,8 +181,16 @@ fn frozen_plan_all_nine_groups() {
             );
             continue;
         }
-        let p = literal(&req[if group == 1 { "json" } else { "p" }]);
+        let (p, pipe) = expressions(req);
+        assert_eq!(plan::parse(&p), plan::parse_pipe(&pipe), "{name}");
         let result = plan::preflight(&p, &ctx);
+        assert_eq!(result, plan::preflight_pipe(&pipe, &ctx), "{name}");
+        let key = literal(&req["key"]);
+        assert_eq!(
+            request::preflight("eval", &format!(r#"{{"key":{key},"p":{p}}}"#), &ctx),
+            request::preflight("eval", &format!(r#"{{"p":{pipe:?},"key":{key}}}"#), &ctx),
+            "{name}"
+        );
         let expected = c["expected"].object().unwrap();
         match name {
             "PV1.unknown_argument"
@@ -181,7 +217,9 @@ fn frozen_plan_all_nine_groups() {
                 let ready = result.expect(name);
                 assert_eq!(ready.plan.check(&ctx).unwrap(), ready.reads);
                 if let Some(retry) = req.get("retry") {
-                    let next = plan::parse(&literal(&retry.object().unwrap()["p"])).unwrap();
+                    let (json, dsl) = expressions(retry.object().unwrap());
+                    let next = plan::parse(&json).unwrap();
+                    assert_eq!(next, plan::parse_pipe(&dsl).unwrap());
                     assert_eq!(ready.plan == next, name == "PV2.boundary_retry");
                 }
                 if name == "PV4.race" {
