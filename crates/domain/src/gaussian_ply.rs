@@ -27,9 +27,9 @@ pub const MAX_PLY_HEADER_BYTES: usize = 1024 * 1024;
 /// Even single rows wider than 64 KiB are streamed in chunks strictly bounded by this limit.
 pub const STREAM_READ_BUFFER_MAX_BYTES: usize = 64 * 1024;
 
-/// Relative singular-value tolerance used to detect 2-fold or 3-fold degenerate eigenspaces
-/// during general affine (shear) SVD frame alignment.
-const SVD_DEGENERACY_REL_TOL: f64 = 1e-5;
+/// Pairwise relative singular-value tolerance used to detect 2-fold or 3-fold degenerate
+/// eigenspaces during general affine (shear) SVD frame alignment.
+const SVD_DEGENERACY_REL_TOL: f64 = 1e-6;
 
 const ENERGON_COMMENT_PREFIX: &str = "comment energon.";
 const ENERGON_FRAME_VERSION: &str = "energon.frame.v1";
@@ -159,6 +159,69 @@ impl GaussianPlyExportOptions {
     }
 }
 
+/// Compact per-row source/canonical geometry sidecar allocated ONLY when importing under a
+/// non-similarity (general affine/shear) transform. Similarity and identity imports keep this
+/// `None` (zero extra memory).
+#[derive(Clone)]
+struct AffineSourceCache {
+    source_linear: Mat3,
+    src_log_scales: Vec<[f32; 3]>,
+    src_rotations_wxyz: Vec<[f32; 4]>,
+    can_log_scales: Vec<[f32; 3]>,
+    can_rotations_wxyz: Vec<[f32; 4]>,
+}
+
+impl AffineSourceCache {
+    fn new(source_linear: Mat3) -> Self {
+        Self {
+            source_linear,
+            src_log_scales: Vec::new(),
+            src_rotations_wxyz: Vec::new(),
+            can_log_scales: Vec::new(),
+            can_rotations_wxyz: Vec::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        src_log_scale: [f32; 3],
+        src_rot_wxyz: [f32; 4],
+        can_log_scale: [f32; 3],
+        can_rot_wxyz: [f32; 4],
+    ) {
+        self.src_log_scales.push(src_log_scale);
+        self.src_rotations_wxyz.push(src_rot_wxyz);
+        self.can_log_scales.push(can_log_scale);
+        self.can_rotations_wxyz.push(can_rot_wxyz);
+    }
+
+    fn unedited_source_geometry(
+        &self,
+        row_idx: usize,
+        can_log_scale: [f32; 3],
+        can_rot_wxyz: [f32; 4],
+    ) -> Option<([f32; 3], [f32; 4])> {
+        let cached_scale = *self.can_log_scales.get(row_idx)?;
+        let cached_rot = *self.can_rotations_wxyz.get(row_idx)?;
+        let scale_match = cached_scale
+            .iter()
+            .zip(can_log_scale)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        let rot_match = cached_rot
+            .iter()
+            .zip(can_rot_wxyz)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        if scale_match && rot_match {
+            Some((
+                self.src_log_scales[row_idx],
+                self.src_rotations_wxyz[row_idx],
+            ))
+        } else {
+            None
+        }
+    }
+}
+
 /// Imported 3DGS PLY document holding canonical columnar [`Gaussians`] storage alongside its
 /// preserved source [`FrameMetadata`], validated [`SourceTransform`] (when available), and
 /// parsed [`PlyHeader`].
@@ -168,6 +231,7 @@ pub struct GaussianPlyDocument {
     pub frame: FrameMetadata,
     pub source_transform: Option<SourceTransform>,
     pub header: PlyHeader,
+    affine_source_cache: Option<AffineSourceCache>,
 }
 
 impl fmt::Debug for GaussianPlyDocument {
@@ -398,6 +462,7 @@ pub fn read_gaussian_ply_bytes(
     } else {
         None
     };
+    let mut affine_cache = init_affine_source_cache(&plan);
 
     let mut scratch = RecordScratch::default();
     let mut anchored_origin_shift: Option<[f64; 3]> = None;
@@ -413,11 +478,12 @@ pub fn read_gaussian_ply_bytes(
             plan.auto_anchor_origin,
             &mut anchored_origin_shift,
             builder.as_mut(),
+            affine_cache.as_mut(),
             &mut scratch,
         )?;
     }
 
-    finalize_imported_document(plan, anchored_origin_shift, builder, header)
+    finalize_imported_document(plan, anchored_origin_shift, builder, affine_cache, header)
 }
 
 /// Import a binary little-endian 3DGS PLY from an arbitrary streaming [`Read`] source.
@@ -444,6 +510,7 @@ pub fn read_gaussian_ply_reader<R: Read>(
     } else {
         None
     };
+    let mut affine_cache = init_affine_source_cache(&plan);
 
     let stride = plan.layout.stride;
     let mut scratch = RecordScratch::default();
@@ -483,6 +550,7 @@ pub fn read_gaussian_ply_reader<R: Read>(
                     plan.auto_anchor_origin,
                     &mut anchored_origin_shift,
                     builder.as_mut(),
+                    affine_cache.as_mut(),
                     &mut scratch,
                 )?;
             }
@@ -513,6 +581,7 @@ pub fn read_gaussian_ply_reader<R: Read>(
                 plan.auto_anchor_origin,
                 &mut anchored_origin_shift,
                 builder.as_mut(),
+                affine_cache.as_mut(),
                 &mut scratch,
             )?;
         }
@@ -534,6 +603,7 @@ pub fn read_gaussian_ply_reader<R: Read>(
         plan,
         anchored_origin_shift,
         builder,
+        affine_cache,
         header,
     )?)
 }
@@ -553,6 +623,15 @@ pub fn write_gaussian_ply_bytes(
     gaussians: &Gaussians,
     source_transform: &SourceTransform,
     options: &GaussianPlyExportOptions,
+) -> Result<Vec<u8>, ContractError> {
+    write_gaussian_ply_bytes_with_cache(gaussians, source_transform, options, None)
+}
+
+fn write_gaussian_ply_bytes_with_cache(
+    gaussians: &Gaussians,
+    source_transform: &SourceTransform,
+    options: &GaussianPlyExportOptions,
+    affine_cache: Option<&AffineSourceCache>,
 ) -> Result<Vec<u8>, ContractError> {
     let plan = build_gaussian_export_plan(gaussians, source_transform, options)?;
     let header_str = build_export_header(
@@ -575,7 +654,7 @@ pub fn write_gaussian_ply_bytes(
 
     let mut out = Vec::with_capacity(total_bytes);
     out.extend_from_slice(header_str.as_bytes());
-    emit_active_gaussian_records(gaussians, &plan, |record_bytes| {
+    emit_active_gaussian_records(gaussians, &plan, affine_cache, |record_bytes| {
         out.extend_from_slice(record_bytes);
         Ok::<(), ContractError>(())
     })?;
@@ -591,8 +670,18 @@ pub fn write_gaussian_ply_writer<W: Write>(
     source_transform: &SourceTransform,
     options: &GaussianPlyExportOptions,
 ) -> Result<GaussianPlyWriteSummary, GaussianPlyIoError> {
+    write_gaussian_ply_writer_with_cache(writer, gaussians, source_transform, options, None)
+}
+
+fn write_gaussian_ply_writer_with_cache<W: Write>(
+    writer: W,
+    gaussians: &Gaussians,
+    source_transform: &SourceTransform,
+    options: &GaussianPlyExportOptions,
+    affine_cache: Option<&AffineSourceCache>,
+) -> Result<GaussianPlyWriteSummary, GaussianPlyIoError> {
     let plan = build_gaussian_export_plan(gaussians, source_transform, options)?;
-    validate_active_gaussian_records(gaussians, &plan)?;
+    validate_active_gaussian_records(gaussians, &plan, affine_cache)?;
     let header_str = build_export_header(
         plan.active_count,
         plan.sh_degree,
@@ -613,7 +702,7 @@ pub fn write_gaussian_ply_writer<W: Write>(
 
     let mut buf_writer = BufWriter::with_capacity(STREAM_READ_BUFFER_MAX_BYTES, writer);
     buf_writer.write_all(header_str.as_bytes())?;
-    emit_active_gaussian_records(gaussians, &plan, |record_bytes| {
+    emit_active_gaussian_records(gaussians, &plan, affine_cache, |record_bytes| {
         buf_writer.write_all(record_bytes)?;
         Ok::<(), GaussianPlyIoError>(())
     })?;
@@ -635,9 +724,19 @@ pub fn write_gaussian_ply_path(
     source_transform: &SourceTransform,
     options: &GaussianPlyExportOptions,
 ) -> Result<GaussianPlyWriteSummary, GaussianPlyIoError> {
+    write_gaussian_ply_path_with_cache(path, gaussians, source_transform, options, None)
+}
+
+fn write_gaussian_ply_path_with_cache(
+    path: &Path,
+    gaussians: &Gaussians,
+    source_transform: &SourceTransform,
+    options: &GaussianPlyExportOptions,
+    affine_cache: Option<&AffineSourceCache>,
+) -> Result<GaussianPlyWriteSummary, GaussianPlyIoError> {
     // Pre-validate before opening/truncating the destination file.
     let plan = build_gaussian_export_plan(gaussians, source_transform, options)?;
-    validate_active_gaussian_records(gaussians, &plan)?;
+    validate_active_gaussian_records(gaussians, &plan, affine_cache)?;
     let header_str = build_export_header(
         plan.active_count,
         plan.sh_degree,
@@ -659,7 +758,7 @@ pub fn write_gaussian_ply_path(
     let file = File::create(path)?;
     let mut buf_writer = BufWriter::with_capacity(STREAM_READ_BUFFER_MAX_BYTES, file);
     buf_writer.write_all(header_str.as_bytes())?;
-    emit_active_gaussian_records(gaussians, &plan, |record_bytes| {
+    emit_active_gaussian_records(gaussians, &plan, affine_cache, |record_bytes| {
         buf_writer.write_all(record_bytes)?;
         Ok::<(), GaussianPlyIoError>(())
     })?;
@@ -679,7 +778,11 @@ pub fn write_gaussian_ply_document_bytes(
     options: &GaussianPlyExportOptions,
 ) -> Result<Vec<u8>, ContractError> {
     let tx = doc.require_source_transform("export_gaussian_ply")?;
-    write_gaussian_ply_bytes(&doc.gaussians, &tx, options)
+    let cache = doc
+        .affine_source_cache
+        .as_ref()
+        .filter(|c| c.source_linear == tx.linear());
+    write_gaussian_ply_bytes_with_cache(&doc.gaussians, &tx, options, cache)
 }
 
 /// Export a [`GaussianPlyDocument`] back to a [`Write`] sink using its preserved
@@ -690,7 +793,11 @@ pub fn write_gaussian_ply_document_writer<W: Write>(
     options: &GaussianPlyExportOptions,
 ) -> Result<GaussianPlyWriteSummary, GaussianPlyIoError> {
     let tx = doc.require_source_transform("export_gaussian_ply")?;
-    write_gaussian_ply_writer(writer, &doc.gaussians, &tx, options)
+    let cache = doc
+        .affine_source_cache
+        .as_ref()
+        .filter(|c| c.source_linear == tx.linear());
+    write_gaussian_ply_writer_with_cache(writer, &doc.gaussians, &tx, options, cache)
 }
 
 /// Export a [`GaussianPlyDocument`] back to a filesystem path using its preserved
@@ -701,7 +808,11 @@ pub fn write_gaussian_ply_document_path(
     options: &GaussianPlyExportOptions,
 ) -> Result<GaussianPlyWriteSummary, GaussianPlyIoError> {
     let tx = doc.require_source_transform("export_gaussian_ply")?;
-    write_gaussian_ply_path(path, &doc.gaussians, &tx, options)
+    let cache = doc
+        .affine_source_cache
+        .as_ref()
+        .filter(|c| c.source_linear == tx.linear());
+    write_gaussian_ply_path_with_cache(path, &doc.gaussians, &tx, options, cache)
 }
 
 // ---------------------------------------------------------------------------
@@ -840,10 +951,24 @@ fn prepare_gaussian_import(
     })
 }
 
+fn init_affine_source_cache(plan: &GaussianImportPlan) -> Option<AffineSourceCache> {
+    if plan.frame_resolution.is_err() {
+        return None;
+    }
+    match &plan.transform {
+        Some(PreparedGaussianTransform {
+            action: LinearAction::Affine { linear, .. },
+            ..
+        }) => Some(AffineSourceCache::new(*linear)),
+        _ => None,
+    }
+}
+
 fn finalize_imported_document(
     plan: GaussianImportPlan,
     anchored_origin_shift: Option<[f64; 3]>,
     builder: Option<ColumnBatchBuilder>,
+    affine_source_cache: Option<AffineSourceCache>,
     header: PlyHeader,
 ) -> Result<GaussianPlyDocument, ContractError> {
     let (mut resolved_frame, mut source_transform) = plan.frame_resolution?;
@@ -862,6 +987,7 @@ fn finalize_imported_document(
         frame: resolved_frame,
         source_transform,
         header,
+        affine_source_cache,
     })
 }
 
@@ -1230,6 +1356,7 @@ fn process_gaussian_record(
     auto_anchor_origin: bool,
     anchored_origin_shift: &mut Option<[f64; 3]>,
     builder: Option<&mut ColumnBatchBuilder>,
+    affine_cache: Option<&mut AffineSourceCache>,
     scratch: &mut RecordScratch,
 ) -> Result<(), ContractError> {
     for &(offset, field_name) in &layout.float_checks {
@@ -1285,6 +1412,7 @@ fn process_gaussian_record(
         auto_anchor_origin,
         anchored_origin_shift,
         builder,
+        affine_cache,
         scratch,
     )
 }
@@ -1298,6 +1426,7 @@ fn commit_gaussian_values(
     auto_anchor_origin: bool,
     anchored_origin_shift: &mut Option<[f64; 3]>,
     builder: Option<&mut ColumnBatchBuilder>,
+    affine_cache: Option<&mut AffineSourceCache>,
     scratch: &mut RecordScratch,
 ) -> Result<(), ContractError> {
     let log_scale = LogScale::new_indexed(values.scales, Some(idx))?;
@@ -1362,6 +1491,22 @@ fn commit_gaussian_values(
             });
         }
         *dst = v;
+    }
+
+    if let Some(cache) = affine_cache {
+        let src_scale_f32 = [
+            values.scales[0] as f32,
+            values.scales[1] as f32,
+            values.scales[2] as f32,
+        ];
+        let src_rot_arr = rotation.as_array();
+        let src_rot_f32 = [
+            src_rot_arr[0] as f32,
+            src_rot_arr[1] as f32,
+            src_rot_arr[2] as f32,
+            src_rot_arr[3] as f32,
+        ];
+        cache.push(src_scale_f32, src_rot_f32, scale_f32, rot_f32);
     }
 
     builder.push(
@@ -1473,18 +1618,32 @@ impl PreparedGaussianTransform {
         self.is_identity_full = self.matrix == Mat4::IDENTITY && origin_shift == [0.0; 3];
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply(
+    fn apply_position_and_sh(
         &self,
         pos: [f64; 3],
-        log_scale: LogScale,
-        rotation: QuaternionWxyz,
         sh_degree: ShDegree,
         rest_in: &[f64],
         rest_out: &mut [f64],
-        idx: usize,
-    ) -> Result<([f64; 3], LogScale, QuaternionWxyz), ContractError> {
-        let new_pos = if self.is_identity_full {
+    ) -> [f64; 3] {
+        let new_pos = self.transform_position(pos);
+        match &self.action {
+            LinearAction::Identity => rest_out.copy_from_slice(rest_in),
+            LinearAction::Similarity { sh_rot, .. } => {
+                if let Some(sh) = sh_rot {
+                    rotate_rest_planar_into(sh, sh_degree, rest_in, rest_out);
+                } else {
+                    rest_out.copy_from_slice(rest_in);
+                }
+            }
+            LinearAction::Affine { sh_rot, .. } => {
+                rotate_rest_planar_into(sh_rot, sh_degree, rest_in, rest_out);
+            }
+        }
+        new_pos
+    }
+
+    fn transform_position(&self, pos: [f64; 3]) -> [f64; 3] {
+        if self.is_identity_full {
             pos
         } else {
             match self.direction {
@@ -1505,7 +1664,21 @@ impl PreparedGaussianTransform {
                     self.matrix.mul_point3(w)
                 }
             }
-        };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply(
+        &self,
+        pos: [f64; 3],
+        log_scale: LogScale,
+        rotation: QuaternionWxyz,
+        sh_degree: ShDegree,
+        rest_in: &[f64],
+        rest_out: &mut [f64],
+        idx: usize,
+    ) -> Result<([f64; 3], LogScale, QuaternionWxyz), ContractError> {
+        let new_pos = self.transform_position(pos);
 
         match &self.action {
             LinearAction::Identity => {
@@ -1582,6 +1755,11 @@ impl PreparedGaussianTransform {
 ///   alignment inside the degenerate eigenspace.
 /// - Non-degenerate: maximizes `tr(r_ref^T * u_raw * P)` over all 24 proper signed permutations
 ///   `P` of the octahedral group `O+ subset SO(3)`, applying the exact same column permutation to `sigma_raw`.
+fn singular_pair_degenerate(a: f64, b: f64) -> bool {
+    let denom = a.abs().max(b.abs());
+    denom == 0.0 || (a - b).abs() <= SVD_DEGENERACY_REL_TOL * denom
+}
+
 fn align_svd_frame(
     u_raw: Mat3,
     sigma_raw: [f64; 3],
@@ -1591,11 +1769,11 @@ fn align_svd_frame(
     if s_max <= 0.0 || !s_max.is_finite() {
         return Ok((u_raw, sigma_raw));
     }
-    let tol = SVD_DEGENERACY_REL_TOL * s_max;
-    let eq01 = (sigma_raw[0] - sigma_raw[1]).abs() <= tol;
-    let eq12 = (sigma_raw[1] - sigma_raw[2]).abs() <= tol;
+    let eq01 = singular_pair_degenerate(sigma_raw[0], sigma_raw[1]);
+    let eq12 = singular_pair_degenerate(sigma_raw[1], sigma_raw[2]);
+    let eq02 = singular_pair_degenerate(sigma_raw[0], sigma_raw[2]);
 
-    if eq01 && eq12 {
+    if eq01 && eq12 && eq02 {
         return Ok((r_ref, sigma_raw));
     }
     if eq01 {
@@ -1913,6 +2091,7 @@ fn build_gaussian_export_plan(
 fn validate_active_gaussian_records(
     gaussians: &Gaussians,
     plan: &GaussianExportPlan,
+    affine_cache: Option<&AffineSourceCache>,
 ) -> Result<(), ContractError> {
     let mut scratch = RecordScratch::default();
     let mut record_buf = [0u8; (14 + SH3_REST_TOTAL_RGB) * 4];
@@ -1922,6 +2101,7 @@ fn validate_active_gaussian_records(
             row,
             plan.sh_degree,
             &plan.transform,
+            affine_cache,
             &mut scratch,
             &mut record_buf[..plan.record_stride],
         )
@@ -1931,6 +2111,7 @@ fn validate_active_gaussian_records(
 fn emit_active_gaussian_records<E, F>(
     gaussians: &Gaussians,
     plan: &GaussianExportPlan,
+    affine_cache: Option<&AffineSourceCache>,
     mut sink: F,
 ) -> Result<(), E>
 where
@@ -1945,6 +2126,7 @@ where
             row,
             plan.sh_degree,
             &plan.transform,
+            affine_cache,
             &mut scratch,
             &mut record_buf[..plan.record_stride],
         )?;
@@ -2043,6 +2225,7 @@ fn encode_gaussian_row(
     row: ActiveRowView<'_>,
     sh_degree: ShDegree,
     transform: &PreparedGaussianTransform,
+    affine_cache: Option<&AffineSourceCache>,
     scratch: &mut RecordScratch,
     out_bytes: &mut [u8],
 ) -> Result<(), ContractError> {
@@ -2105,25 +2288,38 @@ fn encode_gaussian_row(
         f64::from(row.center[2]),
     ];
 
-    let (pos_out, scale_out, rot_out) = transform.apply(
-        pos_in,
-        log_scale,
-        rotation,
-        sh_degree,
-        &scratch.rest_in[..rest_len],
-        &mut scratch.rest_out[..rest_len],
-        row_idx,
-    )?;
+    let (pos_out, scale_f32, rot_f32) = if let Some((src_scale_f32, src_rot_f32)) = affine_cache
+        .and_then(|c| c.unedited_source_geometry(row_idx, row.log_scale, row.rotation_wxyz))
+    {
+        let pos_out = transform.apply_position_and_sh(
+            pos_in,
+            sh_degree,
+            &scratch.rest_in[..rest_len],
+            &mut scratch.rest_out[..rest_len],
+        );
+        (pos_out, src_scale_f32, src_rot_f32)
+    } else {
+        let (pos_out, scale_out, rot_out) = transform.apply(
+            pos_in,
+            log_scale,
+            rotation,
+            sh_degree,
+            &scratch.rest_in[..rest_len],
+            &mut scratch.rest_out[..rest_len],
+            row_idx,
+        )?;
+        let scale_f32 = checked_log_scale_f32(scale_out.as_log_array(), row_idx)?;
+        let rot_arr = rot_out.as_array();
+        let rot_f32 = [
+            rot_arr[0] as f32,
+            rot_arr[1] as f32,
+            rot_arr[2] as f32,
+            rot_arr[3] as f32,
+        ];
+        (pos_out, scale_f32, rot_f32)
+    };
 
     let center_f32 = checked_vec3_f32(pos_out, ["x", "y", "z"], row_idx)?;
-    let scale_f32 = checked_log_scale_f32(scale_out.as_log_array(), row_idx)?;
-    let rot_arr = rot_out.as_array();
-    let rot_f32 = [
-        rot_arr[0] as f32,
-        rot_arr[1] as f32,
-        rot_arr[2] as f32,
-        rot_arr[3] as f32,
-    ];
 
     let mut cursor = 0usize;
     for v in center_f32 {
