@@ -116,16 +116,121 @@ def with_bounds(rows, bounds, frame):
         assert math.dist(tuple(map(op, a, b)), expected) < 1e-12
 
 
+def eval_sh_basis(direction):
+    """Evaluate all 16 orthonormal Condon-Shortley real SH basis functions (l=0..3, m=-l..l)."""
+    n = math.hypot(*direction)
+    x, y, z = (v / n for v in direction)
+    xx, yy, zz = x * x, y * y, z * z
+    pi = math.pi
+    return [
+        0.5 * math.sqrt(1.0 / pi),
+        -0.5 * math.sqrt(3.0 / pi) * y,
+        0.5 * math.sqrt(3.0 / pi) * z,
+        -0.5 * math.sqrt(3.0 / pi) * x,
+        0.5 * math.sqrt(15.0 / pi) * x * y,
+        -0.5 * math.sqrt(15.0 / pi) * y * z,
+        0.25 * math.sqrt(5.0 / pi) * (2.0 * zz - xx - yy),
+        -0.5 * math.sqrt(15.0 / pi) * x * z,
+        0.25 * math.sqrt(15.0 / pi) * (xx - yy),
+        -0.25 * math.sqrt(35.0 / (2.0 * pi)) * y * (3.0 * xx - yy),
+        0.5 * math.sqrt(105.0 / pi) * x * y * z,
+        -0.25 * math.sqrt(21.0 / (2.0 * pi)) * y * (4.0 * zz - xx - yy),
+        0.25 * math.sqrt(7.0 / pi) * z * (2.0 * zz - 3.0 * xx - 3.0 * yy),
+        -0.25 * math.sqrt(21.0 / (2.0 * pi)) * x * (4.0 * zz - xx - yy),
+        0.25 * math.sqrt(105.0 / pi) * z * (xx - yy),
+        -0.25 * math.sqrt(35.0 / (2.0 * pi)) * x * (xx - 3.0 * yy),
+    ]
+
+
+def quat_to_matrix(wxyz):
+    w, x, y, z = wxyz
+    n = math.hypot(w, x, y, z)
+    w, x, y, z = w / n, x / n, y / n, z / n
+    return [
+        [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+        [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+        [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+    ]
+
+
+def wigner_d_bands(rot):
+    """Exact real Wigner-D matrices D^(l)(rot) for l=1..3 in Condon-Shortley basis."""
+    r1 = {
+        (-1, -1): rot[1][1], (-1, 0): rot[1][2], (-1, 1): rot[1][0],
+        (0, -1): rot[2][1], (0, 0): rot[2][2], (0, 1): rot[2][0],
+        (1, -1): rot[0][1], (1, 0): rot[0][2], (1, 1): rot[0][0],
+    }
+
+    def next_band(l, prev):
+        def p(i, a, b):
+            if b == l:
+                return r1[(i, 1)] * prev[(a, l - 1)] - r1[(i, -1)] * prev[(a, -(l - 1))]
+            if b == -l:
+                return r1[(i, 1)] * prev[(a, -(l - 1))] + r1[(i, -1)] * prev[(a, l - 1)]
+            return r1[(i, 0)] * prev[(a, b)]
+
+        cur = {}
+        for m in range(-l, l + 1):
+            delta = 1 if m == 0 else 0
+            am = abs(m)
+            for mp in range(-l, l + 1):
+                denom = 2 * l * (2 * l - 1) if abs(mp) == l else (l + mp) * (l - mp)
+                u = math.sqrt((l + m) * (l - m) / denom)
+                v = 0.5 * math.sqrt((1 + delta) * (l + am - 1) * (l + am) / denom) * (1 - 2 * delta)
+                w = -0.5 * math.sqrt((l - am - 1) * (l - am) / denom) * (1 - delta)
+                val = 0.0
+                if u:
+                    val += u * p(0, m, mp)
+                if v:
+                    if m == 0:
+                        vt = p(1, 1, mp) + p(-1, -1, mp)
+                    elif m > 0:
+                        vt = math.sqrt(2.0) * p(1, 0, mp) if m == 1 else p(1, m - 1, mp) - p(-1, -(m - 1), mp)
+                    else:
+                        vt = math.sqrt(2.0) * p(-1, 0, mp) if m == -1 else p(1, m + 1, mp) + p(-1, -(m + 1), mp)
+                    val += v * vt
+                if w:
+                    wt = (p(1, m + 1, mp) + p(-1, -(m + 1), mp)) if m > 0 else (p(1, m - 1, mp) - p(-1, -(m - 1), mp))
+                    val += w * wt
+                cur[(m, mp)] = val
+        return cur
+
+    r2 = next_band(2, r1)
+    r3 = next_band(3, r2)
+
+    def to_cs(l, table):
+        return [
+            [(1.0 if (m + mp) % 2 == 0 else -1.0) * table[(m, mp)] for mp in range(-l, l + 1)]
+            for m in range(-l, l + 1)
+        ]
+
+    return to_cs(1, r1), to_cs(2, r2), to_cs(3, r3)
+
+
 def check_probe(probe, r, frame):
     if "direction" in probe:
-        # At the north pole only m = 0 survives in each degree.
-        assert probe["direction"] == [0, 0, 1]
+        basis = eval_sh_basis(probe["direction"])
         for channel, expected in enumerate(probe["linear_rgb"]):
-            dc = r[3+channel]
-            rest = r[6+15*channel:21+15*channel]
-            terms = [dc, rest[1], rest[5], rest[11]]
-            color = 0.5 + sum(t*math.sqrt((2*l+1)/(4*math.pi)) for l, t in enumerate(terms))
-            assert math.isclose(color, expected)
+            dc = r[3 + channel]
+            rest = r[6 + 15 * channel : 21 + 15 * channel]
+            color = 0.5 + dc * basis[0] + sum(c * b for c, b in zip(rest, basis[1:]))
+            assert math.isclose(color, expected, rel_tol=1e-12, abs_tol=1e-12)
+        if "rotation_wxyz" in probe:
+            rot = quat_to_matrix(probe["rotation_wxyz"])
+            rot_dir = [sum(row[j] * probe["direction"][j] for j in range(3)) for row in rot]
+            assert math.dist(rot_dir, probe["rotated_direction"]) < 1e-12
+            d1, d2, d3 = wigner_d_bands(rot)
+            rot_basis = eval_sh_basis(rot_dir)
+            for channel, expected in enumerate(probe["linear_rgb"]):
+                dc = r[3 + channel]
+                rest = r[6 + 15 * channel : 21 + 15 * channel]
+                rot_rest = (
+                    [sum(d1[i][j] * rest[j] for j in range(3)) for i in range(3)]
+                    + [sum(d2[i][j] * rest[3 + j] for j in range(5)) for i in range(5)]
+                    + [sum(d3[i][j] * rest[8 + j] for j in range(7)) for i in range(7)]
+                )
+                rot_color = 0.5 + dc * rot_basis[0] + sum(c * b for c, b in zip(rot_rest, rot_basis[1:]))
+                assert math.isclose(rot_color, expected, rel_tol=1e-12, abs_tol=1e-12)
     else:
         assert list(r[:3]) == probe["source_cm"]
         assert list(transform(frame["source_to_canonical"], r[:3])) == probe["world_m"]

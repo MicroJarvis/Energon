@@ -9,7 +9,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 A3 = HERE.parent
 PINS = {
-    "manifest_sha256": "ce8568671158a6c0d7109715a39074ddc91d32b4be4e0d14735eec86467d021c",
+    "manifest_sha256": "ce74480dd5137fa229cb9487bd54fe3797c0e37f7495346702906b7414587cc9",
     "inputs_sha256": "c50f3a124768c85121a99cbc162d522860b6bfaa3474f33c3bc24c761201dd67",
 }
 PARAMETERS = {

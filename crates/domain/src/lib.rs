@@ -1,14 +1,32 @@
-//! Typed CPU storage. Renderers borrow a SceneSnapshot at the requested
-//! revision and upload Column::chunks together with the domain's active mask.
+//! Typed CPU storage, domain contracts, and borrowed display inputs. Authoritative storage stays
+//! on the CPU; renderers borrow a SceneSnapshot at the requested revision and upload
+//! Column::chunks together with the domain's active mask.
 
+pub mod gaussian;
 mod gaussians;
 mod mesh;
+pub mod ply;
 
-use energon_core::{ActiveRows, Column, ObjectTable, Snapshot, StorageError};
+use energon_core::{ActiveRows, Column, ObjectTable, StorageError};
 
-pub use energon_core::Object;
+pub use energon_core::{
+    Axis, AxisConvention, CANONICAL_FORWARD, CANONICAL_HANDEDNESS, CANONICAL_UNIT, CANONICAL_UP,
+    ContractError, ContractStage, FrameMetadata, Handedness, LengthUnit, Mat3, Mat4, Object,
+    SignedAxis, Snapshot, SourceTransform, coord, error,
+};
+pub use gaussian::{
+    GaussianSample, LogScale, OpacityLogit, QUATERNION_MIN_NORM, QuaternionWxyz, SH_C0,
+    SH0_REST_PER_CHANNEL, SH1_REST_PER_CHANNEL, SH2_REST_PER_CHANNEL, SH3_REST_PER_CHANNEL,
+    SH3_REST_TOTAL_RGB, ShDegree, ShRotation, dc_from_linear_base_color, eval_sh_basis,
+    eval_sh_channel, eval_sh_raw_channel, eval_sh_rgb, linear_base_color_from_dc, logit, sigmoid,
+};
 pub use gaussians::{GaussianColumns, Gaussians};
 pub use mesh::{Mesh, MeshColumns};
+pub use ply::{
+    FrameRequirement, ObjValidationSummary, PlyAssetKind, PlyElement, PlyFormat, PlyHeader,
+    PlyProperty, PlyScalarType, PlyShPolicy, PlyValidationSummary, classify_ply_header,
+    parse_ply_header, validate_header_uniqueness, validate_obj_indices, validate_ply_bytes,
+};
 
 pub type Scene = ObjectTable<Mesh, Gaussians>;
 pub type SceneSnapshot = Snapshot<Scene>;

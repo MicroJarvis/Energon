@@ -37,7 +37,7 @@ python3 -B -m unittest -v
 
 ## A3 锚点与拒绝复现
 
-默认核验 manifest 原始字节（`ce8568671158a6c0d7109715a39074ddc91d32b4be4e0d14735eec86467d021c`）、全部 A4 参数、相机和 12 件入库负例。按 manifest 重建 42 项 [inputs.sha256](inputs.sha256) 并比对原文和摘要（`c50f3a124768c85121a99cbc162d522860b6bfaa3474f33c3bc24c761201dd67`）。每行小写摘要、两个空格、相对路径、LF。以下从本目录运行，全量另需约 2.3 GiB。
+默认核验 manifest 原始字节（`ce74480dd5137fa229cb9487bd54fe3797c0e37f7495346702906b7414587cc9`）、全部 A4 参数、相机和 12 件入库负例。按 manifest 重建 42 项 [inputs.sha256](inputs.sha256) 并比对原文和摘要（`c50f3a124768c85121a99cbc162d522860b6bfaa3474f33c3bc24c761201dd67`）。每行小写摘要、两个空格、相对路径、LF。以下从本目录运行，全量另需约 2.3 GiB。
 
 ```sh
 work=$(mktemp -d)
