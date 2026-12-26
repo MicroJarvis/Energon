@@ -59,7 +59,10 @@ def decision(expression, policy):
                 raise ValueError
             return value
         name = token
-        if name in (None, "AND", "OR") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*\+?", name):
+        # WITH is reserved even though we do not support license exceptions.
+        if name in (None, "AND", "OR", "WITH"):
+            raise ValueError
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*\+?", name):
             raise ValueError
         accept(name)
         return {name} if name in order else set()

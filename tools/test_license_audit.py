@@ -197,12 +197,26 @@ class AuditTests(unittest.TestCase):
             (root / SHADER).unlink()
             self.audit(root, "workspace", "registered shader not found", SHADER)
 
+    def test_reserved_with_rejects_entire_expression(self):
+        expressions = ("MIT OR WITH", "WITH OR MIT", "MIT OR (WITH)",
+                       "(WITH AND Apache-2.0) OR MIT")
+        for kind, location in (("leaf", "leaf@0.1.0#vendor/leaf/Cargo.toml"), ("shader", SHADER)):
+            for expression in expressions:
+                with self.subTest(kind=kind, expression=expression), fixture(kind, expression) as root:
+                    output = self.audit(root, error="invalid or unsupported license expression",
+                                        location=location)
+                    report = json.loads(output)
+                    item = next(r for r in report["packages"] + report["shaders"] if "error" in r)
+                    self.assertEqual(item["declared"], expression)
+                    self.assertIsNone(item["selected"])
+
     def test_license_rules(self):
         allowed = ("MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC",
                    "Zlib", "Unicode-3.0", "Unlicense", "CC0-1.0")
         expressions = {
             " AND ".join(allowed): " AND ".join(allowed),
             "GPL-2.0-only OR ISC": "ISC",
+            "LicenseRef-WITH-Probe OR MIT": "MIT",
             "MIT OR ISC AND MPL-2.0": "MIT",
             "(MIT OR ISC) AND (GPL-3.0-only OR Zlib)": "MIT AND Zlib",
             "(MIT AND MPL-2.0) OR Apache-2.0": "Apache-2.0",
@@ -214,8 +228,9 @@ class AuditTests(unittest.TestCase):
                 self.assertEqual(leaf["selected"], expected)
         denied = ("GPL-2.0-only", "AGPL-3.0-only", "LGPL-2.1-or-later",
                   "MPL-2.0", "Non-Commercial", "CC-BY-NC-4.0",
-                  "(MIT OR Apache-2.0) AND LicenseRef-Unknown")
-        invalid = ("MIT OR", "MIT OR (ISC", "MIT WITH unknown", "MIT/Apache-2.0")
+                  "(MIT OR Apache-2.0) AND LicenseRef-Unknown", "LicenseRef-WITH-Probe")
+        invalid = ("MIT OR", "MIT OR (ISC", "MIT WITH unknown", "MIT/Apache-2.0",
+                   "MIT OR (Apache-2.0 WITH LLVM-exception)")
         for expression in denied + invalid:
             with self.subTest(expression=expression), fixture("leaf", expression) as root:
                 error = ("invalid or unsupported license expression" if expression in invalid
