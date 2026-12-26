@@ -32,6 +32,40 @@ CLI 和 MCP 通过 `energon-adapter → energon-domain → energon-core` 读取�
 
 当前锁文件仅含工作区内部包，无第三方直接、传递、构建或测试依赖。CPU 依赖树和动态链接清单均应无图形库。后续引入图形依赖前须通过 A2 许可检查。
 
+## 离线依赖与着色器许可检查（M0-A2）
+
+在仓库根目录使用 Python 3.9+ 标准库与上述 Rust 工具链。无需安装 Python 包。四个目标可分别执行，例如 `python3 tools/license_audit.py energon-gpu`。下列命令生成四份 JSON，逐字节比较两轮输出，并运行真实临时工作区的进程级测试。
+
+```sh
+set -eu
+mkdir -p target/licenses
+for scope in energon-cli energon-mcp energon-gpu workspace; do
+    python3 tools/license_audit.py "$scope" > "target/licenses/$scope.json"
+    python3 tools/license_audit.py "$scope" > "target/licenses/$scope.repeat.json"
+    cmp "target/licenses/$scope.json" "target/licenses/$scope.repeat.json"
+done
+python3 tools/test_license_audit.py -v
+```
+
+成功退出 0。违规退出 1，标准输出仍有清单，`passed=false`，错误条目含 `error`。标准错误给出目标、包名与版本及来源或着色器路径。锁文件、缓存或配置有问题也会非零退出，此时可能没有完整清单。使用 `cargo metadata --locked --offline --format-version 1 --all-features`，须预先备好整个工作区的依赖缓存。按入口沿已解析的包 ID 遍历，`workspace` 从全部成员出发。覆盖所有平台和工作区特性并集，包括开发依赖，范围可能大于实际发布包。用 A1 的依赖树和链接检查复核实际产物。
+
+- `packages` 记录来源、版本、特性、原生 `links`、根包、直接、传递及构建链角色。同一包可有多个角色。`edges` 记录父子包、类型和平台条件。
+- [许可策略](tools/license-policy.json) 按派单顺序列出九项白名单。仅 A1 登记的六个本地私有成员在路径、包名和 `publish=false` 都匹配且无许可声明时标为内部源码。其他包即使被 Cargo 自动纳入工作区也须声明许可。仅有 `license-file` 时无法自动确认，拒绝放行。
+- 包与着色器使用同一规则，`declared`、`selected`、`reason` 分别记录声明、选用项和依据。支持标识符、括号、`AND` 和 `OR`。`AND` 优先且各项均须合规，`OR` 在合规分支中按白名单顺序选择，统一发布声明。例如 `MIT OR Apache-2.0` 与反序都选 MIT。GPL、AGPL、LGPL、MPL-2.0、非商用及未知许可均不可选。没有合规分支、声明缺失或语法不支持（如 `WITH`）时阻断。
+- `shaders` 按 [SHADERS 扩展名表](tools/license_audit.py) 发现实际文件，包括未跟踪文件和可达依赖源码中的 WGSL、GLSL、Metal、HLSL、SPIR-V 等。跳过 Git 元数据和根构建目录，按最近的包目录划分归属，包外文件由所有目标共同检查。先扫描取得路径和 SHA-256，核实来源与许可后在 [登记表](tools/shaders.json) 以报告中的 `path` 为键填写 `{"source":"来源及版本","license":"MIT","sha256":"实际文件的十六进制摘要"}`。未登记、失效登记、来源缺失、摘要变化都会阻断。内联、构建时生成的着色器、原生库和复制源码仍需人工核查，接入前应将着色器落成可扫描文件。
+
+### 独立复核样例
+
+`python3 tools/test_license_audit.py --case positive` 在 `target/` 下临时生成真实本地路径依赖、构建脚本、锁文件和 WGSL 文件，运行同一检查程序并原样返回退出码。可追加目标名，默认 `energon-gpu`。逐条替换 `positive` 复核下表，负例预期退出 1。
+
+| 样例 | 预期结果 |
+|---|---|
+| `positive` | 退出 0，传递依赖 leaf 和着色器均选 MIT，builder 与 helper 分别为直接和传递构建依赖 |
+| `unknown` / `and` | `vendor/leaf/Cargo.toml` 的未知许可或 `MIT AND MPL-2.0` |
+| `forbidden` | `vendor/builder/Cargo.toml` 的 GPL-3.0-only 构建依赖 |
+| `missing` | `vendor/direct/Cargo.toml` 的直接依赖缺失许可 |
+| `unregistered` / `shader-forbidden` / `shader-missing` | `crates/gpu/shaders/probe.wgsl` 未登记、非商用或缺失许可 |
+
 ## 已锁定项目基线（2026-12-26）
 
 - **产品定位**：借鉴 Sculta 的 Agent 协作范式（极少常驻工具、按需能力发现、管道/批量紧凑指令、语义与属性选区、内联数值契约、Delta-first 回执、严格事务回滚、默认零图），核心瞄准**已有 3D 模型（Mesh + 3DGS）**的处理、编辑、变形与渲染。
