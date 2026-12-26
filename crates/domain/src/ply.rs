@@ -1,9 +1,10 @@
 //! PLY schema classification, binary payload contract validation, and strict "refuse to guess"
 //! rejection rules for Mesh PLY, 3DGS PLY, and OBJ index bounds.
 
-use crate::gaussian::{QuaternionWxyz, ShDegree};
+use crate::gaussian::{LogScale, QuaternionWxyz, ShDegree};
 use energon_core::coord::FrameMetadata;
 use energon_core::error::ContractError;
+use std::collections::HashSet;
 
 /// Supported PLY encoding format for M0 binary fixtures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -157,19 +158,7 @@ pub struct ObjValidationSummary {
 
 /// Parse a binary little-endian PLY header strictly without guessing.
 pub fn parse_ply_header(bytes: &[u8]) -> Result<PlyHeader, ContractError> {
-    if !bytes.starts_with(b"ply\n") && !bytes.starts_with(b"ply\r\n") {
-        return Err(ContractError::InvalidMagic { expected: "ply" });
-    }
-    let marker = b"end_header\n";
-    let (header_bytes, payload_offset) = if let Some(pos) = find_subslice(bytes, marker) {
-        (&bytes[..pos], pos + marker.len())
-    } else if let Some(pos) = find_subslice(bytes, b"end_header\r\n") {
-        (&bytes[..pos], pos + b"end_header\r\n".len())
-    } else {
-        return Err(ContractError::MalformedHeader {
-            detail: "missing `end_header` terminator".to_string(),
-        });
-    };
+    let (header_bytes, payload_offset) = split_ply_header(bytes)?;
 
     let header_str =
         std::str::from_utf8(header_bytes).map_err(|_| ContractError::MalformedHeader {
@@ -180,7 +169,7 @@ pub fn parse_ply_header(bytes: &[u8]) -> Result<PlyHeader, ContractError> {
     let Some(first) = lines.next() else {
         return Err(ContractError::InvalidMagic { expected: "ply" });
     };
-    if first.trim() != "ply" {
+    if first != "ply" {
         return Err(ContractError::InvalidMagic { expected: "ply" });
     }
 
@@ -195,6 +184,11 @@ pub fn parse_ply_header(bytes: &[u8]) -> Result<PlyHeader, ContractError> {
         let tokens: Vec<&str> = line.split_whitespace().collect();
         match tokens.as_slice() {
             ["format", "binary_little_endian", "1.0"] => {
+                if format.is_some() {
+                    return Err(ContractError::MalformedHeader {
+                        detail: "duplicate PLY format declaration".to_string(),
+                    });
+                }
                 format = Some(PlyFormat::BinaryLittleEndian1_0);
             }
             ["format", ..] => {
@@ -254,11 +248,50 @@ pub fn parse_ply_header(bytes: &[u8]) -> Result<PlyHeader, ContractError> {
         });
     };
 
-    Ok(PlyHeader {
+    let header = PlyHeader {
         format,
         elements,
         payload_offset,
-    })
+    };
+    validate_header_uniqueness(&header)?;
+    Ok(header)
+}
+
+/// Strictly validate that all element names and per-element property names in a `PlyHeader`
+/// are unique, rejecting duplicates deterministically regardless of declaration order.
+pub fn validate_header_uniqueness(header: &PlyHeader) -> Result<(), ContractError> {
+    let mut seen_elements: HashSet<&str> = HashSet::with_capacity(header.elements.len());
+    for elem in &header.elements {
+        if !seen_elements.insert(elem.name.as_str()) {
+            return Err(ContractError::MalformedHeader {
+                detail: format!("duplicate PLY element `{}`", elem.name),
+            });
+        }
+        let mut seen_props: HashSet<&str> = HashSet::with_capacity(elem.properties.len());
+        for prop in &elem.properties {
+            let prop_name = prop.name();
+            if !seen_props.insert(prop_name) {
+                if prop_name.starts_with("f_rest_") {
+                    let rest_count = elem
+                        .properties
+                        .iter()
+                        .filter(|p| p.name().starts_with("f_rest_"))
+                        .count();
+                    return Err(ContractError::InvalidShLayout {
+                        rest_property_count: rest_count,
+                        detail: "duplicate f_rest property",
+                    });
+                }
+                return Err(ContractError::MalformedHeader {
+                    detail: format!(
+                        "duplicate PLY property `{prop_name}` in element `{}`",
+                        elem.name
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Classify a PLY header strictly into `Mesh` or `Gaussian { sh_degree }`.
@@ -269,6 +302,8 @@ pub fn classify_ply_header(
     header: &PlyHeader,
     sh_policy: PlyShPolicy,
 ) -> Result<PlyAssetKind, ContractError> {
+    validate_header_uniqueness(header)?;
+
     let vertex = header
         .element("vertex")
         .ok_or_else(|| ContractError::AmbiguousPlyKind {
@@ -649,6 +684,11 @@ fn validate_gaussian_records(
     vertex_stride: usize,
 ) -> Result<(), ContractError> {
     let float_fields = collect_float_offsets(vertex);
+    let scale_offsets = [
+        find_scalar_offset(vertex, "scale_0")?,
+        find_scalar_offset(vertex, "scale_1")?,
+        find_scalar_offset(vertex, "scale_2")?,
+    ];
     let rot_offsets = [
         find_scalar_offset(vertex, "rot_0")?,
         find_scalar_offset(vertex, "rot_1")?,
@@ -667,6 +707,13 @@ fn validate_gaussian_records(
                 });
             }
         }
+        let scales = [
+            f64::from(read_f32_le(payload, base + scale_offsets[0])),
+            f64::from(read_f32_le(payload, base + scale_offsets[1])),
+            f64::from(read_f32_le(payload, base + scale_offsets[2])),
+        ];
+        LogScale::new_indexed(scales, Some(v_idx))?;
+
         let q = [
             f64::from(read_f32_le(payload, base + rot_offsets[0])),
             f64::from(read_f32_le(payload, base + rot_offsets[1])),
@@ -801,8 +848,47 @@ fn read_int_le(bytes: &[u8], offset: usize, ty: PlyScalarType) -> Result<i64, Co
     Ok(val)
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+/// Scan raw PLY bytes line-by-line (LF or CRLF) to locate the exact standalone `end_header`
+/// line without ever matching `end_header` inside `comment ...` or prefix/suffix text.
+fn split_ply_header(bytes: &[u8]) -> Result<(&[u8], usize), ContractError> {
+    let mut cursor = 0usize;
+    let mut is_first_line = true;
+
+    while cursor < bytes.len() {
+        let Some(rel_nl) = bytes[cursor..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let line_end = cursor + rel_nl;
+        let next_cursor = line_end + 1;
+        let line_bytes = if line_end > cursor && bytes[line_end - 1] == b'\r' {
+            &bytes[cursor..line_end - 1]
+        } else {
+            &bytes[cursor..line_end]
+        };
+
+        if is_first_line {
+            if line_bytes != b"ply" {
+                return Err(ContractError::InvalidMagic { expected: "ply" });
+            }
+            is_first_line = false;
+        } else {
+            if std::str::from_utf8(line_bytes).is_err() {
+                return Err(ContractError::MalformedHeader {
+                    detail: "PLY header is not valid ASCII/UTF-8".to_string(),
+                });
+            }
+            if line_bytes == b"end_header" {
+                return Ok((&bytes[..cursor], next_cursor));
+            }
+        }
+
+        cursor = next_cursor;
+    }
+
+    if is_first_line {
+        return Err(ContractError::InvalidMagic { expected: "ply" });
+    }
+    Err(ContractError::MalformedHeader {
+        detail: "missing `end_header` terminator".to_string(),
+    })
 }

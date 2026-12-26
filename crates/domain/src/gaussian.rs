@@ -312,11 +312,16 @@ pub struct LogScale {
 impl LogScale {
     /// Construct from log-scales, rejecting non-finite inputs and overflow/underflow to non-positive linear scale.
     pub fn new(log_xyz: [f64; 3]) -> Result<Self, ContractError> {
+        Self::new_indexed(log_xyz, None)
+    }
+
+    /// Construct from log-scales with an optional record index for import diagnostics.
+    pub fn new_indexed(log_xyz: [f64; 3], index: Option<usize>) -> Result<Self, ContractError> {
         for v in log_xyz {
             if !v.is_finite() {
                 return Err(ContractError::NonFiniteValue {
                     field: "scale",
-                    index: None,
+                    index,
                 });
             }
             let linear = v.exp();
@@ -324,6 +329,7 @@ impl LogScale {
                 return Err(ContractError::InvalidScale {
                     value: v,
                     detail: "exp(log_scale) must be finite and strictly positive",
+                    index,
                 });
             }
         }
@@ -344,6 +350,7 @@ impl LogScale {
                 return Err(ContractError::InvalidScale {
                     value: v,
                     detail: "linear scale must be strictly positive",
+                    index: None,
                 });
             }
             out[i] = v.ln();
@@ -375,6 +382,7 @@ impl LogScale {
             return Err(ContractError::InvalidScale {
                 value: factor,
                 detail: "uniform scale factor must be strictly positive",
+                index: None,
             });
         }
         let delta = factor.ln();

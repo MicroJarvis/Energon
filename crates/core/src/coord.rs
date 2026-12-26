@@ -328,6 +328,17 @@ impl Mat3 {
         self.cols.iter().flatten().all(|v| v.is_finite())
     }
 
+    /// Maximum absolute entry `max_{i,j} |M_{i,j}|`.
+    pub fn max_abs(&self) -> f64 {
+        let mut max_val = 0.0_f64;
+        for col in &self.cols {
+            for &v in col {
+                max_val = max_val.max(v.abs());
+            }
+        }
+        max_val
+    }
+
     pub const fn transpose(&self) -> Self {
         Self {
             cols: [
@@ -393,22 +404,52 @@ impl Mat3 {
                 index: None,
             });
         }
-        let c0 = self.cols[0];
-        let c1 = self.cols[1];
-        let c2 = self.cols[2];
+        let scale = self.max_abs();
+        if !scale.is_finite() || scale == 0.0 {
+            return Err(ContractError::SingularTransform { determinant: 0.0 });
+        }
+
+        // Normalize matrix scale before computing cofactors and determinant so valid
+        // micrometer (`1e-6`) or extreme uniform scales do not trip absolute det thresholds.
+        let norm = self.scale(1.0 / scale);
+        let c0 = norm.cols[0];
+        let c1 = norm.cols[1];
+        let c2 = norm.cols[2];
         let r0 = cross3(c1, c2);
         let r1 = cross3(c2, c0);
         let r2 = cross3(c0, c1);
-        let det = dot3(c0, r0);
-        if !det.is_finite() || det.abs() <= SINGULAR_DET_EPS {
-            return Err(ContractError::SingularTransform { determinant: det });
+        let det_norm = dot3(c0, r0);
+        if !det_norm.is_finite() || det_norm.abs() <= SINGULAR_DET_EPS {
+            return Err(ContractError::SingularTransform {
+                determinant: self.determinant(),
+            });
         }
-        let inv_det = 1.0 / det;
-        Ok(Self::from_rows([
-            [r0[0] * inv_det, r0[1] * inv_det, r0[2] * inv_det],
-            [r1[0] * inv_det, r1[1] * inv_det, r1[2] * inv_det],
-            [r2[0] * inv_det, r2[1] * inv_det, r2[2] * inv_det],
-        ]))
+
+        let inv_det_norm = 1.0 / det_norm;
+        let inv_norm = Self::from_rows([
+            [
+                r0[0] * inv_det_norm,
+                r0[1] * inv_det_norm,
+                r0[2] * inv_det_norm,
+            ],
+            [
+                r1[0] * inv_det_norm,
+                r1[1] * inv_det_norm,
+                r1[2] * inv_det_norm,
+            ],
+            [
+                r2[0] * inv_det_norm,
+                r2[1] * inv_det_norm,
+                r2[2] * inv_det_norm,
+            ],
+        ]);
+        let inv = inv_norm.scale(1.0 / scale);
+        if !inv.is_finite() {
+            return Err(ContractError::SingularTransform {
+                determinant: self.determinant(),
+            });
+        }
+        Ok(inv)
     }
 
     /// Maximum elementwise absolute difference `max |self - other|`.
@@ -442,10 +483,10 @@ impl Mat3 {
         let s1 = norm3(self.cols[1]);
         let s2 = norm3(self.cols[2]);
         let s = (s0 + s1 + s2) / 3.0;
-        if s <= SINGULAR_DET_EPS {
+        if !s.is_finite() || s <= f64::MIN_POSITIVE {
             return None;
         }
-        let scale_tol = tol * s.max(1.0);
+        let scale_tol = tol * s;
         if (s0 - s).abs() > scale_tol || (s1 - s).abs() > scale_tol || (s2 - s).abs() > scale_tol {
             return None;
         }
@@ -457,8 +498,9 @@ impl Mat3 {
         }
     }
 
-    /// Deterministic 3x3 SVD `A = U * diag(sigma) * V^T` with `sigma[0] >= sigma[1] >= sigma[2] >= 0`,
-    /// `det(V) = +1`, and `U in O(3)` (`det(U) = sign(det(A))` when invertible).
+    /// Deterministic, scale-invariant 3x3 SVD `A = U * diag(sigma) * V^T` with
+    /// `sigma[0] >= sigma[1] >= sigma[2] >= 0`, `det(V) = +1`, and `U in O(3)`
+    /// (`det(U) = sign(det(A))` when invertible).
     pub fn svd_3x3(&self) -> Result<(Self, [f64; 3], Self), ContractError> {
         if !self.is_finite() {
             return Err(ContractError::NonFiniteValue {
@@ -466,7 +508,20 @@ impl Mat3 {
                 index: None,
             });
         }
-        let ata = self.transpose().mul_mat(self);
+        let scale = self.max_abs();
+        if !scale.is_finite() {
+            return Err(ContractError::NonFiniteValue {
+                field: "matrix",
+                index: None,
+            });
+        }
+        if scale == 0.0 {
+            return Ok((Self::IDENTITY, [0.0; 3], Self::IDENTITY));
+        }
+
+        // Normalize `M = self / scale` so `M^T M` is O(1) across arbitrarily small or large scales.
+        let m = self.scale(1.0 / scale);
+        let ata = m.transpose().mul_mat(&m);
         let (eigenvalues, mut v) = jacobi_symmetric_3x3(&ata);
 
         // Sort eigenvalues descending.
@@ -481,7 +536,7 @@ impl Mat3 {
             order.swap(0, 1);
         }
 
-        let sigma = [
+        let sigma_norm = [
             eigenvalues[order[0]].max(0.0).sqrt(),
             eigenvalues[order[1]].max(0.0).sqrt(),
             eigenvalues[order[2]].max(0.0).sqrt(),
@@ -492,24 +547,24 @@ impl Mat3 {
             v.cols[2] = [-c2[0], -c2[1], -c2[2]];
         }
 
-        let eps = 1e-12 * sigma[0].max(1.0);
+        let eps = 1e-12 * sigma_norm[0];
         let mut u_cols = [[0.0; 3]; 3];
 
-        if sigma[0] <= eps {
+        if sigma_norm[0] == 0.0 {
             return Ok((Self::IDENTITY, [0.0; 3], v));
         }
 
-        u_cols[0] = normalize3_unchecked(self.mul_vec3(v.col(0)));
+        u_cols[0] = normalize3_unchecked(m.mul_vec3(v.col(0)));
 
-        if sigma[1] > eps {
-            let raw_u1 = self.mul_vec3(v.col(1));
+        if sigma_norm[1] > eps {
+            let raw_u1 = m.mul_vec3(v.col(1));
             let proj = dot3(raw_u1, u_cols[0]);
             let orth = [
                 raw_u1[0] - proj * u_cols[0][0],
                 raw_u1[1] - proj * u_cols[0][1],
                 raw_u1[2] - proj * u_cols[0][2],
             ];
-            u_cols[1] = if norm3(orth) > 1e-12 {
+            u_cols[1] = if norm3(orth) > 1e-12 * sigma_norm[1] {
                 normalize3_unchecked(orth)
             } else {
                 arbitrary_unit_perpendicular(u_cols[0])
@@ -519,15 +574,27 @@ impl Mat3 {
         }
 
         let mut u2 = normalize3_unchecked(cross3(u_cols[0], u_cols[1]));
-        if sigma[2] > eps {
-            let raw_u2 = self.mul_vec3(v.col(2));
+        if sigma_norm[2] > eps {
+            let raw_u2 = m.mul_vec3(v.col(2));
             if dot3(raw_u2, u2) < 0.0 {
                 u2 = [-u2[0], -u2[1], -u2[2]];
             }
-        } else if self.determinant() < 0.0 {
+        } else if m.determinant() < 0.0 {
             u2 = [-u2[0], -u2[1], -u2[2]];
         }
         u_cols[2] = u2;
+
+        let sigma = [
+            sigma_norm[0] * scale,
+            sigma_norm[1] * scale,
+            sigma_norm[2] * scale,
+        ];
+        if !sigma.iter().all(|v| v.is_finite()) {
+            return Err(ContractError::NonFiniteValue {
+                field: "singular_values",
+                index: None,
+            });
+        }
 
         Ok((Self::from_cols(u_cols), sigma, v))
     }
@@ -590,6 +657,17 @@ impl Mat4 {
         self.cols.iter().flatten().all(|v| v.is_finite())
     }
 
+    /// Maximum absolute entry `max_{i,j} |M_{i,j}|`.
+    pub fn max_abs(&self) -> f64 {
+        let mut max_val = 0.0_f64;
+        for col in &self.cols {
+            for &v in col {
+                max_val = max_val.max(v.abs());
+            }
+        }
+        max_val
+    }
+
     pub fn is_affine(&self, tol: f64) -> bool {
         self.is_finite()
             && self.cols[0][3].abs() <= tol
@@ -648,6 +726,11 @@ impl Mat4 {
         let inv_lin = self.linear().try_inverse()?;
         let t = self.translation();
         let inv_t = inv_lin.mul_vec3([-t[0], -t[1], -t[2]]);
+        if !inv_t.iter().all(|v| v.is_finite()) {
+            return Err(ContractError::SingularTransform {
+                determinant: self.linear().determinant(),
+            });
+        }
         Ok(Self::from_linear_translation(inv_lin, inv_t))
     }
 
@@ -870,23 +953,17 @@ impl SourceTransform {
     /// `normalize((A^{-1})^T * n)`. Preserves outward orientation even under reflections (`det < 0`);
     /// pair with [`Self::transform_triangle_winding`] so triangle winding stays consistent.
     pub fn source_to_world_normal(&self, n: [f64; 3]) -> Result<[f64; 3], ContractError> {
-        ensure_finite_vec3(n, "normal")?;
-        let raw_norm = norm3(n);
-        if raw_norm <= VECTOR_NORM_EPS {
-            return Err(ContractError::ZeroDirectionVector { norm: raw_norm });
-        }
-        let transformed = self.normal_matrix.mul_vec3(n);
+        let unit_n = normalize3(n)?;
+        let scale = self.normal_matrix.max_abs();
+        let transformed = self.normal_matrix.scale(1.0 / scale).mul_vec3(unit_n);
         normalize3(transformed)
     }
 
     /// Transform a surface normal from canonical back to source using `normalize(A^T * n)`.
     pub fn world_to_source_normal(&self, n: [f64; 3]) -> Result<[f64; 3], ContractError> {
-        ensure_finite_vec3(n, "normal")?;
-        let raw_norm = norm3(n);
-        if raw_norm <= VECTOR_NORM_EPS {
-            return Err(ContractError::ZeroDirectionVector { norm: raw_norm });
-        }
-        let transformed = self.inv_normal_matrix.mul_vec3(n);
+        let unit_n = normalize3(n)?;
+        let scale = self.inv_normal_matrix.max_abs();
+        let transformed = self.inv_normal_matrix.scale(1.0 / scale).mul_vec3(unit_n);
         normalize3(transformed)
     }
 
@@ -1070,7 +1147,8 @@ fn jacobi_symmetric_3x3(mat: &Mat3) -> ([f64; 3], Mat3) {
             }
         };
         let apq = a[p][q];
-        if apq.abs() <= 1e-15 * (a[p][p].abs() + a[q][q].abs()).max(1.0) {
+        let diag_scale = a[p][p].abs() + a[q][q].abs();
+        if apq.abs() <= 1e-15 * diag_scale.max(f64::MIN_POSITIVE) {
             break;
         }
         let tau = (a[q][q] - a[p][p]) / (2.0 * apq);

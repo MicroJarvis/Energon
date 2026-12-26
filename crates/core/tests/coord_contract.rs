@@ -356,3 +356,113 @@ fn mat3_svd_and_polar_decomposition_accuracy() {
         assert!(a.max_abs_diff(&q.mul_mat(&s)) < 1e-12);
     }
 }
+
+#[test]
+fn all_48_signed_axis_permutations_in_micrometers_and_singular_controls() {
+    let all_axes = [
+        SignedAxis::PosX,
+        SignedAxis::NegX,
+        SignedAxis::PosY,
+        SignedAxis::NegY,
+        SignedAxis::PosZ,
+        SignedAxis::NegZ,
+    ];
+
+    for unit in [LengthUnit::Micrometer, LengthUnit::Kilometer] {
+        let mut accepted = 0usize;
+        for &ax in &all_axes {
+            for &ay in &all_axes {
+                for &az in &all_axes {
+                    let Ok(conv) = AxisConvention::new(ax, ay, az) else {
+                        continue;
+                    };
+                    let tx = SourceTransform::from_convention(conv, unit, [0.5, -0.25, 1.25])
+                        .expect("orthogonal signed permutation must be invertible at any unit");
+                    accepted += 1;
+
+                    let src_pt = [1_000_000.0, -500_000.0, 250_000.0];
+                    let world_pt = tx.source_to_world_point(src_pt).unwrap();
+                    let back_pt = tx.world_to_source_point(world_pt).unwrap();
+                    assert!(
+                        vec3_dist(back_pt, src_pt) < 1e-6,
+                        "unit={unit:?} conv={conv:?} back={back_pt:?}"
+                    );
+
+                    let src_n = normalize3([2.0, -3.0, 6.0]).unwrap();
+                    let world_n = tx.source_to_world_normal(src_n).unwrap();
+                    let back_n = tx.world_to_source_normal(world_n).unwrap();
+                    assert!(vec3_dist(back_n, src_n) < 1e-12);
+                }
+            }
+        }
+        assert_eq!(accepted, 48);
+    }
+
+    // Specific micrometer sanity check: 1e6 um == 1.0 m.
+    let tx_um = SourceTransform::from_convention(
+        AxisConvention::CANONICAL_Y_UP_RH,
+        LengthUnit::Micrometer,
+        [0.0; 3],
+    )
+    .unwrap();
+    let world = tx_um.source_to_world_point([1e6, 0.0, 0.0]).unwrap();
+    assert!(vec3_dist(world, [1.0, 0.0, 0.0]) < 1e-15);
+
+    // True singular and genuinely ill-conditioned matrices remain strictly rejected.
+    let singular_cases = [
+        // Zero matrix
+        Mat3::from_cols([[0.0; 3]; 3]),
+        // Zero column (rank-2)
+        Mat3::from_cols([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]]),
+        // Zero row (rank-2)
+        Mat3::from_rows([[1.0, 2.0, 3.0], [0.0, 0.0, 0.0], [4.0, 5.0, 6.0]]),
+        // Rank-1
+        Mat3::from_cols([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [-1.0, -2.0, -3.0]]),
+        // Genuinely ill-conditioned (relative det = 1e-16 <= 1e-15)
+        Mat3::from_diagonal([1.0, 1.0, 1e-16]),
+    ];
+    for m in singular_cases {
+        assert!(
+            matches!(
+                m.try_inverse(),
+                Err(ContractError::SingularTransform { .. })
+            ),
+            "expected SingularTransform for {m:?}"
+        );
+    }
+}
+
+#[test]
+fn svd_3x3_is_scale_invariant_under_shear() {
+    let shear = Mat3::from_rows([[1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    let phi = 0.5 * (1.0 + 5.0_f64.sqrt());
+    let expected_angle_deg = 0.5 * 2.0_f64.atan().to_degrees();
+
+    for scale in [1e-30, 1e-8, 1.0, 1e8, 1e30] {
+        let m = shear.scale(scale);
+        let (u, sigma, v) = m.svd_3x3().unwrap();
+        assert!(u.orthogonality_error() < 1e-13);
+        assert!(v.orthogonality_error() < 1e-13);
+
+        let norm_sigma = [sigma[0] / scale, sigma[1] / scale, sigma[2] / scale];
+        assert!((norm_sigma[0] - phi).abs() < 1e-12);
+        assert!((norm_sigma[1] - 1.0).abs() < 1e-12);
+        assert!((norm_sigma[2] - 1.0 / phi).abs() < 1e-12);
+
+        // Principal axis u_0 direction up to sign (u_0 and -u_0 define the same axis).
+        let mut u0 = u.col(0);
+        if u0[0] < 0.0 {
+            u0 = [-u0[0], -u0[1], -u0[2]];
+        }
+        let angle_deg = u0[1].atan2(u0[0]).to_degrees();
+        assert!(
+            (angle_deg - expected_angle_deg).abs() < 1e-10,
+            "scale={scale:e}: angle={angle_deg}, expected={expected_angle_deg}"
+        );
+
+        let reconstructed = u
+            .mul_mat(&Mat3::from_diagonal(norm_sigma))
+            .mul_mat(&v.transpose());
+        assert!(shear.max_abs_diff(&reconstructed) < 1e-12);
+    }
+}

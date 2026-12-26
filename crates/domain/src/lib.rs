@@ -17,7 +17,7 @@ pub use gaussian::{
 pub use ply::{
     FrameRequirement, ObjValidationSummary, PlyAssetKind, PlyElement, PlyFormat, PlyHeader,
     PlyProperty, PlyScalarType, PlyShPolicy, PlyValidationSummary, classify_ply_header,
-    parse_ply_header, validate_obj_indices, validate_ply_bytes,
+    parse_ply_header, validate_header_uniqueness, validate_obj_indices, validate_ply_bytes,
 };
 
 pub type DisplaySnapshot<'a> = Snapshot<DisplayColumns<'a>>;

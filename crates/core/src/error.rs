@@ -82,7 +82,11 @@ pub enum ContractError {
     /// Opacity alpha is outside the open interval `(0, 1)` required for `logit`.
     InvalidOpacityRange { alpha: f64 },
     /// Scale or log-scale is non-positive, non-finite, or overflows.
-    InvalidScale { value: f64, detail: &'static str },
+    InvalidScale {
+        value: f64,
+        detail: &'static str,
+        index: Option<usize>,
+    },
     /// Direction or normal vector has near-zero norm and cannot be normalized.
     ZeroDirectionVector { norm: f64 },
     /// Physical length unit is missing; refuse to assume meters or millimeters.
@@ -115,11 +119,12 @@ impl ContractError {
             | Self::UnsupportedUnit { .. } => ContractStage::Parse,
             Self::AmbiguousPlyKind { .. } | Self::InvalidShLayout { .. } => ContractStage::Classify,
             Self::NonFiniteValue { index: Some(_), .. }
-            | Self::ZeroNormQuaternion { index: Some(_), .. } => ContractStage::Import,
+            | Self::ZeroNormQuaternion { index: Some(_), .. }
+            | Self::InvalidScale { index: Some(_), .. } => ContractStage::Import,
             Self::NonFiniteValue { index: None, .. }
             | Self::ZeroNormQuaternion { index: None, .. }
             | Self::InvalidOpacityRange { .. }
-            | Self::InvalidScale { .. }
+            | Self::InvalidScale { index: None, .. }
             | Self::ZeroDirectionVector { .. } => ContractStage::Attribute,
             Self::UnknownUnits { .. } => ContractStage::AbsoluteEdit,
             Self::MissingTransform { .. } => ContractStage::WorldCrop,
@@ -234,9 +239,14 @@ impl fmt::Display for ContractError {
             Self::InvalidOpacityRange { alpha } => {
                 write!(f, "opacity alpha {alpha} must be strictly in (0, 1)")
             }
-            Self::InvalidScale { value, detail } => {
-                write!(f, "invalid scale value {value}: {detail}")
-            }
+            Self::InvalidScale {
+                value,
+                detail,
+                index,
+            } => match index {
+                Some(i) => write!(f, "invalid scale value {value} at record {i}: {detail}"),
+                None => write!(f, "invalid scale value {value}: {detail}"),
+            },
             Self::ZeroDirectionVector { norm } => {
                 write!(f, "direction/normal vector has near-zero norm ({norm})")
             }

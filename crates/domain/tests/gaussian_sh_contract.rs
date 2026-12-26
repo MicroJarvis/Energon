@@ -500,3 +500,62 @@ fn gaussian_sample_room_probe_and_reflection_roundtrip() {
         .mul_mat(&shear.transpose());
     assert!(gs_aff.covariance().max_abs_diff(&expected_aff_cov) < 1e-12);
 }
+
+#[test]
+fn gaussian_affine_shear_svd_is_scale_invariant_across_scales() {
+    let a = Mat3::from_rows([[1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    let tx = SourceTransform::from_matrix(
+        Mat4::from_linear_translation(a, [0.0; 3]),
+        LengthUnit::Meter,
+        SignedAxis::PosY,
+    )
+    .unwrap();
+    let expected_cov_norm = a.mul_mat(&a.transpose());
+    let phi = 0.5 * (1.0 + 5.0_f64.sqrt());
+    let expected_angle_deg = 0.5 * 2.0_f64.atan().to_degrees();
+
+    for s in [1e-8, 1.0, 1e8] {
+        let sample = GaussianSample::new(
+            [0.0; 3],
+            [0.0; 3],
+            Vec::new(),
+            OpacityLogit::new(0.0).unwrap(),
+            LogScale::from_linear([s, s, s]).unwrap(),
+            QuaternionWxyz::IDENTITY,
+        )
+        .unwrap();
+
+        let out = sample.transform_to_canonical(&tx).unwrap();
+        let norm_sigma = out.log_scale.to_linear().map(|v| v / s);
+        assert!(
+            (norm_sigma[0] - phi).abs() < 1e-12,
+            "s={s:e} sigma={norm_sigma:?}"
+        );
+        assert!(
+            (norm_sigma[1] - 1.0).abs() < 1e-12,
+            "s={s:e} sigma={norm_sigma:?}"
+        );
+        assert!(
+            (norm_sigma[2] - 1.0 / phi).abs() < 1e-12,
+            "s={s:e} sigma={norm_sigma:?}"
+        );
+
+        let norm_cov = out.covariance().scale(1.0 / (s * s));
+        assert!(
+            norm_cov.max_abs_diff(&expected_cov_norm) < 1e-11,
+            "s={s:e} cov={:?}",
+            norm_cov.cols
+        );
+
+        let r = out.rotation.to_rotation_matrix();
+        let mut axis = r.col(0);
+        if axis[0] < 0.0 {
+            axis = [-axis[0], -axis[1], -axis[2]];
+        }
+        let theta_deg = axis[1].atan2(axis[0]).to_degrees();
+        assert!(
+            (theta_deg - expected_angle_deg).abs() < 1e-6,
+            "s={s:e} theta={theta_deg} expected={expected_angle_deg}"
+        );
+    }
+}
