@@ -174,8 +174,14 @@ impl Gaussians {
         self.origin_shift
     }
 
-    /// Keep an edited local component and its shift separate for exact tests.
-    pub(crate) fn world_parts(&self, row: u32) -> Result<([f64; 3], [f64; 3]), StorageError> {
+    /// Return (point, offset) for an active row. Require [`Self::origin_shift`]
+    /// to be present before interpreting their sum as world metres. Unresolved
+    /// imports return raw coordinates and a zero offset.
+    ///
+    /// Unedited axes retain their source transform before local f32 rounding.
+    /// Edited axes keep the local component separate from its origin so a
+    /// camera or predicate can cancel the offset before adding small values.
+    pub fn world_parts(&self, row: u32) -> Result<([f64; 3], [f64; 3]), StorageError> {
         let local = self.center(row)?;
         if let Some(imported) = &self.imported_centers {
             let source = imported.source_point(row as usize);

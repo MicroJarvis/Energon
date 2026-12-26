@@ -1,4 +1,9 @@
 {
+  "crates/gpu/shaders/gaussian.wgsl": {
+    "license": "MIT",
+    "sha256": "1b0b36957e54a66297a78d62c9f80bc0693272fb1aa53fb33dbc7ba429541afc",
+    "source": "Energon M0-G3 Gaussian projection and compositing"
+  },
   "crates/gpu/shaders/mesh.wgsl": {
     "license": "MIT",
     "sha256": "8f540f1d54a1f56b21fea5f6d20765407ae34691aa5a3b30c0fc029e474a6fda",
