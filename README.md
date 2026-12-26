@@ -115,6 +115,14 @@ python3 tools/test_license_audit.py -v
 - `write_mesh_ply_bytes` 和 `write_mesh_ply_writer` 默认恢复源坐标、属性顺序及索引类型，仅输出活跃行并重排索引。注释、换行和类型别名不保留。部分第三方读取器要求 XYZ 在前。非标准字段顺序会原样保留，交接前请核对目标读取器的支持范围。变换后的位移写回源 float32 时，若整个位移丢失，或世界空间误差超过导入时世界包围盒对角线的百万分之一，导出失败。UV、面角法线、材质和分组无法在此子集中保真，导出前拒绝。写入器出错时调用方须丢弃部分输出。
 - 运行 `cargo test --locked --offline -p energon-domain --test mesh_ply_io` 检查变换、属性、事务、删除和错误路径。运行 `python3 -B tools/check_mesh_ply.py`（Python 3.11+）在临时目录生成五份 X02 网格，逐份对照冻结摘要并用 A3 读取器检查六面方向、颜色、面积及包围盒。单文件示例 `cargo run --offline --locked -p energon-domain --example mesh_ply_roundtrip -- input.ply output.ply` 仅适用于已知规范坐标的源文件，输出必须为新文件。
 
+## 静态三角网格 OBJ 读写（M0-C3）
+
+- `energon_domain::read_mesh_obj_bytes` 和 `read_mesh_obj_reader` 接收字节切片或 `Read` 输入及已确认的 `&SourceTransform`。仅已知右手 +Y、米制的文件可用恒等变换。未指定偏移的非恒等变换、精度不足或远离原点的恒等输入会用首顶点世界位置作 `origin_shift`。世界位置等于 `Mesh::position` 加此偏移。位置误差上限为导入时世界包围盒对角线的百万分之一。法线按逆转置归一化，反射时同步调整三个索引通道的绕序。
+- 输入为 UTF-8，每行最多 1 MiB。支持三分量 `v`、双分量 `vt`、三分量 `vn` 和三角面。整份文件统一使用 `v`、`v/vt`、`v//vn` 或 `v/vt/vn` 面角格式。正索引从 1 开始，负索引相对当前行之前对应表的末端。缺失通道、额外分量、续行、非有限值、零法线、空网格和未知指令均明确拒绝。OBJ 无总行数，完整合法面后的截断无法单靠语法识别，需另核对上游摘要或计数。
+- `Mesh::obj_names(face)` 返回该面所属的 `o`、`g`（可含多组）与 `s` 状态。按规范绕序用 `corner_uv(0, corner)` 和 `corner_normal(corner)` 取值，`obj_corner_indices(corner)` 返回原始 UV 与法线的零基索引。源数值表和面角索引均计入事务数据页预算。M0 不加载材质包，遇到 `mtllib` 或 `usemtl` 即返回 `MeshObjError::Input` 与 `ObjProblem::Material`，保留一基行号、指令和引用文本，不访问外部路径。
+- `write_mesh_obj_bytes` 和 `write_mesh_obj_writer` 恢复源坐标和面角顺序，压紧活跃顶点与面，保留源 UV、法线表及重名分组声明。独立编辑共享 UV 会新增索引。可写入直接创建的规范网格，拒绝无法保留的属性及跨格式导出。注释、空白和数字拼写不保留。流式写入失败须丢弃部分输出。
+- 运行 `cargo test --locked --offline -p energon-domain --test mesh_obj_io` 检查坐标、接缝、编辑和拒绝路径。运行 `python3 -B tools/check_mesh_obj.py`（Python 3.11+）临时生成全部五份 M03，核对冻结 SHA-256，独立逐行比较索引、组归属及数值，并用 A3 检查管壁、切口和 UV。单文件示例 `cargo run --locked --offline -p energon-domain --example mesh_obj_roundtrip -- input.obj output.obj` 仅适用于已知规范坐标，输出须为新文件。
+
 ## 已锁定项目基线（2026-12-26）
 
 - **产品定位**：借鉴 Sculta 的 Agent 协作范式（极少常驻工具、按需能力发现、管道/批量紧凑指令、语义与属性选区、内联数值契约、Delta-first 回执、严格事务回滚、默认零图），核心瞄准**已有 3D 模型（Mesh + 3DGS）**的处理、编辑、变形与渲染。

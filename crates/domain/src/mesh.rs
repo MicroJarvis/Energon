@@ -1,3 +1,5 @@
+pub(crate) mod frame;
+
 use crate::{Field, SourceTransform};
 use crate::{LayoutError, row_count, set_components, validate_lengths, xyz};
 use energon_core::{
@@ -22,12 +24,13 @@ pub struct MeshColumns {
 }
 
 /// Original rows stay aligned with physical vertex IDs across deletions and history.
-/// Only transformed assets need the extra pages to undo lossy f32 conversion.
+/// OBJ decimal input and transformed PLY retain source data across f32 conversion.
 pub(crate) struct MeshSource {
     pub transform: SourceTransform,
     pub diagonal_m: f64,
     pub anchor_source: [f64; 3],
     pub anchor_local: [f64; 3],
+    pub obj: Option<crate::obj::Source>,
     pub ply_layout: Option<crate::ply::mesh_io::Layout>,
     pub positions: Option<[Column<f32>; 3]>,
     pub normals: Option<[Column<f32>; 3]>,
@@ -45,6 +48,9 @@ impl Asset for Mesh {
     type Field = Field;
 
     fn collect_pages<'a>(&'a self, pages: &mut HashSet<PageId<'a>>) {
+        if let Some(obj) = &self.source.obj {
+            obj.collect_pages(pages);
+        }
         let c = &self.columns;
         for col in c
             .positions
@@ -138,6 +144,7 @@ impl Mesh {
                 diagonal_m: 0.,
                 anchor_source: [0.; 3],
                 anchor_local: [0.; 3],
+                obj: None,
                 ply_layout: None,
                 positions: None,
                 normals: None,

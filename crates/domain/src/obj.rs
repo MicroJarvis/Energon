@@ -1,0 +1,211 @@
+//! Static triangle OBJ in a caller-specified source frame. No material or
+//! texture files are opened. Numeric source tables and corner references
+//! travel with Mesh through snapshots, edits and tombstone deletion.
+mod read;
+mod write;
+
+pub use read::{read_mesh_obj_bytes, read_mesh_obj_reader};
+pub use write::{write_mesh_obj_bytes, write_mesh_obj_writer};
+
+use crate::{ContractError, Mesh};
+use energon_core::{Column, PageId, StorageError};
+use std::{collections::HashSet, fmt, io, sync::Arc};
+
+/// Input line numbers are one-based. Face, corner and attribute rows are
+/// zero-based. Index errors retain the signed OBJ index and that table's
+/// length at the face, even for relative references.
+#[derive(Debug, PartialEq)]
+pub enum ObjProblem {
+    Contract(ContractError),
+    Index {
+        table: &'static str,
+        corner: usize,
+        error: ContractError,
+    },
+    MalformedCorner {
+        corner: usize,
+        token: String,
+    },
+    InconsistentAttributes {
+        corner: usize,
+    },
+    Material {
+        directive: &'static str,
+        reference: String,
+    },
+    UnsupportedDirective(String),
+    InvalidRecord(&'static str),
+    Missing(&'static str),
+    Precision(&'static str),
+}
+
+#[derive(Debug)]
+pub enum MeshObjError {
+    Input {
+        line: usize,
+        problem: ObjProblem,
+    },
+    Io(io::Error),
+    Export {
+        field: &'static str,
+        row: usize,
+        detail: &'static str,
+    },
+    Unsupported(&'static str),
+}
+
+impl From<io::Error> for MeshObjError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl fmt::Display for MeshObjError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Input { line, problem } => write!(f, "OBJ line {line}: {problem:?}"),
+            Self::Io(e) => e.fmt(f),
+            Self::Export { field, row, detail } => write!(f, "OBJ {field} row {row}: {detail}"),
+            Self::Unsupported(detail) => write!(f, "unsupported OBJ: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for MeshObjError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Input {
+                problem: ObjProblem::Contract(e) | ObjProblem::Index { error: e, .. },
+                ..
+            } => Some(e),
+            _ => None,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, MeshObjError>;
+
+/// Active names at a face. Empty groups means no group. Multiple group
+/// names share a declaration and can be enumerated with split_whitespace.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct ObjNames {
+    pub object: Option<Arc<str>>,
+    pub groups: Arc<str>,
+    pub smoothing: Option<Arc<str>>,
+}
+
+impl Mesh {
+    /// Resolve the face_groups ID to its OBJ object, groups and smoothing state.
+    pub fn obj_names(&self, face: u32) -> std::result::Result<Option<&ObjNames>, StorageError> {
+        self.faces().require_active(face)?;
+        let Some(obj) = &self.source.obj else {
+            return Ok(None);
+        };
+        let id = self
+            .columns()
+            .face_groups
+            .as_ref()
+            .expect("OBJ name IDs")
+            .get(face as usize)?;
+        Ok(Some(&obj.names[id as usize].state))
+    }
+
+    pub fn corner_normal(
+        &self,
+        corner: u32,
+    ) -> std::result::Result<Option<[f32; 3]>, StorageError> {
+        self.faces().require_active(corner / 3)?;
+        let Some([x, y, z]) = &self.columns().corner_normals else {
+            return Ok(None);
+        };
+        let i = corner as usize;
+        Ok(Some([x.get(i)?, y.get(i)?, z.get(i)?]))
+    }
+
+    /// Original zero-based (vt, vn) IDs in canonical corner order. Equal
+    /// values can still denote separate islands. UV edits leave this source
+    /// mapping intact and may split a shared vt on export.
+    pub fn obj_corner_indices(
+        &self,
+        corner: u32,
+    ) -> std::result::Result<(Option<u32>, Option<u32>), StorageError> {
+        self.faces().require_active(corner / 3)?;
+        let Some(obj) = &self.source.obj else {
+            return Ok((None, None));
+        };
+        let index = |col: &Column<u32>| col.get(corner as usize);
+        Ok((
+            obj.vt.as_ref().map(index).transpose()?,
+            obj.vn.as_ref().map(index).transpose()?,
+        ))
+    }
+}
+
+// Keep original binary64 rows in pairs of B1 32-bit columns. This preserves
+// decimal OBJ precision without bypassing the transaction data-page budget.
+struct Exact<const N: usize> {
+    axes: [[Column<u32>; 2]; N],
+}
+
+impl<const N: usize> Default for Exact<N> {
+    fn default() -> Self {
+        Self {
+            axes: std::array::from_fn(|_| Default::default()),
+        }
+    }
+}
+
+impl<const N: usize> Exact<N> {
+    fn len(&self) -> usize {
+        self.axes[0][0].len()
+    }
+    fn push(&mut self, values: [f64; N]) {
+        for ([lo, hi], v) in self.axes.iter_mut().zip(values) {
+            let bits = v.to_bits();
+            lo.extend_from_slice(&[bits as u32]);
+            hi.extend_from_slice(&[(bits >> 32) as u32]);
+        }
+    }
+    fn get(&self, row: usize) -> [f64; N] {
+        self.axes.each_ref().map(|[lo, hi]| {
+            let word = |col: &Column<u32>| u64::from(col.get(row).expect("validated OBJ index"));
+            f64::from_bits(word(lo) | (word(hi) << 32))
+        })
+    }
+}
+
+// Remember which declaration started each scope, even if a new
+// object has the same name or a group is explicitly reset.
+#[derive(Default)]
+struct Scope {
+    declaration: Option<(&'static str, Arc<str>)>,
+    state: ObjNames,
+}
+
+#[derive(Default)]
+pub(crate) struct Source {
+    positions: Exact<3>,
+    uv: Exact<2>,
+    normals: Exact<3>,
+    vt: Option<Column<u32>>,
+    vn: Option<Column<u32>>,
+    names: Vec<Scope>,
+}
+
+impl Source {
+    pub(crate) fn collect_pages<'a>(&'a self, pages: &mut HashSet<PageId<'a>>) {
+        for column in self
+            .positions
+            .axes
+            .iter()
+            .chain(&self.uv.axes)
+            .chain(&self.normals.axes)
+            .flatten()
+            .chain(&self.vt)
+            .chain(&self.vn)
+        {
+            pages.extend(column.page_ids());
+        }
+    }
+}

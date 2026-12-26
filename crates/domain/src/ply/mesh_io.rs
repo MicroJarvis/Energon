@@ -5,6 +5,7 @@ use super::{
     classify_ply_header, find_scalar_offset, parse_ply_header, read_f32_le, read_int_le,
     read_uint_le,
 };
+use crate::mesh::frame::{Precision, affine_difference, length, project, relative, shifted_anchor};
 use crate::{ContractError, Mat3, Mat4, Mesh, MeshColumns, SourceTransform, mesh::MeshSource};
 use energon_core::Column;
 use std::{
@@ -215,123 +216,6 @@ fn append(columns: &mut [Column<f32>; 3], values: [f32; 3]) {
     }
 }
 
-// A * (p - q) + t - shift. Keep the low parts of both products and sums:
-// cancellation can expose them even for two non-anchor vertices. Each row
-// has at most 6 products (two terms each) and 2 translations.
-fn affine_difference(
-    linear: Mat3,
-    p: [f64; 3],
-    q: [f64; 3],
-    t: [f64; 3],
-    shift: [f64; 3],
-) -> [f64; 3] {
-    std::array::from_fn(|i| {
-        let mut parts = [0_f64; 14];
-        let mut len = 0;
-        let mut add = |mut x: f64| {
-            if x == 0. {
-                return;
-            }
-            let mut kept = 0;
-            for j in 0..len {
-                let mut y = parts[j];
-                // FastTwoSum requires the larger magnitude first. Keep
-                // nonzero residuals in order of increasing magnitude.
-                if x.abs() < y.abs() {
-                    std::mem::swap(&mut x, &mut y);
-                }
-                let sum = x + y;
-                let low = y - (sum - x);
-                if low != 0. {
-                    parts[kept] = low;
-                    kept += 1;
-                }
-                x = sum;
-            }
-            parts[kept] = x;
-            len = kept + 1;
-        };
-        add(t[i]);
-        add(-shift[i]);
-        for (j, a) in linear.row(i).into_iter().enumerate() {
-            if a != 0. && p[j] != q[j] {
-                for value in [p[j], -q[j]] {
-                    let product = a * value;
-                    add(product);
-                    add(a.mul_add(value, -product));
-                }
-            }
-        }
-        parts[..len].iter().sum()
-    })
-}
-
-fn shifted_anchor(tx: &SourceTransform, p: [f64; 3]) -> [f64; 3] {
-    affine_difference(
-        tx.linear(),
-        p,
-        [0.; 3],
-        tx.source_to_canonical().translation(),
-        tx.origin_shift(),
-    )
-}
-
-fn relative(source: &MeshSource, xyz: [f32; 3]) -> [f64; 3] {
-    affine_difference(
-        source.transform.linear(),
-        xyz.map(f64::from),
-        source.anchor_source,
-        [0.; 3],
-        [0.; 3],
-    )
-}
-
-fn project(point: [f64; 3], offset: [f64; 3]) -> [f32; 3] {
-    std::array::from_fn(|i| (point[i] + offset[i]) as f32)
-}
-
-// Bound the error of the actual editable positions, not just the lossless
-// source copies. Measure the box before translation so a bad shift cannot
-// collapse both the mesh and the reference extent.
-struct Precision {
-    low: [f64; 3],
-    high: [f64; 3],
-    max_error: f64,
-}
-
-fn length([x, y, z]: [f64; 3]) -> f64 {
-    x.hypot(y).hypot(z)
-}
-
-impl Precision {
-    fn new() -> Self {
-        Self {
-            low: [f64::INFINITY; 3],
-            high: [f64::NEG_INFINITY; 3],
-            max_error: 0.,
-        }
-    }
-
-    fn observe(&mut self, point: [f64; 3], offset: [f64; 3], stored: [f32; 3]) {
-        let error = std::array::from_fn(|i| {
-            self.low[i] = self.low[i].min(point[i]);
-            self.high[i] = self.high[i].max(point[i]);
-            (f64::from(stored[i]) - offset[i]) - point[i]
-        });
-        self.max_error = self.max_error.max(length(error));
-    }
-
-    fn checked_diagonal(&self) -> Result<f64> {
-        let diagonal = length(std::array::from_fn(|i| self.high[i] - self.low[i]));
-        if self.max_error > 1e-6 * diagonal {
-            return Err(Unsupported(
-                "position precision exceeds tolerance, choose a closer origin shift",
-            ));
-        }
-        Ok(diagonal)
-    }
-}
-
 /// Read one complete file. Pass identity only for known canonical, meter-scale data.
 pub fn read_mesh_ply_bytes(bytes: &[u8], transform: &SourceTransform) -> Result<Mesh> {
     read_mesh_ply_reader(Cursor::new(bytes), transform)
@@ -376,6 +260,7 @@ pub fn read_mesh_ply_reader(input: impl Read + Seek, transform: &SourceTransform
         diagonal_m: 0.,
         anchor_source: [0.; 3],
         anchor_local: [0.; 3],
+        obj: None,
         ply_layout: Some(layout),
         positions: converted.then(Default::default),
         normals: (layout.normals.is_some() && transform.linear() != Mat3::IDENTITY)
@@ -397,7 +282,7 @@ pub fn read_mesh_ply_reader(input: impl Read + Seek, transform: &SourceTransform
                 source.anchor_local = shifted_anchor(&source.transform, source.anchor_source);
             }
             append(source.positions.as_mut().expect("converted positions"), xyz);
-            let point = relative(&source, xyz);
+            let point = relative(&source, xyz.map(f64::from));
             let offset = source.anchor_local;
             let stored = finite(project(point, offset), XYZ, row)?;
             precision.observe(point, offset, stored);
@@ -420,7 +305,9 @@ pub fn read_mesh_ply_reader(input: impl Read + Seek, transform: &SourceTransform
         }
     }
     if converted && layout.vertices > 0 {
-        source.diagonal_m = precision.checked_diagonal()?;
+        source.diagonal_m = precision.checked_diagonal().ok_or(Unsupported(
+            "position precision exceeds tolerance, choose a closer origin shift",
+        ))?;
     }
     let mut mesh = Mesh::new(columns).map_err(|_| Unsupported("invalid mesh columns"))?;
     mesh.source = Arc::new(source);
@@ -441,7 +328,10 @@ fn source_position(mesh: &Mesh, id: u32) -> Result<[f32; 3]> {
     };
     let tx = mesh.source_transform();
     let source = original(positions, row);
-    let before = project(relative(&mesh.source, source), mesh.source.anchor_local);
+    let before = project(
+        relative(&mesh.source, source.map(f64::from)),
+        mesh.source.anchor_local,
+    );
     if before == current {
         return Ok(source);
     }
@@ -467,7 +357,7 @@ fn source_position(mesh: &Mesh, id: u32) -> Result<[f32; 3]> {
         [0.; 3],
     );
     let error = length(std::array::from_fn(|i| restored[i] - delta[i]));
-    let relative_edited = relative(&mesh.source, edited);
+    let relative_edited = relative(&mesh.source, edited.map(f64::from));
     let target_error = length(std::array::from_fn(|i| {
         (f64::from(current[i]) - mesh.source.anchor_local[i]) - relative_edited[i]
     }));
@@ -582,6 +472,9 @@ pub fn write_mesh_ply_bytes(mesh: &Mesh) -> Result<Vec<u8>> {
 /// Stream to a caller-owned destination. Discard any partial output on error.
 pub fn write_mesh_ply_writer(mesh: &Mesh, writer: impl Write) -> Result<()> {
     let columns = mesh.columns();
+    if mesh.source.obj.is_some() {
+        return Err(Unsupported("OBJ source requires OBJ export"));
+    }
     if !columns.uv_sets.is_empty()
         || columns.corner_normals.is_some()
         || columns.face_materials.is_some()
