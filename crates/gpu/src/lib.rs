@@ -1,9 +1,11 @@
-//! Headless GPU probe and mesh diagnostics.
+//! Headless GPU probe, mesh and Gaussian diagnostics.
 //! Every frame borrows exactly one CPU snapshot and owns its GPU resources.
 mod camera;
+pub mod gaussian;
 mod mesh;
 mod target;
 pub use camera::{Camera, Projection};
+pub use gaussian::{GaussianFrame, GaussianMode, GaussianRequest};
 pub use mesh::{MeshFrame, MeshMode, MeshRequest};
 pub use target::Readback;
 
@@ -30,6 +32,9 @@ pub enum Failure {
     },
     InvalidCamera(&'static str),
     InvalidMesh(String),
+    InvalidGaussian(String),
+    InvalidHeatmap,
+    Selection(energon_domain::selection::SelectionError),
     StaleRev,
     NoAdapter(String),
     NoDevice(String),
@@ -46,6 +51,15 @@ impl Failure {
             Self::InvalidMode(_) => "invalid_mode",
             Self::InvalidCamera(_) => "invalid_camera",
             Self::InvalidMesh(_) => "invalid_mesh",
+            Self::InvalidGaussian(_) => "invalid_gaussian",
+            Self::InvalidHeatmap => "invalid_heatmap",
+            Self::Selection(e) => match e {
+                energon_domain::selection::SelectionError::StaleView => "stale_view",
+                energon_domain::selection::SelectionError::StaleRev => "stale_rev",
+                energon_domain::selection::SelectionError::StaleSelection
+                | energon_domain::selection::SelectionError::StaleTopology => "stale_selection",
+                _ => "invalid_selection",
+            },
             Self::StaleRev => "stale_rev",
             Self::ResourceLimit => "resource_limit",
             Self::ModeMismatch { .. }
@@ -72,6 +86,7 @@ pub struct Headless {
     queue: Queue,
     pipeline: RenderPipeline,
     mesh_pipelines: mesh::Pipelines,
+    gaussian_pipelines: OnceLock<gaussian::Pipelines>,
     backend: Backend,
     fault: Arc<OnceLock<Failure>>,
 }
@@ -180,6 +195,7 @@ impl Headless {
             queue,
             pipeline,
             mesh_pipelines: Default::default(),
+            gaussian_pipelines: OnceLock::new(),
             backend: info.backend,
             fault,
         };
