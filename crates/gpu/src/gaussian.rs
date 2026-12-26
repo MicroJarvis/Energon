@@ -8,7 +8,8 @@ mod tiles;
 use crate::{Camera, Failure, Headless, Readback, camera::CameraUniform};
 use energon_core::{selection::Members, transaction::Root};
 use energon_domain::{
-    Gaussians, Mat3, Mesh, Object, QuaternionWxyz, Scene, SceneSnapshot, linear_base_color_from_dc,
+    Gaussians, Mat3, Mat4, Mesh, Object, QuaternionWxyz, Scene, SceneSnapshot,
+    linear_base_color_from_dc,
     selection::{Binding, Domain, FrozenSelection, SelectionError, SelectionIndex},
     sigmoid,
 };
@@ -172,7 +173,13 @@ impl Headless {
         }
         .map_err(Failure::Selection)?;
         let members = request.validate(&index)?;
-        let uniform = request.camera.uniform(origin_m)?;
+        // The input rows are already camera-relative. Only the projection
+        // belongs in the f32 uniform, never the world translation or anchor.
+        let uniform = Camera {
+            world_to_view: Mat4::IDENTITY,
+            ..request.camera
+        }
+        .uniform([0.; 3])?;
         let count = g.active_count();
         if count == 0 {
             return Err(Failure::InvalidGaussian("no active rows".into()));
@@ -242,10 +249,37 @@ fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
 
 type Splat = [[f32; 4]; 4];
 
-// Evaluate the three linear rows of (clip X, clip Y, distance) * R * S
-// before narrowing to f32. For an axis swap, 1 - 2*y*y can leave a small
-// residue even in f64. Differences of equal squares give exact zeros.
-fn axes(view: &Mat3, projection: [f64; 3], q: QuaternionWxyz, scale: [f32; 3]) -> [[f32; 3]; 3] {
+// F5 returns a source-derived world component or an edited local component
+// plus its offset, independently per axis. Transform the large terms together
+// so the camera translation cancels before adding small local edits.
+fn view_center(view: &Mat4, point: [f64; 3], shift: [f64; 3]) -> [f64; 3] {
+    if shift == [0.; 3] {
+        return view.mul_point3(point);
+    }
+    let mut base = point;
+    let mut local = [0.; 3];
+    for i in 0..3 {
+        if shift[i] != 0. {
+            base[i] = shift[i];
+            local[i] = point[i];
+        }
+    }
+    let base = view.mul_point3(base);
+    let delta = view.mul_vec3(local);
+    std::array::from_fn(|i| base[i] + delta[i])
+}
+
+// Rows of the screen Jacobian before the final viewport and 1/w factors.
+// In perspective, d = -z, so the numerator for x is dx + (x/d) dz.
+// Complete that cancellation before multiplying by a potentially long axis.
+fn axes(
+    view: &Mat3,
+    factors: [f64; 2],
+    ray: [f64; 2],
+    q: QuaternionWxyz,
+    scale: [f32; 3],
+) -> [[f32; 3]; 2] {
+    // Differences of equal squares give exact zeros for axis swaps.
     let [w, x, y, z] = q.as_array().map(|v| v * v);
     let mut rotation = q.to_rotation_matrix();
     rotation.cols[0][0] = (w - y) + (x - z);
@@ -253,8 +287,26 @@ fn axes(view: &Mat3, projection: [f64; 3], q: QuaternionWxyz, scale: [f32; 3]) -
     rotation.cols[2][2] = (w - x) + (z - y);
     let basis = view.mul_mat(&rotation);
     std::array::from_fn(|i| {
-        std::array::from_fn(|j| (basis.cols[j][i] * projection[i] * f64::from(scale[j])) as f32)
+        std::array::from_fn(|j| {
+            let v = basis.cols[j];
+            ((v[i] + ray[i] * v[2]) * factors[i] * f64::from(scale[j])) as f32
+        })
     })
+}
+
+// Resolve the column pages once per page, not once per active scalar.
+// Gaussians validates equal column lengths at construction.
+fn next_page<'a, const N: usize>(
+    columns: &mut [impl Iterator<Item = &'a [f32]>; N],
+    len: usize,
+) -> Result<[&'a [f32]; N], Failure> {
+    let page = columns.each_mut().map(|c| c.next().unwrap_or_default());
+    if page.iter().any(|c| c.len() != len) {
+        return Err(Failure::InvalidGaussian(
+            "unaligned attribute columns".into(),
+        ));
+    }
+    Ok(page)
 }
 
 fn prepare(
@@ -267,9 +319,14 @@ fn prepare(
 ) -> Result<Vec<Splat>, Failure> {
     let view = camera.world_to_view.linear();
     let projection = camera.view_to_clip()?;
-    let factors = [projection.cols[0][0], projection.cols[1][1], -1.];
-    let scale_limit = max_safe_scale(uniform);
-    if scale_limit <= 1. {
+    let factors = [projection.cols[0][0], projection.cols[1][1]];
+    let [near, far, _, perspective] = uniform[3];
+    let perspective = perspective != 0.;
+    // Bound the final GPU multiply by half the viewport divided by w.
+    // A device dimension fits in 16 bits.
+    let min_w = if perspective { near } else { 1. };
+    let basis_limit = f32::MAX * (min_w / 65536.).min(1.);
+    if basis_limit <= 1. {
         return Err(Failure::InvalidGaussian(
             "projection exceeds safe f32 range".into(),
         ));
@@ -285,73 +342,85 @@ fn prepare(
             selected[row as usize / 32] |= 1 << (row % 32);
         }
     }
-    let mut rows = reserve(count)?;
-    for row in g.active().iter() {
-        let invalid = |field: &str| Failure::InvalidGaussian(format!("row {row}: invalid {field}"));
-        let p = g.center(row).map_err(|_| invalid("center"))?;
-        let scale = g
-            .log_scale(row)
-            .map_err(|_| invalid("scale"))?
-            .map(|x| f64::from(x).exp() as f32);
-        if !scale.iter().all(|s| s.is_normal() && *s > 0.) {
-            return Err(invalid("scale"));
-        }
-        let q = g.rotation_wxyz(row).map_err(|_| invalid("rotation"))?;
-        let rotation =
-            QuaternionWxyz::from_raw(q.map(f64::from)).map_err(|_| invalid("rotation"))?;
-        let logit = g.opacity_logit(row).map_err(|_| invalid("opacity"))?;
-        let alpha = sigmoid(logit.into()).map_err(|_| invalid("opacity"))?;
-        let dc = g.sh_dc(row).map_err(|_| invalid("DC"))?;
-        let base = linear_base_color_from_dc(dc.map(f64::from)).map_err(|_| invalid("DC"))?;
-        if !safe_center(uniform, p) || scale.into_iter().any(|s| f64::from(s) >= scale_limit) {
-            return Err(invalid("projection"));
-        }
-        let is_selected = members.is_some() && selected[row as usize / 32] & (1 << (row % 32)) != 0;
-        let rgb = if members.is_some() {
-            if is_selected {
-                SELECTED_LINEAR
-            } else {
-                UNSELECTED_LINEAR
+    let mut rows = reserve::<Splat>(count)?;
+    let columns = g.columns();
+    let mut previous = None;
+    let mut logs = columns.log_scales.each_ref().map(|c| c.chunks());
+    let mut rotations = columns.rotations_wxyz.each_ref().map(|c| c.chunks());
+    let mut colors = columns.sh_dc.each_ref().map(|c| c.chunks());
+    for (page, logits) in columns.opacity_logits.chunks().enumerate() {
+        let logs = next_page(&mut logs, logits.len())?;
+        let rotations = next_page(&mut rotations, logits.len())?;
+        let colors = next_page(&mut colors, logits.len())?;
+        for row in g.active().iter_page(page) {
+            let invalid =
+                |field: &str| Failure::InvalidGaussian(format!("row {row}: invalid {field}"));
+            let (point, shift) = g.world_parts(row).map_err(|_| invalid("center"))?;
+            let center = view_center(&camera.world_to_view, point, shift);
+            let p = center.map(|v| v as f32);
+            if !p.into_iter().all(f32::is_finite)
+                || !(p[0] * uniform[0][0]).is_finite()
+                || !(p[1] * uniform[1][1]).is_finite()
+            {
+                return Err(invalid("center"));
             }
-        } else if let Some(map) = heat {
-            map.color(alpha, scale)
-        } else {
-            base.map(|c| c.clamp(0., 1.) as f32)
-        };
-        let [x, y, d] = axes(&view, factors, rotation, scale);
-        // Alpha is nonnegative. Its sign bit carries membership without
-        // reducing color precision or increasing the 64-byte row budget.
-        let alpha = if is_selected { -alpha } else { alpha } as f32;
-        rows.push([
-            [p[0], p[1], p[2], alpha],
-            [x[0], x[1], x[2], rgb[0]],
-            [y[0], y[1], y[2], rgb[1]],
-            [d[0], d[1], d[2], rgb[2]],
-        ]);
+            let i = row as usize % energon_core::PAGE_LEN;
+            let logs = logs.map(|c| c[i]);
+            let q = rotations.map(|c| c[i]);
+            let logit = logits[i];
+            let dc = colors.map(|c| c[i]);
+            let is_selected =
+                members.is_some() && selected[row as usize / 32] & (1 << (row % 32)) != 0;
+
+            // In orthographic views the basis is independent of the center.
+            // Reuse only consecutive, fully validated, identical attributes.
+            if !perspective {
+                let key = (logs, q, logit, dc, is_selected);
+                if previous == Some(key) {
+                    let mut splat = rows[rows.len() - 1];
+                    splat[0][..3].copy_from_slice(&p);
+                    rows.push(splat);
+                    continue;
+                }
+                previous = Some(key);
+            }
+            let scale = logs.map(|x| f64::from(x).exp() as f32);
+            if !scale.iter().all(|s| s.is_normal() && *s > 0.) {
+                return Err(invalid("scale"));
+            }
+            let rotation =
+                QuaternionWxyz::from_raw(q.map(f64::from)).map_err(|_| invalid("rotation"))?;
+            let alpha = sigmoid(logit.into()).map_err(|_| invalid("opacity"))?;
+            let base = linear_base_color_from_dc(dc.map(f64::from)).map_err(|_| invalid("DC"))?;
+            let rgb = if members.is_some() {
+                if is_selected {
+                    SELECTED_LINEAR
+                } else {
+                    UNSELECTED_LINEAR
+                }
+            } else if let Some(map) = heat {
+                map.color(alpha, scale)
+            } else {
+                base.map(|c| c.clamp(0., 1.) as f32)
+            };
+            // Project clips to [near, far) before using the basis. Avoid dividing
+            // by zero for clipped rows while still validating all their attributes.
+            let ray = if perspective && (near..far).contains(&-p[2]) {
+                [center[0] / -center[2], center[1] / -center[2]]
+            } else {
+                [0.; 2]
+            };
+            let [x, y] = axes(&view, factors, ray, rotation, scale);
+            if !x.into_iter().chain(y).all(|v| v.abs() < basis_limit) {
+                return Err(invalid("projection"));
+            }
+            rows.push([
+                [p[0], p[1], p[2], alpha as f32],
+                [x[0], x[1], x[2], 0.],
+                [y[0], y[1], y[2], 0.],
+                [rgb[0], rgb[1], rgb[2], u8::from(is_selected) as f32],
+            ]);
+        }
     }
     Ok(rows)
-}
-
-fn safe_center(camera: &CameraUniform, p: [f32; 3]) -> bool {
-    let dot_bound =
-        |[x, y, z, w]: [f32; 4]| w.abs() + (x * p[0]).abs() + (y * p[1]).abs() + (z * p[2]).abs();
-    camera[..3]
-        .iter()
-        .copied()
-        .all(|v| dot_bound(v) < f32::MAX / 2.)
-}
-
-// Bound both the uploaded basis and its products before and after
-// perspective division. WGSL checks |NDC| <= 1e12 before forming J.
-fn max_safe_scale(camera: &CameraUniform) -> f64 {
-    let [near, _, _, perspective] = camera[3];
-    let w_min = if perspective == 0. { 1. } else { near as f64 };
-    let gradient = camera[..2]
-        .iter()
-        .flat_map(|v| &v[..3])
-        .map(|x| f64::from(x.abs()))
-        .fold(1., f64::max)
-        + 1e12 * perspective as f64;
-    // Device dimensions are at most 16 bits. Reserve headroom for rotation.
-    f64::from(f32::MAX) / (gradient * 16.) * (w_min / 65536.).min(1.)
 }

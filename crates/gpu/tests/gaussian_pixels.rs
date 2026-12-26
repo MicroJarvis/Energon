@@ -14,6 +14,9 @@ use energon_gpu::{
     },
 };
 
+#[path = "gaussian_pixels/coordinates.rs"]
+mod coordinates;
+
 const CAMERA: Camera = Camera {
     width: 69,
     height: 51,
@@ -706,23 +709,32 @@ fn explicit_heatmap_and_invalid_input_recovery() {
     );
 }
 
-#[test]
-#[ignore = "requires a hardware Metal or Vulkan adapter"]
-fn c4_nonzero_origin_restores_world_projection() {
+fn sh0_ply(rows: &[[f32; 14]]) -> Vec<u8> {
     let fields = [
         "x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1", "scale_2",
         "rot_0", "rot_1", "rot_2", "rot_3",
     ];
-    let mut bytes = b"ply\nformat binary_little_endian 1.0\nelement vertex 1\n".to_vec();
+    let mut bytes = format!(
+        "ply\nformat binary_little_endian 1.0\nelement vertex {}\n",
+        rows.len()
+    )
+    .into_bytes();
     for name in fields {
         bytes.extend(format!("property float {name}\n").as_bytes());
     }
     bytes.extend(b"end_header\n");
-    for v in [
-        0.5f32, 0., -2., 1., 0., 0., 0., -1.5, -1.5, -1.5, 1., 0., 0., 0.,
-    ] {
+    for v in rows.iter().flatten() {
         bytes.extend(v.to_le_bytes());
     }
+    bytes
+}
+
+#[test]
+#[ignore = "requires a hardware Metal or Vulkan adapter"]
+fn c4_nonzero_origin_restores_world_projection() {
+    let bytes = sh0_ply(&[[
+        0.5, 0., -2., 1., 0., 0., 0., -1.5, -1.5, -1.5, 1., 0., 0., 0.,
+    ]]);
     let mut gpu = Headless::open().unwrap();
     let mut frames = Vec::new();
     for origin_shift in [[0.; 3], [3., 1., -8.]] {

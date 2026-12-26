@@ -59,6 +59,8 @@ pub(super) fn bin(
     limit: u32,
 ) -> Result<Tiles, Failure> {
     let mut references = 0u32;
+    let mut ordered = true;
+    let mut previous = 0;
     let mut indices = reserve(rows.len())?;
     for (i, &[key, start, end, status]) in rows.iter().enumerate() {
         if status != 0 {
@@ -79,6 +81,10 @@ pub(super) fn bin(
             .checked_add((x1 - x0) * (y1 - y0))
             .filter(|&n| n <= limit)
             .ok_or(Failure::ResourceLimit)?;
+        // The scan still validates every row and charges every reference.
+        // Equal keys already have stable physical-ID order.
+        ordered &= previous <= key;
+        previous = key;
         indices.push(i as u32);
     }
 
@@ -102,7 +108,9 @@ pub(super) fn bin(
     }
     words.push(offset);
     words.resize(size as usize, 0);
-    depth_order(rows, &mut indices)?;
+    if !ordered {
+        depth_order(rows, &mut indices)?;
+    }
     for &i in &indices {
         visit(rows[i as usize], width, |tile| {
             words[cursor[tile] as usize] = i;
@@ -131,6 +139,10 @@ mod tests {
             row(2f32.next_down(), 1, 2),
             row(1., 1, 2),
         ];
+        let ordered = [rows[2], rows[1], rows[5], rows[4], rows[0], rows[3]];
+        let sorted = bin(&ordered, [3, 1], 7).unwrap();
+        assert_eq!(sorted.words, [4, 7, 11, 11, 0, 4, 5, 2, 3, 4, 5]);
+        assert_eq!(bin(&ordered, [3, 1], 6).err(), Some(Failure::ResourceLimit));
         let result = bin(&rows, [3, 1], 7).unwrap();
         assert_eq!(result.words, [4, 7, 11, 11, 2, 0, 3, 5, 4, 0, 3]);
         assert_eq!((result.visible, result.references), (5, 7));

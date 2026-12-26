@@ -4,7 +4,11 @@ use energon_core::Column;
 use energon_domain::{GaussianColumns, Mat4};
 
 fn cloud() -> Gaussians {
-    let col = |x| Column::filled(3, x);
+    cloud_len(3)
+}
+
+fn cloud_len(len: usize) -> Gaussians {
+    let col = |x| Column::filled(len, x);
     Gaussians::new(
         0,
         GaussianColumns {
@@ -86,9 +90,10 @@ fn tombstones_do_not_remap_selection_or_poison_active_rows() {
     let rows = prepare(&g, 2, camera, &uniform, Some(&members), None).unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0][1][..3], [17. / 33., 0., 0.]);
-    assert_eq!([1, 2, 3].map(|k| rows[0][k][3]), UNSELECTED_LINEAR);
-    assert_eq!([1, 2, 3].map(|k| rows[1][k][3]), SELECTED_LINEAR);
-    assert_eq!(rows[1][0][3], -0.5);
+    assert_eq!(rows[0][3][..3], UNSELECTED_LINEAR);
+    assert_eq!(rows[1][3][..3], SELECTED_LINEAR);
+    assert_eq!([rows[0][3][3], rows[1][3][3]], [0., 1.]);
+    assert_eq!(rows[1][0][3], 0.5);
     assert_eq!(rows[0][0][3], 0.5);
     g.set_log_scale(2, [-110.; 3]).unwrap();
     assert!(prepare(&g, 2, camera, &uniform, None, None).is_err());
@@ -99,11 +104,94 @@ fn exact_swaps_do_not_leak_the_long_axis_into_the_image() {
     let scale = [1e7, 0.1, 0.01];
     for q in [[1., 0., 1., 0.], [-3., 0., -3., 0.], [1., 0., -1., 0.]] {
         let rotation = QuaternionWxyz::from_raw(q).unwrap();
-        let [x, y, d] = axes(&Mat3::IDENTITY, [1., 1., -1.], rotation, scale);
+        let [x, y] = axes(&Mat3::IDENTITY, [1.; 2], [0.; 2], rotation, scale);
         assert_eq!(x.map(f32::abs), [0., 0., 0.01]);
         assert_eq!(y, [0., 0.1, 0.]);
-        assert_eq!(d.map(f32::abs), [1e7, 0., 0.]);
     }
+}
+
+#[test]
+fn view_translation_cancels_before_adding_edited_axes() {
+    let big = 2f64.powi(60);
+    let view = Mat4::from_linear_translation(Mat3::IDENTITY, [-big, 4., big]);
+    assert_eq!(
+        view_center(&view, [0.5, -4., -2.], [big, 0., -big]),
+        [0.5, 0., -2.]
+    );
+}
+
+#[test]
+fn perspective_basis_cancels_the_camera_ray_before_narrowing() {
+    let mut g = cloud();
+    for i in 0..3 {
+        g.set_center(i, [if i == 2 { 0. } else { 1.5 }, 0., -2.])
+            .unwrap();
+        g.set_rotation_wxyz(i, [3., 0., -1., 0.]).unwrap();
+        g.set_log_scale(
+            i,
+            [0.025f32, 0.08, if i == 0 { 1. } else { 1e7 }].map(f32::ln),
+        )
+        .unwrap();
+    }
+    let camera = Camera {
+        width: 129,
+        height: 129,
+        projection: Projection::Perspective {
+            fov_y_radians: std::f64::consts::FRAC_PI_2,
+        },
+        ..request().camera
+    };
+    let uniform = camera.uniform([0.; 3]).unwrap();
+    let rows = prepare(&g, 3, camera, &uniform, None, None).unwrap();
+    for row in &rows[..2] {
+        assert!((row[1][0] - 0.03125).abs() < 1e-7);
+        assert!(row[1][2].abs() < 1e-8);
+        assert!((row[2][1] - 0.08).abs() < 1e-7);
+    }
+    assert!(rows[2][1][2].abs() > 5e6);
+}
+
+#[test]
+fn identical_attributes_still_validate_centers_and_changed_fields() {
+    let mut g = cloud();
+    let camera = request().camera;
+    let uniform = camera.uniform([0.; 3]).unwrap();
+    let prepare = |g: &Gaussians| prepare(g, 3, camera, &uniform, None, None);
+    g.set_center(1, [0.25, 0., -3.]).unwrap();
+    let rows = prepare(&g).unwrap();
+    assert_eq!(rows[1][0], [0.25, 0., -3., 0.5]);
+    assert_eq!(rows[2], rows[0]);
+    g.set_sh_dc(2, [0., 1., 0.]).unwrap();
+    assert_ne!(prepare(&g).unwrap()[2][3], rows[2][3]);
+    g.set_opacity_logit(1, f32::INFINITY).unwrap();
+    assert!(prepare(&g).is_err());
+    g.set_opacity_logit(1, 0.).unwrap();
+    g.set_center(1, [f32::NAN; 3]).unwrap();
+    assert!(prepare(&g).is_err());
+}
+
+#[test]
+fn the_last_partial_page_preserves_physical_ids_and_attributes() {
+    let boundary = energon_core::PAGE_LEN as u32;
+    let mut g = cloud_len(boundary as usize + 2);
+    g.delete(boundary - 1).unwrap();
+    g.set_opacity_logit(boundary, 2.).unwrap();
+    g.set_log_scale(boundary, [0.; 3]).unwrap();
+    g.set_sh_dc(boundary + 1, [2.; 3]).unwrap();
+    let camera = request().camera;
+    let uniform = camera.uniform([0.; 3]).unwrap();
+    let prepare =
+        |selection| prepare(&g, g.active_count(), camera, &uniform, selection, None).unwrap();
+    let rows = prepare(None);
+    assert_eq!(rows.len(), boundary as usize + 1);
+    let i = boundary as usize - 1;
+    assert_eq!(rows[i][0][3], sigmoid(2.).unwrap() as f32);
+    assert_eq!(rows[i][2][1], 1.);
+    assert_eq!(rows[i + 1][3], [1., 1., 1., 0.]);
+    let ids = Members::ordered(boundary + 2, [boundary]).unwrap();
+    let rows = prepare(Some(&ids));
+    assert_eq!(rows[i][3], [1., 0., 0., 1.]);
+    assert_eq!(rows[i + 1][3][3], 0.);
 }
 
 #[test]

@@ -10,11 +10,11 @@ struct Camera {
 }
 
 struct Splat {
-    // Alpha sign encodes selection. Each basis row holds one RGB component.
+    // Camera-space center and derivative numerators evaluated in f64 by the host.
     center_alpha: vec4f,
     basis_x: vec4f,
     basis_y: vec4f,
-    basis_d: vec4f,
+    color_selected: vec4f,
 }
 
 struct Ellipse {
@@ -61,10 +61,9 @@ fn project(@builtin(global_invocation_id) id: vec3u) {
     if any(abs(clip) > vec2f(1e12 * min(w, 1.0))) { return; }
     let ndc = clip / w;
     let center = (vec2f(1.0) + vec2f(ndc.x, -ndc.y)) * (size * 0.5);
-    // Differentiate the perspective divide on the pre-rotated axes.
-    let dw = perspective * s.basis_d.xyz;
-    let a = (s.basis_x.xyz - ndc.x * dw) * (0.5 * size.x / w);
-    let b = (s.basis_y.xyz - ndc.y * dw) * (-0.5 * size.y / w);
+    // Finish the perspective Jacobian and map to pixel coordinates.
+    let a = s.basis_x.xyz * (0.5 * size.x / w);
+    let b = s.basis_y.xyz * (-0.5 * size.y / w);
     if any(max(abs(a), abs(b)) > vec3f(1e8)) { return; }
     let sigma = vec2f(length(a), length(b));
     let lo = max(center - 3.0 * sigma, vec2f(0));
@@ -80,10 +79,8 @@ fn project(@builtin(global_invocation_id) id: vec3u) {
     let normal = length(cross(axis, b));
     if normal <= 1e-6 * sigma.y { return; }
     let inverse = vec3f(1.0 / sigma.x, -parallel / sigma.x / normal, 1.0 / normal);
-    let selected = f32(bitcast<u32>(s.center_alpha.w) >> 31u);
-    let color = vec4f(s.basis_x.w, s.basis_y.w, s.basis_d.w, 0.0);
-    ellipses[i] = Ellipse(vec4f(center, d, abs(s.center_alpha.w)),
-                          vec4f(inverse, selected), color);
+    ellipses[i] = Ellipse(vec4f(center, d, s.center_alpha.w),
+                          vec4f(inverse, s.color_selected.w), s.color_selected);
     let start = vec2u(floor(lo / 16.0));
     let end = vec2u(ceil(hi / 16.0));
     bounds[i] = vec4u(bitcast<u32>(d) ^ 0x80000000u, pack_tile(start), pack_tile(end), 0u);
