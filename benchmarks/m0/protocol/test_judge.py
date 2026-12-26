@@ -11,6 +11,7 @@ import unittest
 import baseline
 from baseline import HERE, decode
 import judge
+import rules
 
 
 def record(bundle, name):
@@ -187,6 +188,112 @@ class Contract(unittest.TestCase):
         path.write_text(json.dumps(plan))
         run["plan_sha256"] = baseline.digest(path.read_bytes())
         self.cli(run, "--plan", path, error="plan digest")
+
+    def race(self):
+        return deepcopy(next(c for c in self.plan["cases"] if c["id"] == "PV4.race"))
+
+    def test_race_prefix_and_preserved_member(self):
+        # Build the witness independently of mixed(), bypassing the plan digest.
+        case = self.race()
+        observed = deepcopy(record(self.bundle, case["id"]))
+        ops = case["request"]["p"]
+        ops.insert(1, deepcopy(ops[0]))
+        case["pre"]["root"]["opacity"][1] = 0.91
+        case["expected"]["error"]["step"] = 5
+        observed["result"]["error"]["step"] = 5
+        facts = observed["evidence"]
+        for entry in facts["staged"]:
+            entry["step"] += 1
+            if len(entry["root"]["opacity"]) > 1:
+                entry["root"]["opacity"][1] = 0.91
+        facts["root"]["opacity"][1] = 0.91
+        judge.check_case(self.plan, case, observed, self.a3, self.cameras)
+        for path, forged in [
+            ("result.error.step", 4), ("evidence.root.opacity.1", 0.7),
+            ("evidence.root.opacity.0", 0.2), ("evidence.root.name", "moved"),
+            ("evidence.root.selection_valid", True), ("evidence.after.rev.m1", 5),
+            ("evidence.after.rev.g1", 7), ("evidence.after.history", ["t9"]),
+        ]:
+            with self.subTest(path=path):
+                bad = deepcopy(observed)
+                alter(bad, path, forged)
+                with self.assertRaisesRegex(ValueError, "observation"):
+                    judge.check_case(self.plan, case, bad, self.a3, self.cameras)
+        case["expected"]["error"]["step"] = observed["result"]["error"]["step"] = 4
+        with self.assertRaisesRegex(ValueError, "plan.expected.error.step"):
+            judge.check_case(self.plan, case, observed, self.a3, self.cameras)
+
+    def test_race_targets_first_read_and_live_root(self):
+        for obj, column, member, value, step in [
+            ("g1", "opacity", 1, 0.48, 2),  # member deleted only in the private root
+            ("m1", "mesh", 2, [2, 3, 4], 1),
+        ]:
+            with self.subTest(obj=obj):
+                case = self.race()
+                state, pre, request = case["before"], case["pre"], case["request"]
+                pre["concurrent"] = dict(object=obj, member=member, attribute=column, value=value)
+                state["rev"]["g1"] = pre["root"]["selection"]["rev"] = 11
+                read = next(op for op in request["p"] if op["args"] == ["g1", 7])
+                read["args"][1] = 11
+                request["p"][1:1] = [deepcopy(read), deepcopy(request["p"][0])]
+                original = deepcopy(pre["root"])
+                expected = deepcopy(original)
+                expected[column][member] = value
+                expected["selection_valid"] = obj != "g1"
+                result, facts = rules.mixed(state, pre, request, None, None)
+                self.assertEqual(result["error"], {"code": "stale_rev", "step": step})
+                self.assertEqual(result["scene"], "rolled_back")
+                self.assertEqual(facts["root"], expected)
+                self.assertEqual(pre["root"], original)
+                self.assertEqual(state["rev"], {"m1": 4 + (obj == "m1"), "g1": 11 + (obj == "g1")})
+                self.assertEqual(state["history"], ["t9", "t10"])
+
+    def test_race_outside_read_set(self):
+        case = self.race()
+        pre, request = case["pre"], case["request"]
+        request["p"] = [op for op in request["p"] if op["op"] == "on" and op["args"][0] == "m1"]
+        for write in (False, True):
+            with self.subTest(write=write):
+                state = deepcopy(case["before"])
+                if write:
+                    request["p"].append({"op": "rename", "args": ["kept"]})
+                result, facts = rules.mixed(state, pre, request, None, None)
+                self.assertEqual(result["scene"], "committed" if write else "unchanged")
+                self.assertEqual(state["rev"], {"m1": 5 if write else 4, "g1": 8})
+                self.assertEqual(state["history"], ["t9", "t10", "t11"] if write else ["t9", "t10"])
+                self.assertEqual(facts["root"]["name"], "kept" if write else "mesh")
+                self.assertEqual(facts["root"]["opacity"], [0.3, 0.7])
+                self.assertFalse(facts["root"]["selection_valid"])
+
+    def test_race_version_checks(self):
+        case = self.race()
+        pre, request = case["pre"], case["request"]
+        state = deepcopy(case["before"])
+        state["rev"]["g1"] += 1
+        result, facts = rules.mixed(state, pre, request, None, None)
+        self.assertEqual(result["scene"], "aborted")
+        self.assertEqual(facts["staged"], [])
+        self.assertEqual(state["history"], ["t9"])
+        # A no-op external assignment must not create a new revision or conflict.
+        pre["concurrent"]["value"] = pre["root"]["opacity"][pre["concurrent"]["member"]]
+        state = deepcopy(case["before"])
+        result, _ = rules.mixed(state, pre, request, None, None)
+        self.assertEqual(result["scene"], "committed")
+        self.assertEqual(state["history"], ["t9", "t10"])
+
+    def test_race_invalid_change(self):
+        case = self.race()
+        change = case["pre"]["concurrent"]
+        for bad in [True, False, {}, dict(change, extra=1), dict(change, object="g2"),
+                    dict(change, object="m1"), dict(change, attribute="gs"),
+                    dict(change, object="m1", attribute="mesh", value=[0, True, 1]),
+                    *(dict(change, member=v) for v in (False, -1, 2, 0.5, "1")),
+                    *(dict(change, value=v) for v in (False, -1, 1.01, "0.3", float("nan")))]:
+            with self.subTest(change=bad):
+                state = deepcopy(case["before"])
+                with self.assertRaisesRegex(ValueError, "PV4.concurrent"):
+                    rules.mixed(state, dict(case["pre"], concurrent=bad), case["request"], None, None)
+                self.assertEqual(state, case["before"])
 
     def test_each_a3_parameter(self):
         path = self.tmp / "manifest.json"

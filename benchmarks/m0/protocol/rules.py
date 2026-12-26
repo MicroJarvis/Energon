@@ -6,7 +6,7 @@ import json
 import math
 import re
 
-from baseline import decode, same
+from baseline import decode, require, same
 
 
 def failure(code, step, scene="aborted", **fields):
@@ -130,21 +130,59 @@ def selection(state, pre, request, a3, cameras):
     return publish(state, {"m1": len(members)}), evidence
 
 
+def concurrent_root(state, before, change):
+    """Apply one independent PV4 write to the visible snapshot, never the private root."""
+    if change is None:
+        return before
+    require(type(change) is dict and change.keys() == {"object", "member", "attribute", "value"},
+            "PV4.concurrent: expected object, member, attribute and value")
+    obj, member = change["object"], change["member"]
+    column, value = change["attribute"], change["value"]
+    if (obj, column) == ("g1", "opacity"):
+        require(type(value) in (int, float) and 0 <= value <= 1, "PV4.concurrent.value: opacity")
+        same("PV4.opacity length", len(before[column]), len(before["gs"]))
+    elif (obj, column) == ("m1", "mesh"):
+        require(type(value) is list and len(value) == 3 and
+                all(type(x) in (int, float) and math.isfinite(x) for x in value),
+                "PV4.concurrent.value: mesh position")
+    else:
+        raise ValueError("PV4.concurrent: invalid object or attribute")
+    require(obj in state["rev"], "PV4.concurrent.object: missing revision")
+    require(type(member) is int and 0 <= member < len(before[column]), "PV4.concurrent.member")
+    if before[column][member] == value:
+        return before
+    live = deepcopy(before)
+    live[column][member] = deepcopy(value)
+    publish(state, {obj: 1})
+    if live["selection"]["object"] == obj:
+        live["selection_valid"] = False
+    return live
+
+
 def mixed(state, pre, request, a3, cameras):
     before = pre["root"]
     root = deepcopy(before)
     evidence = dict(staged=[], root=before)
     ops = request["p"]
+    reads = []
     for i, item in enumerate(ops, 1):
         if item["op"] == "publish_file":
             return failure("non_atomic", i), evidence
+        if item["op"] == "on":
+            obj, rev = item["args"]
+            require(type(rev) is int and rev > 0, "PV4.read.rev")
+            if state["rev"].get(obj) != rev:
+                return failure("stale_rev", i), evidence
+            reads.append((i, obj, rev))
     if pre["budget"] < pre["reserve"]:
         return failure("resource_limit", 1), evidence
+    active = None
     for i, item in enumerate(ops, 1):
         op, args = item["op"], item["args"]
         if op == "on":
-            same("PV4.read", state["rev"][args[0]], args[1])
+            active = args[0]
             continue
+        same("PV4.target", active, "m1" if op in ("rename", "move_x") else "g1")
         if op == "rename":
             root["name"] = args[0]
         elif op == "move_x":
@@ -166,13 +204,25 @@ def mixed(state, pre, request, a3, cameras):
         evidence["staged"].append(dict(step=i, root=deepcopy(root)))
         if pre["cancel_at"] == i:
             return failure("cancelled", i, "rolled_back", verified=True), evidence
-    if pre["concurrent"]:
-        # A foreign commit must survive discarding this writer's private root.
-        publish(state, {"g1": 1})
-        evidence["root"] = dict(before, opacity=[0.3, 0.7], selection_valid=False)
-        return failure("stale_rev", 4, "rolled_back", verified=True), evidence
-    evidence["root"] = root
-    return publish(state, {"m1": 1, "g1": 1}), evidence
+    live = concurrent_root(state, before, pre["concurrent"])
+    evidence["root"] = live
+    for step, obj, pinned in reads:
+        if state["rev"][obj] != pinned:
+            if evidence["staged"]:
+                return failure("stale_rev", step, "rolled_back", verified=True), evidence
+            return failure("stale_rev", step), evidence
+
+    # Merge only this batch's changed columns onto any unrelated external commit.
+    delta = {key: value for key, value in root.items() if value != before[key]}
+    changes = {}
+    if delta.keys() & {"name", "mesh"}:
+        changes["m1"] = 1
+    if delta.keys() & {"gs", "opacity"}:
+        changes["g1"] = 1
+    if not changes:
+        return dict(scene="unchanged", changed=0, why="read_only"), evidence
+    evidence["root"] = {**live, **delta}
+    return publish(state, changes), evidence
 
 
 def history(state, pre, request, a3, cameras):

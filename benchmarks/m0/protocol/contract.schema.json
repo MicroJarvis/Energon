@@ -153,6 +153,32 @@
       "required": ["mesh", "faces", "rgb", "gs", "opacity", "name", "binding", "selection", "selection_valid"],
       "additionalProperties": false
     },
+    "concurrent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "object": {"const": "g1"},
+            "member": {"type": "integer", "minimum": 0, "maximum": 1},
+            "attribute": {"const": "opacity"},
+            "value": {"type": "number", "minimum": 0, "maximum": 1}
+          },
+          "required": ["object", "member", "attribute", "value"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "object": {"const": "m1"},
+            "member": {"type": "integer", "minimum": 0, "maximum": 2},
+            "attribute": {"const": "mesh"},
+            "value": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+          },
+          "required": ["object", "member", "attribute", "value"],
+          "additionalProperties": false
+        }
+      ]
+    },
     "metric": {
       "type": "object",
       "properties": {
@@ -213,7 +239,7 @@
             "budget": {"type": "integer", "minimum": 0},
             "reserve": {"type": "integer", "minimum": 1},
             "cancel_at": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
-            "concurrent": {"type": "boolean"}
+            "concurrent": {"oneOf": [{"$ref": "#/$defs/concurrent"}, {"type": "null"}]}
           },
           "required": ["root", "budget", "reserve", "cancel_at", "concurrent"],
           "additionalProperties": false
@@ -520,6 +546,9 @@
         "required": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true}
       },
       "required": ["id", "kind", "before", "pre", "request", "expected", "required"],
+      "if": {"properties": {"id": {"const": "PV4.race"}}},
+      "then": {"properties": {"pre": {"required": ["concurrent"], "properties": {"concurrent": {"type": "object"}}}}},
+      "else": {"properties": {"pre": {"properties": {"concurrent": {"type": "null"}}}}},
       "additionalProperties": false
     },
     "plan": {
@@ -833,7 +862,7 @@
       "properties": {
         "schema": {"const": "energon.a4.run/1"},
         "scope": {"const": "contract"},
-        "plan_sha256": {"const": "3f6d63407f7ce6015395faa58b7104d25c8e3944005f1d98c8f7c12d320878a5"},
+        "plan_sha256": {"const": "2f1f5eafea0b6cceccf1be968b2db4114b44555d5d10dd9780ed40549930bb87"},
         "a3": {"$ref": "#/$defs/a3"},
         "records": {"type": "array", "items": {"$ref": "#/$defs/record"}, "minItems": 57, "maxItems": 57, "uniqueItems": true}
       },
@@ -847,7 +876,7 @@
           "properties": {
             "schema": {"const": "energon.a4.verdict/1"},
             "scope": {"const": "contract"},
-            "plan_sha256": {"const": "3f6d63407f7ce6015395faa58b7104d25c8e3944005f1d98c8f7c12d320878a5"},
+            "plan_sha256": {"const": "2f1f5eafea0b6cceccf1be968b2db4114b44555d5d10dd9780ed40549930bb87"},
             "a3": {"$ref": "#/$defs/a3"},
             "verdict": {"const": "pass"},
             "run_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},

@@ -9,7 +9,7 @@ import baseline
 from baseline import HERE, PINS, decode, digest, require, same
 from rules import RULES, cost
 
-PLAN_SHA256 = "3f6d63407f7ce6015395faa58b7104d25c8e3944005f1d98c8f7c12d320878a5"
+PLAN_SHA256 = "2f1f5eafea0b6cceccf1be968b2db4114b44555d5d10dd9780ed40549930bb87"
 GROUPS = [f"PV{i}" for i in range(1, 10)]
 
 
