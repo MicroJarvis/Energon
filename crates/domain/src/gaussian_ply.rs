@@ -4,7 +4,7 @@
 //! streaming directly into and out of B1's 16 KiB paged columnar [`Gaussians`] storage.
 
 use crate::gaussian::{LogScale, QuaternionWxyz, SH3_REST_TOTAL_RGB, ShDegree, ShRotation};
-use crate::gaussians::{GaussianColumns, Gaussians};
+use crate::gaussians::{GaussianColumns, Gaussians, ImportedCenters};
 use crate::ply::{
     FrameRequirement, PlyAssetKind, PlyElement, PlyHeader, PlyProperty, PlyScalarType, PlyShPolicy,
     classify_ply_header, parse_ply_header,
@@ -261,6 +261,33 @@ impl fmt::Debug for GaussianPlyDocument {
 }
 
 impl GaussianPlyDocument {
+    /// Keep live Gaussian centres inside a closed world-space box in metres.
+    /// Returns the count removed. Export with [`write_gaussian_ply_document_writer`]
+    /// to preserve the source frame and original row correspondence.
+    pub fn crop_world_box(
+        &mut self,
+        min_m: [f64; 3],
+        max_m: [f64; 3],
+    ) -> Result<usize, WorldCropError> {
+        let tx = self
+            .frame
+            .require_source_transform("world_crop")
+            .map_err(WorldCropError::Frame)?;
+        if self.source_transform() != Some(&tx)
+            || self.gaussians.origin_shift() != Some(tx.origin_shift())
+            || self
+                .gaussians
+                .imported_centers
+                .as_ref()
+                .is_some_and(|c| c.transform != tx)
+        {
+            return Err(WorldCropError::InconsistentFrame);
+        }
+        self.gaussians
+            .crop_world_box(min_m, max_m)
+            .map_err(WorldCropError::Selection)
+    }
+
     /// Complete SH degree of the stored Gaussians.
     pub fn sh_degree(&self) -> ShDegree {
         ShDegree::from_rest_total_rgb(self.gaussians.columns().sh_rest.len())
@@ -272,15 +299,10 @@ impl GaussianPlyDocument {
         self.gaussians.active_count()
     }
 
-    /// Reconstruct the true canonical world position in meters (`shifted_center + origin_shift`).
+    /// Canonical world metres, before local f32 rounding on unedited axes.
     pub fn world_center(&self, row: u32) -> Result<[f64; 3], StorageError> {
-        let shifted = self.gaussians.center(row)?;
-        let shift = self.frame.origin_shift;
-        Ok([
-            f64::from(shifted[0]) + shift[0],
-            f64::from(shifted[1]) + shift[1],
-            f64::from(shifted[2]) + shift[2],
-        ])
+        let (point, shift) = self.gaussians.world_parts(row)?;
+        Ok(std::array::from_fn(|i| point[i] + shift[i]))
     }
 
     /// Validated source-to-canonical transform if present.
@@ -298,6 +320,14 @@ impl GaussianPlyDocument {
         }
         self.frame.require_source_transform(operation)
     }
+}
+
+/// A missing or inconsistent import frame cannot authorize a world-space crop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorldCropError {
+    Frame(ContractError),
+    InconsistentFrame,
+    Selection(crate::selection::SelectionError),
 }
 
 /// Summary returned when exporting a 3DGS PLY asset.
@@ -471,7 +501,7 @@ pub fn read_gaussian_ply_bytes(
     }
 
     let mut builder = if plan.frame_resolution.is_ok() {
-        Some(ColumnBatchBuilder::new(plan.sh_degree))
+        Some(ColumnBatchBuilder::new(&plan))
     } else {
         None
     };
@@ -519,7 +549,7 @@ pub fn read_gaussian_ply_reader<R: Read>(
         prepare_gaussian_import(&header, &header_frame, header_origin_explicit, options)?;
 
     let mut builder = if plan.frame_resolution.is_ok() {
-        Some(ColumnBatchBuilder::new(plan.sh_degree))
+        Some(ColumnBatchBuilder::new(&plan))
     } else {
         None
     };
@@ -861,6 +891,7 @@ struct GaussianExportPlan {
     sh_degree: ShDegree,
     record_stride: usize,
     transform: PreparedGaussianTransform,
+    imported: Option<std::sync::Arc<ImportedCenters>>,
 }
 
 struct RecordScratch {
@@ -991,9 +1022,10 @@ fn finalize_imported_document(
             source_transform = Some(tx.with_origin_shift(shift)?);
         }
     }
-    let gaussians = builder
+    let mut gaussians = builder
         .expect("builder created when frame resolution succeeded")
-        .finish()?;
+        .finish(source_transform.as_ref())?;
+    gaussians.origin_shift = source_transform.as_ref().map(SourceTransform::origin_shift);
 
     Ok(GaussianPlyDocument {
         gaussians,
@@ -1522,6 +1554,11 @@ fn commit_gaussian_values(
         cache.push(src_scale_f32, src_rot_f32, scale_f32, rot_f32);
     }
 
+    if let Some(source) = &mut builder.source_centers {
+        for (column, value) in source.staging.iter_mut().zip(values.pos) {
+            column.push(value as f32);
+        }
+    }
     builder.push(
         center_f32,
         scale_f32,
@@ -1960,11 +1997,18 @@ fn mul_band_into<const N: usize>(mat: &[[f64; N]; N], input: &[f64], output: &mu
     }
 }
 
+#[derive(Default)]
+struct SourceCenterBatch {
+    columns: [Column<f32>; 3],
+    staging: [Vec<f32>; 3],
+}
+
 /// Paged column batch builder that stages at most `PAGE_LEN` (4096) rows at a time,
 /// flushing directly into 16 KiB `Column<f32>` pages without upfront allocation from untrusted counts.
 struct ColumnBatchBuilder {
     sh_degree: ShDegree,
     columns: GaussianColumns,
+    source_centers: Option<SourceCenterBatch>,
     centers: [Vec<f32>; 3],
     log_scales: [Vec<f32>; 3],
     rotations_wxyz: [Vec<f32>; 4],
@@ -1974,7 +2018,8 @@ struct ColumnBatchBuilder {
 }
 
 impl ColumnBatchBuilder {
-    fn new(sh_degree: ShDegree) -> Self {
+    fn new(plan: &GaussianImportPlan) -> Self {
+        let sh_degree = plan.sh_degree;
         let rest_count = sh_degree.rest_total_rgb();
         let columns = GaussianColumns {
             centers: std::array::from_fn(|_| Column::default()),
@@ -1987,6 +2032,11 @@ impl ColumnBatchBuilder {
         Self {
             sh_degree,
             columns,
+            source_centers: plan
+                .transform
+                .as_ref()
+                .filter(|tx| !tx.is_identity_full)
+                .map(|_| Default::default()),
             centers: std::array::from_fn(|_| Vec::new()),
             log_scales: std::array::from_fn(|_| Vec::new()),
             rotations_wxyz: std::array::from_fn(|_| Vec::new()),
@@ -2026,6 +2076,12 @@ impl ColumnBatchBuilder {
         if self.opacity_logits.is_empty() {
             return;
         }
+        if let Some(source) = &mut self.source_centers {
+            for (column, values) in source.columns.iter_mut().zip(&mut source.staging) {
+                column.extend_from_slice(values);
+                values.clear();
+            }
+        }
         for i in 0..3 {
             self.columns.centers[i].extend_from_slice(&self.centers[i]);
             self.centers[i].clear();
@@ -2048,13 +2104,21 @@ impl ColumnBatchBuilder {
         }
     }
 
-    fn finish(mut self) -> Result<Gaussians, ContractError> {
+    fn finish(mut self, transform: Option<&SourceTransform>) -> Result<Gaussians, ContractError> {
         self.flush();
-        Gaussians::new(self.sh_degree.degree() as u8, self.columns).map_err(|_| {
-            ContractError::MalformedHeader {
-                detail: "failed to construct canonical Gaussians columnar storage".to_string(),
-            }
-        })
+        let mut gaussians =
+            Gaussians::new(self.sh_degree.degree() as u8, self.columns).map_err(|_| {
+                ContractError::MalformedHeader {
+                    detail: "failed to construct canonical Gaussians columnar storage".to_string(),
+                }
+            })?;
+        if let (Some(batch), Some(tx)) = (self.source_centers, transform) {
+            gaussians.imported_centers = Some(std::sync::Arc::new(ImportedCenters {
+                source: batch.columns,
+                transform: tx.clone(),
+            }));
+        }
+        Ok(gaussians)
     }
 }
 
@@ -2098,6 +2162,11 @@ fn build_gaussian_export_plan(
         sh_degree,
         record_stride,
         transform,
+        imported: gaussians
+            .imported_centers
+            .as_ref()
+            .filter(|c| &c.transform == source_transform)
+            .cloned(),
     })
 }
 
@@ -2112,8 +2181,7 @@ fn validate_active_gaussian_records(
         encode_gaussian_row(
             row_idx,
             row,
-            plan.sh_degree,
-            &plan.transform,
+            plan,
             affine_cache,
             &mut scratch,
             &mut record_buf[..plan.record_stride],
@@ -2137,8 +2205,7 @@ where
         encode_gaussian_row(
             row_idx,
             row,
-            plan.sh_degree,
-            &plan.transform,
+            plan,
             affine_cache,
             &mut scratch,
             &mut record_buf[..plan.record_stride],
@@ -2236,12 +2303,13 @@ where
 fn encode_gaussian_row(
     row_idx: usize,
     row: ActiveRowView<'_>,
-    sh_degree: ShDegree,
-    transform: &PreparedGaussianTransform,
+    plan: &GaussianExportPlan,
     affine_cache: Option<&AffineSourceCache>,
     scratch: &mut RecordScratch,
     out_bytes: &mut [u8],
 ) -> Result<(), ContractError> {
+    let sh_degree = plan.sh_degree;
+    let transform = &plan.transform;
     for (axis, field) in ["x", "y", "z"].into_iter().enumerate() {
         if !row.center[axis].is_finite() {
             return Err(ContractError::NonFiniteValue {
@@ -2332,6 +2400,10 @@ fn encode_gaussian_row(
         (pos_out, scale_f32, rot_f32)
     };
 
+    let pos_out = plan
+        .imported
+        .as_ref()
+        .map_or(pos_out, |c| c.export_point(row_idx, row.center));
     let center_f32 = checked_vec3_f32(pos_out, ["x", "y", "z"], row_idx)?;
 
     let mut cursor = 0usize;

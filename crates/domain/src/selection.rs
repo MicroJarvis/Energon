@@ -3,8 +3,8 @@
 //! and frozen results never retain any asset pages. Always resolve against
 //! the intended entry snapshot and include its revision in the transaction.
 //!
-//! World-space points are canonical meters (Gaussian centers are already
-//! canonical). Screen IDs come from a caller's explicit visibility pass.
+//! World-space points are canonical metres, including any import origin
+//! shift. Screen IDs come from a caller's explicit visibility pass.
 //! No global "current selection", automatic re-query or domain conversion.
 
 mod geometry;
@@ -80,6 +80,18 @@ impl From<StorageError> for SelectionError {
 }
 
 type Result<T> = std::result::Result<T, SelectionError>;
+
+/// Use the same closed-boundary test for selection and hard cropping.
+pub(crate) fn closed_box(
+    lo: [f64; 3],
+    hi: [f64; 3],
+) -> Result<impl Fn([f64; 3], [f64; 3]) -> bool> {
+    let bounds = geometry::Bounds { lo, hi };
+    if !bounds.valid() {
+        return Err(SelectionError::InvalidPredicate);
+    }
+    Ok(move |point, shift| geometry::Shape::Box(bounds).contains(point, shift))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Binding {

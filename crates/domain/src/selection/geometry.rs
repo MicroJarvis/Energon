@@ -78,15 +78,27 @@ impl Shape {
     }
 
     pub fn contains(self, p: Point, shift: Point) -> bool {
-        if shift == [0.; 3] {
-            match self {
-                Self::Box(b) => return b.contains(p),
-                Self::Sphere(c, r) => {
-                    if let Some(hit) = sphere_filter(p, c, r) {
-                        return hit;
-                    }
+        match self {
+            Self::Box(b) => {
+                if shift == [0.; 3] {
+                    return b.contains(p);
+                }
+                // Rounded sums can only change membership when equal to a
+                // boundary. Resolve those ties below without rounding.
+                let world = std::array::from_fn(|i| p[i] + shift[i]);
+                if !b.contains(world) {
+                    return false;
+                }
+                if (0..3).all(|i| b.lo[i] < world[i] && world[i] < b.hi[i]) {
+                    return true;
                 }
             }
+            Self::Sphere(c, r) if shift == [0.; 3] => {
+                if let Some(hit) = sphere_filter(p, c, r) {
+                    return hit;
+                }
+            }
+            Self::Sphere(..) => {}
         }
         self.centroid([p], shift)
     }

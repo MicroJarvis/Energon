@@ -2,9 +2,10 @@ use crate::Field;
 use crate::{LayoutError, row_count, set_components, validate_lengths, xyz};
 use energon_core::{
     ActiveRows, Column, PageId, StorageError,
+    coord::SourceTransform,
     transaction::{Asset, PagePatch, SplatAsset},
 };
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 /// Raw Gaussian parameters. No normalization, sigmoid or SH conversion occurs
 /// in storage. DC is RGB. Rest columns are channel-major, then basis order.
@@ -18,9 +19,54 @@ pub struct GaussianColumns {
     pub sh_rest: Vec<Column<f32>>,
 }
 
+/// The shifted f32 edit columns alone cannot distinguish a point on a box
+/// face from a nearby point outside it. Keep the original f32 PLY samples
+/// for transformed imports, sharing the immutable pages across snapshots.
+pub(crate) struct ImportedCenters {
+    pub source: [Column<f32>; 3],
+    pub transform: SourceTransform,
+}
+
+impl ImportedCenters {
+    fn source_point(&self, row: usize) -> [f64; 3] {
+        std::array::from_fn(|i| f64::from(self.source[i].get(row).expect("aligned source rows")))
+    }
+
+    // Compare each component to its import-time rounding. This also handles
+    // single-axis edits made through transaction page patches.
+    fn resolve(&self, source: [f64; 3], local: [f32; 3]) -> ([f64; 3], [f64; 3], bool) {
+        let mut point = self.transform.source_to_canonical().mul_point3(source);
+        let origin = self.transform.origin_shift();
+        let mut shift = [0.; 3];
+        let mut edited = false;
+        for i in 0..3 {
+            if (point[i] - origin[i]) as f32 != local[i] {
+                point[i] = f64::from(local[i]);
+                shift[i] = origin[i];
+                edited = true;
+            }
+        }
+        (point, shift, edited)
+    }
+
+    pub fn export_point(&self, row: usize, local: [f32; 3]) -> [f64; 3] {
+        let source = self.source_point(row);
+        let (point, shift, edited) = self.resolve(source, local);
+        if !edited {
+            return source;
+        }
+        self.transform
+            .canonical_to_source()
+            .mul_point3(std::array::from_fn(|i| point[i] + shift[i]))
+    }
+}
+
 #[derive(Clone)]
 pub struct Gaussians {
     pub(crate) stamp: crate::selection::Stamp,
+    // Keep the spatial frame when a PLY document enters a scene or snapshot.
+    pub(crate) origin_shift: Option<[f64; 3]>,
+    pub(crate) imported_centers: Option<Arc<ImportedCenters>>,
     columns: GaussianColumns,
     sh_degree: u8,
     active: ActiveRows,
@@ -41,6 +87,11 @@ impl Asset for Gaussians {
             .chain([&c.opacity_logits])
         {
             pages.extend(col.page_ids());
+        }
+        if let Some(imported) = &self.imported_centers {
+            for axis in &imported.source {
+                pages.extend(axis.page_ids());
+            }
         }
         pages.extend(self.active.words().page_ids());
     }
@@ -73,6 +124,7 @@ impl SplatAsset for Gaussians {
 }
 
 impl Gaussians {
+    /// Construct canonical, unshifted data in world metres.
     pub fn new(sh_degree: u8, columns: GaussianColumns) -> Result<Self, LayoutError> {
         if sh_degree > 3 {
             return Err(LayoutError::InvalidShDegree);
@@ -94,6 +146,8 @@ impl Gaussians {
         )?;
         Ok(Self {
             stamp: crate::selection::Stamp::new(),
+            origin_shift: Some([0.; 3]),
+            imported_centers: None,
             columns,
             sh_degree,
             active: ActiveRows::new(row_count(n)?),
@@ -109,6 +163,56 @@ impl Gaussians {
     }
     pub fn active(&self) -> &ActiveRows {
         &self.active
+    }
+
+    /// Offset for the local f32 edit columns in world metres. Unresolved
+    /// source coordinates from an import-only load have no world origin.
+    pub fn origin_shift(&self) -> Option<[f64; 3]> {
+        self.origin_shift
+    }
+
+    /// Keep an edited local component and its shift separate for exact tests.
+    pub(crate) fn world_parts(&self, row: u32) -> Result<([f64; 3], [f64; 3]), StorageError> {
+        let local = self.center(row)?;
+        if let Some(imported) = &self.imported_centers {
+            let source = imported.source_point(row as usize);
+            let (point, shift, _) = imported.resolve(source, local);
+            Ok((point, shift))
+        } else {
+            Ok((local.map(f64::from), self.origin_shift.unwrap_or_default()))
+        }
+    }
+
+    /// Retain live centres in the closed world-space box in metres. Gaussian
+    /// extent does not affect membership. Only the active mask changes, once
+    /// the entire input is valid. A no-op preserves frozen selections.
+    /// Returns the number removed.
+    pub fn crop_world_box(
+        &mut self,
+        min_m: [f64; 3],
+        max_m: [f64; 3],
+    ) -> Result<usize, crate::selection::SelectionError> {
+        use crate::selection::{SelectionError, closed_box};
+
+        self.origin_shift.ok_or(SelectionError::MissingAttribute)?;
+        let contains = closed_box(min_m, max_m)?;
+        let mut active = self.active.clone();
+        let mut removed = 0;
+        for row in self.active.iter() {
+            let (p, shift) = self.world_parts(row)?;
+            if !p.into_iter().all(f64::is_finite) {
+                return Err(SelectionError::InvalidValue);
+            }
+            if !contains(p, shift) {
+                active.delete(row)?;
+                removed += 1;
+            }
+        }
+        if removed != 0 {
+            self.active = active;
+            self.stamp.topology_changed();
+        }
+        Ok(removed)
     }
 
     pub fn active_count(&self) -> usize {
