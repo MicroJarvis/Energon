@@ -2,6 +2,36 @@
 
 `docs/` 目录存放 **Energon**（面向 Agent 的紧凑 3D 几何引擎，聚焦已有 Mesh 与 3DGS 资产的处理、编辑、变形与渲染）的立项评审文档与研发路线图。
 
+## 构建与自检（M0-A1）
+
+安装 rustup 和系统链接器。仓库根目录的 `rust-toolchain.toml` 固定 Rust 1.99.0。工具链就绪后可离线构建。默认 `cargo build --locked` 只生成 CPU 端的 `energon` 和 `energon-mcp`。按以下步骤分别使用全新的构建目录复核三个目标。
+
+```sh
+set -eu
+out=$(mktemp -d)
+cargo build --locked --offline --release -p energon-cli --target-dir "$out/cli"
+cargo build --locked --offline --release -p energon-mcp --target-dir "$out/mcp"
+cargo build --locked --offline --release -p energon-gpu --target-dir "$out/gpu"
+
+"$out/cli/release/energon" --self-check
+"$out/mcp/release/energon-mcp" --self-check
+"$out/gpu/release/energon-gpu" --self-check
+
+cargo check --locked --offline --workspace --all-targets
+cargo test --locked --offline --workspace
+cargo tree --locked --offline --target all --no-dedupe -e normal,build,dev -p energon-cli -p energon-mcp
+for bin in "$out/cli/release/energon" "$out/mcp/release/energon-mcp"; do
+    case $(uname -s) in
+        Darwin) otool -L "$bin" ;;
+        Linux) ldd "$bin" ;;
+    esac
+done
+```
+
+CLI 和 MCP 通过 `energon-adapter → energon-domain → energon-core` 读取空场景，预期均为 `rev=0 mesh_vertices=0 gaussians=0`。独立的 `energon-gpu` 仅依赖领域层及其核心依赖，按版本计算三顶点和一高斯中心的上传字节数，预期为 `rev=1 upload_bytes=48 device=uninitialized`。四入口与 MCP 协议由 D4 实现，GPU 设备初始化与出帧由 G1 验收。
+
+当前锁文件仅含工作区内部包，无第三方直接、传递、构建或测试依赖。CPU 依赖树和动态链接清单均应无图形库。后续引入图形依赖前须通过 A2 许可检查。
+
 ## 已锁定项目基线（2026-12-26）
 
 - **产品定位**：借鉴 Sculta 的 Agent 协作范式（极少常驻工具、按需能力发现、管道/批量紧凑指令、语义与属性选区、内联数值契约、Delta-first 回执、严格事务回滚、默认零图），核心瞄准**已有 3D 模型（Mesh + 3DGS）**的处理、编辑、变形与渲染。

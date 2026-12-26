@@ -1,0 +1,15 @@
+[package]
+name = "energon-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "energon"
+path = "src/main.rs"
+
+[dependencies]
+energon-adapter.workspace = true
+
+[lints]
+workspace = true

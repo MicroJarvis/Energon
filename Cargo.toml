@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/cli", "crates/mcp"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+energon-core = { path = "crates/core", default-features = false }
+energon-domain = { path = "crates/domain", default-features = false }
+energon-adapter = { path = "crates/adapter", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
