@@ -5,6 +5,7 @@
 mod edit;
 
 pub use crate::column::PagePatch;
+use crate::idempotency::{Registry, Ticket};
 use crate::{ActiveRows, Column, Handle, Object, ObjectTable, PAGE_BYTES, PageId, StorageError};
 use edit::Changes;
 pub use edit::Editor;
@@ -29,14 +30,14 @@ pub trait SplatAsset: Asset {
     fn apply_deletions(&mut self, patch: PagePatch<u32>);
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     On(Handle, u64),
     Action,
     Irreversible,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     /// Optional strict scene fence, in addition to mandatory object revisions.
     pub if_rev: Option<u64>,
@@ -49,6 +50,8 @@ pub struct Options {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     InvalidPlan,
+    KeyConflict,
+    SessionExpired,
     NonAtomic,
     StaleRev,
     ResourceLimit,
@@ -87,7 +90,7 @@ fn aborted(fault: Fault, step: usize, object: Option<Handle>) -> Failure {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnchangedReason {
     NoWrites,
     Reverted,
@@ -156,6 +159,7 @@ struct Live<M, G> {
 
 pub struct Store<M, G> {
     live: Mutex<Live<M, G>>,
+    pub(crate) requests: Registry,
     limit: usize,
 }
 
@@ -200,6 +204,7 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
             history: Vec::new(),
         });
         Ok(Self {
+            requests: Registry::default(),
             live: Mutex::new(Live {
                 root,
                 resident,
@@ -351,19 +356,27 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
 
     /// Cancellation after a completed step is attributed to that step.
     pub fn cancel(&mut self) -> Failure {
+        let failure = self.cancellation();
+        self.draft = Err(failure);
+        failure
+    }
+
+    pub(crate) fn cancellation(&self) -> Failure {
         let draft = match &self.draft {
             Err(first) => return *first,
             Ok(draft) => draft,
         };
         let step = self.cursor.max(1);
-        let failure = draft
+        draft
             .changes
-            .failure(Fault::Cancelled, step, Some(self.targets[step - 1]));
-        self.draft = Err(failure);
-        failure
+            .failure(Fault::Cancelled, step, Some(self.targets[step - 1]))
     }
 
     pub fn commit(self) -> Result<Outcome, Failure> {
+        self.commit_with(None)
+    }
+
+    pub(crate) fn commit_with(self, request: Option<(&Ticket, u64)>) -> Result<Outcome, Failure> {
         // Keep the draft intact across early returns. The later lock guard
         // drops first, then the draft drops its changes before its lease.
         let mut draft = self.draft?;
@@ -420,12 +433,29 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
             state: Arc::new(state),
             history,
         });
+        // Only take the receipt lock after all asset code has finished. If a
+        // cancellation won, retire the private root outside the writer lock
+        // and before the draft's lease, just like the other early exits.
+        let publication = if let Some((ticket, changed)) = request {
+            match ticket.prepare(rev, &revisions, changed) {
+                Ok(publication) => Some(publication),
+                Err(failure) => {
+                    drop(live);
+                    return Err(failure);
+                }
+            }
+        } else {
+            None
+        };
         // Every changed destination adds exactly one page. All old physical
         // pages are still reachable through history, including long reads.
         live.reserved -= draft.lease.bytes;
         draft.lease.bytes = 0;
         live.resident += added;
         live.root = next;
+        if let Some(publication) = publication {
+            publication.finish();
+        }
         Ok(Outcome::Committed { rev, revisions })
     }
 }

@@ -3,6 +3,7 @@
 
 pub mod coord;
 pub mod error;
+pub mod idempotency;
 pub mod transaction;
 
 pub use coord::{
