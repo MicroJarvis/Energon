@@ -78,19 +78,33 @@ fn modes_and_fixed_ranges() {
 #[test]
 fn tombstones_do_not_remap_selection_or_poison_active_rows() {
     let mut g = cloud();
-    let camera = request().camera.uniform([0.; 3]).unwrap();
+    let camera = request().camera;
+    let uniform = camera.uniform([0.; 3]).unwrap();
     g.set_center(1, [f32::NAN; 3]).unwrap();
-    assert!(prepare(&g, 3, &camera, None, None).is_err());
+    assert!(prepare(&g, 3, camera, &uniform, None, None).is_err());
     g.delete(1).unwrap();
     let members = Members::ordered(3, [2]).unwrap();
-    let rows = prepare(&g, 2, &camera, Some(&members), None).unwrap();
+    let rows = prepare(&g, 2, camera, &uniform, Some(&members), None).unwrap();
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0][2], [1., 0., 0., 0.]);
-    assert_eq!(rows[0][3][..3], UNSELECTED_LINEAR);
-    assert_eq!(rows[1][3][..3], SELECTED_LINEAR);
-    assert_eq!(rows[1][0][3], 0.5);
+    assert_eq!(rows[0][1][..3], [17. / 33., 0., 0.]);
+    assert_eq!([1, 2, 3].map(|k| rows[0][k][3]), UNSELECTED_LINEAR);
+    assert_eq!([1, 2, 3].map(|k| rows[1][k][3]), SELECTED_LINEAR);
+    assert_eq!(rows[1][0][3], -0.5);
+    assert_eq!(rows[0][0][3], 0.5);
     g.set_log_scale(2, [-110.; 3]).unwrap();
-    assert!(prepare(&g, 2, &camera, None, None).is_err());
+    assert!(prepare(&g, 2, camera, &uniform, None, None).is_err());
+}
+
+#[test]
+fn exact_swaps_do_not_leak_the_long_axis_into_the_image() {
+    let scale = [1e7, 0.1, 0.01];
+    for q in [[1., 0., 1., 0.], [-3., 0., -3., 0.], [1., 0., -1., 0.]] {
+        let rotation = QuaternionWxyz::from_raw(q).unwrap();
+        let [x, y, d] = axes(&Mat3::IDENTITY, [1., 1., -1.], rotation, scale);
+        assert_eq!(x.map(f32::abs), [0., 0., 0.01]);
+        assert_eq!(y, [0., 0.1, 0.]);
+        assert_eq!(d.map(f32::abs), [1e7, 0., 0.]);
+    }
 }
 
 #[test]

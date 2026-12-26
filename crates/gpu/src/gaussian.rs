@@ -8,7 +8,7 @@ mod tiles;
 use crate::{Camera, Failure, Headless, Readback, camera::CameraUniform};
 use energon_core::{selection::Members, transaction::Root};
 use energon_domain::{
-    Gaussians, Mesh, Object, QuaternionWxyz, Scene, SceneSnapshot, linear_base_color_from_dc,
+    Gaussians, Mat3, Mesh, Object, QuaternionWxyz, Scene, SceneSnapshot, linear_base_color_from_dc,
     selection::{Binding, Domain, FrozenSelection, SelectionError, SelectionIndex},
     sigmoid,
 };
@@ -174,7 +174,7 @@ impl Headless {
             return Err(Failure::InvalidGaussian("no active rows".into()));
         }
         let plan = compute::Plan::new(request, count, &self.device.limits())?;
-        let rows = prepare(g, count, &uniform, members, request.heatmap)?;
+        let rows = prepare(g, count, request.camera, &uniform, members, request.heatmap)?;
         let result = plan.run(self, request, uniform, rows)?;
         self.check()?;
         Ok(GaussianFrame {
@@ -238,13 +238,38 @@ fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
 
 type Splat = [[f32; 4]; 4];
 
+// Evaluate the three linear rows of (clip X, clip Y, distance) * R * S
+// before narrowing to f32. For an axis swap, 1 - 2*y*y can leave a small
+// residue even in f64. Differences of equal squares give exact zeros.
+fn axes(view: &Mat3, projection: [f64; 3], q: QuaternionWxyz, scale: [f32; 3]) -> [[f32; 3]; 3] {
+    let [w, x, y, z] = q.as_array().map(|v| v * v);
+    let mut rotation = q.to_rotation_matrix();
+    rotation.cols[0][0] = (w - y) + (x - z);
+    rotation.cols[1][1] = (w - x) + (y - z);
+    rotation.cols[2][2] = (w - x) + (z - y);
+    let basis = view.mul_mat(&rotation);
+    std::array::from_fn(|i| {
+        std::array::from_fn(|j| (basis.cols[j][i] * projection[i] * f64::from(scale[j])) as f32)
+    })
+}
+
 fn prepare(
     g: &Gaussians,
     count: usize,
-    camera: &CameraUniform,
+    camera: Camera,
+    uniform: &CameraUniform,
     members: Option<&Members>,
     heat: Option<Heatmap>,
 ) -> Result<Vec<Splat>, Failure> {
+    let view = camera.world_to_view.linear();
+    let projection = camera.view_to_clip()?;
+    let factors = [projection.cols[0][0], projection.cols[1][1], -1.];
+    let scale_limit = max_safe_scale(uniform);
+    if scale_limit <= 1. {
+        return Err(Failure::InvalidGaussian(
+            "projection exceeds safe f32 range".into(),
+        ));
+    }
     let mut selected = reserve(if members.is_some() {
         g.columns().opacity_logits.len().div_ceil(32)
     } else {
@@ -274,7 +299,7 @@ fn prepare(
         let alpha = sigmoid(logit.into()).map_err(|_| invalid("opacity"))?;
         let dc = g.sh_dc(row).map_err(|_| invalid("DC"))?;
         let base = linear_base_color_from_dc(dc.map(f64::from)).map_err(|_| invalid("DC"))?;
-        if !safe_projection(camera, p, scale) {
+        if !safe_center(uniform, p) || scale.into_iter().any(|s| f64::from(s) >= scale_limit) {
             return Err(invalid("projection"));
         }
         let is_selected = members.is_some() && selected[row as usize / 32] & (1 << (row % 32)) != 0;
@@ -289,31 +314,34 @@ fn prepare(
         } else {
             base.map(|c| c.clamp(0., 1.) as f32)
         };
+        let [x, y, d] = axes(&view, factors, rotation, scale);
+        // Alpha is nonnegative. Its sign bit carries membership without
+        // reducing color precision or increasing the 64-byte row budget.
+        let alpha = if is_selected { -alpha } else { alpha } as f32;
         rows.push([
-            [p[0], p[1], p[2], alpha as f32],
-            [scale[0], scale[1], scale[2], u8::from(is_selected) as f32],
-            rotation.as_array().map(|x| x as f32),
-            [rgb[0], rgb[1], rgb[2], 0.],
+            [p[0], p[1], p[2], alpha],
+            [x[0], x[1], x[2], rgb[0]],
+            [y[0], y[1], y[2], rgb[1]],
+            [d[0], d[1], d[2], rgb[2]],
         ]);
     }
     Ok(rows)
 }
 
-// Reject overflow before WGSL can perform a non-finite dot product or
-// perspective derivative. The shader bounds |NDC| before forming J.
-fn safe_projection(camera: &CameraUniform, p: [f32; 3], scale: [f32; 3]) -> bool {
+fn safe_center(camera: &CameraUniform, p: [f32; 3]) -> bool {
     let dot_bound =
         |[x, y, z, w]: [f32; 4]| w.abs() + (x * p[0]).abs() + (y * p[1]).abs() + (z * p[2]).abs();
-    if !camera[..3]
+    camera[..3]
         .iter()
         .copied()
         .all(|v| dot_bound(v) < f32::MAX / 2.)
-    {
-        return false;
-    }
+}
+
+// Bound both the uploaded basis and its products before and after
+// perspective division. WGSL checks |NDC| <= 1e12 before forming J.
+fn max_safe_scale(camera: &CameraUniform) -> f64 {
     let [near, _, _, perspective] = camera[3];
     let w_min = if perspective == 0. { 1. } else { near as f64 };
-    let max_scale = f64::from(scale.into_iter().fold(1., f32::max));
     let gradient = camera[..2]
         .iter()
         .flat_map(|v| &v[..3])
@@ -321,5 +349,5 @@ fn safe_projection(camera: &CameraUniform, p: [f32; 3], scale: [f32; 3]) -> bool
         .fold(1., f64::max)
         + 1e12 * perspective as f64;
     // Device dimensions are at most 16 bits. Reserve headroom for rotation.
-    gradient * 65536. * 16. * max_scale / w_min < f64::from(f32::MAX)
+    f64::from(f32::MAX) / (gradient * 16.) * (w_min / 65536.).min(1.)
 }

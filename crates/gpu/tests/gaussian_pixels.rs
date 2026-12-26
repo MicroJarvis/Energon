@@ -273,6 +273,126 @@ fn center(frame: &GaussianFrame) -> [u8; 4] {
     frame.pixels.rgba[4 * i..4 * i + 4].try_into().unwrap()
 }
 
+// R1: aligned centers at exactly 64 px/m, including the single-pixel stress case.
+fn aligned_request(side: u32) -> GaussianRequest<'static> {
+    GaussianRequest {
+        camera: Camera {
+            width: side,
+            height: side,
+            projection: Projection::Orthographic {
+                height_m: f64::from(side) / 64.,
+            },
+            ..CAMERA
+        },
+        ..request()
+    }
+}
+
+fn stack(count: usize, depth: f32, logit: f32, dc: [f32; 3]) -> Gaussians {
+    let col = |x| Column::filled(count, x);
+    Gaussians::new(
+        0,
+        GaussianColumns {
+            centers: [col(0.), col(0.), col(-depth)],
+            log_scales: std::array::from_fn(|_| col(0.01f32.ln())),
+            rotations_wxyz: [1., 0., 0., 0.].map(col),
+            opacity_logits: col(logit),
+            sh_dc: dc.map(col),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn check_stack(frame: &GaussianFrame, rgb: [f64; 3], expected: f64) {
+    let i = frame.expected_depth_m.len() / 2;
+    let d = f64::from(frame.expected_depth_m[i]);
+    let z = f64::from(frame.pixels.depth[i]);
+    let reference = rgb.map(srgb);
+    let pixel = center(frame);
+    println!(
+        "stack {:?} n={} refs={} bytes={} RGB={pixel:?} reference={reference:?} depth={d} error={:e} elapsed={:?}",
+        frame.backend,
+        frame.active_rows,
+        frame.tile_references,
+        frame.upload_bytes,
+        (d - expected).abs(),
+        frame.elapsed
+    );
+    assert_eq!(pixel[3], 255);
+    for (actual, want) in pixel.into_iter().zip(reference) {
+        assert!(actual.abs_diff(want) <= 1);
+    }
+    assert!((d - expected).abs() <= 2e-5);
+    assert!((z - (expected - 1.) / 9.).abs() <= 2e-6);
+}
+
+#[test]
+#[ignore = "requires a hardware Metal or Vulkan adapter"]
+fn sub_ulp_depth_steps_contribute_to_the_mean() {
+    let mut gpu = Headless::open().unwrap();
+    for n in [1000, 10_000, 100_000] {
+        let mut g = stack(n + 1, 8.01, -10., [-2., -2., 2.]);
+        g.set_center(0, [0., 0., -8.]).unwrap();
+        g.set_opacity_logit(0, 0.).unwrap();
+        g.set_sh_dc(0, [2., -2., -2.]).unwrap();
+        let frame = gpu
+            .render_gaussians(&snapshot(g), aligned_request(385))
+            .unwrap();
+        assert_eq!(frame.tile_references, 4 * (n as u32 + 1));
+        let t = (1. - 1. / (1. + 10f64.exp())).powi(n as i32);
+        let bg = 0.125 * 0.5 * t;
+        let d = (8. + f64::from(8.01f32) * (1. - t)) / (2. - t);
+        check_stack(&frame, [0.5 + bg, bg, 0.5 * (1. - t) + bg], d);
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware Metal or Vulkan adapter"]
+fn million_weak_layers_preserve_transmittance_and_budget() {
+    let mut gpu = Headless::open().unwrap();
+    let req = GaussianRequest {
+        max_tile_references: 1_000_000,
+        upload_budget: 68_000_088,
+        ..aligned_request(1)
+    };
+    let n = 999_999;
+    for logit in [-17.34f32, -17.32, -14.] {
+        let mut g = stack(n + 1, 2., logit, [-2.; 3]);
+        g.set_center(n as u32, [0., 0., -8.]).unwrap();
+        g.set_opacity_logit(n as u32, 40.).unwrap();
+        g.set_sh_dc(n as u32, [2.; 3]).unwrap();
+        let frame = gpu.render_gaussians(&snapshot(g), req).unwrap();
+        assert_eq!(frame.upload_bytes, req.upload_budget);
+        assert_eq!(frame.tile_references, req.max_tile_references);
+        let t = (1. - 1. / (1. + (-f64::from(logit)).exp())).powi(n as i32);
+        check_stack(&frame, [t; 3], 2. + 6. * t);
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware Metal or Vulkan adapter"]
+fn equivalent_axis_swaps_have_identical_coverage() {
+    let mut gpu = Headless::open().unwrap();
+    for long in [1e3, 1e4, 1e5, 1e6, 1e7] {
+        let mut render = |scale: [f32; 3], q| {
+            let mut g = stack(1, 2., 6., [2., -2., -2.]);
+            g.set_log_scale(0, scale.map(f32::ln)).unwrap();
+            g.set_rotation_wxyz(0, q).unwrap();
+            gpu.render_gaussians(&snapshot(g), aligned_request(33))
+                .unwrap()
+        };
+        let direct = render([0.01, 0.1, long], [1., 0., 0., 0.]);
+        let swapped = render([long, 0.1, 0.01], [1., 0., 1., 0.]);
+        assert_eq!(direct.tile_references, 6);
+        assert_eq!(direct.tile_references, swapped.tile_references);
+        assert_eq!(direct.pixels.depth.iter().filter(|&&z| z < 1.).count(), 99);
+        assert_eq!(swapped.pixels.rgba[4 * (16 * 33 + 18)], 99);
+        assert_eq!(direct.pixels, swapped.pixels);
+        assert_eq!(direct.expected_depth_m, swapped.expected_depth_m);
+    }
+}
+
 #[test]
 #[ignore = "requires a hardware Metal or Vulkan adapter"]
 fn physical_id_ties_revision_and_exact_budgets() {

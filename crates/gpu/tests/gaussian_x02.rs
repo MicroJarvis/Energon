@@ -81,6 +81,16 @@ fn x02_sh3_selection_and_landmark() {
                 ),
                 (3, 300_000, 300_000)
             );
+            let refs = match name {
+                "left" | "right" => 587_700,
+                _ if variant % 2 == 0 => 530_760,
+                _ => 524_200,
+            };
+            assert_eq!(frame.tile_references, refs);
+            assert_eq!(
+                frame.upload_bytes,
+                80 + 64 * 300_000 + 4 * (24 * 24 + 1 + u64::from(refs))
+            );
             let mask = frame.selection_mask.unwrap();
             let mut intersection = 0;
             let mut union = 0;
@@ -118,8 +128,12 @@ fn x02_sh3_selection_and_landmark() {
             let error = (x - mx).hypot(y - my);
             assert!(error <= 1.);
             println!(
-                "X02-{variant} {name} {:?} refs={} mask={intersection}/{union} IoU={iou} landmark={error}px",
-                frame.backend, frame.tile_references
+                "X02-{variant} {name} {:?} refs={} mask={intersection}/{union} IoU={iou} landmark={error}px bytes={} full_us={} single_us={}",
+                frame.backend,
+                frame.tile_references,
+                frame.upload_bytes,
+                frame.elapsed.as_micros(),
+                single.elapsed.as_micros()
             );
         }
     }
