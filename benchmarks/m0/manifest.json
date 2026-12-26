@@ -1,0 +1,1066 @@
+{
+  "schema": "energon.m0.a3/1",
+  "license_file": "LICENSE",
+  "cameras_sha256": "82e0caee86c4efce2f4d852606a4d7c1188e7cf687477839dcd1af07934525b4",
+  "frames": {
+    "world": {
+      "unit": "m",
+      "up": "+Y",
+      "source_to_canonical": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+      "canonical_to_source": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+    },
+    "room": {
+      "unit": "cm",
+      "up": "+Z",
+      "source_to_canonical": [[0.01, 0, 0, 0], [0, 0, -0.01, 0], [0, 0.01, 0, 0], [1, 0, 0, 1]],
+      "canonical_to_source": [[100, 0, 0, 0], [0, 0, 100, 0], [0, -100, 0, 0], [-100, 0, 0, 1]]
+    },
+    "unit_unspecified": {"unit": null, "up": "+Y"},
+    "transform_unspecified": {"unit": "cm", "up": "+Z", "source_to_canonical": null}
+  },
+  "C1": {
+    "room_probe": {
+      "case": "G02-1", "id": 9,
+      "source_cm": [-200, -100, 100], "world_m": [-1, 1, 1],
+      "source_normal": [0, 0, 1], "world_normal": [0, 1, 0],
+      "world_sigma_m": [0.027182818284590453, 0.01, 0.0036787944117144234],
+      "world_wxyz": [0.7071067811865476, -0.7071067811865476, 0, 0],
+      "alpha": 0.7310585786300049
+    },
+    "sh3_probe": {
+      "case": "G03-1", "id": 0, "direction": [0, 0, 1],
+      "linear_rgb": [0.18939559368947192, 0.5340823854251462, 0.4556269895000033]
+    }
+  },
+  "A4": {
+    "G01": {
+      "precision_min": 0.99, "recall_min": 0.95, "max_removed_fraction": 0.05,
+      "protected_deletions": 0, "require_preview_equality": true,
+      "boundary": {"case": "G01-5", "accept": [950000, 1000000], "reject": [0, 50001]},
+      "over_limit": "assert_failed", "changed_since_preview": "stale_rev", "empty": "empty_selection"
+    },
+    "G02": {"space": "world", "inclusive": true, "test": "center", "soft_clip": false},
+    "G03": {
+      "linear_red_gain": 1.1, "clamp": [0, 1], "alpha_gain": 0.8,
+      "writable": ["f_dc_0", "opacity"], "max_error": 1e-5, "empty": "unchanged"
+    },
+    "M03": {"cap": false, "max_area_relative_error": 0.002, "outside_epsilon_per_D": 1e-6},
+    "X02": {"cameras": "cameras.json", "changed_camera": "stale_view", "unavailable_gpu": "render_failed"}
+  },
+  "cases": {
+    "G01-1": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G01-1",
+      "frame": "world",
+      "files": [
+        {
+          "path": "G01-1.ply",
+          "world_aabb_m": [[-4, -4, -3], [2.125, 2.125, 1.25]],
+          "kind": "SH3",
+          "bytes": 236001478,
+          "sha256": "96b7b7b598e67e1d15520bf5635e1ddd882c5be5c0dcd4386d7d94cbf5366122",
+          "vertices": 1000000
+        }
+      ],
+      "labels": {
+        "noise": [990000, 1000000],
+        "protected": [980000, 990000],
+        "leaf": [980000, 989900],
+        "tips": [989900, 990000],
+        "dim_canopy": [970000, 980000],
+        "retained": 990000
+      }
+    },
+    "G01-2": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G01-2",
+      "frame": "world",
+      "files": [
+        {
+          "path": "G01-2.ply",
+          "world_aabb_m": [[-4, -4, -4], [2.125, 2.125, 1.25]],
+          "kind": "SH3",
+          "bytes": 236001478,
+          "sha256": "5e2fe6a19b448a48ef521f0f03985e1fce37b7cb577666d0faab8345f9c446cb",
+          "vertices": 1000000
+        }
+      ],
+      "labels": {
+        "noise": [980000, 1000000],
+        "protected": [970000, 980000],
+        "leaf": [970000, 979900],
+        "tips": [979900, 980000],
+        "dim_canopy": [960000, 970000],
+        "retained": 980000
+      }
+    },
+    "G01-3": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G01-3",
+      "frame": "world",
+      "files": [
+        {
+          "path": "G01-3.ply",
+          "world_aabb_m": [[-4, -4, -5], [2.125, 2.125, 1.25]],
+          "kind": "SH3",
+          "bytes": 236001478,
+          "sha256": "955d079333fb05b11843aed10937cd907cdb041ff18ef1474d818a608318c1b1",
+          "vertices": 1000000
+        }
+      ],
+      "labels": {
+        "noise": [970000, 1000000],
+        "protected": [960000, 970000],
+        "leaf": [960000, 969900],
+        "tips": [969900, 970000],
+        "dim_canopy": [950000, 960000],
+        "retained": 970000
+      }
+    },
+    "G01-4": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G01-4",
+      "frame": "world",
+      "files": [
+        {
+          "path": "G01-4.ply",
+          "world_aabb_m": [[-4, -4, -6], [2.125, 2.125, 1.25]],
+          "kind": "SH3",
+          "bytes": 236001478,
+          "sha256": "647d9e0cb419330e51434131bc09f6a7a4de25b13d5632104ab90b57392aac5f",
+          "vertices": 1000000
+        }
+      ],
+      "labels": {
+        "noise": [960000, 1000000],
+        "protected": [950000, 960000],
+        "leaf": [950000, 959900],
+        "tips": [959900, 960000],
+        "dim_canopy": [940000, 950000],
+        "retained": 960000
+      }
+    },
+    "G01-5": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G01-5",
+      "frame": "world",
+      "files": [
+        {
+          "path": "G01-5.ply",
+          "world_aabb_m": [[-4, -4, -7], [2.125, 2.125, 1.25]],
+          "kind": "SH3",
+          "bytes": 236001478,
+          "sha256": "0195eb58e0c9335ad4493daef3f6910cf83447160b406ed84be78c3204eb74b6",
+          "vertices": 1000000
+        }
+      ],
+      "labels": {
+        "noise": [950000, 1000000],
+        "protected": [940000, 950000],
+        "leaf": [940000, 949900],
+        "tips": [949900, 950000],
+        "dim_canopy": [930000, 940000],
+        "retained": 950000
+      }
+    },
+    "G02-1": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G02-1",
+      "frame": "room",
+      "files": [
+        {
+          "path": "G02-1.ply",
+          "world_aabb_m": [[-1.43, -1.5, -1.47], [1.54, 1.47, 1.5]],
+          "kind": "SH0",
+          "bytes": 56000363,
+          "sha256": "edd0541e313c185c2c2584024c238ac020ab8cc8b4602ce0fe0473171a078488",
+          "vertices": 1000000
+        }
+      ],
+      "labels": {
+        "box_m": [[-1, -1, -1], [1, 1, 1]],
+        "keep_probes": [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15],
+        "outside_intersects": [6, 7],
+        "keep_grid_ijk": [[15, 82], [17, 84], [17, 84]],
+        "kept": 300777
+      }
+    },
+    "G02-2": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G02-2",
+      "frame": "room",
+      "files": [
+        {
+          "path": "G02-2.ply",
+          "world_aabb_m": [[-1.36, -1.5, -1.47], [1.61, 1.47, 1.5]],
+          "kind": "SH0",
+          "bytes": 56000363,
+          "sha256": "51e072b0cbb24bf1fc7d490ca499df2ad2e67427398ac91b6945232b8a34a11a",
+          "vertices": 1000000
+        }
+      ],
+      "labels": {
+        "box_m": [[-1, -1, -1], [1, 1, 1]],
+        "keep_probes": [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15],
+        "outside_intersects": [6, 7],
+        "keep_grid_ijk": [[12, 79], [17, 84], [17, 84]],
+        "kept": 300777
+      }
+    },
+    "G02-3": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G02-3",
+      "frame": "room",
+      "files": [
+        {
+          "path": "G02-3.ply",
+          "world_aabb_m": [[-1.29, -1.5, -1.47], [1.68, 1.47, 1.5]],
+          "kind": "SH0",
+          "bytes": 56000363,
+          "sha256": "599970c4b9c06da4c317dcbf0d1f816d8e0c463bd6da0b4a342b010c48c82cff",
+          "vertices": 1000000
+        }
+      ],
+      "labels": {
+        "box_m": [[-1, -1, -1], [1, 1, 1]],
+        "keep_probes": [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15],
+        "outside_intersects": [6, 7],
+        "keep_grid_ijk": [[10, 77], [17, 84], [17, 84]],
+        "kept": 300777
+      }
+    },
+    "G02-4": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G02-4",
+      "frame": "room",
+      "files": [
+        {
+          "path": "G02-4.ply",
+          "world_aabb_m": [[-1.22, -1.5, -1.47], [1.75, 1.47, 1.5]],
+          "kind": "SH0",
+          "bytes": 56000363,
+          "sha256": "482e127190359ddb93e157d99f6c5b36b5972f92d41d2fea2f347df44f290acd",
+          "vertices": 1000000
+        }
+      ],
+      "labels": {
+        "box_m": [[-1, -1, -1], [1, 1, 1]],
+        "keep_probes": [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15],
+        "outside_intersects": [6, 7],
+        "keep_grid_ijk": [[8, 75], [17, 84], [17, 84]],
+        "kept": 300777
+      }
+    },
+    "G02-5": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G02-5",
+      "frame": "room",
+      "files": [
+        {
+          "path": "G02-5.ply",
+          "world_aabb_m": [[-1.15, -1.5, -1.47], [1.82, 1.47, 1.5]],
+          "kind": "SH0",
+          "bytes": 56000363,
+          "sha256": "012f8c1a66bc10a63ac340da2ac3d947299f503688e74129219d33dcba9d1393",
+          "vertices": 1000000
+        }
+      ],
+      "labels": {
+        "box_m": [[-1, -1, -1], [1, 1, 1]],
+        "keep_probes": [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15],
+        "outside_intersects": [6, 7],
+        "keep_grid_ijk": [[5, 72], [17, 84], [17, 84]],
+        "kept": 300777
+      }
+    },
+    "G03-1": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G03-1",
+      "frame": "world",
+      "files": [
+        {
+          "path": "G03-1.ply",
+          "world_aabb_m": [[0, 0, -1], [2.7734375, 1.546875, 1.0]],
+          "kind": "SH3",
+          "bytes": 118001477,
+          "sha256": "84c8b33f6e75061f27afcdea6976051ac8a03ef850c233d5329a23d532650eb1",
+          "vertices": 500000
+        }
+      ],
+      "labels": {
+        "glass": [0, 30000],
+        "background": [30000, 500000],
+        "edited": [
+          {"ids": [0, 10000], "red": 0.23969572904873407, "alpha": 0.09536233761769405},
+          {"ids": [10000, 20000], "red": 0.705152135475633, "alpha": 0.4},
+          {"ids": [20000, 30000], "red": 1, "alpha": 0.7980219014746923}
+        ],
+        "clamped": 10000
+      }
+    },
+    "G03-2": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G03-2",
+      "frame": "world",
+      "files": [
+        {
+          "path": "G03-2.ply",
+          "world_aabb_m": [[0, 0, -1], [2.7734375, 1.546875, 1.0078125]],
+          "kind": "SH3",
+          "bytes": 118001477,
+          "sha256": "d24232ee2156c3b3b5fe5309131ed8e71f26b3f799cffd57f8d16ec4a19c0ac9",
+          "vertices": 500000
+        }
+      ],
+      "labels": {
+        "glass": [0, 60000],
+        "background": [60000, 500000],
+        "edited": [
+          {"ids": [0, 20000], "red": 0.23969572904873407, "alpha": 0.09536233761769405},
+          {"ids": [20000, 40000], "red": 0.705152135475633, "alpha": 0.4},
+          {"ids": [40000, 60000], "red": 1, "alpha": 0.7980219014746923}
+        ],
+        "clamped": 20000
+      }
+    },
+    "G03-3": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G03-3",
+      "frame": "world",
+      "files": [
+        {
+          "path": "G03-3.ply",
+          "world_aabb_m": [[0, 0, -1], [2.7734375, 1.546875, 1.015625]],
+          "kind": "SH3",
+          "bytes": 118001477,
+          "sha256": "f1a6802c94d2ad33f98b286b1dee92223e8b427bb3834b47c4ba2c0a04a1ae7f",
+          "vertices": 500000
+        }
+      ],
+      "labels": {
+        "glass": [0, 90000],
+        "background": [90000, 500000],
+        "edited": [
+          {"ids": [0, 30000], "red": 0.23969572904873407, "alpha": 0.09536233761769405},
+          {"ids": [30000, 60000], "red": 0.705152135475633, "alpha": 0.4},
+          {"ids": [60000, 90000], "red": 1, "alpha": 0.7980219014746923}
+        ],
+        "clamped": 30000
+      }
+    },
+    "G03-4": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G03-4",
+      "frame": "world",
+      "files": [
+        {
+          "path": "G03-4.ply",
+          "world_aabb_m": [[0, 0, -1], [2.7734375, 1.546875, 1.0234375]],
+          "kind": "SH3",
+          "bytes": 118001477,
+          "sha256": "1ac094a837b86ec8acaaf57cc1519b43b17666861759a6247843833da4aa2bd6",
+          "vertices": 500000
+        }
+      ],
+      "labels": {
+        "glass": [0, 120000],
+        "background": [120000, 500000],
+        "edited": [
+          {"ids": [0, 40000], "red": 0.23969572904873407, "alpha": 0.09536233761769405},
+          {"ids": [40000, 80000], "red": 0.705152135475633, "alpha": 0.4},
+          {"ids": [80000, 120000], "red": 1, "alpha": 0.7980219014746923}
+        ],
+        "clamped": 40000
+      }
+    },
+    "G03-5": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case G03-5",
+      "frame": "world",
+      "files": [
+        {
+          "path": "G03-5.ply",
+          "world_aabb_m": [[0, 0, -1], [2.7734375, 1.546875, 1.03125]],
+          "kind": "SH3",
+          "bytes": 118001477,
+          "sha256": "6a2507b258239974c6a4e88488108acc19c4ca2c1d6b9081d696ba31a7cfb879",
+          "vertices": 500000
+        }
+      ],
+      "labels": {
+        "glass": [0, 150000],
+        "background": [150000, 500000],
+        "edited": [
+          {"ids": [0, 50000], "red": 0.23969572904873407, "alpha": 0.09536233761769405},
+          {"ids": [50000, 100000], "red": 0.705152135475633, "alpha": 0.4},
+          {"ids": [100000, 150000], "red": 1, "alpha": 0.7980219014746923}
+        ],
+        "clamped": 50000
+      }
+    },
+    "M03-1": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case M03-1",
+      "frame": "world",
+      "files": [
+        {
+          "path": "M03-1.obj",
+          "world_aabb_m": [[-4, -0.625, -1], [4, 0.625, 1]],
+          "kind": "OBJ",
+          "bytes": 13249001,
+          "sha256": "8e6dad579d0800e0582d096fa0a03273787237a9527d0131db1a121d957a52b7",
+          "vertices": 101000,
+          "faces": 200000,
+          "vt": 25351,
+          "vn": 4
+        }
+      ],
+      "labels": {
+        "box_m": [[-1, -2, -2], [1, 2, 2]],
+        "area_m2": 13.0,
+        "open_rings_x": [-1, 1],
+        "ring_yz": [[-0.625, -1], [-0.625, 1], [0.625, 1], [0.625, -1]],
+        "walls": 4,
+        "crossing_faces": 4000
+      }
+    },
+    "M03-2": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case M03-2",
+      "frame": "world",
+      "files": [
+        {
+          "path": "M03-2.obj",
+          "world_aabb_m": [[-4, -0.75, -1], [4, 0.75, 1]],
+          "kind": "OBJ",
+          "bytes": 13206379,
+          "sha256": "1c6d7d30f1e374246946132c5628ab43daec5871cd2f957fdd44301a997a7798",
+          "vertices": 101000,
+          "faces": 200000,
+          "vt": 25351,
+          "vn": 4
+        }
+      ],
+      "labels": {
+        "box_m": [[-1, -2, -2], [1, 2, 2]],
+        "area_m2": 14.0,
+        "open_rings_x": [-1, 1],
+        "ring_yz": [[-0.75, -1], [-0.75, 1], [0.75, 1], [0.75, -1]],
+        "walls": 4,
+        "crossing_faces": 4000
+      }
+    },
+    "M03-3": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case M03-3",
+      "frame": "world",
+      "files": [
+        {
+          "path": "M03-3.obj",
+          "world_aabb_m": [[-4, -0.875, -1], [4, 0.875, 1]],
+          "kind": "OBJ",
+          "bytes": 13268595,
+          "sha256": "cf1372140ce62f6e1fd011d61796e6b64fc49955b4ee4f76232c9ce36b8e3e90",
+          "vertices": 101000,
+          "faces": 200000,
+          "vt": 25351,
+          "vn": 4
+        }
+      ],
+      "labels": {
+        "box_m": [[-1, -2, -2], [1, 2, 2]],
+        "area_m2": 15.0,
+        "open_rings_x": [-1, 1],
+        "ring_yz": [[-0.875, -1], [-0.875, 1], [0.875, 1], [0.875, -1]],
+        "walls": 4,
+        "crossing_faces": 4000
+      }
+    },
+    "M03-4": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case M03-4",
+      "frame": "world",
+      "files": [
+        {
+          "path": "M03-4.obj",
+          "world_aabb_m": [[-4, -1.0, -1], [4, 1.0, 1]],
+          "kind": "OBJ",
+          "bytes": 13171029,
+          "sha256": "29347d25ccf8654953cdb2c2f99b7ecdf668563cfdf20ec6422fd2504e73b0a2",
+          "vertices": 101000,
+          "faces": 200000,
+          "vt": 25351,
+          "vn": 4
+        }
+      ],
+      "labels": {
+        "box_m": [[-1, -2, -2], [1, 2, 2]],
+        "area_m2": 16.0,
+        "open_rings_x": [-1, 1],
+        "ring_yz": [[-1.0, -1], [-1.0, 1], [1.0, 1], [1.0, -1]],
+        "walls": 4,
+        "crossing_faces": 4000
+      }
+    },
+    "M03-5": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case M03-5",
+      "frame": "world",
+      "files": [
+        {
+          "path": "M03-5.obj",
+          "world_aabb_m": [[-4, -1.125, -1], [4, 1.125, 1]],
+          "kind": "OBJ",
+          "bytes": 13266171,
+          "sha256": "516da4278a32e153bee718dabd3442ca648413c16d9deea54c1a194d0ac32ba5",
+          "vertices": 101000,
+          "faces": 200000,
+          "vt": 25351,
+          "vn": 4
+        }
+      ],
+      "labels": {
+        "box_m": [[-1, -2, -2], [1, 2, 2]],
+        "area_m2": 17.0,
+        "open_rings_x": [-1, 1],
+        "ring_yz": [[-1.125, -1], [-1.125, 1], [1.125, 1], [1.125, -1]],
+        "walls": 4,
+        "crossing_faces": 4000
+      }
+    },
+    "X02-1": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case X02-1",
+      "frame": "world",
+      "files": [
+        {
+          "path": "X02-1.ply",
+          "world_aabb_m": [[-2, -2, -1], [1.109375, 0.7734375, 1.4765625]],
+          "kind": "SH3",
+          "bytes": 70801477,
+          "sha256": "5cd8724f5db8f00c09816659d697b2ad3e728352f96a3cd4ae5ffbc745acd554",
+          "vertices": 300000
+        },
+        {
+          "path": "X02-1-mesh.ply",
+          "world_aabb_m": [[-0.8125, -1, -0.53125], [0.8125, 1, 0.53125]],
+          "kind": "MeshPLY",
+          "bytes": 2680154,
+          "sha256": "2fa9b151c7076c79e99b8cc97c5a68c63a58ab5b69763fdde0b26e66c8254506",
+          "vertices": 51106,
+          "faces": 100000
+        }
+      ],
+      "labels": {
+        "selected": [0, 100000],
+        "landmark_id": 0,
+        "views": {
+          "front": {
+            "marker_px": [119.5, 240.5],
+            "mesh_mask": [140, 128, 244, 256],
+            "selection_mask": [118, 141, 219, 242],
+            "overlap": [140, 142, 218, 241],
+            "front": "selection"
+          },
+          "right": {
+            "marker_px": [175.5, 240.5],
+            "mesh_mask": [158, 128, 226, 256],
+            "selection_mask": [96, 141, 177, 242],
+            "overlap": [158, 142, 176, 241],
+            "front": "mesh"
+          },
+          "back": {
+            "marker_px": [264.5, 240.5],
+            "mesh_mask": [140, 128, 244, 256],
+            "selection_mask": [165, 141, 266, 242],
+            "overlap": [166, 142, 244, 241],
+            "front": "mesh"
+          },
+          "left": {
+            "marker_px": [208.5, 240.5],
+            "mesh_mask": [158, 128, 226, 256],
+            "selection_mask": [207, 141, 288, 242],
+            "overlap": [208, 142, 226, 241],
+            "front": "selection"
+          }
+        }
+      }
+    },
+    "X02-2": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case X02-2",
+      "frame": "world",
+      "files": [
+        {
+          "path": "X02-2.ply",
+          "world_aabb_m": [[-2, -2, -1], [1.109375, 0.7734375, 1.4765625]],
+          "kind": "SH3",
+          "bytes": 70801477,
+          "sha256": "5fcb535ff30c8f6c12f8833d3221e8f2642c2da1538d03f472b10b83ca50ac68",
+          "vertices": 300000
+        },
+        {
+          "path": "X02-2-mesh.ply",
+          "world_aabb_m": [[-0.875, -1, -0.5625], [0.875, 1, 0.5625]],
+          "kind": "MeshPLY",
+          "bytes": 2680154,
+          "sha256": "7878fdc36c63e4c91d05a0210417d0e078f363ae303f6ee399e913fdfd80c61c",
+          "vertices": 51106,
+          "faces": 100000
+        }
+      ],
+      "labels": {
+        "selected": [0, 100000],
+        "landmark_id": 0,
+        "views": {
+          "front": {
+            "marker_px": [127.5, 240.5],
+            "mesh_mask": [136, 128, 248, 256],
+            "selection_mask": [126, 141, 227, 242],
+            "overlap": [136, 142, 226, 241],
+            "front": "selection"
+          },
+          "right": {
+            "marker_px": [175.5, 240.5],
+            "mesh_mask": [156, 128, 228, 256],
+            "selection_mask": [96, 141, 177, 242],
+            "overlap": [156, 142, 176, 241],
+            "front": "mesh"
+          },
+          "back": {
+            "marker_px": [256.5, 240.5],
+            "mesh_mask": [136, 128, 248, 256],
+            "selection_mask": [157, 141, 258, 242],
+            "overlap": [158, 142, 248, 241],
+            "front": "mesh"
+          },
+          "left": {
+            "marker_px": [208.5, 240.5],
+            "mesh_mask": [156, 128, 228, 256],
+            "selection_mask": [207, 141, 288, 242],
+            "overlap": [208, 142, 228, 241],
+            "front": "selection"
+          }
+        }
+      }
+    },
+    "X02-3": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case X02-3",
+      "frame": "world",
+      "files": [
+        {
+          "path": "X02-3.ply",
+          "world_aabb_m": [[-2, -2, -1], [1.109375, 0.7734375, 1.4765625]],
+          "kind": "SH3",
+          "bytes": 70801477,
+          "sha256": "f06e297dd2a59485cee9e4586ef18934c34cccaa529d667659eb41e543506de3",
+          "vertices": 300000
+        },
+        {
+          "path": "X02-3-mesh.ply",
+          "world_aabb_m": [[-0.9375, -1, -0.59375], [0.9375, 1, 0.59375]],
+          "kind": "MeshPLY",
+          "bytes": 2680154,
+          "sha256": "5692b33700ca4b0d1182e4a2e83eb9dbdabfdeb9941f75b07004eb5125567335",
+          "vertices": 51106,
+          "faces": 100000
+        }
+      ],
+      "labels": {
+        "selected": [0, 100000],
+        "landmark_id": 0,
+        "views": {
+          "front": {
+            "marker_px": [135.5, 240.5],
+            "mesh_mask": [132, 128, 252, 256],
+            "selection_mask": [134, 141, 235, 242],
+            "overlap": [135, 142, 234, 241],
+            "front": "selection"
+          },
+          "right": {
+            "marker_px": [175.5, 240.5],
+            "mesh_mask": [154, 128, 230, 256],
+            "selection_mask": [96, 141, 177, 242],
+            "overlap": [154, 142, 176, 241],
+            "front": "mesh"
+          },
+          "back": {
+            "marker_px": [248.5, 240.5],
+            "mesh_mask": [132, 128, 252, 256],
+            "selection_mask": [149, 141, 250, 242],
+            "overlap": [150, 142, 249, 241],
+            "front": "mesh"
+          },
+          "left": {
+            "marker_px": [208.5, 240.5],
+            "mesh_mask": [154, 128, 230, 256],
+            "selection_mask": [207, 141, 288, 242],
+            "overlap": [208, 142, 230, 241],
+            "front": "mesh"
+          }
+        }
+      }
+    },
+    "X02-4": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case X02-4",
+      "frame": "world",
+      "files": [
+        {
+          "path": "X02-4.ply",
+          "world_aabb_m": [[-2, -2, -1], [1.109375, 0.7734375, 1.4765625]],
+          "kind": "SH3",
+          "bytes": 70801477,
+          "sha256": "c2f51d2560c7fbf1a9f001a428543b3a60b6f549792c31f5b05317d152179d01",
+          "vertices": 300000
+        },
+        {
+          "path": "X02-4-mesh.ply",
+          "world_aabb_m": [[-1.0, -1, -0.625], [1.0, 1, 0.625]],
+          "kind": "MeshPLY",
+          "bytes": 2680154,
+          "sha256": "bbc0ddb13cc6840a825964c0fb96a8d13ca45a936a1b0892cf3c9e877fd9edda",
+          "vertices": 51106,
+          "faces": 100000
+        }
+      ],
+      "labels": {
+        "selected": [0, 100000],
+        "landmark_id": 0,
+        "views": {
+          "front": {
+            "marker_px": [143.5, 240.5],
+            "mesh_mask": [128, 128, 256, 256],
+            "selection_mask": [142, 141, 243, 242],
+            "overlap": [143, 142, 242, 241],
+            "front": "selection"
+          },
+          "right": {
+            "marker_px": [175.5, 240.5],
+            "mesh_mask": [152, 128, 232, 256],
+            "selection_mask": [96, 141, 177, 242],
+            "overlap": [152, 142, 176, 241],
+            "front": "mesh"
+          },
+          "back": {
+            "marker_px": [240.5, 240.5],
+            "mesh_mask": [128, 128, 256, 256],
+            "selection_mask": [141, 141, 242, 242],
+            "overlap": [142, 142, 241, 241],
+            "front": "mesh"
+          },
+          "left": {
+            "marker_px": [208.5, 240.5],
+            "mesh_mask": [152, 128, 232, 256],
+            "selection_mask": [207, 141, 288, 242],
+            "overlap": [208, 142, 232, 241],
+            "front": "mesh"
+          }
+        }
+      }
+    },
+    "X02-5": {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case X02-5",
+      "frame": "world",
+      "files": [
+        {
+          "path": "X02-5.ply",
+          "world_aabb_m": [[-2, -2, -1], [1.109375, 0.7734375, 1.4765625]],
+          "kind": "SH3",
+          "bytes": 70801477,
+          "sha256": "acf8fdeec3b42a365997e668c0c417f3ff78755e8134d71879e6253f4de012d4",
+          "vertices": 300000
+        },
+        {
+          "path": "X02-5-mesh.ply",
+          "world_aabb_m": [[-1.0625, -1, -0.65625], [1.0625, 1, 0.65625]],
+          "kind": "MeshPLY",
+          "bytes": 2680154,
+          "sha256": "bb7349ff26b86bdb6d80bf623e3652aeb7fba29f931b49664835a87313f2319d",
+          "vertices": 51106,
+          "faces": 100000
+        }
+      ],
+      "labels": {
+        "selected": [0, 100000],
+        "landmark_id": 0,
+        "views": {
+          "front": {
+            "marker_px": [151.5, 240.5],
+            "mesh_mask": [124, 128, 260, 256],
+            "selection_mask": [150, 141, 251, 242],
+            "overlap": [151, 142, 250, 241],
+            "front": "selection"
+          },
+          "right": {
+            "marker_px": [175.5, 240.5],
+            "mesh_mask": [150, 128, 234, 256],
+            "selection_mask": [96, 141, 177, 242],
+            "overlap": [150, 142, 176, 241],
+            "front": "mesh"
+          },
+          "back": {
+            "marker_px": [232.5, 240.5],
+            "mesh_mask": [124, 128, 260, 256],
+            "selection_mask": [133, 141, 234, 242],
+            "overlap": [134, 142, 233, 241],
+            "front": "mesh"
+          },
+          "left": {
+            "marker_px": [208.5, 240.5],
+            "mesh_mask": [150, 128, 234, 256],
+            "selection_mask": [207, 141, 288, 242],
+            "overlap": [208, 142, 234, 241],
+            "front": "mesh"
+          }
+        }
+      }
+    }
+  },
+  "negative": [
+    {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case negative",
+      "path": "negative/ambiguous.ply",
+      "kind": "XYZ",
+      "bytes": 127,
+      "sha256": "3411b4dc6ee85a35d31c067a999645b91a78f1cf57f28e908661f8cbce2791b4",
+      "vertices": 1,
+      "faces": 0,
+      "frame": "world",
+      "expect": "reject",
+      "stage": "classify",
+      "reason": "ply_kind"
+    },
+    {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case negative",
+      "path": "negative/bad_index.ply",
+      "kind": "MeshPLY",
+      "bytes": 377,
+      "sha256": "63b8a316124bd5486b7c5e0843500f92ba791d01d82c3f34269cf58074a6680c",
+      "vertices": 3,
+      "faces": 1,
+      "frame": "world",
+      "expect": "reject",
+      "stage": "parse",
+      "reason": "index"
+    },
+    {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case negative",
+      "path": "negative/illegal.ply",
+      "kind": "invalid",
+      "bytes": 10,
+      "sha256": "3a846597a81c1a0eeb0782b3f207168bc228f5df2285d88e952ac0d461c0a06d",
+      "vertices": null,
+      "faces": 0,
+      "frame": "world",
+      "expect": "reject",
+      "stage": "parse",
+      "reason": "magic"
+    },
+    {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case negative",
+      "path": "negative/infinite.ply",
+      "kind": "SH0",
+      "bytes": 413,
+      "sha256": "2b672c5327f2f24d17354033e0b01414b84615f469e77e2e55841f19b0bd23d0",
+      "vertices": 1,
+      "faces": 0,
+      "frame": "world",
+      "expect": "reject",
+      "stage": "import",
+      "reason": "nonfinite_opacity"
+    },
+    {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case negative",
+      "path": "negative/invalid.obj",
+      "kind": "OBJ",
+      "bytes": 32,
+      "sha256": "fccad1c0581497100d0cb72c8aec22f3efea0e088952512b199d0f7108dbb9b8",
+      "vertices": 3,
+      "faces": 1,
+      "frame": "world",
+      "expect": "reject",
+      "stage": "parse",
+      "reason": "index"
+    },
+    {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case negative",
+      "path": "negative/missing_transform.ply",
+      "kind": "SH0",
+      "bytes": 413,
+      "sha256": "9748e7bc53c38fe5d4f647f972fbfa02f1ae4a654eb0c68d86bea4461c986bd0",
+      "vertices": 1,
+      "faces": 0,
+      "frame": "transform_unspecified",
+      "expect": "reject",
+      "stage": "world_crop",
+      "reason": "transform"
+    },
+    {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case negative",
+      "path": "negative/nan.ply",
+      "kind": "SH0",
+      "bytes": 413,
+      "sha256": "465f5f3c2f53e75e60f88b0d92f25e93405602ef9475a08d45bca450d31f58fe",
+      "vertices": 1,
+      "faces": 0,
+      "frame": "world",
+      "expect": "reject",
+      "stage": "import",
+      "reason": "nonfinite_x"
+    },
+    {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case negative",
+      "path": "negative/partial_sh.ply",
+      "kind": "partial_SH",
+      "bytes": 441,
+      "sha256": "2e01b9d592653974672ac6cfe410f4b6593839d89a49bc59557b0eb5759270f1",
+      "vertices": 1,
+      "faces": 0,
+      "frame": "world",
+      "expect": "reject",
+      "stage": "classify",
+      "reason": "sh_layout"
+    },
+    {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case negative",
+      "path": "negative/truncated_gs.ply",
+      "kind": "SH0",
+      "bytes": 409,
+      "sha256": "650ec694923090433699845da5ef93ba201a0d626c7a50551ea84126a9a163dc",
+      "vertices": 1,
+      "faces": 0,
+      "frame": "world",
+      "expect": "reject",
+      "stage": "parse",
+      "reason": "length"
+    },
+    {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case negative",
+      "path": "negative/truncated_mesh.ply",
+      "kind": "MeshPLY",
+      "bytes": 376,
+      "sha256": "878ddce314325603ae50aa193c178d9033a6314dae204ecb93606f6c2293fcde",
+      "vertices": 3,
+      "faces": 1,
+      "frame": "world",
+      "expect": "reject",
+      "stage": "parse",
+      "reason": "length"
+    },
+    {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case negative",
+      "path": "negative/unknown_units.ply",
+      "kind": "MeshPLY",
+      "bytes": 377,
+      "sha256": "1c868d1bf98d3ed4e7427d9121bcbb607154201fff93d9f4238b9df6a33cedbc",
+      "vertices": 3,
+      "faces": 1,
+      "frame": "unit_unspecified",
+      "expect": "reject",
+      "stage": "absolute_edit",
+      "reason": "units"
+    },
+    {
+      "version": "1.0.0",
+      "source": "original:generate.py",
+      "license": "MIT",
+      "replay": "python3 generate.py OUT --case negative",
+      "path": "negative/zero_quaternion.ply",
+      "kind": "SH0",
+      "bytes": 413,
+      "sha256": "a87f940696ec9f844a90e50957903816e23646a40b814417a42f19f7ab0ef3a3",
+      "vertices": 1,
+      "faces": 0,
+      "frame": "world",
+      "expect": "reject",
+      "stage": "import",
+      "reason": "zero_norm"
+    }
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "target": [0, 0, 0],
+  "up": [0, 1, 0],
+  "projection": "orthographic",
+  "height_m": 6,
+  "near_m": 1,
+  "far_m": 17,
+  "ndc_depth": [0, 1],
+  "view_to_clip": [[0.3333333333333333, 0, 0, 0], [0, 0.3333333333333333, 0, 0], [0, 0, -0.0625, 0], [0, 0, -0.0625, 1]],
+  "views": [
+    {
+      "id": "front",
+      "view_rev": 1,
+      "eye": [0, 0, 8],
+      "viewport": [0, 0, 384, 384],
+      "world_to_view": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, -8, 1]]
+    },
+    {
+      "id": "right",
+      "view_rev": 1,
+      "eye": [8, 0, 0],
+      "viewport": [384, 0, 384, 384],
+      "world_to_view": [[0, 0, 1, 0], [0, 1, 0, 0], [-1, 0, 0, 0], [0, 0, -8, 1]]
+    },
+    {
+      "id": "back",
+      "view_rev": 1,
+      "eye": [0, 0, -8],
+      "viewport": [0, 384, 384, 384],
+      "world_to_view": [[-1, 0, 0, 0], [0, 1, 0, 0], [0, 0, -1, 0], [0, 0, -8, 1]]
+    },
+    {
+      "id": "left",
+      "view_rev": 1,
+      "eye": [-8, 0, 0],
+      "viewport": [384, 384, 384, 384],
+      "world_to_view": [[0, 0, -1, 0], [0, 1, 0, 0], [1, 0, 0, 0], [0, 0, -8, 1]]
+    }
+  ],
+  "render": {
+    "backend": "GPU",
+    "modes": ["flat", "selection"],
+    "png": [768, 768],
+    "exposure_ev": 0,
+    "background_linear": [0.125, 0.125, 0.125],
+    "selected_linear": [1, 0, 0],
+    "unselected_linear": [0.25, 0.25, 0.25],
+    "aa": "none",
+    "seed": 0,
+    "output": "sRGB",
+    "replay_px": 1,
+    "mask_iou": 0.98
+  }
+}
