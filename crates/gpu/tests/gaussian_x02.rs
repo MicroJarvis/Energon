@@ -64,7 +64,6 @@ fn x02_sh3_selection_and_landmark() {
             let request = GaussianRequest {
                 revision: 7,
                 object: "g1",
-                origin_m,
                 camera,
                 mode: GaussianMode::Selection,
                 heatmap: None,
@@ -73,6 +72,7 @@ fn x02_sh3_selection_and_landmark() {
                 max_tile_references: 1_000_000,
             };
             let frame = gpu.render_gaussians(&snapshot, request).unwrap();
+            assert_eq!(frame.origin_m, origin_m);
             assert_eq!(
                 (
                     frame.source_sh_degree,

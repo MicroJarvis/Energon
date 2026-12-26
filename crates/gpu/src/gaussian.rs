@@ -86,8 +86,8 @@ impl Heatmap {
 pub struct GaussianRequest<'a> {
     pub revision: u64,
     pub object: &'a str,
-    /// C4 stores shifted centers. Pass the document's source_transform.origin_shift().
-    pub origin_m: [f64; 3],
+    /// World-space camera. The bound Gaussians supply the local-to-world offset.
+    /// Imports with an unresolved source frame fail with InvalidGaussian.
     pub camera: Camera,
     pub mode: GaussianMode,
     /// Required only in selection mode. World-space, bound to this object.
@@ -103,6 +103,7 @@ pub struct GaussianRequest<'a> {
 pub struct GaussianFrame {
     pub revision: u64,
     pub binding: Binding,
+    /// World-space offset read from the object at this revision.
     pub origin_m: [f64; 3],
     pub camera: Camera,
     pub mode: GaussianMode,
@@ -162,13 +163,16 @@ impl Headless {
                 "expected a Gaussian object".into(),
             ));
         };
+        let origin_m = g
+            .origin_shift()
+            .ok_or_else(|| Failure::InvalidGaussian("unresolved Gaussian source frame".into()))?;
         let index = match root {
             Some(root) => SelectionIndex::at(root, id, Domain::Gaussian),
             None => SelectionIndex::new(scene, id, Domain::Gaussian),
         }
         .map_err(Failure::Selection)?;
         let members = request.validate(&index)?;
-        let uniform = request.camera.uniform(request.origin_m)?;
+        let uniform = request.camera.uniform(origin_m)?;
         let count = g.active_count();
         if count == 0 {
             return Err(Failure::InvalidGaussian("no active rows".into()));
@@ -180,7 +184,7 @@ impl Headless {
         Ok(GaussianFrame {
             revision: request.revision,
             binding: index.binding(),
-            origin_m: request.origin_m,
+            origin_m,
             camera: request.camera,
             mode: request.mode,
             heatmap: request.heatmap,

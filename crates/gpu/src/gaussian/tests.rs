@@ -31,7 +31,6 @@ fn request() -> GaussianRequest<'static> {
             far_m: 4.,
             world_to_view: Mat4::IDENTITY,
         },
-        origin_m: [0.; 3],
         mode: GaussianMode::Color,
         selection: None,
         heatmap: None,

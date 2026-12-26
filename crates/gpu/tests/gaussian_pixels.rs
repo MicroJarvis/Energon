@@ -1,8 +1,8 @@
 //! Independent f64 CPU oracle and hardware acceptance tests.
 use energon_core::{Column, transaction::Metadata};
 use energon_domain::{
-    FrameMetadata, GaussianColumns, GaussianPlyImportOptions, Gaussians, Mat4, Object, Scene,
-    SceneSnapshot, SceneStore, read_gaussian_ply_bytes,
+    FrameMetadata, FrameRequirement, GaussianColumns, GaussianPlyImportOptions, Gaussians, Mat3,
+    Mat4, Object, Scene, SceneSnapshot, SceneStore, read_gaussian_ply_bytes,
     selection::{Domain, SelectionIndex, View},
 };
 use energon_gpu::{
@@ -27,7 +27,6 @@ fn request<'a>() -> GaussianRequest<'a> {
     GaussianRequest {
         revision: 7,
         object: "g1",
-        origin_m: [0.; 3],
         camera: CAMERA,
         mode: Color,
         heatmap: None,
@@ -649,7 +648,10 @@ fn explicit_heatmap_and_invalid_input_recovery() {
         },
         GaussianRequest { mode: Color, ..req },
         GaussianRequest {
-            origin_m: [f64::NAN; 3],
+            camera: Camera {
+                near_m: f64::NAN,
+                ..CAMERA
+            },
             ..req
         },
         GaussianRequest {
@@ -736,13 +738,7 @@ fn c4_nonzero_origin_restores_world_projection() {
         let origin_m = doc.source_transform.unwrap().origin_shift();
         assert_eq!(origin_m, origin_shift);
         let frame = gpu
-            .render_gaussians(
-                &snapshot(doc.gaussians),
-                GaussianRequest {
-                    origin_m,
-                    ..request()
-                },
-            )
+            .render_gaussians(&snapshot(doc.gaussians), request())
             .unwrap();
         assert_eq!(frame.origin_m, origin_m);
         let i = (25 * 69 + 39) as usize;
@@ -750,4 +746,54 @@ fn c4_nonzero_origin_restores_world_projection() {
         frames.push(frame.pixels);
     }
     assert_eq!(frames[0], frames[1]);
+
+    // A translated C4 source automatically anchors at its first world point.
+    // The sub-meter displacement disappears if narrowed before camera composition.
+    let shift = [1_073_741_824., -268_435_456., 67_108_864.];
+    let source = FrameMetadata {
+        source_to_canonical: Some(Mat4::from_linear_translation(Mat3::IDENTITY, shift)),
+        canonical_to_source: None,
+        ..FrameMetadata::canonical_world()
+    };
+    let doc = read_gaussian_ply_bytes(
+        &bytes,
+        &GaussianPlyImportOptions::default().with_frame(source),
+    )
+    .unwrap();
+    let anchor = [shift[0] + 0.5, shift[1], shift[2] - 2.];
+    assert_eq!(doc.gaussians.center(0).unwrap(), [0.; 3]);
+    assert_eq!(doc.source_transform.unwrap().origin_shift(), anchor);
+    let camera = Camera {
+        world_to_view: Mat4::from_linear_translation(Mat3::IDENTITY, shift.map(|x| -x)),
+        ..CAMERA
+    };
+    let req = GaussianRequest {
+        camera,
+        ..request()
+    };
+    let store = SceneStore::new(scene(doc.gaussians.clone()), 7, 1 << 20, |name| Metadata {
+        name: name.into(),
+        rev: 4,
+    })
+    .unwrap();
+    for frame in [
+        gpu.render_gaussians(&snapshot(doc.gaussians), req).unwrap(),
+        gpu.render_gaussians_root(&store.snapshot(), req).unwrap(),
+    ] {
+        assert_eq!(frame.origin_m, anchor);
+        assert_eq!(frame.pixels, frames[0]);
+        assert_eq!(frame.expected_depth_m[25 * 69 + 39], 2.);
+    }
+
+    // An import-only PLY without a transform cannot be placed in world space.
+    let raw = read_gaussian_ply_bytes(
+        &bytes,
+        &GaussianPlyImportOptions::default().with_requirement(FrameRequirement::ImportOnly),
+    )
+    .unwrap();
+    assert_eq!(raw.gaussians.origin_shift(), None);
+    assert!(matches!(
+        gpu.render_gaussians(&snapshot(raw.gaussians), request()),
+        Err(Failure::InvalidGaussian(_))
+    ));
 }
