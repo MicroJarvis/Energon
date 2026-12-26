@@ -94,6 +94,67 @@ fn gpu_check() -> Result<(), energon_gpu::Failure> {
         "backend={:?} rev={} upload_bytes={} rgba={}x{} active_points=2 masked_points=1",
         frame.backend, frame.revision, frame.upload_bytes, SIDE, SIDE
     );
+    mesh_check(&mut gpu)
+}
+
+fn mesh_check(gpu: &mut energon_gpu::Headless) -> Result<(), energon_gpu::Failure> {
+    use energon_core::Column;
+    use energon_domain::{Mat4, Mesh, MeshColumns, Object, Scene, SceneSnapshot};
+    use energon_gpu::{Camera, Failure, MeshMode, MeshRequest, Projection};
+    let mesh = Mesh::new(MeshColumns {
+        positions: [
+            Column::from_slice(&[-0.75, 0.75, -0.75]),
+            Column::from_slice(&[-0.75, -0.75, 0.75]),
+            Column::filled(3, -2.),
+        ],
+        vertex_normals: Some([1., 0., 0.].map(|n| Column::filled(3, n))),
+        corner_vertices: Column::from_slice(&[0, 1, 2]),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut scene = Scene::default();
+    scene.insert(Object::Mesh(mesh)).unwrap();
+    let snapshot = SceneSnapshot::new(10, scene);
+    let camera = Camera {
+        width: 64,
+        height: 64,
+        near_m: 1.,
+        far_m: 5.,
+        projection: Projection::Orthographic { height_m: 2. },
+        world_to_view: Mat4::IDENTITY,
+    };
+    for (mode, expected) in [
+        (MeshMode::Flat, [188, 188, 255, 255]),
+        (MeshMode::Shaded, [255, 188, 188, 255]),
+        (MeshMode::Wire, [99, 99, 99, 255]),
+    ] {
+        let frame = gpu.render_mesh(
+            &snapshot,
+            MeshRequest {
+                revision: 10,
+                object: "m1",
+                camera,
+                mode,
+                upload_budget: 136,
+            },
+        )?;
+        let pixels = frame.pixels.rgba.as_chunks::<4>().0;
+        let i = 40 * 64 + 24;
+        if pixels[i]
+            .iter()
+            .zip(expected)
+            .any(|(a, b)| a.abs_diff(b) > 1)
+            || frame.pixels.depth[i] != 0.25
+            || frame.pixels.depth[0] != 1.
+            || (mode == MeshMode::Wire && !pixels.contains(&[255; 4]))
+        {
+            return Err(Failure::Readback);
+        }
+        println!(
+            "mesh={mode:?} rgba={:?} depth={}",
+            pixels[i], frame.pixels.depth[i]
+        );
+    }
     Ok(())
 }
 

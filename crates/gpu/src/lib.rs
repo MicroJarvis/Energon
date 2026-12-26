@@ -1,5 +1,12 @@
-//! Headless G1 probe. G2 and G3 will supply the actual mesh and splat pipelines.
+//! Headless GPU probe and mesh diagnostics.
 //! Every frame borrows exactly one CPU snapshot and owns its GPU resources.
+mod camera;
+mod mesh;
+mod target;
+pub use camera::{Camera, Projection};
+pub use mesh::{MeshFrame, MeshMode, MeshRequest};
+pub use target::Readback;
+
 use energon_core::{Column, transaction::Root};
 use energon_domain::{Gaussians, Mesh, Object, Scene, SceneSnapshot};
 use std::{
@@ -16,6 +23,13 @@ const WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
+    InvalidMode(String),
+    ModeMismatch {
+        requested: MeshMode,
+        actual: MeshMode,
+    },
+    InvalidCamera(&'static str),
+    InvalidMesh(String),
     StaleRev,
     NoAdapter(String),
     NoDevice(String),
@@ -24,6 +38,25 @@ pub enum Failure {
     Driver(String),
     Timeout,
     Readback,
+}
+
+impl Failure {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidMode(_) => "invalid_mode",
+            Self::InvalidCamera(_) => "invalid_camera",
+            Self::InvalidMesh(_) => "invalid_mesh",
+            Self::StaleRev => "stale_rev",
+            Self::ResourceLimit => "resource_limit",
+            Self::ModeMismatch { .. }
+            | Self::NoAdapter(_)
+            | Self::NoDevice(_)
+            | Self::DeviceLost(_)
+            | Self::Driver(_)
+            | Self::Timeout
+            | Self::Readback => "render_failed",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -38,6 +71,7 @@ pub struct Headless {
     device: Device,
     queue: Queue,
     pipeline: RenderPipeline,
+    mesh_pipelines: mesh::Pipelines,
     backend: Backend,
     fault: Arc<OnceLock<Failure>>,
 }
@@ -145,6 +179,7 @@ impl Headless {
             device,
             queue,
             pipeline,
+            mesh_pipelines: Default::default(),
             backend: info.backend,
             fault,
         };
@@ -161,10 +196,19 @@ impl Headless {
         len: usize,
         chunks: impl Iterator<Item = &'a [T]>,
     ) -> Result<Buffer, Failure> {
+        self.upload_buffer(len, chunks, BufferUsages::STORAGE)
+    }
+
+    fn upload_buffer<'a, T: bytemuck::Pod>(
+        &self,
+        len: usize,
+        chunks: impl Iterator<Item = &'a [T]>,
+        usage: BufferUsages,
+    ) -> Result<Buffer, Failure> {
         let buffer = self.device.create_buffer(&BufferDescriptor {
-            label: Some("read-only CPU column"),
+            label: Some("read-only CPU data"),
             size: (len * size_of::<T>()) as u64,
-            usage: BufferUsages::STORAGE,
+            usage,
             mapped_at_creation: true,
         });
         self.check()?;
@@ -300,6 +344,22 @@ impl Headless {
             },
             size,
         );
+        let rgba = self.submit_and_read(encoder, readback, poll, |bytes| Ok(bytes.to_vec()))?;
+        Ok(Frame {
+            revision,
+            backend: self.backend,
+            upload_bytes,
+            rgba,
+        })
+    }
+
+    fn submit_and_read<T>(
+        &self,
+        encoder: CommandEncoder,
+        readback: Buffer,
+        poll: impl FnOnce(&Device, PollType) -> Result<PollStatus, PollError>,
+        unpack: impl FnOnce(&[u8]) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
         let submission = self.queue.submit([encoder.finish()]);
         self.check()?;
         let (sender, receiver) = mpsc::channel();
@@ -320,18 +380,10 @@ impl Headless {
             .try_recv()
             .map_err(|_| Failure::Readback)?
             .map_err(|_| Failure::Readback)?;
-        let rgba = slice
-            .get_mapped_range()
-            .map_err(|_| Failure::Readback)?
-            .to_vec();
+        let frame = unpack(&slice.get_mapped_range().map_err(|_| Failure::Readback)?);
         readback.unmap();
         self.check()?;
-        Ok(Frame {
-            revision,
-            backend: self.backend,
-            upload_bytes,
-            rgba,
-        })
+        frame
     }
 }
 
