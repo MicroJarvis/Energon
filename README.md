@@ -124,6 +124,58 @@ python3 tools/test_license_audit.py -v
 - `write_mesh_obj_bytes` 和 `write_mesh_obj_writer` 恢复源坐标和面角顺序，压紧活跃顶点与面，保留源 UV、法线表及重名分组声明。同源 UV 的等值编辑继续共享索引，正负零视为相等。异值编辑会拆分索引，异源等值不会合并。可写入直接创建的规范网格，拒绝无法保留的属性及跨格式导出。注释、空白和数字拼写不保留。两种接口均在内存中暂存完整输出，使用原始变换重新读入，按活跃顶点的世界包围盒重验精度。对导入的 OBJ，位置误差上限取导入时和压紧后两者中较严的一项。回读失败的 `Input` 行号指向暂存的 OBJ。验证失败时不调用目标的 `write` 或 `flush`，I/O 失败须丢弃部分输出。
 - 运行 `cargo test --locked --offline -p energon-domain --test mesh_obj_io` 检查坐标、接缝、编辑和拒绝路径。运行 `python3 -B tools/check_mesh_obj.py`（Python 3.11+）临时生成全部五份 M03，核对冻结 SHA-256，独立逐行比较索引、组归属及数值，并用 A3 检查管壁、切口和 UV。单文件示例 `cargo run --locked --offline -p energon-domain --example mesh_obj_roundtrip -- input.obj output.obj` 仅适用于已知规范坐标，输出须为新文件。
 
+## 单文件暂存与发布（M0-C5）
+
+`energon_domain::output::publish(&store, At { object, rev }, format, directory, name)` 接收场景句柄、对象版本、显式格式、已授权目录及单个文件名。参见[三格式集成测试](crates/domain/tests/output.rs)。导出只读固定根，不推进版本或历史。回执中的 `at` 保留请求版本，场景结果为 `unchanged`、零编辑。
+
+- `Format::MeshPly` 和 `MeshObj` 使用网格保留的源变换。`GaussianPly(&doc)` 使用 C4 原始导入文档的源变换与仿射缓存。建场景时插入 `Object::Gaussians(doc.gaussians.clone())` 并保留原文档。导出核对内容标识和坐标信息，用固定根的活跃行和当前值编码。缺失变换、无关文档或不能保留的额外属性都拒绝发布。
+- 适用于支持硬链接和目录同步的本地 Unix 文件系统。调用方应保证目录和祖先路径可信且稳定，避免其他进程替换目录或改写暂存内容。拒绝目录本身为符号链接、组或其他用户可写的目录及多级文件名。目录下独占创建 0700 子目录及 0600 文件，完整写入并 `sync_all`，关闭后从磁盘独立读取和解码。场景锁仅用于取根、最终复核对象版本和通过 `hard_link` 创建目标。已有文件、硬链接、符号链接和并发抢先创建的目标均不覆盖。文件系统不支持该操作时返回错误。
+- 发布后重开目标并再次验证。两次分别核对文件身份、长度、完整编码字节和解码后的快照内容。网格检查压紧索引、位置、法线、RGB、UV 接缝和面组。高斯从文件头恢复变换，核对 SH0/SH3、活跃点数、中心、尺度、等价旋转、透明度原始 logit 和全部系数。内存中保留编码清单及一次回读的字节和解码结果，未测大型资产峰值。
+- 用 `receipt.code().is_none()` 判断全部成功。`error` 保留阶段和首错，区分过期、写入前失败、部分写入、同步失败、内容不符及重开失败。`staged_readback` 和 `readback` 独立。发布后出错仍保留 `Published` 及目标文件。只清理本次暂存文件和空子目录，清理和父目录同步失败分别记录在 `cleanup_error` 和 `directory_sync_error`，不宣称可靠落盘。先复核目标和版本，禁止重做场景编辑。当前不处理崩溃恢复或多文件联合发布。
+
+### C5 复跑
+
+从仓库根目录使用 Rust 1.99.0 和 Python 3.11+。下列 CPU 测试分别跑调试和优化配置。PV8 使用真实临时文件和场景，注入磁盘满与重开错误，在磁盘上截断暂存文件或改写已发布顶点色。会话、相机和选区使用 A4 夹具常量。两份日志各含五行实测 JSON，由冻结判定器逐例检查，预期每轮一正四负。无需生成大型样本。
+
+```sh
+set -eu
+mkdir -p target
+rustc --version
+cargo fmt --all -- --check
+cargo clippy -j1 --offline --locked -p energon-core -p energon-domain --all-targets -- -D warnings
+python3 -B tools/license_audit.py workspace >target/c5-licenses.json
+for profile in dev release; do
+  nice -n 15 cargo test --locked --offline -j1 --profile "$profile" -p energon-domain --lib output:: -- --test-threads=1 --nocapture >"target/c5-$profile.log"
+  grep '^test result:' "target/c5-$profile.log"
+  nice -n 15 cargo test --locked --offline -j1 --profile "$profile" -p energon-domain --test output -- --test-threads=1
+done
+PYTHONPATH=benchmarks/m0/protocol python3 -B - <<'PY'
+import json, judge
+from pathlib import Path
+plan = judge.frozen(judge.HERE / "plan.json")
+cases = [case for case in plan["cases"] if case["id"].startswith("PV8.")]
+for profile in ("dev", "release"):
+    lines = Path(f"target/c5-{profile}.log").read_text().splitlines()
+    rows = [json.loads(line) for line in lines if line.startswith('{"id":"PV8.')]
+    assert len(cases) == len(rows) == 5
+    for case, row in zip(cases, rows):
+        print(profile, judge.check_case(plan, case, row, None, None))
+PY
+```
+
+同版事务和编解码小样本回归可单独运行。
+
+```sh
+set -eu
+for profile in dev release; do
+  nice -n 15 cargo test --locked --offline -j1 --profile "$profile" -p energon-domain \
+    --test transaction --test mesh_ply_io --test mesh_obj_io --test gaussian_ply_io \
+    -- --test-threads=1 race_reports unrelated_commit no_writes_still \
+    mirrored_nonuniform large_source_auto editing_a_shared reflected_non_uniform \
+    roundtrip_non_identity export_rejects_corrupted shear_roundtrip
+done
+```
+
 ## 已锁定项目基线（2026-12-26）
 
 - **产品定位**：借鉴 Sculta 的 Agent 协作范式（极少常驻工具、按需能力发现、管道/批量紧凑指令、语义与属性选区、内联数值契约、Delta-first 回执、严格事务回滚、默认零图），核心瞄准**已有 3D 模型（Mesh + 3DGS）**的处理、编辑、变形与渲染。

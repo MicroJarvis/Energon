@@ -218,6 +218,25 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
         self.lock().root.clone()
     }
 
+    /// Atomically create a new directory entry for a verified local file at
+    /// the requested object revision. False means stale. The caller owns both
+    /// paths and handles all staging, syncing, verification and cleanup.
+    /// Concrete paths keep callbacks and user conversions outside the lock.
+    pub fn link_if_current(
+        &self,
+        id: Handle,
+        rev: u64,
+        staged: &std::path::Path,
+        target: &std::path::Path,
+    ) -> std::io::Result<bool> {
+        let live = self.lock();
+        if live.root.state.versions.get(id).map(|v| v.rev) != Some(rev) {
+            return Ok(false);
+        }
+        std::fs::hard_link(staged, target)?;
+        Ok(true)
+    }
+
     /// Unique data page bytes in the current root, history and pinned reads, and bytes
     /// reserved for all open batches. Metadata/allocator overhead is separate.
     pub fn usage(&self) -> (usize, usize) {
