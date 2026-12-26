@@ -2032,11 +2032,36 @@ fn shear_roundtrip_preserves_axis_order_scales_orientation_and_degenerate_frames
 
         for (hop_tag, exp_bytes) in [("hop1", &exported1), ("hop2", &exported2)] {
             let raw_out = parse_raw_standard_records(exp_bytes, 45);
-            // Assert EVERY SINGLE ROW (0..33, ZERO skipped rows!) against ALL PRD P0 gates!
-            let m =
-                compare_raw_records_in_world(&records, &raw_out, doc1.source_transform().unwrap());
+            // Assert EVERY SINGLE ROW (0..33, ZERO skipped rows!) with genuine per-row failure counting!
+            let tx_ref = doc1.source_transform().unwrap();
+            let m = compare_raw_records_in_world(&records, &raw_out, tx_ref);
+            let mut bad = 0usize;
+            for (row_i, (a, b)) in records.iter().zip(raw_out.iter()).enumerate() {
+                let row_m = compare_raw_records_in_world(
+                    std::slice::from_ref(a),
+                    std::slice::from_ref(b),
+                    tx_ref,
+                );
+                let row_failed = row_m.max_world_center_err_m > m.world_eps_m
+                    || row_m.max_quat_deg > 0.01
+                    || row_m.max_linear_scale_rel > 1e-5
+                    || row_m.max_scale_abs > 1e-5
+                    || row_m.max_alpha_abs > 1e-5
+                    || row_m.max_dc_rel > 1e-5
+                    || row_m.max_rest_rel > 1e-5;
+                if row_failed {
+                    bad += 1;
+                    eprintln!(
+                        "[SHEAR-33-{hop_tag}] {label} FAIL row {row_i}: world_err={:.3e}, quat_deg={:.3e}, lin_scale_rel={:.3e}",
+                        row_m.max_world_center_err_m,
+                        row_m.max_quat_deg,
+                        row_m.max_linear_scale_rel
+                    );
+                }
+            }
             eprintln!(
-                "[SHEAR-33-{hop_tag}] {label}: rows=0..33 bad=0 world_err={:.3e} m <= eps={:.3e} m, quat_deg={:.3e}, lin_scale_rel={:.3e}, scale_abs={:.3e}, alpha_abs={:.3e}, dc_rel={:.3e}, rest_rel={:.3e}",
+                "[SHEAR-33-{hop_tag}] {label}: rows=0..{} bad={bad} world_err={:.3e} m <= eps={:.3e} m, quat_deg={:.3e}, lin_scale_rel={:.3e}, scale_abs={:.3e}, alpha_abs={:.3e}, dc_rel={:.3e}, rest_rel={:.3e}",
+                records.len(),
                 m.max_world_center_err_m,
                 m.world_eps_m,
                 m.max_quat_deg,
@@ -2046,6 +2071,7 @@ fn shear_roundtrip_preserves_axis_order_scales_orientation_and_degenerate_frames
                 m.max_dc_rel,
                 m.max_rest_rel
             );
+            assert_eq!(bad, 0, "{label} {hop_tag}: {bad} rows failed PRD P0 gates");
             assert!(
                 m.max_world_center_err_m <= m.world_eps_m,
                 "{label} {hop_tag}: world_err={} > eps={}",
@@ -2084,6 +2110,279 @@ fn shear_roundtrip_preserves_axis_order_scales_orientation_and_degenerate_frames
             );
         }
     }
+}
+
+#[test]
+fn affine_source_cache_signed_zero_neg_quat_and_one_ulp_bypass() {
+    // --- Fixture 1: R2/R3 `tie_shear_m` row 9 (near-equal-trace shear) ---
+    let tie_linear = Mat3::from_cols([[1.0, 0.25, 0.0], [0.25, 2.0, 0.0], [0.0, 0.0, 1.0]]);
+    let tie_tx = SourceTransform::from_matrix(
+        Mat4::from_linear_translation(tie_linear, [0.5, -1.0, 2.0]),
+        LengthUnit::Meter,
+        SignedAxis::PosY,
+    )
+    .unwrap();
+    let tie_frame = FrameMetadata {
+        unit: Some(LengthUnit::Meter),
+        source_up: Some(SignedAxis::PosY),
+        source_to_canonical: Some(tie_tx.source_to_canonical()),
+        canonical_to_source: Some(tie_tx.canonical_to_source()),
+        origin_shift: [0.0; 3],
+    };
+    let tie_rec = RawGaussian {
+        pos: [2.15, -1.87, 2.94],
+        dc: [0.21, -0.02, 0.455],
+        rest: Vec::new(),
+        opacity: -1.2,
+        scale: [0.21754226, -0.5, -5.5],
+        rot: [1.0, 0.0, 0.0, 0.0],
+    };
+    let tie_ply = build_standard_gaussian_ply(std::slice::from_ref(&tie_rec), 0);
+    let tie_opts = GaussianPlyImportOptions::default().with_frame(tie_frame);
+
+    // Category A1: `tie_shear_m` row 9 changing canonical `q[1]` from `+0.0` to `-0.0` -> CACHE HIT!
+    let mut doc_tie_negzero = read_gaussian_ply_bytes(&tie_ply, &tie_opts).unwrap();
+    let mut can_q = doc_tie_negzero.gaussians.rotation_wxyz(0).unwrap();
+    assert_eq!(can_q[1], 0.0);
+    can_q[1] = -0.0_f32;
+    assert!(can_q[1].is_sign_negative());
+    doc_tie_negzero
+        .gaussians
+        .set_rotation_wxyz(0, can_q)
+        .unwrap();
+
+    let exp_tie_negzero =
+        write_gaussian_ply_document_bytes(&doc_tie_negzero, &GaussianPlyExportOptions::default())
+            .unwrap();
+    let out_tie_negzero = parse_raw_standard_records(&exp_tie_negzero, 0);
+    let m_tie_negzero = compare_raw_records_in_world(
+        std::slice::from_ref(&tie_rec),
+        &out_tie_negzero,
+        doc_tie_negzero.source_transform().unwrap(),
+    );
+    eprintln!(
+        "[R4 Cat-A1] tie q[1]=-0.0: scale={:?}, quat_deg={:.3e}, lin_scale_rel={:.3e}",
+        out_tie_negzero[0].scale, m_tie_negzero.max_quat_deg, m_tie_negzero.max_linear_scale_rel
+    );
+    assert!(m_tie_negzero.max_quat_deg <= 0.01);
+    assert_eq!(out_tie_negzero[0].scale, tie_rec.scale);
+    assert_eq!(m_tie_negzero.max_linear_scale_rel, 0.0);
+
+    // Category B1: `tie_shear_m` row 9 negating full canonical quaternion `q = -q` -> CACHE HIT!
+    let mut doc_tie_negq = read_gaussian_ply_bytes(&tie_ply, &tie_opts).unwrap();
+    let orig_can_q = doc_tie_negq.gaussians.rotation_wxyz(0).unwrap();
+    let neg_can_q = orig_can_q.map(|x| -x);
+    doc_tie_negq
+        .gaussians
+        .set_rotation_wxyz(0, neg_can_q)
+        .unwrap();
+
+    let exp_tie_negq =
+        write_gaussian_ply_document_bytes(&doc_tie_negq, &GaussianPlyExportOptions::default())
+            .unwrap();
+    let out_tie_negq = parse_raw_standard_records(&exp_tie_negq, 0);
+    let m_tie_negq = compare_raw_records_in_world(
+        std::slice::from_ref(&tie_rec),
+        &out_tie_negq,
+        doc_tie_negq.source_transform().unwrap(),
+    );
+    eprintln!(
+        "[R4 Cat-B1] tie q=-q: scale={:?}, quat_deg={:.3e}, lin_scale_rel={:.3e}",
+        out_tie_negq[0].scale, m_tie_negq.max_quat_deg, m_tie_negq.max_linear_scale_rel
+    );
+    assert!(m_tie_negq.max_quat_deg <= 0.01);
+    assert_eq!(out_tie_negq[0].scale, tie_rec.scale);
+    assert_eq!(m_tie_negq.max_linear_scale_rel, 0.0);
+
+    // --- Fixture 2: `diag(1, 2, 3)` source sphere (`log = [0, 0, 0]`, `q = [0.8, 0.6, 0, 0]`) ---
+    let diag_tx = SourceTransform::from_matrix(
+        Mat4::from_linear_translation(Mat3::from_diagonal([1.0, 2.0, 3.0]), [0.0; 3]),
+        LengthUnit::Meter,
+        SignedAxis::PosY,
+    )
+    .unwrap();
+    let diag_frame = FrameMetadata {
+        unit: Some(LengthUnit::Meter),
+        source_up: Some(SignedAxis::PosY),
+        source_to_canonical: Some(diag_tx.source_to_canonical()),
+        canonical_to_source: Some(diag_tx.canonical_to_source()),
+        origin_shift: [0.0; 3],
+    };
+    let sphere_rec = RawGaussian {
+        pos: [0.5, -0.25, 0.75],
+        dc: [0.1, 0.2, 0.3],
+        rest: Vec::new(),
+        opacity: 0.5,
+        scale: [0.0, 0.0, 0.0],
+        rot: [0.8, 0.6, 0.0, 0.0],
+    };
+    let sphere_ply = build_standard_gaussian_ply(std::slice::from_ref(&sphere_rec), 0);
+    let diag_opts = GaussianPlyImportOptions::default().with_frame(diag_frame);
+
+    // Category A2: `diag(1, 2, 3)` sphere setting canonical `log_scale[0] = -0.0` -> CACHE HIT!
+    let mut doc_sphere_negzero = read_gaussian_ply_bytes(&sphere_ply, &diag_opts).unwrap();
+    let mut can_s = doc_sphere_negzero.gaussians.log_scale(0).unwrap();
+    assert_eq!(can_s[0], 0.0);
+    can_s[0] = -0.0_f32;
+    assert!(can_s[0].is_sign_negative());
+    doc_sphere_negzero
+        .gaussians
+        .set_log_scale(0, can_s)
+        .unwrap();
+
+    let exp_sphere_negzero = write_gaussian_ply_document_bytes(
+        &doc_sphere_negzero,
+        &GaussianPlyExportOptions::default(),
+    )
+    .unwrap();
+    let out_sphere_negzero = parse_raw_standard_records(&exp_sphere_negzero, 0);
+    let m_sphere_negzero = compare_raw_records_in_world(
+        std::slice::from_ref(&sphere_rec),
+        &out_sphere_negzero,
+        doc_sphere_negzero.source_transform().unwrap(),
+    );
+    eprintln!(
+        "[R4 Cat-A2] diag(1,2,3) sphere log[0]=-0.0: scale={:?}, quat_deg={:.3e}, lin_scale_rel={:.3e}",
+        out_sphere_negzero[0].scale,
+        m_sphere_negzero.max_quat_deg,
+        m_sphere_negzero.max_linear_scale_rel
+    );
+    assert!(m_sphere_negzero.max_quat_deg <= 0.01);
+    assert_eq!(out_sphere_negzero[0].scale, sphere_rec.scale);
+    assert_eq!(m_sphere_negzero.max_linear_scale_rel, 0.0);
+
+    // Category B2: `diag(1, 2, 3)` sphere full `-q` negation -> CACHE HIT!
+    let mut doc_sphere_negq = read_gaussian_ply_bytes(&sphere_ply, &diag_opts).unwrap();
+    let sphere_can_q = doc_sphere_negq.gaussians.rotation_wxyz(0).unwrap();
+    doc_sphere_negq
+        .gaussians
+        .set_rotation_wxyz(0, sphere_can_q.map(|x| -x))
+        .unwrap();
+    let exp_sphere_negq =
+        write_gaussian_ply_document_bytes(&doc_sphere_negq, &GaussianPlyExportOptions::default())
+            .unwrap();
+    let out_sphere_negq = parse_raw_standard_records(&exp_sphere_negq, 0);
+    let m_sphere_negq = compare_raw_records_in_world(
+        std::slice::from_ref(&sphere_rec),
+        &out_sphere_negq,
+        doc_sphere_negq.source_transform().unwrap(),
+    );
+    eprintln!(
+        "[R4 Cat-B2] diag(1,2,3) sphere q=-q: scale={:?}, quat_deg={:.3e}",
+        out_sphere_negq[0].scale, m_sphere_negq.max_quat_deg
+    );
+    assert!(m_sphere_negq.max_quat_deg <= 0.01);
+    assert_eq!(out_sphere_negq[0].scale, sphere_rec.scale);
+
+    // Category B3: Partial sign flip on non-zero canonical component (`q != ±q_orig`) -> CACHE MISS!
+    let mod_linear = Mat3::from_cols([[1.5, 0.2, 0.0], [0.0, 0.7, -0.3], [0.1, 0.0, 2.0]]);
+    let mod_tx = SourceTransform::from_matrix(
+        Mat4::from_linear_translation(mod_linear, [0.5, -1.0, 2.0]),
+        LengthUnit::Meter,
+        SignedAxis::PosY,
+    )
+    .unwrap();
+    let mod_frame = FrameMetadata {
+        unit: Some(LengthUnit::Meter),
+        source_up: Some(SignedAxis::PosY),
+        source_to_canonical: Some(mod_tx.source_to_canonical()),
+        canonical_to_source: Some(mod_tx.canonical_to_source()),
+        origin_shift: [0.0; 3],
+    };
+    let partial_rec = RawGaussian {
+        pos: [1.0, 2.0, 3.0],
+        dc: [0.1, 0.2, 0.3],
+        rest: Vec::new(),
+        opacity: 0.5,
+        scale: [-2.0, -3.5, -5.0],
+        rot: [0.6, 0.4, -0.5, 0.479_583_14],
+    };
+    let partial_ply = build_standard_gaussian_ply(std::slice::from_ref(&partial_rec), 0);
+    let mut doc_partial = read_gaussian_ply_bytes(
+        &partial_ply,
+        &GaussianPlyImportOptions::default().with_frame(mod_frame),
+    )
+    .unwrap();
+    let mut partial_can_q = doc_partial.gaussians.rotation_wxyz(0).unwrap();
+    assert!(partial_can_q[0].abs() > 0.1 && partial_can_q[1].abs() > 0.1);
+    partial_can_q[1] = -partial_can_q[1]; // flip ONLY component 1, NOT full -q!
+    doc_partial
+        .gaussians
+        .set_rotation_wxyz(0, partial_can_q)
+        .unwrap();
+    let exp_partial_doc =
+        write_gaussian_ply_document_bytes(&doc_partial, &GaussianPlyExportOptions::default())
+            .unwrap();
+    let exp_partial_raw = write_gaussian_ply_bytes(
+        &doc_partial.gaussians,
+        doc_partial.source_transform().unwrap(),
+        &GaussianPlyExportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        exp_partial_doc, exp_partial_raw,
+        "partial sign flip must bypass AffineSourceCache and run live inverse SVD"
+    );
+
+    // Category C1: Real 1 ULP edit on canonical `log_scale` -> CACHE MISS (exact match to raw SVD)!
+    let mut doc_ulp_scale = read_gaussian_ply_bytes(&sphere_ply, &diag_opts).unwrap();
+    let mut s_ulp = doc_ulp_scale.gaussians.log_scale(0).unwrap();
+    s_ulp[1] = s_ulp[1].next_up();
+    doc_ulp_scale.gaussians.set_log_scale(0, s_ulp).unwrap();
+    let exp_ulp_scale_doc =
+        write_gaussian_ply_document_bytes(&doc_ulp_scale, &GaussianPlyExportOptions::default())
+            .unwrap();
+    let exp_ulp_scale_raw = write_gaussian_ply_bytes(
+        &doc_ulp_scale.gaussians,
+        doc_ulp_scale.source_transform().unwrap(),
+        &GaussianPlyExportOptions::default(),
+    )
+    .unwrap();
+    let out_ulp_scale = parse_raw_standard_records(&exp_ulp_scale_doc, 0);
+    eprintln!(
+        "[R4 Cat-C1] 1-ULP log_scale edit: doc==raw_svd ({}), exported_scale={:?}, stale_scale={:?}",
+        exp_ulp_scale_doc == exp_ulp_scale_raw,
+        out_ulp_scale[0].scale,
+        sphere_rec.scale
+    );
+    assert_eq!(
+        exp_ulp_scale_doc, exp_ulp_scale_raw,
+        "1-ULP log_scale edit must bypass cache and run live inverse SVD"
+    );
+    assert_ne!(
+        out_ulp_scale[0].scale, sphere_rec.scale,
+        "1-ULP log_scale edit must not emit stale cached scale"
+    );
+
+    // Category C2: Real 1 ULP edit on canonical `rotation_wxyz` -> CACHE MISS (exact match to raw SVD)!
+    let mut doc_ulp_rot = read_gaussian_ply_bytes(&tie_ply, &tie_opts).unwrap();
+    let mut q_ulp = doc_ulp_rot.gaussians.rotation_wxyz(0).unwrap();
+    q_ulp[0] = q_ulp[0].next_up();
+    doc_ulp_rot.gaussians.set_rotation_wxyz(0, q_ulp).unwrap();
+    let exp_ulp_rot_doc =
+        write_gaussian_ply_document_bytes(&doc_ulp_rot, &GaussianPlyExportOptions::default())
+            .unwrap();
+    let exp_ulp_rot_raw = write_gaussian_ply_bytes(
+        &doc_ulp_rot.gaussians,
+        doc_ulp_rot.source_transform().unwrap(),
+        &GaussianPlyExportOptions::default(),
+    )
+    .unwrap();
+    let out_ulp_rot = parse_raw_standard_records(&exp_ulp_rot_doc, 0);
+    eprintln!(
+        "[R4 Cat-C2] 1-ULP rotation edit: doc==raw_svd ({}), exported_scale={:?}, stale_scale={:?}",
+        exp_ulp_rot_doc == exp_ulp_rot_raw,
+        out_ulp_rot[0].scale,
+        tie_rec.scale
+    );
+    assert_eq!(
+        exp_ulp_rot_doc, exp_ulp_rot_raw,
+        "1-ULP rotation edit must bypass cache and run live inverse SVD"
+    );
+    assert_ne!(
+        exp_ulp_rot_doc, exp_tie_negzero,
+        "1-ULP rotation edit must not return stale cached tie source record"
+    );
 }
 
 #[test]

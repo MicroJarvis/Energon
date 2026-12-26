@@ -159,6 +159,15 @@ impl GaussianPlyExportOptions {
     }
 }
 
+#[inline]
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
 /// Compact per-row source/canonical geometry sidecar allocated ONLY when importing under a
 /// non-similarity (general affine/shear) transform. Similarity and identity imports keep this
 /// `None` (zero extra memory).
@@ -206,12 +215,16 @@ impl AffineSourceCache {
         let scale_match = cached_scale
             .iter()
             .zip(can_log_scale)
-            .all(|(a, b)| a.to_bits() == b.to_bits());
-        let rot_match = cached_rot
+            .all(|(&a, b)| canonical_f32_bits(a) == canonical_f32_bits(b));
+        let rot_same_sign = cached_rot
             .iter()
             .zip(can_rot_wxyz)
-            .all(|(a, b)| a.to_bits() == b.to_bits());
-        if scale_match && rot_match {
+            .all(|(&a, b)| canonical_f32_bits(a) == canonical_f32_bits(b));
+        let rot_neg_sign = cached_rot
+            .iter()
+            .zip(can_rot_wxyz)
+            .all(|(&a, b)| canonical_f32_bits(a) == canonical_f32_bits(-b));
+        if scale_match && (rot_same_sign || rot_neg_sign) {
             Some((
                 self.src_log_scales[row_idx],
                 self.src_rotations_wxyz[row_idx],
