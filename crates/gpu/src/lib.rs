@@ -3,6 +3,7 @@
 use energon_core::{Column, transaction::Root};
 use energon_domain::{Gaussians, Mesh, Object, Scene, SceneSnapshot};
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, OnceLock, mpsc},
     time::Duration,
 };
@@ -192,7 +193,7 @@ impl Headless {
         budget: u64,
     ) -> Result<Frame, Failure> {
         let scene = snapshot.read_at(revision).ok_or(Failure::StaleRev)?;
-        self.render_scene(scene, revision, budget)
+        self.render_scene(scene, revision, budget, Device::poll)
     }
 
     /// Borrow a pinned transaction root directly. Never reacquire the live
@@ -206,7 +207,7 @@ impl Headless {
         if root.state().rev() != revision {
             return Err(Failure::StaleRev);
         }
-        self.render_scene(root.state().objects(), revision, budget)
+        self.render_scene(root.state().objects(), revision, budget, Device::poll)
     }
 
     fn render_scene(
@@ -214,6 +215,7 @@ impl Headless {
         scene: &Scene,
         revision: u64,
         budget: u64,
+        poll: impl FnOnce(&Device, PollType) -> Result<PollStatus, PollError>,
     ) -> Result<Frame, Failure> {
         self.check()?;
         let limits = self.device.limits();
@@ -305,15 +307,15 @@ impl Headless {
         slice.map_async(MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
-        let poll = self.device.poll(PollType::Wait {
+        let wait = PollType::Wait {
             submission_index: Some(submission),
             timeout: Some(WAIT),
-        });
-        self.check()?;
-        poll.map_err(|e| match e {
-            PollError::Timeout => Failure::Timeout,
-            _ => Failure::Driver(e.to_string()),
-        })?;
+        };
+        // Native wgpu 30 can unwind on a failed fence instead of returning
+        // PollError. Only the poll call crosses this boundary. Never touch a
+        // mapped range or reuse this device after an unwind.
+        let result = catch_unwind(AssertUnwindSafe(|| poll(&self.device, wait)));
+        check_wait(&self.fault, result)?;
         receiver
             .try_recv()
             .map_err(|_| Failure::Readback)?
@@ -330,6 +332,24 @@ impl Headless {
             upload_bytes,
             rgba,
         })
+    }
+}
+
+fn check_wait(
+    fault: &OnceLock<Failure>,
+    result: std::thread::Result<Result<PollStatus, PollError>>,
+) -> Result<(), Failure> {
+    // Preserve a typed callback failure if it arrived during the wait.
+    if let Some(error) = fault.get() {
+        return Err(error.clone());
+    }
+    match result {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(PollError::Timeout)) => Err(Failure::Timeout),
+        Ok(Err(e)) => Err(Failure::Driver(e.to_string())),
+        Err(_) => Err(fault
+            .get_or_init(|| Failure::Driver("fatal error waiting for GPU submission".into()))
+            .clone()),
     }
 }
 
@@ -365,6 +385,64 @@ mod tests {
         assert_eq!(preflight(&scene, 132, 404), Ok(404));
         assert_eq!(preflight(&scene, 131, 404), Err(Failure::ResourceLimit));
         assert_eq!(preflight(&scene, 132, 403), Err(Failure::ResourceLimit));
+    }
+
+    #[test]
+    fn wait_timeout_is_not_a_permanent_device_error() {
+        let fault = OnceLock::new();
+        assert_eq!(
+            check_wait(&fault, Ok(Err(PollError::Timeout))),
+            Err(Failure::Timeout)
+        );
+        assert!(fault.get().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a hardware Metal or Vulkan adapter"]
+    fn fatal_wait_discards_frame_and_preserves_cpu_pages() {
+        let snapshot = SceneSnapshot::new(7, mesh_scene(1));
+        let scene = snapshot.read_at(7).unwrap();
+        let Object::Mesh(mesh) = scene.get("m1").unwrap() else {
+            panic!()
+        };
+        let pages: Vec<_> = mesh.columns().positions[0].page_ids().collect();
+        for callback in [
+            Some(Failure::DeviceLost("injected loss".into())),
+            Some(Failure::ResourceLimit),
+            None,
+        ] {
+            let mut gpu = Headless::open().unwrap();
+            let fault = gpu.fault.clone();
+            let mut waited = false;
+            // Submit and schedule mapping for real. Inject the fatal wgpu
+            // path exactly where the backend would wait on its fence.
+            let result = gpu.render_scene(scene, 7, 16, |_, wait| {
+                waited = matches!(
+                    wait,
+                    PollType::Wait {
+                        submission_index: Some(_),
+                        ..
+                    }
+                );
+                if let Some(error) = callback.clone() {
+                    fault.set(error).unwrap();
+                }
+                panic!("injected fatal device poll")
+            });
+            assert!(waited);
+            let error = result.unwrap_err();
+            match callback {
+                Some(expected) => assert_eq!(error, expected),
+                None => assert!(matches!(error, Failure::Driver(_))),
+            }
+            assert_eq!(gpu.render(&snapshot, 7, 16).unwrap_err(), error);
+            assert!(
+                mesh.columns().positions[0]
+                    .page_ids()
+                    .eq(pages.iter().copied())
+            );
+            assert_eq!(mesh.position(0).unwrap(), [1. / 64., 1. / 64., 0.5]);
+        }
     }
 
     #[test]

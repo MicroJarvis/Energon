@@ -104,6 +104,7 @@ fn mixed_asset_rollback_retry_and_history_are_frame_consistent() {
     for (x, rgb) in [(16, [255, 0, 0, 255]), (48, [0, 255, 0, 255])] {
         let index = (31 * 64 + x) * 4;
         assert_eq!(before.rgba[index..index + 4], rgb);
+        assert_eq!(moved.rgba[index..index + 4], [0, 0, 0, 255]);
         assert_eq!(moved.rgba[index + 4..index + 8], rgb);
     }
     let timeout = store.interrupt("u", "move", Interrupt::Timeout).unwrap();
