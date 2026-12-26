@@ -210,6 +210,22 @@ class AuditTests(unittest.TestCase):
                     self.assertEqual(item["declared"], expression)
                     self.assertIsNone(item["selected"])
 
+    def test_legacy_cargo_license_is_scoped_and_pinned(self):
+        from license_audit import package_decision
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = dict(license="Apache-2.0/MIT", manifest_path=str(Path(tmp, "Cargo.toml")))
+            path = Path(tmp, "LICENSE-MIT")
+            write(path, "fixture")
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            policy = dict(legacy_cargo_mit_sha256={"reviewed": digest},
+                          allow_in_preference_order=["MIT"])
+            self.assertIn("error", package_decision("other", pkg, policy))
+            self.assertEqual(package_decision("reviewed", pkg, policy)["selected"], "MIT")
+            write(path, "changed")
+            self.assertIn("error", package_decision("reviewed", pkg, policy))
+            path.unlink()
+            self.assertIn("error", package_decision("reviewed", pkg, policy))
+
     def test_license_rules(self):
         allowed = ("MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC",
                    "Zlib", "Unicode-3.0", "Unlicense", "CC0-1.0")

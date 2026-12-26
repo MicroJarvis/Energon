@@ -1,1 +1,97 @@
-{}
+{
+  "crates/gpu/shaders/probe.wgsl": {
+    "license": "MIT",
+    "sha256": "56748784acaf9d4866cb3fe17f56f0e345652a8f7c2dbb699976e06a649f48a5",
+    "source": "Energon M0-G1 point probe"
+  },
+  "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/back/wgsl/polyfill/inverse/inverse_2x2_f16.wgsl": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "9e7635d04724822931c805a8b35e76d6d294d447e4ea8d57b308ce45609bf736",
+    "source": "naga@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/back/wgsl/polyfill/inverse/inverse_2x2_f32.wgsl": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "340d491abde07f93996391796db65a5f88402663eaf6b9d2d894d11cb8cf8b6d",
+    "source": "naga@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/back/wgsl/polyfill/inverse/inverse_3x3_f16.wgsl": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "4f13a1a4b3e1b51f0f992d13c55cf854a80917554a4d13c997819fa1fe776ba4",
+    "source": "naga@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/back/wgsl/polyfill/inverse/inverse_3x3_f32.wgsl": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "9b16d2f4b9e433c8e03a0cb46ab48508f3bf7e185ce1b4e26106c47e81a677cb",
+    "source": "naga@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/back/wgsl/polyfill/inverse/inverse_4x4_f16.wgsl": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "86d39d1db5d03995b404950279db7f1698ad9622982aa319fdedb7532673235b",
+    "source": "naga@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/back/wgsl/polyfill/inverse/inverse_4x4_f32.wgsl": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "dc510525ac2dce66389a8c4bf8b2f31f0dedd9e6debdbe4ffd939a0a7fc533d3",
+    "source": "naga@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/indirect_validation/validate_draw.wgsl": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "75ed361eb7f3ca4d0c7841f1077ed2e1c5f97e0150734a2d1535874e55465a86",
+    "source": "wgpu-core@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/timestamp_normalization/common.wgsl": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "9f65aef0526ff9dde945fae70cef064ad961b0aee4291759ae82974cd2ead0a7",
+    "source": "wgpu-core@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/timestamp_normalization/timestamp_normalization.wgsl": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "c0225bf02fdd741542bd20664a6d9195b91936e6f7758c9c4c0ac05b08122e79",
+    "source": "wgpu-core@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index/examples/halmark/shader.wgsl": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "26c256ec36d6f0e9a1647431ca772766bee4382d64eaa718ba7b488dcfb6bcca",
+    "source": "wgpu-hal@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index/examples/ray-traced-triangle/shader.wgsl": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "90a66ffa57a642fd806a5b3c96347448158cd562d8951b5afd067bfd0b3d1e98",
+    "source": "wgpu-hal@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/gles/shaders/clear.frag": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "9133ed8ed97d3641fbb6b5f5ea894a3554c629ccc1b80a5fc9221d7293aa1954",
+    "source": "wgpu-hal@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/gles/shaders/clear.vert": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "a543768725f4121ff2e9e1fb5b00644931e9d6f2f946c0ef01968afb5a135abd",
+    "source": "wgpu-hal@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/gles/shaders/srgb_present.frag": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "dd9a43c339a2fa4ccf7f6a1854c6f400cabf271a7d5e9230768e9f39d47f3ff5",
+    "source": "wgpu-hal@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/gles/shaders/srgb_present.vert": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "6e85d489403d80b81cc94790730bb53b309dfc5eeede8f1ea3412a660f31d357",
+    "source": "wgpu-hal@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/macros/be-aligned.spv": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "ea0ea0d0a336e0e0413307829e67d884dd4cfa6f096b6dfaad86b95513ed5954",
+    "source": "wgpu@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/macros/le-aligned.spv": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "ec10c1a8478fe05590d920d4a8b143b50426471c6ae6b11a904b941bd1321442",
+    "source": "wgpu@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  },
+  "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/util/blit.wgsl": {
+    "license": "MIT OR Apache-2.0",
+    "sha256": "8c91d8168c8f72ea4ad7e7facc21072d014a82b3d84de9b0504d0a0fcb3a146b",
+    "source": "wgpu@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+  }
+}

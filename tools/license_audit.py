@@ -139,6 +139,22 @@ def reachable(roots, nodes, labels):
     return roles, dependencies
 
 
+def package_decision(label, pkg, policy):
+    # Only the two reviewed registry artifacts use Cargo's deprecated slash
+    # notation. Never reinterpret arbitrary SPDX, local packages or shaders.
+    expected = policy.get("legacy_cargo_mit_sha256", {}).get(label)
+    if not expected or pkg["license"] != "Apache-2.0/MIT":
+        return decision(pkg["license"], policy)
+    path = Path(pkg["manifest_path"]).with_name("LICENSE-MIT")
+    if (path.is_symlink() or not path.is_file()
+            or hashlib.sha256(path.read_bytes()).hexdigest() != expected):
+        return dict(declared=pkg["license"], selected=None, error="MIT text mismatch")
+    result = decision("MIT", policy)
+    result.update(declared=pkg["license"], license_sha256=expected,
+                  reason="reviewed legacy Cargo dual license, verified LICENSE-MIT")
+    return result
+
+
 def cargo_graph(target, policy):
     raw = subprocess.check_output([
         "cargo", "metadata", "--locked", "--offline", "--format-version", "1",
@@ -177,7 +193,7 @@ def cargo_graph(target, policy):
         if private and pkg["license"] is None and pkg["license_file"] is None:
             item.update(declared=None, selected=None, reason="private Energon source (A1)")
         else:
-            item.update(decision(pkg["license"], policy))
+            item.update(package_decision(labels[key], pkg, policy))
         records.append(item)
     owners = {Path(pkg["manifest_path"]).parent: labels[key]
               for key, pkg in packages.items()}

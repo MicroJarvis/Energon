@@ -8,6 +8,10 @@
     "declared": "MIT OR Apache-2.0",
     "selected": "MIT"
   },
+  "legacy_cargo_mit_sha256": {
+    "pollster@0.4.0#registry+https://github.com/rust-lang/crates.io-index": "cc02a53316678ca2575cc69d12daa7b1833935d4b7742c31fbab7bd74a481077",
+    "rustc-hash@1.1.0#registry+https://github.com/rust-lang/crates.io-index": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+  },
   "private_packages": {
     "crates/adapter/Cargo.toml": "energon-adapter",
     "crates/cli/Cargo.toml": "energon-cli",
