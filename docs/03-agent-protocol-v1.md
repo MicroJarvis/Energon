@@ -1,0 +1,380 @@
+# Energon Agent 交互协议与执行语义规范 v1.0 草案
+
+2026-12-26 · 设计评审稿 · 适用于已有 Mesh 和 3DGS 资产
+
+[技术架构与里程碑](00-architecture-and-roadmap.md) · [全部任务](tasks.csv)
+
+本文规定协议行为与验收向量，示例数据不代表实机测量。按项目审定结果，规范空间统一为右手系、+Y 向上、米制，导出时默认还原源空间。GPU 无头诊断从 M0 验收。协议的 80 tokens 目标指引擎常规成功摘要，客户端包装另计。
+
+### 与里程碑计划的接口边界
+
+- 下方四工具 Schema 对应可独立调用的基础接口。路线图 D5 的提交后输出参数属于待审扩展，启用前应发布新能力版本及对应 Schema，重新测量工具预算。现有封闭 Schema 不接受未声明参数。
+- 空选区删除报 `empty_selection`，G03 这类显式允许空目标的调色操作返回 `unchanged`。两者都不得扩大选区。
+- M0 对尚未提供的薄壁或自交度量应明确拒绝硬断言。M1 在 PV6 补充算法金样。M2 的联动交付以单一版本包发布，多个任意路径仍不承诺联合原子性。
+
+## 00　先冻结三个不可破坏的约定
+
+- **只修改已确认的对象和成员。** 选区独立、版本固定、禁止自动改选。不能证明成员身份时，拒绝写入。
+- **一次批次只有一个场景提交点。** Mesh 与高斯共同成功或共同放弃。渲染、文件发布、回读验证各有结果。
+- **每条成功声明都有对应证据。** 无变化、近似值、未检查、检查失败必须可区分。省 token 不能删掉这些事实。
+
+### 删除率上限示例
+
+预览 g1@7 的 100 万个有效成员，假定其他校验均通过。按第 03 节的步骤计数。
+
+| 条件 | 结果 | 本批修改 |
+| --- | --- | ---: |
+| 命中 28,416 个 | 提交，剩余 971,584 个 | 28,416 |
+| 命中 50,000 个 | 恰好 5%，允许提交 | 50,000 |
+| 命中 50,001 个 | 第 3 步 assert_failed | 0 |
+| 未命中 | 第 4 步 empty_selection | 0 |
+| 预览后版本变化 | 第 1 步 stale_rev | 0 |
+
+## 01　四个常驻工具与按需发现
+
+| 工具 | 规范职责 | 示例参数 |
+| --- | --- | --- |
+| inspect | 只读场景、版本、直方图、规格、回执和输出清单。空参数返回分页对象摘要。 | `{"topic":"core"}` |
+| eval | 载入已有资产、选择、编辑、断言。p 是管道字符串或操作数组。strict 缺省为 true，v1 拒绝 false。 | `{"key":"a1","p":"load(\"chair.ply\",\"gs\")"}` |
+| tx | 按事务头执行 undo 或 redo。检查所属会话和当前头。 | `{"key":"a2","action":"undo","head":"t9"}` |
+| output | 固定版本渲染或导出。不能改变场景。 | `{"key":"a3","kind":"render","at":{"g1":7},"q":{"views":["front"],"mode":"color"}}` |
+
+### 发现路径
+
+`energon help` 和 `energon spec --topic core` 对应 `inspect({"topic":"core"})`。返回协议主次版本、能力目录、注册表版本、单位、限制与最短示例。按需加载 `select / mesh.simplify / gs / deform / metrics / render / export / errors`。单主题列参数类型、默认值、作用域、度量精度、可回滚性、资源上限和示例。按协议版本、能力集和注册表版本缓存，变化即失效。主版本不匹配拒绝执行。
+
+外层 MCP 使用 tools/list 与 tools/call。工具名或封装错误走 RPC 错误，操作失败用 isError 与结构化回执。兼容文本与结构化数据必须同源。客户端重复注入的内容计入任务总成本。嵌套 q、at 和每条 op 在执行前由注册表做封闭校验，未知字段、重复键、非有限数值、错误类型均拒绝。
+
+### 完整 tools/list 的 result · 1,272 ASCII 字节
+
+```json
+{
+  "tools": [
+    {
+      "name": "inspect",
+      "description": "Read scene, versioned facts, receipt or spec. Start with topic=core.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "topic": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "q": {
+            "type": "object"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "eval",
+      "description": "Strict atomic edits on loaded mesh/splats or load. p: pipe or op list. key deduplicates.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1
+          },
+          "p": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                },
+                "minItems": 1,
+                "maxItems": 64
+              }
+            ]
+          },
+          "strict": {
+            "const": true
+          }
+        },
+        "required": [
+          "key",
+          "p"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "tx",
+      "description": "Undo or redo the named history head only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1
+          },
+          "action": {
+            "enum": [
+              "undo",
+              "redo"
+            ]
+          },
+          "head": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "key",
+          "action",
+          "head"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "output",
+      "description": "Render or export a pinned snapshot. No scene edits.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "enum": [
+              "render",
+              "export"
+            ]
+          },
+          "at": {
+            "type": "object"
+          },
+          "q": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "key",
+          "kind",
+          "at",
+          "q"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}
+```
+
+预算覆盖上面去除代码块缩进和换行后紧凑序列化的完整工具表，包括说明和输入定义。按原始字节起步、仅合并的 BPE，1272 字节给出同数量的 token 保守上界。未实测目标模型分词。上线门槛还需检查客户端实际注入的定义与固定包装合计 ≤ 1,500 tokens，不能用此上界替代。按需主题单独记账。
+
+## 02　对象、相机与独立选区
+
+会话隔离，ID 在会话内唯一且不复用。`m1` 网格、`g1` 高斯、`s1` 不可变选区、`c1` 相机、`t1` 已提交事务。会话过期返回 `session_expired`。无隐式活动对象或共享选区。长度用显式单位，保留输入变换。单位未知只允许模型单位下的操作，物理阈值返回 `unit_unknown`。
+
+`g1@7` 指定入口快照。所有被读写的已有对象都要固定 rev，提交前重新核对读集。每个实际改变的对象每批只增一次 rev。撤销、重做另发新版本。相机姿态、投影、裁剪或视口变化使 `view_rev` 递增。屏幕选择还需固定参与可见性计算的对象版本、显示层和深度策略。
+
+### 预览即冻结成员
+
+```text
+g1@7 | select("splat","opacity<0.05")
+→ {"sel":"s1","src":"g1@7","n":28416,"fraction":0.028416}
+g1@7 | use("s1") | assert("fraction","<=",0.05) | delete()
+```
+
+只选不写时仅分配会话句柄，不改变模型、历史或用户选区。成员标识与顺序留在引擎，引用包含对象、版本、域、选择谓词、坐标系及可选视图依赖。失效或被回收的句柄必须显式报告。集合交并差要求同对象、同版本、同域。有序选区禁止隐式排序。
+
+| 场景 | 处理规则 |
+| --- | --- |
+| 同版本重复使用 | use 精确消费原成员。空选区写入报 empty_selection，禁止扩大作用域。 |
+| 仅属性更新、刚体或变形 | 旧句柄拒绝直接使用。显式 rebind 仅沿稳定 ID 或完整一对一映射签发新句柄，返回 retained、lost、added。原谓词不会自行重新执行。 |
+| 网格重排与有序边环 | 检查所选元素、关联多边形、方向及邻接顺序。不能证明一一对应，返回 ambiguous_mapping。禁止最近点猜测。 |
+| 删除、拆分、合并、重采样 | 若选中成员丢失、映射一对多或多对一，拒绝保留原选区。显式 reselect 产生新预览，调用方再次引用后才可写入。 |
+| 相机或遮挡改变 | 依赖屏幕的选区返回 stale_view 或 stale_rev，必须重新预览。纯世界空间选区不受相机影响。 |
+| 批内多次修改 | 内部工作版本每次修改后推进。旧局部选区再次使用时同样检查映射。跨类型联动使用两个独立选区和有版本的绑定关系。 |
+
+## 03　JSON 与管道共用一套执行计划
+
+工具外层相同。下方两份参数应解析为相同操作序列，任选一种提交。相同 key 与相同规范计划重试只返回第一次结果。
+
+```json
+{"key":"clean-7","p":"g1@7 | select(\"splat\",\"opacity<0.05\") | assert(\"fraction\",\"<=\",0.05) | delete() | assert(\"invalid\",\"==\",0)"}
+```
+
+```json
+{"key":"clean-7","p":[
+  {"op":"on","args":["g1",7]},
+  {"op":"select","args":["splat","opacity<0.05"]},
+  {"op":"assert","args":["fraction","<=",0.05]},
+  {"op":"delete","args":[]},
+  {"op":"assert","args":["invalid","==",0]}
+]}
+```
+
+`对象@版本` 展开为 on。其余 `名称(参数…)` 逐项映射为 op 和位置参数 args，缺省参数按同一注册表补齐。参数只能是 JSON 值，字符串内的竖线不分段。管道连接相同工作快照内的步骤。on 切换目标并清除当前选区，load 建立新目标，select 和 use 设置显式成员，delete 消费后清空。断言保持上下文不变。
+
+每批 1–64 步，条件分支展开计入上限。`when(metric,cmp,value,[op…])` 只执行条件为真的局部操作，假值记 skipped，未知即失败。条件体不允许嵌套或切换对象。`assert` 为假必须中止。禁止宿主代码、循环、外部求值和动态命令名。没有命中时可用 when 明确跳过。
+
+| 原语组 | 约定与示例 |
+| --- | --- |
+| 输入及选择 | load(path,kind)、on、select(domain,predicate)、use、rebind、reselect。域有 vertex、edge、face、splat。谓词采用白名单字段、比较、布尔组合和 box、sphere、tag、component 等函数。语义标签须有来源，缺失报 unknown_tag。 |
+| 空间语义 | box 与 sphere 默认世界坐标、边界包含。高斯按中心，顶点按位置，面按重心。相交测试另选明确策略。opacity 为归一化后的 [0,1] 值。 |
+| 编辑及变形 | transform(scope,matrix)、delete()、mesh.simplify(target)、gs.opacity(scope,value)、deform(scope,params)。作用域 whole 或 selection，删除仅允许非空选区。联动变形声明额外对象版本、绑定版本、固定区、外观策略及误差容限。 |
+| 度量和回读 | measure、assert、when、roundtrip(format,profile)。roundtrip 在隔离区编解码后比对工作快照，无公开文件。外部写文件仅允许 output。 |
+| 可选受限解码 | spec --topic select --gbnf 或 inspect 的 q.format=gbnf 由注册表生成当前子集语法，限制命令、常量和参数形状。未支持的客户端用普通 JSON。版本、单位、成员关系仍由执行器验证。 |
+
+### GBNF 固定任务子集示例
+
+```gbnf
+root ::= "g" pos "@" pos " | select(\"splat\",\"opacity<0.05\") | assert(\"fraction\",\"<=\",0.05) | delete()"
+pos ::= [1-9] [0-9]{0,8}
+```
+
+该子集只允许一个固定清理模板。生产语法须与 JSON 使用同一套正反例。
+
+## 04　数值契约与证据等级
+
+```text
+m1@4 | mesh.simplify(50000)
+ | assert("faces","<=",50000)
+ | assert("deviation_max","<=","0.2mm")
+ | assert("self_intersections","==",0)
+ | assert("wall_min",">=","1.2mm")
+ | assert("volume_loss","<=",0.01)
+ | roundtrip("glb","mesh-v1")
+ | assert("roundtrip.ok","==",true)
+```
+
+以上是具有明确单位的闭合实体示例，阈值由任务指定。严格提交校验结构完整性、有限数值与请求的契约。允许保留输入原有的开放曲面。不得对所有资产一律要求闭合实体。
+
+| 指标 | 确定含义与拒绝条件 |
+| --- | --- |
+| fraction / changed | 分母为该对象批次入口未删除成员总数，含隐藏成员。分子为将删除的唯一成员。以整数交叉乘法比较。多次删除约束用 deleted_fraction 检查累计去重值。分母为零报 undefined_metric。 |
+| deviation_max | 原始与结果表面在同一世界坐标的双向 Hausdorff 距离。硬上限须可靠上界。仅采样的最大值标 sampled，不能作为全局上界。 |
+| self_intersections | 计唯一无序相交面片对，排除合法共享顶点或共享边处的接触，保留越界相交和共面重叠。退化情形无法判断时报 indeterminate。 |
+| wall_min | 按版本化厚度算法报告方向、覆盖域、单位和最薄位置。全局下限要求可靠下界。局部采样仅作诊断，能力缺失必须拒绝硬断言。 |
+| area / volume_loss | 面积用长度平方。体积要求闭合、可定向、无自交的有效实体。损失为 max(0,(V0−V1)/V0)，V0 须为正。开放曲面体积为 undefined，不能填 0。 |
+| 3DGS 与联动 | 核对有限中心、正尺度、有效旋转及正定协方差、属性数量、SH 阶数、固定区最大位移。原生变形声明方向及 SH 更新策略。无支持时报 unsupported，禁止只移中心却声称保持外观。 |
+| roundtrip.ok | 重新解码完成并比对。mesh-v1 校验单位、世界范围、三角形数量、几何误差和声明保留的属性。gs-v1 校验数量、坐标、尺度、方向、透明度与 SH。压缩格式逐属性指定容差，未声明损失即失败。 |
+
+度量记录包括 method、version、unit、quality、value、bounds 和 witness。精确值直接比较，区间必须整体满足才能通过，整体违反即失败，跨越阈值报 indeterminate。未支持、超时、未测以及无法证明均不能变成通过。断言沿用未舍入数值。
+
+## 05　严格事务、重试与增量回执
+
+解析整批 → 核对能力和读集 → 在隔离快照执行 → 校验断言 → 再核对版本 → 一次发布全部变化。
+
+eval 严格模式在执行首步前拒绝不可回滚操作和预算不足的计划，包括分支内的操作。对象表、名称、拓扑、属性、绑定、选区可用性及历史同属原子范围。隔离实现可采用写时复制或等效方案。取消或失败丢弃暂存，验证本批无可见写入。不覆盖其他会话已提交的修改。回滚无法确认则隔离会话、停止写入，返回 rollback_unverified。
+
+每次实际提交仅增加一条历史。净结果无变化返回 `unchanged` 和原因，不增加 rev 或历史。可加 `assert("changed",">",0)` 强制变化。撤销和重做仅针对本会话、指定的当前历史头，另发新头和对象版本。后续他人修改导致 history_conflict。
+
+同一会话 key 绑定工具和规范化请求。重复请求先查回执，再校验版本。同键不同内容报 key_conflict。执行中返回 pending。超时以 `inspect({"topic":"receipt","id":"clean-7"})` 查询，不盲重放。会话终止后不承诺跨进程去重，先核实场景与目标文件。提交点后的取消不得改报回滚。
+
+### 回执只返回本次变化
+
+```text
+{"ok":true,"scene":"committed","tx":"t9","rev":{"g1":8},"changed":28416}
+{"ok":true,"scene":"unchanged","changed":0,"why":"no_overlap"}
+{"ok":false,"scene":"aborted","code":"assert_failed","step":3,"actual":0.083,"limit":0.05,"changed":0}
+{"ok":false,"scene":"rolled_back","code":"assert_failed","step":5,"verified":true,"changed":0}
+```
+
+step 从 1 起算，包含 on。写入前拒绝标 aborted，丢弃已产生的暂存变化并确认后标 rolled_back。常规成功回执硬上限 80 tokens，错误摘要目标 ≤ 120。超限用计数和可追溯的 key 下钻，保留失败状态、首错及不可恢复警告。对象变更数过多时用 changed_objects 和 rev_ref 替代明细。安全信息优先，超预算记为评测失败。
+
+| 独立状态 | 不允许推断的边界 |
+| --- | --- |
+| scene | unchanged / committed / aborted / rolled_back / unknown。只描述场景。output 不推进 rev，引用来源快照。 |
+| render | 未请求省略。pending / ready / failed。只有完成编码且可解码时为 ready。 |
+| file | staged / published / failed / unknown。先写受限目录同卷临时文件，再做验证和原子发布。默认拒绝覆盖。写入与同步确认失败时不能宣称已可靠落盘。 |
+| readback | not_requested / passed / failed / unknown。区分 staged 与 published 两次回读。最终通过必须重开目标文件、核对内容与指定配置。已经发布却校验失败时，保留 published 和失败证据。 |
+
+```text
+{"key":"ex8","kind":"export","at":{"g1":8},"q":{"path":"clean.ply","verify":"gs-v1"}}
+→ {"ok":false,"at":{"g1":8},"file":"published","readback":"failed","code":"roundtrip_mismatch"}
+```
+
+只重试必要的输出步骤，不能再执行一次删除。多文件 v1 逐件给出状态，不承诺跨文件和场景的联合原子性。需在提交前验证可导出时使用 roundtrip，仅证明当时暂存编码结果。
+
+### 错误恢复表
+
+| 错误码 | 唯一安全的下一步 |
+| --- | --- |
+| bad_args / unsupported / non_atomic | 查对应主题，修订计划后以新 key 提交。禁止静默降级。 |
+| stale_rev / stale_view / stale_selection / history_conflict | 重新读取对象或视图。重做预览，明确目标后再提交。 |
+| empty_selection / ambiguous_mapping | 检查谓词、单位与成员映射。禁止扩大作用域。 |
+| assert_failed / indeterminate / undefined_metric | 读取见证数据，调整算法或补齐度量能力。不得自动放宽目标。 |
+| resource_limit / cancelled / key_conflict | 先按 key 核实是否已提交。调整预算或纠正请求。 |
+| render_failed / io_failed / roundtrip_mismatch | 检查输出清单和目标文件，仅重试失败阶段。 |
+| rollback_unverified / session_expired | 停止自动写入，从可信快照和已知回执恢复。 |
+
+## 06　按需诊断与相机复现
+
+默认零图。显式 output.render 才产生图片。一次 1–4 个视角，默认单张 PNG 拼图，按请求顺序逐行排列，单格 384 像素。每格独立返回相机 ID、view_rev 与像素区域。三视图使用 2×2 布局，末格留空。
+
+```text
+{"key":"v1","kind":"render","at":{"m1":4,"g1":7},
+ "q":{"views":["front","right","top","iso"],"tile":384,
+      "mode":{"m1":"flat","g1":"property"},
+      "property":"opacity","range":[0,1],"palette":"viridis"}}
+{"key":"v2","kind":"render","at":{"m1":5,"g1":8},
+ "q":{"views":[{"id":"c1","view_rev":1}],"tile":384,
+      "mode":{"m1":"wire","g1":"color"}}}
+```
+
+| 诊断模式 | 执行约束 |
+| --- | --- |
+| Mesh | shaded 使用指定顶点法线。flat 使用逐面法线。wire 记录遮挡策略与线宽。section 记录世界平面、保留侧和封口策略。 |
+| 3DGS | color 记录 SH 阶与曝光。selection 要求有效选区及前背景色。property 热力图固定属性、量程、归一化方式和色表。混合场景固定深度与合成策略。 |
+| 相机复现 | 预设首次拟合后存储实际相机。再次引用 c1@1 禁止自动重构图。清单含眼点、目标、上方向、投影、FOV 或正交尺度、近远裁剪、像素尺寸、坐标系、视口与矩阵约定。默认右手系、+Y 向上、相机沿局部 −Z 看向目标，视口原点在左上。列向量，矩阵按列存储，随清单给出投影深度范围。 |
+| 渲染复现 | 固定资产版本、变换、实际模式、光照、背景、曝光、颜色空间、抗锯齿、随机种子、后端及版本。inspect 按输出 key 取完整 manifest，跨会话可导入相机数值。请求与实际模式不符必须报错。 |
+
+同一确定性 CPU 参考配置比对解码后的像素。跨后端在冻结测试集上另定像素容差，同时核对投影地标、面法线和轮廓。平面着色用带折角的非共面测试件，禁止只检查文件存在或清单字段。
+
+## 07　协议验收与成本核算
+
+同一模型版本、提示、资产、硬件、引擎和验收器下，比较 A 每算法一个工具、B 四工具 JSON、C 四工具管道。预注册小样本、百万高斯、百万面片、混合资产和损坏输入。每个配置冷热各 30 次，记录固定种子、版本与原始日志。不得把跨产品能力差异计作协议节省。
+
+**每项合格任务的 token 成本** = 所有尝试的模型输入与输出 token 总和 ÷ 验收通过的任务数。分母为零即失败。失败、重试、工具定义、懒加载、重复包装、历史回传和图片全部计入。实际计费用量与逻辑上下文分开报告。
+
+记录首次成功率、总成功率、调用数、输入与输出、图片、冷启动、总耗时 p50/p95、峰值 RSS 和显存。分词器版本锁定，冷会话计完整工具表，热会话按实际重发量计。常规已加载复合编辑以一次 eval 为目标。任何质量红线失败，都不能用节省比例抵消。
+
+| 测试向量 | 必须观察到的结果 |
+| --- | --- |
+| PV1 · 等价表达 | 成对输入 JSON 与 DSL，比较规范计划、变更集、首错步骤和最终几何。未知参数、65 步和非法单位在首写前拒绝。 |
+| PV2 · 阈值边界 | 百万高斯选中 50,000 允许，50,001 拒绝。空选区不扩大。相同 key 重试仅提交一次。 |
+| PV3 · 选区漂移 | 重排保持有序成员，重复坐标不猜测。拆分、成员缺失和视图过期均拒绝原写入。用户切换选区不影响 s1。 |
+| PV4 · 混合故障 | 同批改名、变形 Mesh、删除高斯后强制失败。逐项比较模型、属性、名称、绑定、历史与 rev。不可回滚项在首步前拒绝。 |
+| PV5 · 撤销冲突 | 第三方修改后旧头不可撤销。成功撤销恢复内容但 rev 前进，旧请求不能再次生效。 |
+| PV6 · 几何证据 | 无交集操作报告 unchanged。已知自交、薄壁、开放曲面体积、仅采样偏差均不得误判通过。 |
+| PV7 · 渲染 | 折角测试件 flat 与 shaded 各匹配参考图。保存的相机复拍投影一致，四格顺序正确，不改变用户视图。 |
+| PV8 · 持久化 | 模拟磁盘满、截断文件、属性丢失和回读失败。逐阶段状态准确，不存在虚假发布、虚假回读或重复编辑。 |
+| PV9 · 成本门槛 | 本版 4 个工具（上限 6）、基础定义 ≤ 1,500 tokens、常规成功回执 ≤ 80 tokens、默认零图。每项逐例判定，禁止用均值掩盖超限。 |
+
+以上为待执行的验收矩阵。发布红线为错误对象写入、未报告的部分提交、假通过、重复生效、静默渲染降级均为零。
+
+## 08　协作边界与待审定事项
+
+| 责任方 | 需冻结的接口或验收材料 |
+| --- | --- |
+| Steve · 产品 | 已有资产任务库、首版格式与默认单位策略、允许的损失、请求确认的场景、常规回执范围和目标模型。确认默认无图与临时选区生命周期。 |
+| Kaiming · 算法 | 提供映射证明、选择域、绑定版本、固定区误差、协方差与 SH 更新策略、度量证据等级、误差见证和参考资产。明确哪些硬断言能兑现。 |
+| Jeff · Rust 内核 | 提供注册表、隔离快照、版本复核、撤销头、去重与回执保留期、内存拒绝策略、输出发布和渲染清单。测定百万规模选区与事务峰值。 |
+| Elon · 协议 | 维护 JSON 与 DSL 对照、工具定义、错误恢复表和黑盒验收向量。与三方共同冻结能力版本，未实现能力明确返回 unsupported。 |
+
+**提请审定**
+- 采用 inspect、eval、tx、output 四入口。首版以 JSON 为规范表示，同时提供受限管道语法，GBNF 可选。
+- 冻结成员优先，只有可证明一一对应的显式重绑定才保留原意。其余情况重新预览。
+- 严格事务只覆盖场景。发布输出独立确认，允许批内临时回读。对无法证明的数值硬约束拒绝提交。
+
+## 09　设计依据与适用范围
+
+以下为第一方文档及问题记录。历史现象用于构造回归测试，不代表对应项目当前版本仍有同样缺陷。四工具具体划分、预算和场景一致性约定为 Energon 提案。
+
+- [Sculta 文档](https://github.com/wrong-nebula/sculta) 与本机 Sculta 技能说明提供紧凑入口、按主题查询、严格执行及诊断视图参考。[Sculta #933](https://github.com/wrong-nebula/sculta/issues/933) 讨论有序成员、显式映射与细分。
+- [SuperSplat WebMCP](https://github.com/playcanvas/supersplat/blob/main/docs/webmcp.md) 提供选区预览、共享历史、属性统计、视图约束及离屏渲染参考。
+- SculptForge [#266 不可撤销批次](https://github.com/islandmed/SculptForge/issues/266)、[#254 平面着色](https://github.com/islandmed/SculptForge/issues/254)、[#271 可复现相机](https://github.com/islandmed/SculptForge/issues/271)、[#273 自交与薄壁](https://github.com/islandmed/SculptForge/issues/273)、[#268 体积和无变化](https://github.com/islandmed/SculptForge/issues/268)。
+- [MCP 工具规范（固定参考版本）](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)、[GBNF 语法](https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md)、[字节 BPE 参考实现](https://github.com/openai/tiktoken/blob/main/tiktoken/_educational.py)。
