@@ -217,3 +217,92 @@ pub(super) fn dense_pages_retain_their_lease_through_every_early_commit_exit() {
         assert_eq!(store.usage(), (4 * PAGE_BYTES, 0));
     }
 }
+
+#[test]
+fn fork_refunds_each_page_only_after_deallocation_even_with_a_last_reader() {
+    for pinned in [false, true] {
+        let mut objects = ObjectTable::<Points, Points>::default();
+        let id = objects
+            .insert(Object::Mesh(Points {
+                xyz: std::array::from_fn(|_| Column::filled(600, 0.)),
+                active: ActiveRows::new(600),
+            }))
+            .unwrap();
+        let store = Store::new(objects, 1, 6 * PAGE_BYTES, |name| Metadata {
+            name: name.into(),
+            rev: 1,
+        })
+        .unwrap();
+        let mut writer = store.begin(TWO, &[On(id, 1)]).unwrap();
+        writer.step(|e| write_pair(e, 1.)).unwrap();
+        writer.commit().unwrap();
+        let reader = pinned.then(|| store.snapshot());
+        store.undo(store.snapshot().tx_id()).unwrap();
+        let mut fork = store
+            .begin(
+                Options {
+                    reserve_bytes: 0,
+                    ..TWO
+                },
+                &[On(id, 3)],
+            )
+            .unwrap();
+        fork.step(|e| {
+            e.rename("fork");
+            Ok(())
+        })
+        .unwrap();
+        thread::scope(|scope| {
+            let (dropping, observe) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let worker = scope.spawn(move || {
+                PROBE.set(Some(Probe { dropping, resume }));
+                fork.commit().unwrap();
+                drop(reader);
+            });
+            for remaining in [6, 5] {
+                observe.recv_timeout(TIMEOUT).unwrap();
+                // Both the writer and last-reader teardown must be outside
+                // the publication lock. The page in Drop is still resident.
+                assert_eq!(store.usage(), (remaining * PAGE_BYTES, 0));
+                assert_eq!(store.snapshot().redo_len(), 0);
+                let plan = [On(id, 4)];
+                let needed = (7 - remaining) * PAGE_BYTES;
+                assert_eq!(
+                    store
+                        .begin(
+                            Options {
+                                reserve_bytes: needed,
+                                ..TWO
+                            },
+                            &plan
+                        )
+                        .err()
+                        .unwrap()
+                        .fault,
+                    Fault::ResourceLimit
+                );
+                if remaining == 5 {
+                    let contender = store
+                        .begin(
+                            Options {
+                                reserve_bytes: PAGE_BYTES,
+                                ..TWO
+                            },
+                            &plan,
+                        )
+                        .unwrap();
+                    assert_eq!(store.usage(), (5 * PAGE_BYTES, PAGE_BYTES));
+                    drop(contender);
+                }
+                release.send(()).unwrap();
+            }
+            worker.join().unwrap();
+            assert!(observe.try_recv().is_err());
+        });
+        assert_eq!(store.usage(), (4 * PAGE_BYTES, 0));
+        let next = store.begin(TWO, &[On(id, 4)]).unwrap();
+        assert_eq!(store.usage(), (4 * PAGE_BYTES, 2 * PAGE_BYTES));
+        drop(next);
+    }
+}

@@ -1,6 +1,7 @@
 use super::{Asset, Disposition, Draft, Failure, Fault, PagePatch, SplatAsset, State};
 use crate::{Column, Handle, Object, PAGE_BYTES, PAGE_LEN, StorageError};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, atomic::AtomicUsize};
 
 pub(super) struct Changes<F> {
     names: HashMap<Handle, String>,
@@ -47,7 +48,7 @@ impl<F> Changes<F> {
     pub(super) fn dirty<M, G>(&self, base: &State<M, G>) -> HashSet<Handle> {
         let mut ids = HashSet::new();
         for (&id, name) in &self.names {
-            if *name != base.metadata[&id].name {
+            if name.as_str() != base.versions.get(id).unwrap().name.as_ref() {
                 ids.insert(id);
             }
         }
@@ -61,30 +62,34 @@ impl<F> Changes<F> {
     }
 
     pub(super) fn apply<M: Asset<Field = F>, G: SplatAsset<Field = F>>(
-        self,
+        mut self,
         state: &mut State<M, G>,
-    ) -> usize {
-        let mut added = 0;
-        for (id, name) in self.names {
-            state.metadata.get_mut(&id).unwrap().name = name;
+        revisions: &HashMap<Handle, u64>,
+        resident: &Arc<AtomicUsize>,
+    ) {
+        for (&id, &rev) in revisions {
+            let name = self
+                .names
+                .remove(&id)
+                .map_or_else(|| state.versions.get(id).unwrap().name.clone(), Arc::from);
+            state.versions.set(id, rev, name);
         }
         for ((id, field, _), patch) in self.scalars {
             if patch.changed() {
-                match state.objects.get_mut(id).unwrap() {
+                let patch = patch.tracked(resident);
+                match Arc::make_mut(&mut state.objects).get_mut(id).unwrap() {
                     Object::Mesh(m) => m.apply(field, patch),
                     Object::Gaussians(g) => g.apply(field, patch),
                 }
-                added += PAGE_BYTES;
             }
         }
         for ((id, _), patch) in self.masks {
-            let Object::Gaussians(g) = state.objects.get_mut(id).unwrap() else {
+            let Object::Gaussians(g) = Arc::make_mut(&mut state.objects).get_mut(id).unwrap()
+            else {
                 unreachable!()
             };
-            g.apply_deletions(patch);
-            added += PAGE_BYTES;
+            g.apply_deletions(patch.tracked(resident));
         }
-        added
     }
 }
 
@@ -121,11 +126,10 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
     }
 
     pub fn name(&self) -> &str {
-        self.draft
-            .changes
-            .names
-            .get(&self.id)
-            .unwrap_or(&self.base.metadata[&self.id].name)
+        self.draft.changes.names.get(&self.id).map_or_else(
+            || self.base.versions.get(self.id).unwrap().name.as_ref(),
+            String::as_str,
+        )
     }
 
     pub fn rename(&mut self, name: &str) {

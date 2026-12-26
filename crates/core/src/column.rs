@@ -2,7 +2,13 @@
 //! allocations. Page slices never include padding, even on the last page.
 
 use crate::StorageError;
-use std::{marker::PhantomData, sync::Arc};
+use std::{
+    marker::PhantomData,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 mod patch;
 pub use patch::PagePatch;
@@ -25,6 +31,41 @@ impl Scalar for u32 {}
 #[repr(align(64))]
 struct Page<T>([T; PAGE_LEN]);
 
+// Drop the allocation *before* refunding its charge. Attaching this to a
+// state or a history index would miss outstanding clones of individual columns.
+struct Allocation<T> {
+    data: Box<Page<T>>,
+    charge: Option<Charge>,
+}
+
+struct Charge(Arc<AtomicUsize>);
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.0.fetch_sub(PAGE_BYTES, Ordering::Release);
+    }
+}
+
+impl<T: Clone> Clone for Allocation<T> {
+    fn clone(&self) -> Self {
+        // CoW creates a different physical page. The store charges only
+        // destinations it publishes, never a detached caller's private copy.
+        Self {
+            data: self.data.clone(),
+            charge: None,
+        }
+    }
+}
+
+impl<T: Copy> Allocation<T> {
+    fn filled(value: T) -> Arc<Self> {
+        Arc::new(Self {
+            data: Box::new(Page([value; PAGE_LEN])),
+            charge: None,
+        })
+    }
+}
+
 /// A physical allocation, comparable across columns, including active masks.
 /// Only meaningful while the borrowed roots are live. Never serialize this key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,14 +73,14 @@ pub struct PageId<'a>(usize, PhantomData<&'a ()>);
 
 #[derive(Clone, Default)]
 pub struct Column<T: Scalar> {
-    pages: Arc<Vec<Arc<Page<T>>>>,
+    pages: Arc<Vec<Arc<Allocation<T>>>>,
     len: usize,
 }
 
 impl<T: Scalar> Column<T> {
     pub fn filled(len: usize, value: T) -> Self {
         let pages = (0..len.div_ceil(PAGE_LEN))
-            .map(|_| Arc::new(Page([value; PAGE_LEN])))
+            .map(|_| Allocation::filled(value))
             .collect();
         Self {
             pages: Arc::new(pages),
@@ -66,7 +107,7 @@ impl<T: Scalar> Column<T> {
         self.pages
             .iter()
             .enumerate()
-            .map(|(i, page)| &page.0[..(self.len - i * PAGE_LEN).min(PAGE_LEN)])
+            .map(|(i, page)| &page.data.0[..(self.len - i * PAGE_LEN).min(PAGE_LEN)])
     }
 
     pub fn page_ids(&self) -> impl ExactSizeIterator<Item = PageId<'_>> {
@@ -79,7 +120,7 @@ impl<T: Scalar> Column<T> {
         if row >= self.len {
             return Err(StorageError::OutOfBounds);
         }
-        Ok(self.pages[row / PAGE_LEN].0[row % PAGE_LEN])
+        Ok(self.pages[row / PAGE_LEN].data.0[row % PAGE_LEN])
     }
 
     pub fn set(&mut self, row: usize, value: T) -> Result<(), StorageError> {
@@ -99,7 +140,7 @@ impl<T: Scalar> Column<T> {
         while !out.is_empty() {
             let offset = start % PAGE_LEN;
             let n = out.len().min(PAGE_LEN - offset);
-            out[..n].copy_from_slice(&self.pages[start / PAGE_LEN].0[offset..offset + n]);
+            out[..n].copy_from_slice(&self.pages[start / PAGE_LEN].data.0[offset..offset + n]);
             out = &mut out[n..];
             start += n;
         }
@@ -130,11 +171,11 @@ impl<T: Scalar> Column<T> {
         while !values.is_empty() {
             let i = start / PAGE_LEN;
             if i == pages.len() {
-                pages.push(Arc::new(Page([T::default(); PAGE_LEN])));
+                pages.push(Allocation::filled(T::default()));
             }
             let offset = start % PAGE_LEN;
             let n = values.len().min(PAGE_LEN - offset);
-            Arc::make_mut(&mut pages[i]).0[offset..offset + n].copy_from_slice(&values[..n]);
+            Arc::make_mut(&mut pages[i]).data.0[offset..offset + n].copy_from_slice(&values[..n]);
             values = &values[n..];
             start += n;
         }

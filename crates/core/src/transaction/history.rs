@@ -1,0 +1,310 @@
+//! Immutable edit edges, with a separate publication head. Traversing an
+//! edge consumes a fresh head even when it restores the same page identities.
+use super::{Failure, Fault, Handle, HashMap, Live, State, StorageError, Store, aborted};
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TxId {
+    session: u64,
+    number: u64,
+}
+
+impl fmt::Display for TxId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "t{}", self.number)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Undo,
+    Redo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryError {
+    HeadConflict,
+    EmptyUndo,
+    EmptyRedo,
+    InvalidKey,
+    KeyConflict,
+}
+
+impl HistoryError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::HeadConflict => "tx_head_conflict",
+            Self::EmptyUndo => "tx_empty_undo",
+            Self::EmptyRedo => "tx_empty_redo",
+            Self::InvalidKey => "bad_args",
+            Self::KeyConflict => "key_conflict",
+        }
+    }
+
+    pub fn protocol_code(self) -> &'static str {
+        match self {
+            Self::HeadConflict => "history_conflict",
+            _ => self.code(),
+        }
+    }
+
+    fn failure(self) -> Failure {
+        aborted(Fault::History(self), 1, None)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryReceipt {
+    pub tx_id: TxId,
+    /// The original edit, distinct from this undo/redo publication.
+    pub edit: TxId,
+    pub rev: u64,
+    pub revisions: HashMap<Handle, u64>,
+}
+
+struct Replay {
+    direction: Direction,
+    expected_head: Option<TxId>,
+    result: Result<HistoryReceipt, Failure>,
+}
+
+// A snapshot pins only its applied prefix. In particular, taking a snapshot
+// *after* undo must not keep discarded redo pages alive on a later fork.
+pub(super) struct Edit<M, G> {
+    tx_id: TxId,
+    before: Arc<State<M, G>>,
+    after: Arc<State<M, G>>,
+    touched: Box<[Handle]>,
+    previous: Option<Arc<Self>>,
+}
+
+impl<M, G> Drop for Edit<M, G> {
+    fn drop(&mut self) {
+        // The last reader can outlive a very deep discarded branch.
+        while let Some(mut previous) = self.previous.take().and_then(Arc::into_inner) {
+            self.previous = previous.previous.take();
+        }
+    }
+}
+
+pub struct Root<M, G> {
+    pub(super) state: Arc<State<M, G>>,
+    session: u64,
+    head: Option<TxId>,
+    tip: Option<Arc<Edit<M, G>>>,
+    cursor: usize,
+    len: usize,
+}
+
+impl<M, G> Root<M, G> {
+    pub(super) fn new(state: Arc<State<M, G>>) -> Result<Self, Fault> {
+        static SESSION: AtomicU64 = AtomicU64::new(0);
+        let session = SESSION
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |s| s.checked_add(1))
+            .map_err(|_| StorageError::IdExhausted)?;
+        Ok(Self {
+            state,
+            session,
+            head: None,
+            tip: None,
+            cursor: 0,
+            len: 0,
+        })
+    }
+
+    pub fn state(&self) -> &State<M, G> {
+        &self.state
+    }
+
+    pub fn tx_id(&self) -> Option<TxId> {
+        self.head
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.len - self.cursor
+    }
+
+    /// Materialize the applied pre-states only on explicit inspection.
+    pub fn history(&self) -> Vec<Arc<State<M, G>>> {
+        let mut states = Vec::with_capacity(self.cursor);
+        let mut tip = self.tip.as_deref();
+        while let Some(edit) = tip {
+            states.push(edit.before.clone());
+            tip = edit.previous.as_deref();
+        }
+        states.reverse();
+        states
+    }
+
+    pub(super) fn next_id(&self) -> Result<TxId, StorageError> {
+        let number = self
+            .head
+            .map_or(0, |id| id.number)
+            .checked_add(1)
+            .ok_or(StorageError::IdExhausted)?;
+        Ok(TxId {
+            session: self.session,
+            number,
+        })
+    }
+}
+
+pub(super) struct History<M, G> {
+    // Indexing makes both directions allocation-free with respect to depth.
+    edits: Vec<Arc<Edit<M, G>>>,
+    receipts: HashMap<String, Replay>,
+}
+
+impl<M, G> History<M, G> {
+    pub fn new() -> Self {
+        Self {
+            edits: Vec::new(),
+            receipts: HashMap::new(),
+        }
+    }
+}
+
+impl<M, G> Live<M, G> {
+    pub(super) fn publish(
+        &mut self,
+        state: Arc<State<M, G>>,
+        tx_id: TxId,
+        touched: Box<[Handle]>,
+    ) -> Vec<Arc<Edit<M, G>>> {
+        let edit = Arc::new(Edit {
+            tx_id,
+            before: self.root.state.clone(),
+            after: state.clone(),
+            touched,
+            previous: self.root.tip.clone(),
+        });
+        let cursor = self.root.cursor + 1;
+        let next = Arc::new(Root {
+            state,
+            session: self.root.session,
+            head: Some(tx_id),
+            tip: Some(edit.clone()),
+            cursor,
+            len: cursor,
+        });
+        let retired = self.history.edits.split_off(self.root.cursor);
+        self.history.edits.push(edit);
+        self.root = next;
+        retired
+    }
+
+    fn traverse(
+        &mut self,
+        direction: Direction,
+        expected_head: Option<TxId>,
+    ) -> Result<HistoryReceipt, Failure> {
+        let root = &self.root;
+        if expected_head != root.head {
+            return Err(HistoryError::HeadConflict.failure());
+        }
+        let (index, cursor) = match direction {
+            Direction::Undo if root.cursor == 0 => return Err(HistoryError::EmptyUndo.failure()),
+            Direction::Redo if root.cursor == root.len => {
+                return Err(HistoryError::EmptyRedo.failure());
+            }
+            Direction::Undo => (root.cursor - 1, root.cursor - 1),
+            Direction::Redo => (root.cursor, root.cursor + 1),
+        };
+        let edit = &self.history.edits[index];
+        let target = match direction {
+            Direction::Undo => &edit.before,
+            Direction::Redo => &edit.after,
+        };
+        let overflow = |id| aborted(Fault::Storage(StorageError::IdExhausted), 1, id);
+        let tx_id = root.next_id().map_err(|_| overflow(None))?;
+        let rev = root
+            .state
+            .rev
+            .checked_add(1)
+            .ok_or_else(|| overflow(None))?;
+        // Start from live version stamps, never from historical revisions.
+        // Every untouched object retains its cache, including after long walks.
+        let mut versions = root.state.versions.clone();
+        let mut revisions = HashMap::with_capacity(edit.touched.len());
+        for &id in &edit.touched {
+            let next = versions
+                .get(id)
+                .unwrap()
+                .rev
+                .checked_add(1)
+                .ok_or_else(|| overflow(Some(id)))?;
+            versions.set(id, next, target.versions.get(id).unwrap().name.clone());
+            revisions.insert(id, next);
+        }
+        let state = Arc::new(State {
+            rev,
+            objects: target.objects.clone(),
+            versions,
+        });
+        let receipt = HistoryReceipt {
+            tx_id,
+            edit: edit.tx_id,
+            rev,
+            revisions,
+        };
+        self.root = Arc::new(Root {
+            state,
+            session: root.session,
+            head: Some(tx_id),
+            cursor,
+            len: root.len,
+            tip: cursor.checked_sub(1).map(|i| self.history.edits[i].clone()),
+        });
+        Ok(receipt)
+    }
+}
+
+impl<M, G> Store<M, G> {
+    pub fn undo(&self, expected_head: Option<TxId>) -> Result<HistoryReceipt, Failure> {
+        self.lock().traverse(Direction::Undo, expected_head)
+    }
+
+    pub fn redo(&self, expected_head: Option<TxId>) -> Result<HistoryReceipt, Failure> {
+        self.lock().traverse(Direction::Redo, expected_head)
+    }
+
+    /// PV5 tx-only retry scope. A session-wide dispatcher that already owns
+    /// key binding can call undo/redo directly. Receipts never hold roots.
+    pub fn tx(
+        &self,
+        key: &str,
+        direction: Direction,
+        expected_head: Option<TxId>,
+    ) -> Result<HistoryReceipt, Failure> {
+        if key.is_empty() {
+            return Err(HistoryError::InvalidKey.failure());
+        }
+        let mut live = self.lock();
+        if let Some(replay) = live.history.receipts.get(key) {
+            if replay.direction != direction || replay.expected_head != expected_head {
+                return Err(HistoryError::KeyConflict.failure());
+            }
+            return replay.result.clone();
+        }
+        let result = live.traverse(direction, expected_head);
+        live.history.receipts.insert(
+            key.to_owned(),
+            Replay {
+                direction,
+                expected_head,
+                result: result.clone(),
+            },
+        );
+        result
+    }
+}

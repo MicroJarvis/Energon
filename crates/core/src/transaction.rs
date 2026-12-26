@@ -1,18 +1,39 @@
 //! Fixed-topology scene transactions. Multiple plans may pin a root while a
 //! single writer publishes under the store lock. A plan can only access its
 //! declared targets. Every step, including an `on`, has a one-based index.
+//!
+//! A store is one history session. [Batch::commit_with_id] returns the
+//! publication ID of a net edit. Pass the observed [Root::tx_id] to
+//! [Store::undo] or [Store::redo]. Both compare the head under the writer
+//! lock and return a fresh ID. [Store::tx] also supports keyed PV5 retries.
+//! Use [Root::undo_len] and [Root::redo_len] for constant-time depths.
+//! [Root::history] builds an owned list of earlier states on request.
+//!
+//! A hot move switches one shared object table and updates only the bounded
+//! write set (at most 64 handles, each with a machine-word slot path).
+//! No column, object table or history scan is needed. Only a net edit
+//! truncates redo. Its retired pages stay charged until their last reader
+//! releases them. A new edit must fit before reclamation.
 
 mod edit;
+mod history;
+mod versions;
 
 pub use crate::column::PagePatch;
 use crate::{ActiveRows, Column, Handle, Object, ObjectTable, PAGE_BYTES, PageId, StorageError};
 use edit::Changes;
 pub use edit::Editor;
+use history::History;
+pub use history::{Direction, HistoryError, HistoryReceipt, Root, TxId};
 use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
+use versions::Versions;
 
 /// Domain bridge. Collect all resident pages, including masks and immutable
 /// attributes. Each editable field must identify exactly one scalar column.
@@ -55,6 +76,7 @@ pub enum Fault {
     Cancelled,
     AssertFailed,
     InvalidField,
+    History(HistoryError),
     Storage(StorageError),
 }
 
@@ -111,8 +133,8 @@ pub struct Metadata {
 #[derive(Clone)]
 pub struct State<M, G> {
     rev: u64,
-    objects: ObjectTable<M, G>,
-    metadata: HashMap<Handle, Metadata>,
+    objects: Arc<ObjectTable<M, G>>,
+    versions: Versions,
 }
 
 impl<M, G> State<M, G> {
@@ -122,35 +144,12 @@ impl<M, G> State<M, G> {
     pub fn objects(&self) -> &ObjectTable<M, G> {
         &self.objects
     }
-    pub fn metadata(&self, id: Handle) -> Option<&Metadata> {
-        self.metadata.get(&id)
-    }
-    pub fn named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = Handle> + 'a {
-        self.metadata
-            .iter()
-            .filter_map(move |(&h, m)| (m.name == name).then_some(h))
-    }
-}
-
-/// Each entry is the complete state preceding one commit. The new scene
-/// revision identifies that commit. Data and history share a publication point.
-pub struct Root<M, G> {
-    state: Arc<State<M, G>>,
-    history: Vec<Arc<State<M, G>>>,
-}
-
-impl<M, G> Root<M, G> {
-    pub fn state(&self) -> &State<M, G> {
-        &self.state
-    }
-    pub fn history(&self) -> &[Arc<State<M, G>>] {
-        &self.history
-    }
 }
 
 struct Live<M, G> {
     root: Arc<Root<M, G>>,
-    resident: usize,
+    history: History<M, G>,
+    resident: Arc<AtomicUsize>,
     reserved: usize,
 }
 
@@ -177,13 +176,14 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
         mut metadata: impl FnMut(&str) -> Metadata,
     ) -> Result<Self, Fault> {
         let mut pages = HashSet::new();
-        let mut info = HashMap::new();
+        let mut versions = Versions::default();
         for (id, object) in objects.iter() {
             match object {
                 Object::Mesh(m) => m.collect_pages(&mut pages),
                 Object::Gaussians(g) => g.collect_pages(&mut pages),
             }
-            info.insert(objects.resolve(id)?, metadata(id));
+            let info = metadata(id);
+            versions.set(objects.resolve(id)?, info.rev, info.name.into());
         }
         let resident = pages
             .len()
@@ -192,17 +192,17 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
             .ok_or(Fault::ResourceLimit)?;
         let state = Arc::new(State {
             rev,
-            objects,
-            metadata: info,
+            objects: Arc::new(objects),
+            versions,
         });
-        let root = Arc::new(Root {
-            state,
-            history: Vec::new(),
-        });
+        let root = Arc::new(Root::new(state)?);
         Ok(Self {
             live: Mutex::new(Live {
                 root,
-                resident,
+                history: History::new(),
+                // The base pages are always reachable through the first
+                // pre-state. New pages carry their own last-owner refund.
+                resident: Arc::new(AtomicUsize::new(resident)),
                 reserved: 0,
             }),
             limit,
@@ -213,11 +213,11 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
         self.lock().root.clone()
     }
 
-    /// Unique data page bytes in the current root and history, and bytes
+    /// Unique data page bytes in the current root, history and pinned reads, and bytes
     /// reserved for all open batches. Metadata/allocator overhead is separate.
     pub fn usage(&self) -> (usize, usize) {
         let live = self.lock();
-        (live.resident, live.reserved)
+        (live.resident.load(Ordering::Acquire), live.reserved)
     }
 
     pub fn begin(&self, options: Options, plan: &[Step]) -> Result<Batch<'_, M, G>, Failure> {
@@ -233,7 +233,7 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
             match *op {
                 Step::Irreversible => return Err(aborted(Fault::NonAtomic, step, current)),
                 Step::On(id, rev) => {
-                    if base.state.metadata(id).map(|m| m.rev) != Some(rev) {
+                    if base.state.versions.get(id).map(|m| m.rev) != Some(rev) {
                         return Err(aborted(Fault::StaleRev, step, Some(id)));
                     }
                     reads.push((step, id, rev));
@@ -281,7 +281,8 @@ impl<M, G> Lease<'_, M, G> {
         }
         let mut live = self.store.lock();
         let extra = bytes - self.bytes;
-        if bytes > self.limit || extra > self.store.limit - live.resident - live.reserved {
+        let resident = live.resident.load(Ordering::Acquire);
+        if bytes > self.limit || extra > self.store.limit - resident - live.reserved {
             return Err(Fault::ResourceLimit);
         }
         live.reserved += extra;
@@ -364,6 +365,12 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
     }
 
     pub fn commit(self) -> Result<Outcome, Failure> {
+        self.commit_with_id().map(|(outcome, _)| outcome)
+    }
+
+    /// Return the ID from the same publication point, without a racy second
+    /// snapshot. Unchanged batches have no new transaction ID.
+    pub fn commit_with_id(self) -> Result<(Outcome, Option<TxId>), Failure> {
         // Keep the draft intact across early returns. The later lock guard
         // drops first, then the draft drops its changes before its lease.
         let mut draft = self.draft?;
@@ -378,7 +385,7 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
         let mut live = draft.lease.store.lock();
         let root = &live.root;
         for &(step, id, rev) in &self.reads {
-            if root.state.metadata(id).map(|m| m.rev) != Some(rev) {
+            if root.state.versions.get(id).map(|m| m.rev) != Some(rev) {
                 return Err(changes.failure(Fault::StaleRev, step, Some(id)));
             }
         }
@@ -387,12 +394,18 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
         }
         let dirty = changes.dirty(&self.base.state);
         if dirty.is_empty() {
-            return Ok(Outcome::Unchanged(if changes.staged {
-                UnchangedReason::Reverted
-            } else {
-                UnchangedReason::NoWrites
-            }));
+            return Ok((
+                Outcome::Unchanged(if changes.staged {
+                    UnchangedReason::Reverted
+                } else {
+                    UnchangedReason::NoWrites
+                }),
+                None,
+            ));
         }
+        let tx_id = root
+            .next_id()
+            .map_err(|e| changes.failure(e.into(), 1, None))?;
         let rev =
             root.state.rev.checked_add(1).ok_or_else(|| {
                 changes.failure(Fault::Storage(StorageError::IdExhausted), 1, None)
@@ -410,22 +423,14 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
         // and history entries from intervening commits must survive.
         let mut state = (*root.state).clone();
         state.rev = rev;
-        for (&id, &next) in &revisions {
-            state.metadata.get_mut(&id).unwrap().rev = next;
-        }
-        let added = draft.changes.apply(&mut state);
-        let mut history = root.history.clone();
-        history.push(root.state.clone());
-        let next = Arc::new(Root {
-            state: Arc::new(state),
-            history,
-        });
-        // Every changed destination adds exactly one page. All old physical
-        // pages are still reachable through history, including long reads.
+        draft.changes.apply(&mut state, &revisions, &live.resident);
+        let retired = live.publish(Arc::new(state), tx_id, dirty.into_iter().collect());
+        // Only after every destination is charged, release the reservation.
+        // Retiring a branch can run destructors. Keep it outside the lock.
         live.reserved -= draft.lease.bytes;
         draft.lease.bytes = 0;
-        live.resident += added;
-        live.root = next;
-        Ok(Outcome::Committed { rev, revisions })
+        drop(live);
+        drop(retired);
+        Ok((Outcome::Committed { rev, revisions }, Some(tx_id)))
     }
 }

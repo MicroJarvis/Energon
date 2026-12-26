@@ -1,5 +1,10 @@
-use super::{Column, PAGE_BYTES, PAGE_LEN, Page, Scalar};
-use std::sync::Arc;
+#[cfg(test)]
+use super::Page;
+use super::{Allocation, Charge, Column, PAGE_BYTES, PAGE_LEN, Scalar};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 /// A private destination page. Only the transaction can construct it. The
 /// asset installs it into the same column from which it was derived.
@@ -7,11 +12,12 @@ pub struct PagePatch<T: Scalar> {
     index: usize,
     data: Data<T>,
     differences: usize,
+    resident: Option<Arc<AtomicUsize>>,
 }
 
 enum Data<T> {
     Sparse(Vec<(u16, T)>),
-    Dense(Arc<Page<T>>),
+    Dense(Arc<Allocation<T>>),
 }
 
 impl<T: Scalar> PagePatch<T> {
@@ -20,7 +26,13 @@ impl<T: Scalar> PagePatch<T> {
             index,
             data: Data::Sparse(Vec::new()),
             differences: 0,
+            resident: None,
         }
+    }
+
+    pub(crate) fn tracked(mut self, resident: &Arc<AtomicUsize>) -> Self {
+        self.resident = Some(resident.clone());
+        self
     }
 
     pub(crate) fn changed(&self) -> bool {
@@ -33,7 +45,7 @@ impl<T: Scalar> PagePatch<T> {
             Data::Sparse(entries) => entries
                 .binary_search_by_key(&offset, |e| e.0)
                 .map_or(original, |i| entries[i].1),
-            Data::Dense(page) => page.0[offset as usize],
+            Data::Dense(page) => page.data.0[offset as usize],
         }
     }
 
@@ -43,7 +55,7 @@ impl<T: Scalar> PagePatch<T> {
     {
         let offset = (row % PAGE_LEN) as u16;
         let base = &column.pages[self.index];
-        let original = base.0[offset as usize];
+        let original = base.data.0[offset as usize];
         let old = self.get(row, original);
         if old == value {
             return;
@@ -54,7 +66,7 @@ impl<T: Scalar> PagePatch<T> {
             self.differences -= 1;
         }
         match &mut self.data {
-            Data::Dense(page) => Arc::make_mut(page).0[offset as usize] = value,
+            Data::Dense(page) => Arc::make_mut(page).data.0[offset as usize] = value,
             Data::Sparse(entries) => {
                 match entries.binary_search_by_key(&offset, |e| e.0) {
                     Ok(i) if value == original => {
@@ -67,7 +79,7 @@ impl<T: Scalar> PagePatch<T> {
                     let mut page = Arc::new((**base).clone());
                     let dst = Arc::make_mut(&mut page);
                     for &(i, v) in entries.iter() {
-                        dst.0[i as usize] = v;
+                        dst.data.0[i as usize] = v;
                     }
                     self.data = Data::Dense(page);
                 }
@@ -84,9 +96,14 @@ impl<T: Scalar> PagePatch<T> {
             Data::Sparse(entries) => {
                 let dst = Arc::make_mut(page);
                 for (i, v) in entries {
-                    dst.0[i as usize] = v;
+                    dst.data.0[i as usize] = v;
                 }
             }
+        }
+        if let Some(counter) = self.resident {
+            let dest = Arc::get_mut(page).expect("private destination page");
+            counter.fetch_add(PAGE_BYTES, Ordering::Relaxed);
+            dest.charge = Some(Charge(counter));
         }
     }
 }

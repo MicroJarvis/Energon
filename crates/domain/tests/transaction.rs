@@ -11,6 +11,9 @@ use energon_domain::{
 };
 use std::{collections::HashMap, sync::Arc};
 
+#[path = "transaction/history.rs"]
+mod history;
+
 const X: Field = Field::Position(Axis::X);
 const Y: Field = Field::Position(Axis::Y);
 const ONE: Options = Options {
