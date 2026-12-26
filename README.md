@@ -4,7 +4,7 @@
 
 ## 构建与自检（M0-A1）
 
-安装 rustup 和系统链接器。仓库根目录的 `rust-toolchain.toml` 固定 Rust 1.99.0。工具链就绪后可离线构建。默认 `cargo build --locked` 只生成 CPU 端的 `energon` 和 `energon-mcp`。按以下步骤分别使用全新的构建目录复核三个目标。
+安装 rustup 和系统链接器。仓库根目录的 `rust-toolchain.toml` 固定 Rust 1.99.0。首次联网执行 `cargo fetch --locked` 备齐工作区依赖后可离线构建。默认 `cargo build --locked` 只生成 CPU 端的 `energon` 和 `energon-mcp`。按以下步骤分别使用全新的构建目录复核三个目标。
 
 ```sh
 set -eu
@@ -28,9 +28,24 @@ for bin in "$out/cli/release/energon" "$out/mcp/release/energon-mcp"; do
 done
 ```
 
-CLI 和 MCP 通过 `energon-adapter → energon-domain → energon-core` 读取空场景，预期均为 `rev=0 mesh_vertices=0 gaussians=0`。独立的 `energon-gpu` 仅依赖领域层及其核心依赖，按版本计算三顶点和一高斯中心的上传字节数，预期为 `rev=1 upload_bytes=48 device=uninitialized`。四入口与 MCP 协议由 D4 实现，GPU 设备初始化与出帧由 G1 验收。
+CLI 和 MCP 通过 `energon-adapter → energon-domain → energon-core` 读取空场景，预期均为 `rev=0 mesh_vertices=0 gaussians=0`。`energon-gpu --self-check` 无需打开设备，按版本计算三顶点和一高斯中心的上传字节数，预期为 `rev=1 upload_bytes=48 device=uninitialized`。四入口与 MCP 协议由 D4 实现，GPU 设备初始化与出帧由 G1 验收。
 
-当前锁文件仅含工作区内部包，无第三方直接、传递、构建或测试依赖。CPU 依赖树和动态链接清单均应无图形库。后续引入图形依赖前须通过 A2 许可检查。
+图形依赖只由 `energon-gpu` 引入。CLI 和 MCP 的依赖树及动态链接清单均应无图形库。
+
+## 无窗口 GPU 自检（M0-G1）
+
+```sh
+cargo run --locked --offline --release -p energon-gpu -- --gpu-check
+cargo test --locked --offline --release -p energon-gpu -- --include-ignored
+```
+
+Apple 平台使用 Metal，其他原生目标使用 Vulkan。需要硬件适配器。第一条命令从场景版本 9 读取 Mesh 顶点和两个高斯中心，上传三轴坐标和活跃位共 44 字节，逐像素核对 64 × 64 RGBA8 离屏帧。左侧红点为顶点，右侧绿点为高斯中心，已删除的中心不绘制。坐标采用裁剪空间，仅检查上传、掩码、绘制与回读。三角面着色和高斯投影混合分别属于 G2、G3。
+
+`Headless::render` 借用 `SceneSnapshot`，`render_root` 可直接读取 `SceneStore::snapshot()` 固定的事务版本。按物理行上传各列，上传预算包含活跃位，不含驱动和固定帧缓冲开销。版本不符、资源超限、设备失联、提交等待超时或读回失败时均无帧返回。第二条命令额外执行硬件测试，覆盖跨页、空场景、错误版本、预算不足和显式销毁设备后的失败路径。常规工作区测试跳过需硬件的用例。
+
+### 事务与出帧联合回归
+
+运行 `cargo test --locked --offline --release -p energon-gpu --test transaction_frame -- --ignored`。夹具含一个 Mesh 顶点和一个高斯中心，共同沿 X 移动 0.01 m。0.005 m 上限触发整批回滚，放宽至 0.02 m 后提交。测试检查版本 9 至 12 的画面、超时重放、撤销重做和旧快照读回。此项仅使用小型内核夹具，完整 M0.1 演示仍需大规模资产和 G2、G3 渲染管线。
 
 ## 离线依赖与着色器许可检查（M0-A2）
 
@@ -52,6 +67,7 @@ python3 tools/test_license_audit.py -v
 - `packages` 记录来源、版本、特性、原生 `links`、根包、直接、传递及构建链角色。同一包可有多个角色。`edges` 记录父子包、类型和平台条件。
 - [许可策略](tools/license-policy.json) 按派单顺序列出九项白名单。仅 A1 登记的六个本地私有成员在路径、包名和 `publish=false` 都匹配且无许可声明时标为内部源码。其他包即使被 Cargo 自动纳入工作区也须声明许可。仅有 `license-file` 时无法自动确认，拒绝放行。
 - 包与着色器使用同一规则，`declared`、`selected`、`reason` 分别记录声明、选用项和依据。支持标识符、括号、`AND` 和 `OR`。`AND` 优先且各项均须合规，`OR` 在合规分支中按白名单顺序选择，统一发布声明。例如 `MIT OR Apache-2.0` 与反序都选 MIT。GPL、AGPL、LGPL、MPL-2.0、非商用及未知许可均不可选。没有合规分支、声明缺失或语法不支持（如 `WITH`）时阻断。
+- `pollster 0.4.0` 和 `rustc-hash 1.1.0` 使用旧式声明 `Apache-2.0/MIT`。仅对这两个已复核的 crates.io 版本核对 `LICENSE-MIT` 文件摘要，再按原白名单检查 MIT。其他包及着色器仍拒绝斜杠表达式。
 - `shaders` 按 [SHADERS 扩展名表](tools/license_audit.py) 发现实际文件，包括未跟踪文件和可达依赖源码中的 WGSL、GLSL、Metal、HLSL、SPIR-V 等。跳过 Git 元数据和根构建目录，按最近的包目录划分归属，包外文件由所有目标共同检查。先扫描取得路径和 SHA-256，核实来源与许可后在 [登记表](tools/shaders.json) 以报告中的 `path` 为键填写 `{"source":"来源及版本","license":"MIT","sha256":"实际文件的十六进制摘要"}`。未登记、失效登记、来源缺失、摘要变化都会阻断。内联、构建时生成的着色器、原生库和复制源码仍需人工核查，接入前应将着色器落成可扫描文件。
 
 ### 独立复核样例

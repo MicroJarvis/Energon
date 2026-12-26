@@ -6,6 +6,10 @@ publish.workspace = true
 
 [dependencies]
 energon-domain.workspace = true
+energon-core.workspace = true
+bytemuck = "1"
+pollster = "0.4"
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "metal", "vulkan", "wgsl"] }
 
 [lints]
 workspace = true

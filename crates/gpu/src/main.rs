@@ -1,4 +1,4 @@
-//! Standalone GPU helper. Check the upload boundary without opening a device.
+//! Keep the offline CPU check separate from the hardware probe.
 
 use energon_domain::{DisplayColumns, DisplaySnapshot};
 use std::{env, process::ExitCode};
@@ -9,8 +9,17 @@ fn upload_size(snapshot: &DisplaySnapshot<'_>, revision: u64) -> Option<usize> {
 }
 
 fn main() -> ExitCode {
+    if env::args_os().skip(1).eq(["--gpu-check"]) {
+        return match gpu_check() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("GPU check failed {e:?}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if !env::args_os().skip(1).eq(["--self-check"]) {
-        eprintln!("Usage: energon-gpu --self-check");
+        eprintln!("Usage: energon-gpu --self-check | --gpu-check");
         return ExitCode::FAILURE;
     }
 
@@ -24,6 +33,68 @@ fn main() -> ExitCode {
     };
     println!("rev=1 upload_bytes={bytes} device=uninitialized");
     ExitCode::SUCCESS
+}
+
+fn gpu_check() -> Result<(), energon_gpu::Failure> {
+    use energon_core::Column;
+    use energon_domain::{
+        GaussianColumns, Gaussians, Mesh, MeshColumns, Object, Scene, SceneSnapshot,
+    };
+    use energon_gpu::{Failure, Headless, SIDE};
+
+    let mut scene = Scene::default();
+    // Pixel centres at (16, 31), (48, 31) and the deleted point at (32, 31).
+    let half = 1. / SIDE as f32;
+    let mesh = Mesh::new(MeshColumns {
+        positions: [
+            Column::filled(1, -0.5 + half),
+            Column::filled(1, half),
+            Column::filled(1, 0.5),
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    let pair = |value| Column::filled(2, value);
+    let mut cloud = Gaussians::new(
+        0,
+        GaussianColumns {
+            centers: [
+                Column::from_slice(&[0.5 + half, half]),
+                pair(half),
+                pair(0.5),
+            ],
+            log_scales: std::array::from_fn(|_| pair(-2.)),
+            rotations_wxyz: [pair(1.), pair(0.), pair(0.), pair(0.)],
+            opacity_logits: pair(1.),
+            sh_dc: std::array::from_fn(|_| pair(0.)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    cloud.delete(1).unwrap();
+    scene.insert(Object::Mesh(mesh)).unwrap();
+    scene.insert(Object::Gaussians(cloud)).unwrap();
+    let snapshot = SceneSnapshot::new(9, scene);
+    let mut gpu = Headless::open()?;
+    let frame = gpu.render(&snapshot, 9, 44)?;
+    if frame.rgba.len() != (SIDE * SIDE * 4) as usize {
+        return Err(Failure::Readback);
+    }
+    for (i, pixel) in frame.rgba.as_chunks::<4>().0.iter().copied().enumerate() {
+        let expected = match (i % 64, i / 64) {
+            (16, 31) => [255, 0, 0, 255],
+            (48, 31) => [0, 255, 0, 255],
+            _ => [0, 0, 0, 255],
+        };
+        if pixel != expected {
+            return Err(Failure::Readback);
+        }
+    }
+    println!(
+        "backend={:?} rev={} upload_bytes={} rgba={}x{} active_points=2 masked_points=1",
+        frame.backend, frame.revision, frame.upload_bytes, SIDE, SIDE
+    );
+    Ok(())
 }
 
 #[cfg(test)]
