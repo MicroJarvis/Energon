@@ -122,6 +122,10 @@ fn both_frontends_share_normalization_and_validation() {
 #[test]
 fn eval_envelope_and_unicode_are_closed() {
     let ctx = scene();
+    assert_eq!(
+        plan::eval(r#"{"key":"a","p":"g1@7"}"#, &ctx).unwrap().1,
+        preflight(&batch(&[G]), &ctx).unwrap()
+    );
     let p = format!(r#"[{M},{{"op":"rename","args":["\uD83D\uDE80|椅子\n\""]}}]"#);
     let (key, ready) =
         plan::eval(&format!(r#"{{"strict":true,"p":{p},"key":"k"}}"#), &ctx).unwrap();
@@ -135,7 +139,7 @@ fn eval_envelope_and_unicode_are_closed() {
         r#"{"key":"","p":[]}"#,
         r#"{"key":"a"}"#,
         r#"{"p":[{"op":"on","args":["g1",7]}]}"#,
-        r#"{"key":"a","p":"g1@7"}"#,
+        r#"{"key":"a","p":"g1@0"}"#,
         r#"{"key":"a","p":[{"op":"on","args":["g1",7]}],"strict":false}"#,
         r#"{"key":"a","p":[{"op":"on","args":["g1",7]}],"output":{}}"#,
         r#"{"key":"a","p":[{"op":"on","args":["g1",7]}],"\u006bey":"b"}"#,
