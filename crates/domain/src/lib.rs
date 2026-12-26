@@ -1,6 +1,24 @@
-//! Borrowed display inputs. Authoritative storage stays on the CPU.
+//! Domain contracts and borrowed display inputs. Authoritative storage stays on the CPU.
 
-use energon_core::Snapshot;
+pub mod gaussian;
+pub mod ply;
+
+pub use energon_core::{
+    Axis, AxisConvention, CANONICAL_FORWARD, CANONICAL_HANDEDNESS, CANONICAL_UNIT, CANONICAL_UP,
+    ContractError, ContractStage, FrameMetadata, Handedness, LengthUnit, Mat3, Mat4, SignedAxis,
+    Snapshot, SourceTransform, coord, error,
+};
+pub use gaussian::{
+    GaussianSample, LogScale, OpacityLogit, QUATERNION_MIN_NORM, QuaternionWxyz, SH_C0,
+    SH0_REST_PER_CHANNEL, SH1_REST_PER_CHANNEL, SH2_REST_PER_CHANNEL, SH3_REST_PER_CHANNEL,
+    SH3_REST_TOTAL_RGB, ShDegree, ShRotation, dc_from_linear_base_color, eval_sh_basis,
+    eval_sh_channel, eval_sh_raw_channel, eval_sh_rgb, linear_base_color_from_dc, logit, sigmoid,
+};
+pub use ply::{
+    FrameRequirement, ObjValidationSummary, PlyAssetKind, PlyElement, PlyFormat, PlyHeader,
+    PlyProperty, PlyScalarType, PlyShPolicy, PlyValidationSummary, classify_ply_header,
+    parse_ply_header, validate_obj_indices, validate_ply_bytes,
+};
 
 pub type DisplaySnapshot<'a> = Snapshot<DisplayColumns<'a>>;
 

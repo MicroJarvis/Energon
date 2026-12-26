@@ -1,4 +1,14 @@
-//! Versioned reads shared by CPU operations and output adapters.
+//! Versioned reads, canonical coordinate contracts, and structured errors shared by CPU
+//! operations and output adapters.
+
+pub mod coord;
+pub mod error;
+
+pub use coord::{
+    Axis, AxisConvention, CANONICAL_FORWARD, CANONICAL_HANDEDNESS, CANONICAL_UNIT, CANONICAL_UP,
+    FrameMetadata, Handedness, LengthUnit, Mat3, Mat4, SignedAxis, SourceTransform,
+};
+pub use error::{ContractError, ContractStage};
 
 pub struct Snapshot<T> {
     revision: u64,
