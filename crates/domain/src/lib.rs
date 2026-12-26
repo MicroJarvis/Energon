@@ -3,9 +3,13 @@
 //! Column::chunks together with the domain's active mask.
 
 pub mod gaussian;
+pub mod gaussian_diagnostics;
 pub mod gaussian_ply;
 mod gaussians;
 mod mesh;
+pub mod obj;
+#[cfg(unix)]
+pub mod output;
 pub mod ply;
 pub mod selection;
 
@@ -32,6 +36,10 @@ pub use gaussian_ply::{
 };
 pub use gaussians::{GaussianColumns, Gaussians};
 pub use mesh::{Mesh, MeshColumns};
+pub use obj::{
+    MeshObjError, ObjNames, ObjProblem, read_mesh_obj_bytes, read_mesh_obj_reader,
+    write_mesh_obj_bytes, write_mesh_obj_writer,
+};
 pub use ply::mesh_io::{
     MeshPlyError, read_mesh_ply_bytes, read_mesh_ply_reader, write_mesh_ply_bytes,
     write_mesh_ply_writer,

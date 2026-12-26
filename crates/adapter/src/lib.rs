@@ -1,7 +1,8 @@
-//! CPU startup and protocol planning. No executor or scene mutation here.
+//! CPU startup, protocol planning and private draft control flow. No scene publication.
 
 #[cfg(test)]
 mod a4;
+pub mod condition;
 mod json;
 pub mod plan;
 pub mod registry;

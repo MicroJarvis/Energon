@@ -82,7 +82,7 @@ impl<'a> Reader<'a> {
         self.0 = self.0.trim_start_matches([' ', '\n', '\r', '\t']);
     }
 
-    fn eat(&mut self, token: &str) -> bool {
+    pub fn eat(&mut self, token: &str) -> bool {
         if let Some(rest) = self.0.strip_prefix(token) {
             self.0 = rest;
             return true;
@@ -133,17 +133,27 @@ impl<'a> Reader<'a> {
 
     // Stream the outer batch so a late malformed token cannot mask a
     // rejection in an earlier operation.
-    pub fn array(&mut self, mut visit: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<()> {
+    pub fn array(&mut self, visit: impl FnMut(&mut Self, usize) -> Result<()>) -> Result<()> {
+        self.list("[", "]", visit)
+    }
+
+    // A pipeline call changes only the delimiters of the outer argument list.
+    pub fn list(
+        &mut self,
+        open: &str,
+        close: &str,
+        mut visit: impl FnMut(&mut Self, usize) -> Result<()>,
+    ) -> Result<()> {
         self.space();
-        self.expect("[")?;
+        self.expect(open)?;
         self.space();
-        if self.eat("]") {
+        if self.eat(close) {
             return Ok(());
         }
         for i in 0.. {
             visit(self, i)?;
             self.space();
-            if self.eat("]") {
+            if self.eat(close) {
                 break;
             }
             self.expect(",")?;
@@ -244,7 +254,7 @@ impl<'a> Reader<'a> {
         u32::from_str_radix(s, 16).map_err(|_| BadArgs)
     }
 
-    fn string(&mut self) -> Result<String> {
+    pub fn string(&mut self) -> Result<String> {
         self.expect("\"")?;
         let mut out = String::new();
         loop {
