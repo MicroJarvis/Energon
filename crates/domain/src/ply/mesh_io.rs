@@ -215,11 +215,37 @@ fn append(columns: &mut [Column<f32>; 3], values: [f32; 3]) {
     }
 }
 
-// Subtract the shift from the translation *before* applying the affine map.
-// Adding a huge translation to a small local point first can lose even f64 detail.
-fn translation(tx: &SourceTransform) -> [f64; 3] {
+// Evaluate just the anchor with compensated summation. A large source
+// component, translation and shift may cancel, exposing a tiny shear term.
+fn shifted_anchor(tx: &SourceTransform, p: [f64; 3]) -> [f64; 3] {
     let t = tx.source_to_canonical().translation();
-    std::array::from_fn(|i| t[i] - tx.origin_shift()[i])
+    std::array::from_fn(|i| {
+        let mut sum = t[i];
+        let mut residual = 0.;
+        let mut add = |v: f64| {
+            let next = sum + v;
+            residual += if sum.abs() >= v.abs() {
+                (sum - next) + v
+            } else {
+                (v - next) + sum
+            };
+            sum = next;
+        };
+        add(-tx.origin_shift()[i]);
+        for (a, x) in tx.linear().row(i).into_iter().zip(p) {
+            let product = a * x;
+            add(product);
+            add(a.mul_add(x, -product));
+        }
+        sum + residual
+    })
+}
+
+// Transform relative vectors before applying any large translations. Reuse
+// exactly this projection to distinguish edits from rounding on export.
+fn relative(source: &MeshSource, xyz: [f32; 3]) -> [f64; 3] {
+    let d = std::array::from_fn(|i| f64::from(xyz[i]) - source.anchor_source[i]);
+    source.transform.linear().mul_vec3(d)
 }
 
 fn project(point: [f64; 3], offset: [f64; 3]) -> [f32; 3] {
@@ -257,14 +283,14 @@ impl Precision {
         self.max_error = self.max_error.max(length(error));
     }
 
-    fn check(&self) -> Result<()> {
+    fn checked_diagonal(&self) -> Result<f64> {
         let diagonal = length(std::array::from_fn(|i| self.high[i] - self.low[i]));
         if self.max_error > 1e-6 * diagonal {
             return Err(Unsupported(
                 "position precision exceeds tolerance, choose a closer origin shift",
             ));
         }
-        Ok(())
+        Ok(diagonal)
     }
 }
 
@@ -309,6 +335,9 @@ pub fn read_mesh_ply_reader(input: impl Read + Seek, transform: &SourceTransform
         transform.source_to_canonical() != Mat4::IDENTITY || transform.origin_shift() != [0.; 3];
     let mut source = MeshSource {
         transform: transform.clone(),
+        diagonal_m: 0.,
+        anchor_source: [0.; 3],
+        anchor_local: [0.; 3],
         ply_layout: Some(layout),
         positions: converted.then(Default::default),
         normals: (layout.normals.is_some() && transform.linear() != Mat3::IDENTITY)
@@ -320,14 +349,18 @@ pub fn read_mesh_ply_reader(input: impl Read + Seek, transform: &SourceTransform
         input.read_exact(&mut record[..layout.stride])?;
         let read = |offset| read_f32_le(&record, offset);
         let xyz = finite(layout.xyz.map(read), XYZ, row)?;
-        let stored = if let Some(original) = &mut source.positions {
-            if row == 0 && transform.origin_shift() == [0.; 3] {
-                let origin = transform.source_to_world_point(xyz.map(f64::from))?;
-                source.transform = transform.clone().with_origin_shift(origin)?;
+        let stored = if converted {
+            if row == 0 {
+                source.anchor_source = xyz.map(f64::from);
+                if transform.origin_shift() == [0.; 3] {
+                    let origin = shifted_anchor(transform, source.anchor_source);
+                    source.transform = transform.clone().with_origin_shift(origin)?;
+                }
+                source.anchor_local = shifted_anchor(&source.transform, source.anchor_source);
             }
-            append(original, xyz);
-            let point = transform.linear().mul_vec3(xyz.map(f64::from));
-            let offset = translation(&source.transform);
+            append(source.positions.as_mut().expect("converted positions"), xyz);
+            let point = relative(&source, xyz);
+            let offset = source.anchor_local;
             let stored = finite(project(point, offset), XYZ, row)?;
             precision.observe(point, offset, stored);
             stored
@@ -349,7 +382,7 @@ pub fn read_mesh_ply_reader(input: impl Read + Seek, transform: &SourceTransform
         }
     }
     if converted && layout.vertices > 0 {
-        precision.check()?;
+        source.diagonal_m = precision.checked_diagonal()?;
     }
     let mut mesh = Mesh::new(columns).map_err(|_| Unsupported("invalid mesh columns"))?;
     mesh.source = Arc::new(source);
@@ -370,7 +403,7 @@ fn source_position(mesh: &Mesh, id: u32) -> Result<[f32; 3]> {
     };
     let tx = mesh.source_transform();
     let source = original(positions, row);
-    let before = project(tx.linear().mul_vec3(source.map(f64::from)), translation(tx));
+    let before = project(relative(&mesh.source, source), mesh.source.anchor_local);
     if before == current {
         return Ok(source);
     }
@@ -381,8 +414,22 @@ fn source_position(mesh: &Mesh, id: u32) -> Result<[f32; 3]> {
     let d = tx.world_to_source_vector(delta)?;
     let edited = std::array::from_fn(|i| (f64::from(source[i]) + d[i]) as f32);
     let edited = finite(edited, XYZ, row)?;
-    if edited == source {
-        return Err(Unsupported("vertex edit below source float32 resolution"));
+    // A change on one axis can conceal rounding away an edit on another.
+    // Compare the encoded displacement in world units before reporting success.
+    let encoded = std::array::from_fn(|i| f64::from(edited[i]) - f64::from(source[i]));
+    let restored = tx.source_to_world_vector(encoded)?;
+    let error = length(std::array::from_fn(|i| restored[i] - delta[i]));
+    let relative_edited = relative(&mesh.source, edited);
+    let target_error = length(std::array::from_fn(|i| {
+        (f64::from(current[i]) - mesh.source.anchor_local[i]) - relative_edited[i]
+    }));
+    let tolerance = 1e-6 * mesh.source.diagonal_m;
+    if edited == source
+        || !error.is_finite()
+        || !target_error.is_finite()
+        || error.max(target_error) > tolerance
+    {
+        return Err(Unsupported("vertex edit exceeds source float32 precision"));
     }
     Ok(edited)
 }

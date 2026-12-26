@@ -112,7 +112,7 @@ python3 tools/test_license_audit.py -v
 - `energon_domain::read_mesh_ply_bytes` 和 `read_mesh_ply_reader` 接收字节切片或稳定的 `Read + Seek` 输入，另传已确认的 `&SourceTransform`。单位与轴向由调用方提供。仅已知右手 +Y、米制的源文件可直接使用 `SourceTransform::identity()`。
 - 支持 PLY 1.0 小端二进制，头部最多 1 MiB。先声明 `vertex` 再声明 `face`。顶点包含 float32 XYZ，可选完整的 float32 法线和 uchar RGB，字段可重排。每面只含一个 `vertex_indices` 列表，长度为无符号整数 3，索引为 8、16 或 32 位整数。先检查计数、载荷总长和索引，再解码顶点。拒绝额外属性、缺组分、非有限值、零法线和截断文件。
 - `Mesh::position` 给出相对原点的规范米制坐标，加上 `mesh.source_transform().origin_shift()` 即为世界位置。非恒等变换未设偏移时，取首顶点世界位置为原点。转换后精度超过包围盒对角线的百万分之一时拒绝导入。法线按逆转置变换并归一化，镜像变换同步翻转绕序。需要还原的源位置、法线与顶点属性一起按页计入场景预算。
-- `write_mesh_ply_bytes` 和 `write_mesh_ply_writer` 默认恢复源坐标、属性顺序及索引类型，仅输出活跃行并重排索引。注释、换行和类型别名不保留。UV、面角法线、材质和分组无法在此子集中保真，导出前拒绝。写入器出错时调用方须丢弃部分输出。
+- `write_mesh_ply_bytes` 和 `write_mesh_ply_writer` 默认恢复源坐标、属性顺序及索引类型，仅输出活跃行并重排索引。注释、换行和类型别名不保留。部分第三方读取器要求 XYZ 在前。非标准字段顺序会原样保留，交接前请核对目标读取器的支持范围。变换后的位移写回源 float32 时，若整个位移丢失，或世界空间误差超过导入时世界包围盒对角线的百万分之一，导出失败。UV、面角法线、材质和分组无法在此子集中保真，导出前拒绝。写入器出错时调用方须丢弃部分输出。
 - 运行 `cargo test --locked --offline -p energon-domain --test mesh_ply_io` 检查变换、属性、事务、删除和错误路径。运行 `python3 -B tools/check_mesh_ply.py`（Python 3.11+）在临时目录生成五份 X02 网格，逐份对照冻结摘要并用 A3 读取器检查六面方向、颜色、面积及包围盒。单文件示例 `cargo run --offline --locked -p energon-domain --example mesh_ply_roundtrip -- input.ply output.ply` 仅适用于已知规范坐标的源文件，输出必须为新文件。
 
 ## 已锁定项目基线（2026-12-26）

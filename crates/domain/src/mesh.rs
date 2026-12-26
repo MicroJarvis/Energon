@@ -25,6 +25,9 @@ pub struct MeshColumns {
 /// Only transformed assets need the extra pages to undo lossy f32 conversion.
 pub(crate) struct MeshSource {
     pub transform: SourceTransform,
+    pub diagonal_m: f64,
+    pub anchor_source: [f64; 3],
+    pub anchor_local: [f64; 3],
     pub ply_layout: Option<crate::ply::mesh_io::Layout>,
     pub positions: Option<[Column<f32>; 3]>,
     pub normals: Option<[Column<f32>; 3]>,
@@ -132,6 +135,9 @@ impl Mesh {
         Ok(Self {
             source: Arc::new(MeshSource {
                 transform: SourceTransform::identity(),
+                diagonal_m: 0.,
+                anchor_source: [0.; 3],
+                anchor_local: [0.; 3],
                 ply_layout: None,
                 positions: None,
                 normals: None,

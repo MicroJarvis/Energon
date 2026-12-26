@@ -144,7 +144,8 @@ fn large_source_auto_anchor_and_transaction_history_keep_attributes_and_charge_p
     );
     let mesh = read_mesh_ply_bytes(&source, &tx).unwrap();
     assert_eq!(mesh.source_transform().origin_shift(), [1_000_003., 4., 5.]);
-    assert_eq!(mesh.position(0), Ok([0.; 3]));
+    // The binary64 approximation to 0.001 leaves a tiny residual at 1e9 mm.
+    assert!(mesh.position(0).unwrap()[0].abs() <= 0.064e-6);
     assert_eq!(mesh.position(1), Ok([0.064, 0., 0.]));
     assert_eq!(mesh.vertex_normal(1), Ok(Some([0., 1., 0.])));
     let mut scene = Scene::default();
@@ -375,6 +376,103 @@ fn invalid_values_and_unrepresentable_edits_do_not_succeed() {
         read_mesh_ply_bytes(TRI, &far).is_err(),
         "all three vertices would collapse"
     );
+}
+
+#[test]
+fn large_shear_cancellation_keeps_small_edges_and_nonzero_anchor() {
+    for (base, edge) in [(2_f32.powi(54), 1.), (1_000_000., 1e-5)] {
+        let tx = SourceTransform::from_matrix(
+            Mat4::from_linear_translation(
+                Mat3::from_rows([[1., 1., 0.], [0., 1., 0.], [0., 0., 1.]]),
+                [-f64::from(base), 0., 0.],
+            ),
+            LengthUnit::Meter,
+            SignedAxis::PosY,
+        )
+        .unwrap();
+        for y in [0., edge] {
+            let data = triangle(
+                [[base, y, 0.], [base, y + edge, 0.], [base, y, edge]],
+                [1., 0., 0.],
+            );
+            let mesh = read_mesh_ply_bytes(&data, &tx).unwrap();
+            assert_eq!(
+                mesh.source_transform().origin_shift(),
+                [f64::from(y), f64::from(y), 0.]
+            );
+            assert_eq!(mesh.position(0), Ok([0.; 3]));
+            assert_eq!(mesh.position(1), Ok([edge, edge, 0.]));
+            assert_eq!(mesh.position(2), Ok([0., 0., edge]));
+            assert_eq!(write_mesh_ply_bytes(&mesh).unwrap(), data);
+        }
+    }
+}
+
+#[test]
+fn submillimeter_rounding_must_fit_the_world_tolerance() {
+    let tx = SourceTransform::from_convention(
+        AxisConvention::CANONICAL_Y_UP_RH,
+        LengthUnit::Millimeter,
+        [0.; 3],
+    )
+    .unwrap();
+    let bytes = triangle(
+        [[1e6, 0., 0.], [1_001_000., 0., 0.], [1e6, 1000., 0.]],
+        [0., 0., 1.],
+    );
+    let mut mesh = read_mesh_ply_bytes(&bytes, &tx).unwrap();
+    for delta in [[0.0001, 0., 0.], [0.00002, 0.125, 0.]] {
+        mesh.set_position(0, delta).unwrap();
+        assert!(matches!(
+            write_mesh_ply_bytes(&mesh),
+            Err(MeshPlyError::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
+fn shifted_meter_frame_rejects_partial_loss_and_overshoot() {
+    let tx = SourceTransform::identity()
+        .with_origin_shift([1e6, 0., 0.])
+        .unwrap();
+    let bytes = triangle(
+        [[1e6, 0., 0.], [1_000_001., 0., 0.], [1e6, 1., 0.]],
+        [0., 0., 1.],
+    );
+    let mut mesh = read_mesh_ply_bytes(&bytes, &tx).unwrap();
+    for delta in [[0.01, 0., 0.], [0.01, 0.125, 0.], [0.04, 0., 0.]] {
+        mesh.set_position(0, delta).unwrap();
+        assert!(matches!(
+            write_mesh_ply_bytes(&mesh),
+            Err(MeshPlyError::Unsupported(_))
+        ));
+    }
+}
+
+#[test]
+fn writing_one_representable_component_cannot_hide_loss_on_another() {
+    let tx = SourceTransform::from_convention(
+        AxisConvention::CANONICAL_Y_UP_RH,
+        LengthUnit::Millimeter,
+        [0.; 3],
+    )
+    .unwrap();
+    let bytes = triangle(
+        [[1e9, 0., 0.], [1e9 + 64., 0., 0.], [1e9, 100., 0.]],
+        [0., 0., 1.],
+    );
+    let mut mesh = read_mesh_ply_bytes(&bytes, &tx).unwrap();
+    // At 1e9 mm source float32 spacing is 64 mm. Y can still represent 50 mm.
+    for x in [0.031, 0.047] {
+        mesh.set_position(0, [x, 0.05, 0.]).unwrap();
+        assert!(matches!(
+            write_mesh_ply_bytes(&mesh),
+            Err(MeshPlyError::Unsupported(_))
+        ));
+    }
+    mesh.set_position(0, [0.064, 0.05, 0.]).unwrap();
+    let (points, _, _) = decode(&write_mesh_ply_bytes(&mesh).unwrap());
+    assert_eq!(&points[0][..3], &[1e9 + 64., 50., 0.]);
 }
 
 #[test]
