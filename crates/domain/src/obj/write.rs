@@ -199,12 +199,25 @@ pub fn write_mesh_obj_bytes(mesh: &Mesh) -> Result<Vec<u8>> {
         tx = tx.with_origin_shift([0.; 3]).expect("finite shift");
     }
     let live = read_mesh_obj_bytes(&bytes, &tx)?;
-    let epsilon = 1e-6 * live.source.diagonal_m;
+    // Compaction may tighten the budget, but an edit must never enlarge
+    // its own tolerance. Mesh::new has no imported frame to cap it with.
+    let live_diagonal = live.source.diagonal_m;
+    let capped = mesh.source.obj.is_some() && mesh.source.diagonal_m < live_diagonal;
+    let epsilon = 1e-6
+        * if capped {
+            mesh.source.diagonal_m
+        } else {
+            live_diagonal
+        };
     if !error.is_finite() || error > epsilon {
         return Err(Export {
             field: "v",
             row,
-            detail: "position exceeds live precision",
+            detail: if capped {
+                "position exceeds import precision"
+            } else {
+                "position exceeds live precision"
+            },
         });
     }
     for (old, new) in mesh.vertices().iter().zip(live.vertices().iter()) {
@@ -220,17 +233,18 @@ pub fn write_mesh_obj_bytes(mesh: &Mesh) -> Result<Vec<u8>> {
             return Err(Export {
                 field: "v",
                 row: old as usize,
-                detail: "round trip exceeds live precision",
+                detail: "round trip exceeds position precision",
             });
         }
     }
     // A proven flat triangle is valid input, but only if it was already
     // flat in the edited columns before conversion to source coordinates.
     let area = |m: &Mesh, face| {
-        let vertices = m
-            .triangle(face)
-            .unwrap()
-            .map(|id| m.position(id).unwrap().map(f64::from));
+        let indices = m.triangle(face).unwrap();
+        if geometry::repeated_index(indices) {
+            return Some(false);
+        }
+        let vertices = indices.map(|id| m.position(id).unwrap().map(f64::from));
         geometry::nondegenerate(vertices, [[0.; 3]; 3])
     };
     for (old, new) in mesh.faces().iter().zip(live.faces().iter()) {

@@ -312,11 +312,11 @@ impl Reader {
             corners
                 .read(start, &mut indices)
                 .expect("complete triangle");
-            let rows = indices.map(|id| id as usize);
-            let [a, b, c] = rows;
-            if a == b || b == c || c == a {
+            if geometry::repeated_index(indices) {
                 continue;
             }
+            let rows = indices.map(|id| id as usize);
+            let [a, b, c] = rows;
             let stored = rows.map(|row| {
                 self.columns
                     .positions

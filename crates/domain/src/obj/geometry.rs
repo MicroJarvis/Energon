@@ -2,6 +2,11 @@
 //! collinearity. Source intervals include the decimal input and its shortest
 //! output. Editable f32 coordinates start as exact points.
 
+// The same row occurs twice, so both corners always move together.
+pub(super) fn repeated_index([a, b, c]: [u32; 3]) -> bool {
+    a == b || b == c || c == a
+}
+
 #[derive(Clone, Copy)]
 struct Interval {
     lo: f64,
@@ -43,12 +48,18 @@ impl Interval {
     fn product(self, other: Self) -> Self {
         let a = self.lo;
         let b = other.lo;
+        // A singleton zero annihilates the whole other interval, even if
+        // subtraction rounded its endpoints. Merely containing zero does not.
+        if (self.point() && a == 0.) || (other.point() && b == 0.) {
+            return Self { lo: 0., hi: 0. };
+        }
         let p = a * b;
         // At these magnitudes the product residual cannot underflow.
         if self.point()
             && other.point()
             && p.is_finite()
-            && (a == 0. || b == 0. || (p.abs() >= 1e-280 && a.mul_add(b, -p) == 0.))
+            && p.abs() >= 1e-280
+            && a.mul_add(b, -p) == 0.
         {
             return Self { lo: p, hi: p };
         }

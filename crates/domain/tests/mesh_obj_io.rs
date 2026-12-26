@@ -639,21 +639,114 @@ fn distant_first_vertex_preserves_the_unit_edge_in_columns_and_text() {
     assert_eq!(read(&export(&mesh)).position(2), Ok(c));
 }
 
+#[derive(Default)]
+struct CountingWriter {
+    writes: usize,
+    flushes: usize,
+    bytes: Vec<u8>,
+}
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.writes += 1;
+        self.bytes.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushes += 1;
+        Ok(())
+    }
+}
+
+fn reject_before_write(mesh: &Mesh) -> MeshObjError {
+    let mut target = CountingWriter::default();
+    let result = write_mesh_obj_writer(mesh, &mut target);
+    assert_eq!(
+        (target.writes, target.flushes, target.bytes.len()),
+        (0, 0, 0)
+    );
+    result.unwrap_err()
+}
+
+#[test]
+fn expanding_edits_cannot_increase_the_import_precision_budget() {
+    for (origin, edited) in [
+        (1_u64 << 35, 8_f32 + 2_f32.powi(-18)),
+        (1_u64 << 40, 1024_f32.next_up()),
+    ] {
+        let mut mesh = read(&format!(
+            "v {origin} 0 0\nv {} 0 0\nv {origin} 1 0\nf 1 2 3\n",
+            origin + 1
+        ));
+        let rounded = edited.trunc();
+        let lost = f64::from(edited - rounded);
+        assert!(lost > 1e-6 * 2_f64.sqrt());
+        assert!(lost < 1e-6 * f64::from(rounded).hypot(1.));
+        mesh.set_position(1, [edited, 0., 0.]).unwrap();
+        assert!(matches!(
+            reject_before_write(&mesh),
+            MeshObjError::Export {
+                field: "v",
+                row: 1,
+                detail: "position exceeds import precision"
+            }
+        ));
+
+        // Growth itself is allowed when the edit can be preserved.
+        mesh.set_position(1, [rounded, 0., 0.]).unwrap();
+        let mut target = CountingWriter::default();
+        write_mesh_obj_writer(&mesh, &mut target).unwrap();
+        assert_eq!((target.writes, target.flushes), (1, 1));
+        let live = read_mesh_obj_bytes(&target.bytes, &SourceTransform::identity()).unwrap();
+        assert_eq!(live.position(1), mesh.position(1));
+    }
+}
+
+#[test]
+fn repeated_vertex_faces_round_trip_in_every_corner_order() {
+    for tiny in ["1e-12", "1e-20"] {
+        for face in ["1 2 2", "2 1 2", "2 2 1", "1 1 2", "1 2 1", "2 1 1"] {
+            let input = format!("v 1 0 0\nv {tiny} 0 0\nv 0 1 0\nf 1 2 3\nf {face}\n");
+            let mesh = read(&input);
+            let text = export(&mesh);
+            assert!(text.ends_with(&format!("f 1 2 3\nf {face}\n")));
+            let live = read(&text);
+            assert_eq!(live.faces().iter().count(), 2);
+            for id in 0..2 {
+                assert_eq!(live.triangle(id), mesh.triangle(id));
+            }
+            assert_eq!(export(&live), text);
+        }
+    }
+}
+
+#[test]
+fn zero_products_certify_flat_edges_but_do_not_excuse_a_lost_height() {
+    // Distinct indices exercise the interval product even for a flat face.
+    let flat = "v 1 0 0\nv 1e-12 0 0\nv 0 0 0\nf 1 2 3\n";
+    let text = export(&read(flat));
+    assert_eq!(read(&text).triangle(0), Ok([0, 1, 2]));
+    // A nonzero height rounds to zero in f32, even after anchoring.
+    reject(
+        "v 1 0 0\nv 1e-12 1e-50 0\nv 0 0 0\nf 1 2 3\n",
+        2,
+        Problem::Precision("triangle"),
+    );
+}
+
 #[test]
 fn compaction_checks_the_live_box_before_publishing_any_bytes() {
     let input = "v 10000000000.1 0 0\nv 10000000001.1 0 0\nv 10000000000.1 1 0\nv 10000000010.1 1 0\nf 1 2 3\nf 2 4 3\n";
     let mut mesh = read(input);
     assert_eq!(export(&mesh), input);
     mesh.delete_vertex(3).unwrap(); // D shrinks from sqrt(101) to sqrt(2).
-    let mut bytes = Vec::new();
     assert!(matches!(
-        write_mesh_obj_writer(&mesh, &mut bytes),
-        Err(MeshObjError::Input {
+        reject_before_write(&mesh),
+        MeshObjError::Input {
             line: 2,
             problem: Problem::Precision("v")
-        })
+        }
     ));
-    assert!(bytes.is_empty());
 
     let mut exact = read(&input.replace(".1 ", ".125 "));
     exact.delete_vertex(3).unwrap();
