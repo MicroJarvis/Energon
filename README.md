@@ -66,6 +66,13 @@ python3 tools/test_license_audit.py -v
 | `missing` | `vendor/direct/Cargo.toml` 的直接依赖缺失许可 |
 | `unregistered` / `shader-forbidden` / `shader-missing` | `crates/gpu/shaders/probe.wgsl` 未登记、非商用或缺失许可 |
 
+## 统一对象表与列存（M0-B1）
+
+- `energon_domain::Scene` 是 `ObjectTable<Mesh, Gaussians>`。`insert` 返回句柄，`short_id` 取会话内的 `m1`、`g1` 等短名。`get`、`get_mut` 和 `remove` 都接受短名或句柄。删除后分别返回 `InvalidShortId` 和 `StaleHandle`。分叉快照共用短名分配器，进程内的代次严格递增，允许跳号，耗尽返回 `IdExhausted`。
+- `energon_core::Column<f32>` 和 `Column<u32>` 每页 4096 项、64 字节对齐。`read` 和 `write` 先校验整个范围，末端允许空切片，扩展用 `extend_from_slice`。克隆共享页表，首写分离共享页表和触及的数据页。B2 可在同时借用的根之间按 `page_ids()` 去重，每个唯一数据页计 `PAGE_BYTES`，页表和分配器开销另计。
+- `Mesh::new` 验证顶点、三角面和面角列。面 `f` 使用从 `3*f` 起的三个角点，删除顶点会同时标记关联面失活。`Gaussians::new` 校验各标量列行数和 SH0–3 对应的 0、9、24、45 个高阶列。两类对象均保留失活行，按域调用 `ActiveRows::iter` 只枚举有效行。
+- G1 通过 `SceneSnapshot::read_at(rev)` 借用指定版本，版本错误返回 `None`。从对象的 `columns()` 取各列的 `chunks()` 获取只读有效长度切片，同时上传对应活跃位的 `words().chunks()`。原始切片保留失活行，尾页不含填充。示例见 [场景集成测试](crates/domain/tests/scene.rs)。场景提交和预算预留由 B2 负责，设备上传由 G1 负责。
+
 ## 已锁定项目基线（2026-12-26）
 
 - **产品定位**：借鉴 Sculta 的 Agent 协作范式（极少常驻工具、按需能力发现、管道/批量紧凑指令、语义与属性选区、内联数值契约、Delta-first 回执、严格事务回滚、默认零图），核心瞄准**已有 3D 模型（Mesh + 3DGS）**的处理、编辑、变形与渲染。

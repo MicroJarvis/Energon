@@ -1,5 +1,22 @@
 //! Versioned reads shared by CPU operations and output adapters.
 
+mod active;
+mod column;
+mod table;
+
+pub use active::ActiveRows;
+pub use column::{Column, PAGE_BYTES, PAGE_LEN, PageId, Scalar};
+pub use table::{Handle, Key, Object, ObjectTable};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageError {
+    OutOfBounds,
+    InactiveRow,
+    InvalidShortId,
+    StaleHandle,
+    IdExhausted,
+}
+
 pub struct Snapshot<T> {
     revision: u64,
     data: T,
