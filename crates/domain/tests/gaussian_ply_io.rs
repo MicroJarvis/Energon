@@ -13,6 +13,9 @@ use std::io::{self, Cursor, Read};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "gaussian_ply_io/world_box.rs"]
+mod world_box;
+
 fn benchmarks_m0_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")

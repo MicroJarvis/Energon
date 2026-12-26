@@ -25,7 +25,7 @@ pub use gaussian::{
 };
 pub use gaussian_ply::{
     GaussianPlyDocument, GaussianPlyExportOptions, GaussianPlyImportOptions, GaussianPlyIoError,
-    GaussianPlyWriteSummary, MAX_PLY_HEADER_BYTES, STREAM_READ_BUFFER_MAX_BYTES,
+    GaussianPlyWriteSummary, MAX_PLY_HEADER_BYTES, STREAM_READ_BUFFER_MAX_BYTES, WorldCropError,
     format_ply_frame_comments, parse_ply_frame_comments, read_gaussian_ply_bytes,
     read_gaussian_ply_path, read_gaussian_ply_reader, write_gaussian_ply_bytes,
     write_gaussian_ply_document_bytes, write_gaussian_ply_document_path,
