@@ -31,6 +31,8 @@ pub enum Binning {
     /// Alpha always uses equal widths on [0, 1].
     UnitInterval,
     /// Scales and anisotropy use equal widths on [ln(min), ln(max)].
+    /// Each lower bound must be reached in both log and linear units.
+    /// If the cuts coalesce in f64, measure log distances relative to min.
     /// A constant positive sample goes in bin 0.
     Logarithmic,
 }
@@ -103,13 +105,29 @@ pub struct GaussianDiagnostics {
     pub warnings: ShapeWarnings,
 }
 
-/// Scan the borrowed columns once, then reduce the per-metric samples.
+/// Scan the borrowed columns, then reduce the per-metric samples.
 /// Scratch space and running time are linear in the active sample count
 /// for a fixed SH degree, plus the scan of the active mask.
 #[must_use]
 pub fn diagnose(gaussians: &Gaussians) -> GaussianDiagnostics {
     let columns = gaussians.columns();
     let active_count = gaussians.active_count();
+    // Dense SH3 has 45 rest columns. Check contiguous pages first so the
+    // row loop only revisits columns with faults to locate each component.
+    // With tombstones, read exclusively through the active iterator below.
+    let dense = active_count == columns.opacity_logits.len();
+    let rest_to_check: Vec<_> = columns
+        .sh_rest
+        .iter()
+        .enumerate()
+        .filter(|(_, col)| {
+            !dense
+                || col.chunks().any(|page| {
+                    // A non-short-circuit reduction allows vectorization within each page.
+                    page.iter().fold(false, |bad, v| bad | !v.is_finite())
+                })
+        })
+        .collect();
     let mut alpha = Vec::with_capacity(active_count);
     let mut scale_rows = Vec::with_capacity(active_count);
     let [mut largest, mut middle, mut smallest, mut ratios] =
@@ -146,7 +164,7 @@ pub fn diagnose(gaussians: &Gaussians) -> GaussianDiagnostics {
         for (i, dc) in columns.sh_dc.iter().enumerate() {
             read(dc, Parameter::ShDc(i));
         }
-        for (i, rest) in columns.sh_rest.iter().enumerate() {
+        for &(i, rest) in &rest_to_check {
             read(rest, Parameter::ShRest(i));
         }
 
@@ -243,21 +261,7 @@ fn distribution(mut values: Vec<f64>, binning: Binning) -> Distribution {
     } else if min == max {
         histogram[0] = count;
     } else {
-        // Avoid max / min overflow across the full exponent range and
-        // cancellation when distinct values have the same rounded logarithm.
-        let base = min.ln();
-        let distance = |x: f64| {
-            if max - min < min {
-                ((x - min) / min).ln_1p()
-            } else {
-                x.ln() - base
-            }
-        };
-        let span = distance(max);
-        for &x in &values {
-            let t = distance(x) / span;
-            histogram[((t * BINS as f64) as usize).min(BINS - 1)] += 1;
-        }
+        histogram = log_histogram(&values, min, max);
     }
     let mut percentile = |p| {
         if min == max {
@@ -281,6 +285,42 @@ fn distribution(mut values: Vec<f64>, binning: Binning) -> Distribution {
         binning,
         histogram,
     }
+}
+
+fn log_histogram(values: &[f64], min: f64, max: f64) -> [usize; BINS] {
+    // Compare directly to the 63 internal cuts. Normalizing each sample by
+    // subtraction and division can round an exact edge down or its neighbor up.
+    let lo = min.ln();
+    let hi = max.ln();
+    let mut cuts: [f64; BINS - 1] = array::from_fn(|i| {
+        let t = (i + 1) as f64 / BINS as f64;
+        let log_cut = lo * (1.0 - t) + hi * t;
+        // Adjacent values can have identical logs. Compare in linear units,
+        // but skip a rounded-down cut if its log is still below the edge.
+        let cut = log_cut.exp();
+        if cut.ln() < log_cut {
+            cut.next_up()
+        } else {
+            cut
+        }
+    });
+    // Only form relative distances when the cuts collide. Forming max/min
+    // unconditionally could overflow for large exponent ranges.
+    let relative = cuts[0] <= min || cuts[BINS - 2] >= max || cuts.windows(2).any(|w| w[0] >= w[1]);
+    if relative {
+        let step = ((max - min) / min).ln_1p() / BINS as f64;
+        cuts = array::from_fn(|i| step * (i + 1) as f64);
+    }
+    let mut histogram = [0; BINS];
+    for &x in values {
+        let value = if relative {
+            ((x - min) / min).ln_1p()
+        } else {
+            x
+        };
+        histogram[cuts.partition_point(|&cut| cut <= value)] += 1;
+    }
+    histogram
 }
 
 fn quantile(values: &mut [f64], percent: u64) -> f64 {

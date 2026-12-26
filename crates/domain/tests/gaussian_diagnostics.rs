@@ -107,6 +107,88 @@ fn no_finite_logits_still_preserves_narrow_scale_distributions() {
 }
 
 #[test]
+fn exact_log_midpoint_and_its_neighbors_stay_on_the_correct_side() {
+    // The review case has a log span below ln(2). Dividing two ln_1p
+    // distances rounds the middle coordinate to 31.999999999999996.
+    let mid = -7.28125_f32;
+    let mut g = scene(6, 2);
+    for (i, x) in [
+        -1951.0 / 256.0,
+        mid.next_down(),
+        mid,
+        mid,
+        mid.next_up(),
+        -1777.0 / 256.0,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        g.set_log_scale(i as u32, [x; 3]).unwrap();
+    }
+    let report = diagnose(&g);
+    for d in [&report.scale_max, &report.scale_mid, &report.scale_min] {
+        check_bins(d, &[(0, 1), (31, 1), (32, 3), (63, 1)]);
+    }
+}
+
+#[test]
+fn adjacent_linear_samples_across_a_wide_log_span_are_distinct() {
+    // The values next to 1 are distinct in f64, but adding 64 to their
+    // logarithms rounds both to 64. The lower neighbor belongs to bin 31.
+    let mut g = scene(5, 0);
+    let step = f64::EPSILON as f32;
+    for (i, x) in [-64., -step / 2., 0., step, 64.].into_iter().enumerate() {
+        g.set_log_scale(i as u32, [x; 3]).unwrap();
+    }
+    let report = diagnose(&g);
+    check_bins(&report.scale_max, &[(0, 1), (31, 1), (32, 2), (63, 1)]);
+}
+
+#[test]
+fn narrow_log_cuts_rounding_to_one_can_lie_on_either_side_of_it() {
+    // In both cases exp(midpoint) rounds to 1. The exact product of the
+    // measured endpoints tells which side of the geometric mean 1 lies on.
+    for (span, bin) in [(1e-12_f32, 31), (1e-10_f32, 32)] {
+        let mut g = scene(3, 0);
+        for (row, x) in [-span, 0., span].into_iter().enumerate() {
+            g.set_log_scale(row as u32, [x; 3]).unwrap();
+        }
+        let d = diagnose(&g).scale_max;
+        let s = d.statistics.unwrap();
+        assert_eq!(s.p50, 1.0);
+        assert_eq!(s.min.mul_add(s.max, -1.0) > 0., bin == 31);
+        check_bins(&d, &[(0, 1), (bin, 1), (63, 1)]);
+    }
+}
+
+#[test]
+fn adjacent_anisotropies_with_identical_rounded_logs_keep_their_order() {
+    let mut g = scene(5, 0);
+    let step = f64::EPSILON as f32;
+    for (i, (hi, lo)) in [(4., 0.), (8., step), (8., 0.), (8., -step / 2.), (12., 0.)]
+        .into_iter()
+        .enumerate()
+    {
+        g.set_log_scale(i as u32, [hi, 1., lo]).unwrap();
+    }
+    // All three central ratios have ln(r) == 8 in f64. The first one
+    // is the representable value immediately below exp(8).
+    check_bins(
+        &diagnose(&g).anisotropy,
+        &[(0, 1), (31, 1), (32, 2), (63, 1)],
+    );
+
+    g.delete(0).unwrap();
+    g.delete(4).unwrap();
+    let narrow = diagnose(&g).anisotropy;
+    let s = narrow.statistics.unwrap();
+    assert_eq!(s.min, s.p50.next_down());
+    assert_eq!(s.max, s.p50.next_up());
+    assert_eq!([s.min, s.p50, s.max].map(f64::ln), [8.; 3]);
+    check_bins(&narrow, &[(0, 1), (32, 1), (63, 1)]);
+}
+
+#[test]
 fn all_64_bins_include_left_edges_and_the_final_maximum() {
     let mut g = scene(65, 0);
     for row in 0..65 {
@@ -175,6 +257,28 @@ fn percentiles_use_exact_order_statistics_and_interpolate_in_linear_units() {
             max: 1.,
         }
     );
+}
+
+#[test]
+fn dense_and_masked_sh_checks_report_the_same_active_faults() {
+    let last = PAGE_LEN as u32;
+    let mut g = scene(PAGE_LEN + 1, 3);
+    g.set_sh_rest(0, 44, f32::NAN).unwrap();
+    g.set_sh_rest(last, 7, f32::NEG_INFINITY).unwrap();
+    g.set_sh_rest(last, 44, f32::INFINITY).unwrap();
+    let dense = diagnose(&g);
+    assert_eq!(dense.invalid.rows, [0, last]);
+    assert_eq!(
+        dense.invalid.non_finite,
+        [
+            (0, Parameter::ShRest(44)),
+            (last, Parameter::ShRest(7)),
+            (last, Parameter::ShRest(44)),
+        ]
+    );
+    g.set_sh_rest(1, 1, f32::NAN).unwrap();
+    g.delete(1).unwrap();
+    assert_eq!(diagnose(&g).invalid, dense.invalid);
 }
 
 #[test]
