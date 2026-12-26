@@ -2,10 +2,11 @@ use energon_core::{Column, PAGE_LEN};
 use energon_domain::{
     AxisConvention, ContractError, ContractStage, FrameMetadata, FrameRequirement, GaussianColumns,
     GaussianPlyExportOptions, GaussianPlyImportOptions, GaussianSample, Gaussians, LengthUnit,
-    LogScale, Mat3, Mat4, OpacityLogit, PlyShPolicy, QuaternionWxyz, SH3_REST_TOTAL_RGB, ShDegree,
-    SignedAxis, SourceTransform, eval_sh_rgb, parse_ply_header, read_gaussian_ply_bytes,
-    read_gaussian_ply_path, read_gaussian_ply_reader, validate_ply_bytes, write_gaussian_ply_bytes,
-    write_gaussian_ply_document_bytes, write_gaussian_ply_path, write_gaussian_ply_writer,
+    LogScale, Mat3, Mat4, OpacityLogit, PlyShPolicy, QuaternionWxyz, SH3_REST_TOTAL_RGB,
+    STREAM_READ_BUFFER_MAX_BYTES, ShDegree, SignedAxis, SourceTransform, eval_sh_rgb,
+    parse_ply_header, read_gaussian_ply_bytes, read_gaussian_ply_path, read_gaussian_ply_reader,
+    sigmoid, validate_ply_bytes, write_gaussian_ply_bytes, write_gaussian_ply_document_bytes,
+    write_gaussian_ply_path, write_gaussian_ply_writer,
 };
 use std::fs;
 use std::io::{self, Cursor, Read};
@@ -125,19 +126,41 @@ fn parse_raw_standard_records(bytes: &[u8], rest_count: usize) -> Vec<RawGaussia
 
 #[derive(Debug, Default)]
 struct RoundTripMetrics {
+    world_aabb_diag_m: f64,
+    world_eps_m: f64,
+    max_world_center_err_m: f64,
     max_center_abs: f64,
     max_center_rel: f64,
     max_quat_deg: f64,
     max_scale_abs: f64,
+    max_linear_scale_rel: f64,
     max_opacity_abs: f64,
+    max_alpha_abs: f64,
     max_dc_abs: f64,
+    max_dc_rel: f64,
     max_rest_abs: f64,
+    max_rest_rel: f64,
 }
 
-fn compare_raw_records(expected: &[RawGaussian], actual: &[RawGaussian]) -> RoundTripMetrics {
+fn compare_raw_records_in_world(
+    expected: &[RawGaussian],
+    actual: &[RawGaussian],
+    tx: &SourceTransform,
+) -> RoundTripMetrics {
     assert_eq!(expected.len(), actual.len());
     let mut m = RoundTripMetrics::default();
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+
     for (a, b) in expected.iter().zip(actual.iter()) {
+        let wa = tx.source_to_world_point(a.pos.map(f64::from)).unwrap();
+        let wb = tx.source_to_world_point(b.pos.map(f64::from)).unwrap();
+        for axis in 0..3 {
+            lo[axis] = lo[axis].min(wa[axis]);
+            hi[axis] = hi[axis].max(wa[axis]);
+        }
+        m.max_world_center_err_m = m.max_world_center_err_m.max(vec3_dist(wa, wb));
+
         let dx = f64::from(a.pos[0]) - f64::from(b.pos[0]);
         let dy = f64::from(a.pos[1]) - f64::from(b.pos[1]);
         let dz = f64::from(a.pos[2]) - f64::from(b.pos[2]);
@@ -167,23 +190,46 @@ fn compare_raw_records(expected: &[RawGaussian], actual: &[RawGaussian]) -> Roun
         m.max_quat_deg = m.max_quat_deg.max(qa.angular_error_deg(qb));
 
         for i in 0..3 {
-            m.max_scale_abs = m
-                .max_scale_abs
-                .max((f64::from(a.scale[i]) - f64::from(b.scale[i])).abs());
-            m.max_dc_abs = m
-                .max_dc_abs
-                .max((f64::from(a.dc[i]) - f64::from(b.dc[i])).abs());
+            let sa = f64::from(a.scale[i]);
+            let sb = f64::from(b.scale[i]);
+            m.max_scale_abs = m.max_scale_abs.max((sa - sb).abs());
+            let lin_a = sa.exp();
+            let lin_b = sb.exp();
+            m.max_linear_scale_rel = m.max_linear_scale_rel.max((lin_a - lin_b).abs() / lin_a);
+
+            let dca = f64::from(a.dc[i]);
+            let dcb = f64::from(b.dc[i]);
+            let dc_err = (dca - dcb).abs();
+            m.max_dc_abs = m.max_dc_abs.max(dc_err);
+            m.max_dc_rel = m.max_dc_rel.max(dc_err / dca.abs().max(1.0));
         }
-        m.max_opacity_abs = m
-            .max_opacity_abs
-            .max((f64::from(a.opacity) - f64::from(b.opacity)).abs());
+        let opa = f64::from(a.opacity);
+        let opb = f64::from(b.opacity);
+        m.max_opacity_abs = m.max_opacity_abs.max((opa - opb).abs());
+        m.max_alpha_abs = m
+            .max_alpha_abs
+            .max((sigmoid(opa).unwrap() - sigmoid(opb).unwrap()).abs());
 
         assert_eq!(a.rest.len(), b.rest.len());
         for (&ra, &rb) in a.rest.iter().zip(b.rest.iter()) {
-            m.max_rest_abs = m.max_rest_abs.max((f64::from(ra) - f64::from(rb)).abs());
+            let fa = f64::from(ra);
+            let fb = f64::from(rb);
+            let err = (fa - fb).abs();
+            m.max_rest_abs = m.max_rest_abs.max(err);
+            m.max_rest_rel = m.max_rest_rel.max(err / fa.abs().max(1.0));
         }
     }
+
+    if !expected.is_empty() {
+        m.world_aabb_diag_m = vec3_dist(lo, hi);
+        // Frozen PRD P0 contract (docs/02-prd-v1.md, benchmarks/m0/README.md): eps = 1e-6 * D.
+        m.world_eps_m = 1e-6 * m.world_aabb_diag_m;
+    }
     m
+}
+
+fn compare_raw_records(expected: &[RawGaussian], actual: &[RawGaussian]) -> RoundTripMetrics {
+    compare_raw_records_in_world(expected, actual, &SourceTransform::identity())
 }
 
 fn vec3_dist(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -308,9 +354,9 @@ fn roundtrip_m0_sh0_room_and_sh3_multipage_with_golden_c1_probes() {
         vec![PAGE_LEN, 5000 - PAGE_LEN]
     );
 
-    // Check C1.room_probe (id 9) directly in canonical Gaussians SoA storage.
-    let c9 = doc.gaussians.center(9).unwrap();
-    assert!(vec3_dist(c9.map(f64::from), [-1.0, 1.0, 1.0]) < 1e-6);
+    // Check C1.room_probe (id 9) directly in canonical world meters (origin-shifted + origin_shift).
+    let c9 = doc.world_center(9).unwrap();
+    assert!(vec3_dist(c9, [-1.0, 1.0, 1.0]) < 1e-6);
     let s9 = doc.gaussians.log_scale(9).unwrap();
     let expected_sigma = [0.027_182_818_284_590_453, 0.01, 0.003_678_794_411_714_423_4];
     assert!(vec3_dist(s9.map(|v| f64::from(v).exp()), expected_sigma) < 1e-7);
@@ -363,19 +409,26 @@ fn roundtrip_m0_sh0_room_and_sh3_multipage_with_golden_c1_probes() {
     assert_eq!(reimported.active_count(), 5000);
 
     let raw_exported = parse_raw_standard_records(&exported_bytes, 0);
-    let sh0_metrics = compare_raw_records(&room_records, &raw_exported);
+    let sh0_metrics = compare_raw_records_in_world(
+        &room_records,
+        &raw_exported,
+        doc.source_transform().unwrap(),
+    );
     eprintln!(
-        "[M0 SYNTH] G02-1_5000 (SH0 room): center_rel={:.3e}, quat_deg={:.3e}, scale_abs={:.3e}, opacity_abs={:.3e}, dc_abs={:.3e}",
-        sh0_metrics.max_center_rel,
+        "[M0 SYNTH] G02-1_5000 (SH0 room): world_err={:.3e} m <= eps={:.3e} m (D={:.3} m), quat_deg={:.3e}, scale_abs={:.3e}, opacity_abs={:.3e}, dc_abs={:.3e}",
+        sh0_metrics.max_world_center_err_m,
+        sh0_metrics.world_eps_m,
+        sh0_metrics.world_aabb_diag_m,
         sh0_metrics.max_quat_deg,
         sh0_metrics.max_scale_abs,
         sh0_metrics.max_opacity_abs,
         sh0_metrics.max_dc_abs
     );
     assert!(
-        sh0_metrics.max_center_rel <= 1e-5,
-        "SH0 room center_rel={}",
-        sh0_metrics.max_center_rel
+        sh0_metrics.max_world_center_err_m <= sh0_metrics.world_eps_m,
+        "SH0 room world_err={} > eps={}",
+        sh0_metrics.max_world_center_err_m,
+        sh0_metrics.world_eps_m
     );
     assert!(
         sh0_metrics.max_quat_deg <= 0.01,
@@ -519,14 +572,12 @@ fn roundtrip_non_identity_reflections_rotations_units_and_large_origin_shift() {
             .unwrap(),
         ),
         (
-            "opencv_y_down_mm",
+            "opencv_y_down_mm_no_explicit_shift",
             SourceTransform::from_convention(
                 AxisConvention::OPENCV_Y_DOWN_Z_FWD_RH,
                 LengthUnit::Millimeter,
                 [-0.5, 1.25, -3.5],
             )
-            .unwrap()
-            .with_origin_shift([-0.5, 1.25, -3.5])
             .unwrap(),
         ),
         (
@@ -592,7 +643,9 @@ fn roundtrip_non_identity_reflections_rotations_units_and_large_origin_shift() {
         let opts = GaussianPlyImportOptions::default().with_frame(frame);
         let doc = read_gaussian_ply_bytes(&ply_bytes, &opts).unwrap();
 
-        // Cross-check canonical row 0 against C1's GaussianSample reference implementation!
+        // Cross-check canonical row 0 against C1's GaussianSample reference implementation
+        // using the document's resolved (auto-anchored) SourceTransform!
+        let doc_tx = doc.source_transform().unwrap();
         let ref_sample = GaussianSample::new(
             records[0].pos.map(f64::from),
             records[0].dc.map(f64::from),
@@ -602,15 +655,12 @@ fn roundtrip_non_identity_reflections_rotations_units_and_large_origin_shift() {
             QuaternionWxyz::from_raw(records[0].rot.map(f64::from)).unwrap(),
         )
         .unwrap()
-        .transform_to_shifted_canonical(&tx)
+        .transform_to_canonical(doc_tx)
         .unwrap();
 
         assert!(
-            vec3_dist(
-                doc.gaussians.center(0).unwrap().map(f64::from),
-                ref_sample.position
-            ) < 1e-5,
-            "{label}: canonical position mismatch"
+            vec3_dist(doc.world_center(0).unwrap(), ref_sample.position) < 1e-6,
+            "{label}: canonical world position mismatch"
         );
         let got_q0 =
             QuaternionWxyz::from_raw(doc.gaussians.rotation_wxyz(0).unwrap().map(f64::from))
@@ -633,25 +683,30 @@ fn roundtrip_non_identity_reflections_rotations_units_and_large_origin_shift() {
             write_gaussian_ply_document_bytes(&doc, &GaussianPlyExportOptions::default()).unwrap();
         let reimported =
             read_gaussian_ply_bytes(&exported, &GaussianPlyImportOptions::default()).unwrap();
-        assert_eq!(reimported.source_transform.as_ref(), Some(&tx), "{label}");
+        assert_eq!(reimported.frame, doc.frame, "{label}");
+        assert_eq!(reimported.source_transform, doc.source_transform, "{label}");
         assert_eq!(reimported.active_count(), records.len());
         assert_eq!(reimported.sh_degree(), ShDegree::Sh3);
 
         let raw_out = parse_raw_standard_records(&exported, 45);
-        let m = compare_raw_records(&records, &raw_out);
+        let m = compare_raw_records_in_world(&records, &raw_out, doc_tx);
         eprintln!(
-            "[TX] {label}: center_rel={:.3e}, quat_deg={:.3e}, scale_abs={:.3e}, opacity_abs={:.3e}, dc_abs={:.3e}, rest_abs={:.3e}",
-            m.max_center_rel,
+            "[TX] {label}: world_err={:.3e} m <= eps={:.3e} m (D={:.6} m), quat_deg={:.3e}, lin_scale_rel={:.3e}, alpha_abs={:.3e}, dc_rel={:.3e}, rest_rel={:.3e}",
+            m.max_world_center_err_m,
+            m.world_eps_m,
+            m.world_aabb_diag_m,
             m.max_quat_deg,
-            m.max_scale_abs,
-            m.max_opacity_abs,
-            m.max_dc_abs,
-            m.max_rest_abs
+            m.max_linear_scale_rel,
+            m.max_alpha_abs,
+            m.max_dc_rel,
+            m.max_rest_rel
         );
         assert!(
-            m.max_center_rel <= 1e-5,
-            "{label}: center_rel={}",
-            m.max_center_rel
+            m.max_world_center_err_m <= m.world_eps_m,
+            "{label}: world_err={} > eps={} (D={})",
+            m.max_world_center_err_m,
+            m.world_eps_m,
+            m.world_aabb_diag_m
         );
         assert!(
             m.max_quat_deg <= 0.01,
@@ -659,24 +714,93 @@ fn roundtrip_non_identity_reflections_rotations_units_and_large_origin_shift() {
             m.max_quat_deg
         );
         assert!(
-            m.max_scale_abs <= 1e-5,
-            "{label}: scale_abs={}",
-            m.max_scale_abs
+            m.max_linear_scale_rel <= 1e-5,
+            "{label}: lin_scale_rel={}",
+            m.max_linear_scale_rel
         );
         assert!(
-            m.max_opacity_abs <= 1e-6,
-            "{label}: opacity_abs={}",
-            m.max_opacity_abs
+            m.max_alpha_abs <= 1e-5,
+            "{label}: alpha_abs={}",
+            m.max_alpha_abs
         );
-        assert!(m.max_dc_abs <= 1e-6, "{label}: dc_abs={}", m.max_dc_abs);
+        assert!(m.max_dc_rel <= 1e-5, "{label}: dc_rel={}", m.max_dc_rel);
         assert!(
-            m.max_rest_abs <= 1e-5,
-            "{label}: rest_abs={}",
-            m.max_rest_abs
+            m.max_rest_rel <= 1e-5,
+            "{label}: rest_rel={}",
+            m.max_rest_rel
         );
     }
 
-    // General non-uniform affine shear transform (exercises SVD + polar SH path on import & export).
+    // 33-row Z-up cm control fixture (translation [1, -2, 3], no explicit origin_shift)
+    // verifying both bytes and streaming reader pass world AABB eps = 1e-6 * D on every row!
+    let records_33: Vec<RawGaussian> = (0..33)
+        .map(|i| {
+            let t = i as f32;
+            let q = QuaternionWxyz::from_raw([
+                0.65 + 0.01 * f64::from(t),
+                -0.25 + 0.02 * f64::from(t),
+                0.35 - 0.01 * f64::from(t),
+                -0.45 + 0.015 * f64::from(t),
+            ])
+            .unwrap()
+            .as_array()
+            .map(|v| v as f32);
+            RawGaussian {
+                pos: [1.1 + 0.08 * t, -2.3 + 0.06 * t, 3.6 - 0.075 * t],
+                dc: [0.2 - 0.01 * t, -0.1 + 0.015 * t, 0.4 - 0.005 * t],
+                rest: (0..45)
+                    .map(|k| {
+                        ((k as f32 - 22.0) * 0.025 + t * 0.003)
+                            * if k % 2 == 0 { 1.0 } else { -1.0 }
+                    })
+                    .collect(),
+                opacity: -2.5 + 0.2 * t,
+                scale: [-2.0 - 0.05 * t, -3.5 + 0.04 * t, -5.0 + 0.03 * t],
+                rot: q,
+            }
+        })
+        .collect();
+    let ply_33 = build_standard_gaussian_ply(&records_33, 45);
+    let tx_zup_cm = SourceTransform::from_convention(
+        AxisConvention::Z_UP_RH,
+        LengthUnit::Centimeter,
+        [1.0, -2.0, 3.0],
+    )
+    .unwrap();
+    let frame_zup_cm = FrameMetadata {
+        unit: Some(LengthUnit::Centimeter),
+        source_up: Some(SignedAxis::PosZ),
+        source_to_canonical: Some(tx_zup_cm.source_to_canonical()),
+        canonical_to_source: Some(tx_zup_cm.canonical_to_source()),
+        origin_shift: [0.0; 3],
+    };
+    let doc_33 = read_gaussian_ply_reader(
+        Cursor::new(&ply_33),
+        &GaussianPlyImportOptions::default().with_frame(frame_zup_cm),
+    )
+    .unwrap();
+    let exp_33 =
+        write_gaussian_ply_document_bytes(&doc_33, &GaussianPlyExportOptions::default()).unwrap();
+    let re_33 = read_gaussian_ply_bytes(&exp_33, &GaussianPlyImportOptions::default()).unwrap();
+    assert_eq!(re_33.frame, doc_33.frame);
+    let m33 = compare_raw_records_in_world(
+        &records_33,
+        &parse_raw_standard_records(&exp_33, 45),
+        doc_33.source_transform().unwrap(),
+    );
+    eprintln!(
+        "[TX] z_up_rh_cm_33rows: world_err={:.3e} m <= eps={:.3e} m (D={:.6} m), quat_deg={:.3e}, lin_scale_rel={:.3e}",
+        m33.max_world_center_err_m,
+        m33.world_eps_m,
+        m33.world_aabb_diag_m,
+        m33.max_quat_deg,
+        m33.max_linear_scale_rel
+    );
+    assert!(m33.max_world_center_err_m <= m33.world_eps_m);
+    assert!(m33.max_quat_deg <= 0.01);
+    assert!(m33.max_linear_scale_rel <= 1e-5);
+
+    // General non-uniform affine shear transform: verify ALL 32 rows (including unsorted scales on row 31).
     let shear = Mat3::from_cols([[1.5, 0.2, 0.0], [0.0, 0.7, -0.3], [0.1, 0.0, 2.0]]);
     let tx_shear = SourceTransform::from_matrix(
         Mat4::from_linear_translation(shear, [0.5, -1.0, 2.0]),
@@ -696,57 +820,82 @@ fn roundtrip_non_identity_reflections_rotations_units_and_large_origin_shift() {
         &GaussianPlyImportOptions::default().with_frame(frame_shear),
     )
     .unwrap();
-    // Verify canonical covariance matches A * Sigma * A^T on row 0.
-    let src0 = GaussianSample::new(
-        records[0].pos.map(f64::from),
-        records[0].dc.map(f64::from),
-        records[0].rest.iter().map(|&v| f64::from(v)).collect(),
-        OpacityLogit::new(f64::from(records[0].opacity)).unwrap(),
-        LogScale::new(records[0].scale.map(f64::from)).unwrap(),
-        QuaternionWxyz::from_raw(records[0].rot.map(f64::from)).unwrap(),
-    )
-    .unwrap();
-    let can0 = GaussianSample::new(
-        doc_shear.gaussians.center(0).unwrap().map(f64::from),
-        doc_shear.gaussians.sh_dc(0).unwrap().map(f64::from),
-        (0..45)
-            .map(|k| f64::from(doc_shear.gaussians.sh_rest(0, k).unwrap()))
-            .collect(),
-        OpacityLogit::new(f64::from(doc_shear.gaussians.opacity_logit(0).unwrap())).unwrap(),
-        LogScale::new(doc_shear.gaussians.log_scale(0).unwrap().map(f64::from)).unwrap(),
-        QuaternionWxyz::from_raw(doc_shear.gaussians.rotation_wxyz(0).unwrap().map(f64::from))
+    // Verify canonical covariance matches A * Sigma * A^T on EVERY row!
+    for (row_i, rec) in records.iter().enumerate() {
+        let src_s = GaussianSample::new(
+            rec.pos.map(f64::from),
+            rec.dc.map(f64::from),
+            rec.rest.iter().map(|&v| f64::from(v)).collect(),
+            OpacityLogit::new(f64::from(rec.opacity)).unwrap(),
+            LogScale::new(rec.scale.map(f64::from)).unwrap(),
+            QuaternionWxyz::from_raw(rec.rot.map(f64::from)).unwrap(),
+        )
+        .unwrap();
+        let r_u32 = row_i as u32;
+        let can_s = GaussianSample::new(
+            doc_shear.world_center(r_u32).unwrap(),
+            doc_shear.gaussians.sh_dc(r_u32).unwrap().map(f64::from),
+            (0..45)
+                .map(|k| f64::from(doc_shear.gaussians.sh_rest(r_u32, k).unwrap()))
+                .collect(),
+            OpacityLogit::new(f64::from(doc_shear.gaussians.opacity_logit(r_u32).unwrap()))
+                .unwrap(),
+            LogScale::new(doc_shear.gaussians.log_scale(r_u32).unwrap().map(f64::from)).unwrap(),
+            QuaternionWxyz::from_raw(
+                doc_shear
+                    .gaussians
+                    .rotation_wxyz(r_u32)
+                    .unwrap()
+                    .map(f64::from),
+            )
             .unwrap(),
-    )
-    .unwrap();
-    let expected_cov = shear
-        .mul_mat(&src0.covariance())
-        .mul_mat(&shear.transpose());
-    assert!(can0.covariance().max_abs_diff(&expected_cov) < 1e-6);
+        )
+        .unwrap();
+        let expected_cov = shear
+            .mul_mat(&src_s.covariance())
+            .mul_mat(&shear.transpose());
+        assert!(
+            can_s.covariance().max_abs_diff(&expected_cov) < 1e-6,
+            "shear canonical covariance mismatch at row {row_i}"
+        );
+    }
 
-    // Export and check recovered source covariance + centers + SH colors.
+    // Export + independent re-import and assert EVERY SINGLE ROW (all 32 rows!) meets PRD P0 bars!
     let exported_shear =
         write_gaussian_ply_document_bytes(&doc_shear, &GaussianPlyExportOptions::default())
             .unwrap();
+    let reimported_shear =
+        read_gaussian_ply_bytes(&exported_shear, &GaussianPlyImportOptions::default()).unwrap();
+    assert_eq!(reimported_shear.frame, doc_shear.frame);
     let raw_shear = parse_raw_standard_records(&exported_shear, 45);
-    let rec0_back = GaussianSample::new(
-        raw_shear[0].pos.map(f64::from),
-        raw_shear[0].dc.map(f64::from),
-        raw_shear[0].rest.iter().map(|&v| f64::from(v)).collect(),
-        OpacityLogit::new(f64::from(raw_shear[0].opacity)).unwrap(),
-        LogScale::new(raw_shear[0].scale.map(f64::from)).unwrap(),
-        QuaternionWxyz::from_raw(raw_shear[0].rot.map(f64::from)).unwrap(),
-    )
-    .unwrap();
-    assert!(vec3_dist(rec0_back.position, src0.position) < 1e-5);
-    assert!(rec0_back.covariance().max_abs_diff(&src0.covariance()) < 1e-6);
-    assert!(
-        vec3_dist(
-            rec0_back
-                .eval_color([2.0 / 7.0, -3.0 / 7.0, 6.0 / 7.0])
-                .unwrap(),
-            src0.eval_color([2.0 / 7.0, -3.0 / 7.0, 6.0 / 7.0]).unwrap()
-        ) < 1e-5
+    let m_shear =
+        compare_raw_records_in_world(&records, &raw_shear, doc_shear.source_transform().unwrap());
+    eprintln!(
+        "[SHEAR-32] world_err={:.3e} m <= eps={:.3e} m, quat_deg={:.3e}, lin_scale_rel={:.3e}, scale_abs={:.3e}, alpha_abs={:.3e}, dc_rel={:.3e}, rest_rel={:.3e}",
+        m_shear.max_world_center_err_m,
+        m_shear.world_eps_m,
+        m_shear.max_quat_deg,
+        m_shear.max_linear_scale_rel,
+        m_shear.max_scale_abs,
+        m_shear.max_alpha_abs,
+        m_shear.max_dc_rel,
+        m_shear.max_rest_rel
     );
+    assert!(m_shear.max_world_center_err_m <= m_shear.world_eps_m);
+    assert!(
+        m_shear.max_quat_deg <= 0.01,
+        "shear quat_deg={}",
+        m_shear.max_quat_deg
+    );
+    assert!(
+        m_shear.max_linear_scale_rel <= 1e-5,
+        "shear lin_scale_rel={}",
+        m_shear.max_linear_scale_rel
+    );
+    assert!(m_shear.max_scale_abs <= 1e-5);
+    assert!(m_shear.max_alpha_abs <= 1e-5);
+    assert!(m_shear.max_dc_rel <= 1e-5);
+    assert!(m_shear.max_rest_rel <= 1e-5);
 
     // Large world-coordinate `origin_shift` (1e5 m): verify shifted f32 storage stays near zero
     // AND exact source coordinates recover cleanly on export + independent re-import!
@@ -1727,4 +1876,418 @@ dc_abs={max_dc_abs:.3e}, rest_abs={max_rest_abs:.3e}"
         assert!(max_dc_abs <= 1e-6, "{filename}: dc_abs={max_dc_abs}");
         assert!(max_rest_abs <= 1e-5, "{filename}: rest_abs={max_rest_abs}");
     }
+}
+
+#[test]
+fn shear_roundtrip_preserves_axis_order_scales_orientation_and_degenerate_frames() {
+    // 33-row SH3 fixture mixing all 6 unsorted scale permutations (including exact row 31 from R1),
+    // isotropic spheres (3-fold degenerate), oblate disks & prolate cigars (2-fold degenerate),
+    // and diverse non-axial unit quaternions.
+    let mut records: Vec<RawGaussian> = Vec::with_capacity(33);
+    for i in 0..33 {
+        let t = i as f32;
+        let q = QuaternionWxyz::from_raw([
+            0.7 + 0.02 * f64::from(t),
+            -0.3 + 0.01 * f64::from(t),
+            0.4 - 0.015 * f64::from(t),
+            -0.5 + 0.025 * f64::from(t),
+        ])
+        .unwrap()
+        .as_array()
+        .map(|v| v as f32);
+        let scale = match i {
+            // Degenerate 3-fold (isotropic sphere)
+            0 => [-3.0, -3.0, -3.0],
+            // Degenerate 2-fold (oblate disk on XY, YZ, XZ)
+            1 => [-2.0, -2.0, -5.0],
+            2 => [-5.0, -2.0, -2.0],
+            3 => [-2.0, -5.0, -2.0],
+            // Degenerate 2-fold (prolate cigar along X, Y, Z)
+            4 => [-1.5, -4.5, -4.5],
+            5 => [-4.5, -1.5, -4.5],
+            6 => [-4.5, -4.5, -1.5],
+            // Explicit R1 failing row (unsorted: s1 > s0 > s2)
+            31 => [-3.5500002, -2.26, -4.07],
+            // Explicit cyclic permutation (s2 > s0 > s1)
+            32 => [-3.1, -4.8, -1.9],
+            // Remaining rows cycle through all 6 distinct non-degenerate scale orderings
+            _ => {
+                let a = -1.8 - 0.02 * t;
+                let b = -3.2 - 0.01 * t;
+                let c = -4.8 + 0.01 * t;
+                match i % 6 {
+                    0 => [a, b, c],
+                    1 => [b, a, c],
+                    2 => [c, a, b],
+                    3 => [a, c, b],
+                    4 => [b, c, a],
+                    _ => [c, b, a],
+                }
+            }
+        };
+        records.push(RawGaussian {
+            pos: [1.25 + 0.1 * t, -2.5 + 0.07 * t, 3.75 - 0.09 * t],
+            dc: [0.3 - 0.01 * t, -0.2 + 0.02 * t, 0.5 - 0.005 * t],
+            rest: (0..45)
+                .map(|k| {
+                    ((k as f32 - 22.0) * 0.03 + t * 0.004) * if k % 2 == 0 { 1.0 } else { -1.0 }
+                })
+                .collect(),
+            opacity: -3.0 + 0.2 * t,
+            scale,
+            rot: q,
+        });
+    }
+    let ply_bytes = build_standard_gaussian_ply(&records, 45);
+
+    let shear_cases: [(&str, Mat3, [f64; 3], LengthUnit); 3] = [
+        (
+            "moderate_shear_m",
+            Mat3::from_cols([[1.5, 0.2, 0.0], [0.0, 0.7, -0.3], [0.1, 0.0, 2.0]]),
+            [0.5, -1.0, 2.0],
+            LengthUnit::Meter,
+        ),
+        (
+            "strong_shear_m",
+            Mat3::from_cols([[1.0, 1.2, 0.4], [-0.3, 1.4, 0.8], [0.2, -0.5, 0.9]]),
+            [-3.0, 4.0, -5.0],
+            LengthUnit::Meter,
+        ),
+        (
+            "reflected_shear_cm",
+            Mat3::from_diagonal([1.0, 1.0, -1.0])
+                .mul_mat(&Mat3::from_cols([
+                    [1.5, 0.2, 0.0],
+                    [0.0, 0.7, -0.3],
+                    [0.1, 0.0, 2.0],
+                ]))
+                .scale(0.01),
+            [1.0, -2.0, 3.0],
+            LengthUnit::Centimeter,
+        ),
+    ];
+
+    for (label, linear, translation, unit) in shear_cases {
+        let tx = SourceTransform::from_matrix(
+            Mat4::from_linear_translation(linear, translation),
+            unit,
+            SignedAxis::PosY,
+        )
+        .unwrap();
+        let frame = FrameMetadata {
+            unit: Some(unit),
+            source_up: Some(SignedAxis::PosY),
+            source_to_canonical: Some(tx.source_to_canonical()),
+            canonical_to_source: Some(tx.canonical_to_source()),
+            origin_shift: [0.0; 3],
+        };
+
+        let doc = read_gaussian_ply_bytes(
+            &ply_bytes,
+            &GaussianPlyImportOptions::default().with_frame(frame),
+        )
+        .unwrap();
+        let exported =
+            write_gaussian_ply_document_bytes(&doc, &GaussianPlyExportOptions::default()).unwrap();
+        let reimported =
+            read_gaussian_ply_bytes(&exported, &GaussianPlyImportOptions::default()).unwrap();
+        assert_eq!(reimported.frame, doc.frame, "{label}");
+        assert_eq!(reimported.active_count(), records.len(), "{label}");
+        assert_eq!(reimported.sh_degree(), ShDegree::Sh3, "{label}");
+
+        let raw_out = parse_raw_standard_records(&exported, 45);
+        // Check all 33 rows for world center, per-axis scale, opacity, and SH.
+        let m_all =
+            compare_raw_records_in_world(&records, &raw_out, doc.source_transform().unwrap());
+        // Check strictly non-degenerate rows (7..33, all 6 unsorted scale permutations including
+        // R1 failing row 31 and cyclic row 32) for exact q± geodesic orientation <= 0.01 deg!
+        let m_nondeg = compare_raw_records_in_world(
+            &records[7..],
+            &raw_out[7..],
+            doc.source_transform().unwrap(),
+        );
+        // Check degenerate rows (0 = isotropic sphere, 1..7 = 2-fold disks/cigars):
+        // verify exact covariance, exact per-axis scale slot preservation, and unique-axis angle <= 0.01 deg!
+        let mut max_deg_cov_err = 0.0_f64;
+        let mut max_disk_axis_deg = 0.0_f64;
+        for row_i in 0..7 {
+            let a = &records[row_i];
+            let b = &raw_out[row_i];
+            let sa = GaussianSample::new(
+                a.pos.map(f64::from),
+                a.dc.map(f64::from),
+                a.rest.iter().map(|&v| f64::from(v)).collect(),
+                OpacityLogit::new(f64::from(a.opacity)).unwrap(),
+                LogScale::new(a.scale.map(f64::from)).unwrap(),
+                QuaternionWxyz::from_raw(a.rot.map(f64::from)).unwrap(),
+            )
+            .unwrap();
+            let sb = GaussianSample::new(
+                b.pos.map(f64::from),
+                b.dc.map(f64::from),
+                b.rest.iter().map(|&v| f64::from(v)).collect(),
+                OpacityLogit::new(f64::from(b.opacity)).unwrap(),
+                LogScale::new(b.scale.map(f64::from)).unwrap(),
+                QuaternionWxyz::from_raw(b.rot.map(f64::from)).unwrap(),
+            )
+            .unwrap();
+            max_deg_cov_err = max_deg_cov_err.max(sa.covariance().max_abs_diff(&sb.covariance()));
+            if row_i >= 1 {
+                // Unique axis index for rows 1..=6: [2, 0, 1, 0, 1, 2]
+                let unique_axis = [2usize, 0, 1, 0, 1, 2][row_i - 1];
+                let va = sa.rotation.to_rotation_matrix().col(unique_axis);
+                let vb = sb.rotation.to_rotation_matrix().col(unique_axis);
+                let cos_ang = (va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2])
+                    .abs()
+                    .min(1.0);
+                max_disk_axis_deg = max_disk_axis_deg.max(cos_ang.acos().to_degrees());
+            }
+        }
+        eprintln!(
+            "[SHEAR-33] {label}: world_err={:.3e} m <= eps={:.3e} m, nondeg_quat_deg={:.3e}, disk_axis_deg={:.3e}, deg_cov_err={:.3e}, lin_scale_rel={:.3e}, scale_abs={:.3e}, alpha_abs={:.3e}, dc_rel={:.3e}, rest_rel={:.3e}",
+            m_all.max_world_center_err_m,
+            m_all.world_eps_m,
+            m_nondeg.max_quat_deg,
+            max_disk_axis_deg,
+            max_deg_cov_err,
+            m_all.max_linear_scale_rel,
+            m_all.max_scale_abs,
+            m_all.max_alpha_abs,
+            m_all.max_dc_rel,
+            m_all.max_rest_rel
+        );
+        assert!(
+            m_all.max_world_center_err_m <= m_all.world_eps_m,
+            "{label}: world_err={} > eps={}",
+            m_all.max_world_center_err_m,
+            m_all.world_eps_m
+        );
+        assert!(
+            m_nondeg.max_quat_deg <= 0.01,
+            "{label}: nondeg_quat_deg={}",
+            m_nondeg.max_quat_deg
+        );
+        assert!(
+            max_disk_axis_deg <= 0.01,
+            "{label}: disk_axis_deg={max_disk_axis_deg}"
+        );
+        assert!(
+            max_deg_cov_err <= 1e-6,
+            "{label}: deg_cov_err={max_deg_cov_err}"
+        );
+        assert!(
+            m_all.max_linear_scale_rel <= 1e-5,
+            "{label}: lin_scale_rel={}",
+            m_all.max_linear_scale_rel
+        );
+        assert!(
+            m_all.max_scale_abs <= 1e-5,
+            "{label}: scale_abs={}",
+            m_all.max_scale_abs
+        );
+        assert!(
+            m_all.max_alpha_abs <= 1e-5,
+            "{label}: alpha_abs={}",
+            m_all.max_alpha_abs
+        );
+        assert!(
+            m_all.max_dc_rel <= 1e-5,
+            "{label}: dc_rel={}",
+            m_all.max_dc_rel
+        );
+        assert!(
+            m_all.max_rest_rel <= 1e-5,
+            "{label}: rest_rel={}",
+            m_all.max_rest_rel
+        );
+    }
+}
+
+/// Custom reader that records the maximum buffer slice length ever passed to `Read::read`
+/// and fails the test immediately if any single read asks for `> STREAM_READ_BUFFER_MAX_BYTES`.
+struct BoundedReadSpy<'a> {
+    inner: Cursor<&'a [u8]>,
+    max_buf_len: usize,
+}
+
+impl<'a> BoundedReadSpy<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            inner: Cursor::new(data),
+            max_buf_len: 0,
+        }
+    }
+}
+
+impl Read for BoundedReadSpy<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        assert!(
+            buf.len() <= STREAM_READ_BUFFER_MAX_BYTES,
+            "streaming read requested {} bytes > cap {} bytes",
+            buf.len(),
+            STREAM_READ_BUFFER_MAX_BYTES
+        );
+        self.max_buf_len = self.max_buf_len.max(buf.len());
+        self.inner.read(buf)
+    }
+}
+
+#[test]
+fn wide_row_over_64kib_streams_within_64kib_buffer_cap() {
+    // Construct SH0 (14 floats = 56 B) + 9,000 extra `double` properties (72,000 B) = 72,056 B/row!
+    // Place x/y/z/f_dc before the 9,000 doubles and opacity/scale/rot AFTER them so the Gaussian
+    // payload spans both sides of the 64 KiB (65,536 B) streaming boundary!
+    const EXTRA_DOUBLES: usize = 9_000;
+    const EXPECTED_STRIDE: usize = 14 * 4 + EXTRA_DOUBLES * 8;
+    assert_eq!(EXPECTED_STRIDE, 72_056);
+    const { assert!(EXPECTED_STRIDE > STREAM_READ_BUFFER_MAX_BYTES) };
+
+    let build_wide_header = |count: usize| -> String {
+        let mut h = format!(
+            "ply\nformat binary_little_endian 1.0\nelement vertex {count}\n\
+property float x\nproperty float y\nproperty float z\n\
+property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+        );
+        for i in 0..EXTRA_DOUBLES {
+            h.push_str(&format!("property double extra_{i}\n"));
+        }
+        h.push_str(
+            "property float opacity\n\
+property float scale_0\nproperty float scale_1\nproperty float scale_2\n\
+property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n\
+end_header\n",
+        );
+        h
+    };
+
+    let build_wide_row = |idx: usize, bad_double_idx: Option<usize>| -> Vec<u8> {
+        let f = idx as f32;
+        let mut row = Vec::with_capacity(EXPECTED_STRIDE);
+        for v in [1.0 + f, -2.0 + f, 3.0 + f, 0.25, -0.5, 0.75] {
+            row.extend_from_slice(&v.to_le_bytes());
+        }
+        for k in 0..EXTRA_DOUBLES {
+            let d = if bad_double_idx == Some(k) {
+                f64::NAN
+            } else {
+                (k as f64) * 0.125
+            };
+            row.extend_from_slice(&d.to_le_bytes());
+        }
+        for v in [1.5 + f, -2.0, -3.0, -4.0, 0.5, -0.5, 0.5, 0.5] {
+            row.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(row.len(), EXPECTED_STRIDE);
+        row
+    };
+
+    let world_opts =
+        GaussianPlyImportOptions::default().with_frame(FrameMetadata::canonical_world());
+
+    // 1) Valid 2-row wide PLY (144,112 B payload): streams cleanly with every read <= 64 KiB!
+    let mut valid_wide = build_wide_header(2).into_bytes();
+    valid_wide.extend_from_slice(&build_wide_row(0, None));
+    valid_wide.extend_from_slice(&build_wide_row(1, None));
+
+    let mut spy = BoundedReadSpy::new(&valid_wide);
+    let doc_stream = read_gaussian_ply_reader(&mut spy, &world_opts).unwrap();
+    assert!(spy.max_buf_len <= STREAM_READ_BUFFER_MAX_BYTES);
+    assert_eq!(doc_stream.active_count(), 2);
+    assert_eq!(doc_stream.sh_degree(), ShDegree::Sh0);
+    assert_eq!(doc_stream.gaussians.center(0).unwrap(), [1.0, -2.0, 3.0]);
+    assert_eq!(doc_stream.gaussians.center(1).unwrap(), [2.0, -1.0, 4.0]);
+    assert_eq!(doc_stream.gaussians.sh_dc(1).unwrap(), [0.25, -0.5, 0.75]);
+    assert_eq!(doc_stream.gaussians.opacity_logit(1).unwrap(), 2.5);
+    assert_eq!(
+        doc_stream.gaussians.log_scale(1).unwrap(),
+        [-2.0, -3.0, -4.0]
+    );
+    assert_eq!(
+        doc_stream.gaussians.rotation_wxyz(1).unwrap(),
+        [0.5, -0.5, 0.5, 0.5]
+    );
+
+    // Bytes reader produces identical canonical storage.
+    let doc_bytes = read_gaussian_ply_bytes(&valid_wide, &world_opts).unwrap();
+    assert_eq!(
+        doc_bytes.gaussians.center(0),
+        doc_stream.gaussians.center(0)
+    );
+    assert_eq!(
+        doc_bytes.gaussians.center(1),
+        doc_stream.gaussians.center(1)
+    );
+    assert_eq!(
+        doc_bytes.gaussians.rotation_wxyz(1),
+        doc_stream.gaussians.rotation_wxyz(1)
+    );
+
+    // 2) NaN in a `double` straddling the 65,536-byte chunk boundary (1-byte uchar prefix shifts
+    // every double to offset 25 + 8k, so double #8188 occupies bytes [65529..65537], straddling 65536!).
+    let mut straddle_header = String::from(
+        "ply\nformat binary_little_endian 1.0\nelement vertex 2\n\
+property uchar pad\n\
+property float x\nproperty float y\nproperty float z\n\
+property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n",
+    );
+    for i in 0..EXTRA_DOUBLES {
+        straddle_header.push_str(&format!("property double extra_{i}\n"));
+    }
+    straddle_header.push_str(
+        "property float opacity\n\
+property float scale_0\nproperty float scale_1\nproperty float scale_2\n\
+property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n\
+end_header\n",
+    );
+    let mut straddle_bad = straddle_header.into_bytes();
+    straddle_bad.push(0u8);
+    straddle_bad.extend_from_slice(&build_wide_row(0, None));
+    straddle_bad.push(0u8);
+    straddle_bad.extend_from_slice(&build_wide_row(1, Some(8188)));
+    let mut spy_straddle = BoundedReadSpy::new(&straddle_bad);
+    let err_nan = read_gaussian_ply_reader(&mut spy_straddle, &world_opts).unwrap_err();
+    assert!(spy_straddle.max_buf_len <= STREAM_READ_BUFFER_MAX_BYTES);
+    assert!(matches!(
+        err_nan.contract_error(),
+        Some(ContractError::NonFiniteValue { index: Some(1), .. })
+    ));
+
+    // Also test fragmented 4093-byte chunks on the wide row with NaN.
+    let mut bad_wide = build_wide_header(2).into_bytes();
+    bad_wide.extend_from_slice(&build_wide_row(0, None));
+    bad_wide.extend_from_slice(&build_wide_row(1, Some(8189)));
+    let err_nan_frag =
+        read_gaussian_ply_reader(TinyChunkReader::new(&bad_wide, 4093), &world_opts).unwrap_err();
+    assert!(matches!(
+        err_nan_frag.contract_error(),
+        Some(ContractError::NonFiniteValue { index: Some(1), .. })
+    ));
+
+    // 3) Truncated wide row (72,056 B declared, 70,000 B provided) fails cleanly <= 64 KiB cap!
+    let mut trunc_wide = build_wide_header(1).into_bytes();
+    trunc_wide.extend_from_slice(&build_wide_row(0, None)[..70_000]);
+    let mut spy_trunc = BoundedReadSpy::new(&trunc_wide);
+    let err_trunc = read_gaussian_ply_reader(&mut spy_trunc, &world_opts).unwrap_err();
+    assert!(spy_trunc.max_buf_len <= STREAM_READ_BUFFER_MAX_BYTES);
+    assert!(matches!(
+        err_trunc.contract_error(),
+        Some(ContractError::TruncatedPayload {
+            expected_bytes: 72_056,
+            actual_bytes: 70_000,
+        })
+    ));
+
+    // 4) Crafted wide-row OOM attack: 1,000,000 vertices x 72,056 B on 100-byte stream fails fast!
+    let mut oom_wide = build_wide_header(1_000_000).into_bytes();
+    oom_wide.extend_from_slice(&[0u8; 100]);
+    let mut spy_oom = BoundedReadSpy::new(&oom_wide);
+    let err_oom = read_gaussian_ply_reader(&mut spy_oom, &world_opts).unwrap_err();
+    assert!(spy_oom.max_buf_len <= STREAM_READ_BUFFER_MAX_BYTES);
+    assert!(matches!(
+        err_oom.contract_error(),
+        Some(ContractError::TruncatedPayload {
+            expected_bytes: 72_056_000_000,
+            actual_bytes: 100,
+        })
+    ));
 }

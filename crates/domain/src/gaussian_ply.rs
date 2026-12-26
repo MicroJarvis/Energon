@@ -10,10 +10,11 @@ use crate::ply::{
     classify_ply_header, parse_ply_header,
 };
 use energon_core::coord::{
-    CANONICAL_UP, FrameMetadata, LengthUnit, Mat3, Mat4, SignedAxis, SourceTransform,
+    CANONICAL_UP, FrameMetadata, LengthUnit, Mat3, Mat4, SignedAxis, SourceTransform, cross3, dot3,
+    normalize3,
 };
 use energon_core::error::ContractError;
-use energon_core::{Column, PAGE_LEN};
+use energon_core::{Column, PAGE_LEN, StorageError};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -22,8 +23,13 @@ use std::path::Path;
 /// Maximum PLY header byte budget accepted when reading from a stream (1 MiB).
 pub const MAX_PLY_HEADER_BYTES: usize = 1024 * 1024;
 
-/// Bounded per-chunk byte budget when streaming binary PLY payloads from an untrusted `Read`.
-const STREAM_CHUNK_TARGET_BYTES: usize = 64 * 1024;
+/// Maximum per-chunk read/write buffer size when streaming binary PLY payloads (64 KiB).
+/// Even single rows wider than 64 KiB are streamed in chunks strictly bounded by this limit.
+pub const STREAM_READ_BUFFER_MAX_BYTES: usize = 64 * 1024;
+
+/// Relative singular-value tolerance used to detect 2-fold or 3-fold degenerate eigenspaces
+/// during general affine (shear) SVD frame alignment.
+const SVD_DEGENERACY_REL_TOL: f64 = 1e-5;
 
 const ENERGON_COMMENT_PREFIX: &str = "comment energon.";
 const ENERGON_FRAME_VERSION: &str = "energon.frame.v1";
@@ -189,6 +195,17 @@ impl GaussianPlyDocument {
         self.gaussians.active_count()
     }
 
+    /// Reconstruct the true canonical world position in meters (`shifted_center + origin_shift`).
+    pub fn world_center(&self, row: u32) -> Result<[f64; 3], StorageError> {
+        let shifted = self.gaussians.center(row)?;
+        let shift = self.frame.origin_shift;
+        Ok([
+            f64::from(shifted[0]) + shift[0],
+            f64::from(shifted[1]) + shift[1],
+            f64::from(shifted[2]) + shift[2],
+        ])
+    }
+
     /// Validated source-to-canonical transform if present.
     pub fn source_transform(&self) -> Option<&SourceTransform> {
         self.source_transform.as_ref()
@@ -250,6 +267,12 @@ pub fn format_ply_frame_comments(tx: &SourceTransform) -> String {
 /// an empty [`FrameMetadata`] with `unit: None`, `source_up: None`, and `source_to_canonical: None`
 /// (refusing to guess). Malformed or duplicate `comment energon.*` lines are rejected strictly.
 pub fn parse_ply_frame_comments(header_bytes: &[u8]) -> Result<FrameMetadata, ContractError> {
+    parse_ply_frame_comments_with_flags(header_bytes).map(|(frame, _)| frame)
+}
+
+fn parse_ply_frame_comments_with_flags(
+    header_bytes: &[u8],
+) -> Result<(FrameMetadata, bool), ContractError> {
     let header_str =
         std::str::from_utf8(header_bytes).map_err(|_| ContractError::MalformedHeader {
             detail: "PLY header is not valid ASCII/UTF-8".to_string(),
@@ -338,13 +361,17 @@ pub fn parse_ply_frame_comments(header_bytes: &[u8]) -> Result<FrameMetadata, Co
         });
     }
 
-    Ok(FrameMetadata {
-        unit,
-        source_up,
-        source_to_canonical,
-        canonical_to_source,
-        origin_shift: origin_shift.unwrap_or([0.0; 3]),
-    })
+    let origin_shift_explicit = origin_shift.is_some();
+    Ok((
+        FrameMetadata {
+            unit,
+            source_up,
+            source_to_canonical,
+            canonical_to_source,
+            origin_shift: origin_shift.unwrap_or([0.0; 3]),
+        },
+        origin_shift_explicit,
+    ))
 }
 
 /// Import a binary little-endian 3DGS PLY from an in-memory byte slice.
@@ -353,10 +380,12 @@ pub fn read_gaussian_ply_bytes(
     options: &GaussianPlyImportOptions,
 ) -> Result<GaussianPlyDocument, ContractError> {
     let header = parse_ply_header(bytes)?;
-    let header_frame = parse_ply_frame_comments(&bytes[..header.payload_offset])?;
+    let (header_frame, header_origin_explicit) =
+        parse_ply_frame_comments_with_flags(&bytes[..header.payload_offset])?;
     let payload = &bytes[header.payload_offset..];
 
-    let plan = prepare_gaussian_import(&header, &header_frame, options)?;
+    let mut plan =
+        prepare_gaussian_import(&header, &header_frame, header_origin_explicit, options)?;
     if payload.len() != plan.expected_bytes {
         return Err(ContractError::TruncatedPayload {
             expected_bytes: plan.expected_bytes,
@@ -371,6 +400,7 @@ pub fn read_gaussian_ply_bytes(
     };
 
     let mut scratch = RecordScratch::default();
+    let mut anchored_origin_shift: Option<[f64; 3]> = None;
     for idx in 0..plan.vertex_count {
         let base = idx * plan.layout.stride;
         let record_bytes = &payload[base..base + plan.layout.stride];
@@ -379,40 +409,35 @@ pub fn read_gaussian_ply_bytes(
             idx,
             &plan.layout,
             plan.sh_degree,
-            plan.transform.as_ref(),
+            plan.transform.as_mut(),
+            plan.auto_anchor_origin,
+            &mut anchored_origin_shift,
             builder.as_mut(),
             &mut scratch,
         )?;
     }
 
-    let (resolved_frame, source_transform) = plan.frame_resolution?;
-    let gaussians = builder
-        .expect("builder created when frame resolution succeeded")
-        .finish()?;
-
-    Ok(GaussianPlyDocument {
-        gaussians,
-        frame: resolved_frame,
-        source_transform,
-        header,
-    })
+    finalize_imported_document(plan, anchored_origin_shift, builder, header)
 }
 
 /// Import a binary little-endian 3DGS PLY from an arbitrary streaming [`Read`] source.
 ///
-/// Header size and read chunks are strictly bounded so crafted headers claiming huge vertex
-/// counts on short streams fail deterministically with [`ContractError::TruncatedPayload`] or
-/// [`ContractError::MalformedHeader`] without OOM.
+/// Header size and read chunks are strictly bounded (at most [`STREAM_READ_BUFFER_MAX_BYTES`] =
+/// 64 KiB, even for single rows wider than 64 KiB) so crafted headers claiming huge vertex counts
+/// or wide rows on short streams fail deterministically with [`ContractError::TruncatedPayload`]
+/// or [`ContractError::MalformedHeader`] without OOM.
 pub fn read_gaussian_ply_reader<R: Read>(
     reader: R,
     options: &GaussianPlyImportOptions,
 ) -> Result<GaussianPlyDocument, GaussianPlyIoError> {
-    let mut buf_reader = BufReader::new(reader);
+    let mut buf_reader = BufReader::with_capacity(8 * 1024, reader);
     let header_bytes = read_ply_header_bytes_streaming(&mut buf_reader)?;
     let header = parse_ply_header(&header_bytes)?;
-    let header_frame = parse_ply_frame_comments(&header_bytes)?;
+    let (header_frame, header_origin_explicit) =
+        parse_ply_frame_comments_with_flags(&header_bytes)?;
 
-    let plan = prepare_gaussian_import(&header, &header_frame, options)?;
+    let mut plan =
+        prepare_gaussian_import(&header, &header_frame, header_origin_explicit, options)?;
 
     let mut builder = if plan.frame_resolution.is_ok() {
         Some(ColumnBatchBuilder::new(plan.sh_degree))
@@ -421,43 +446,76 @@ pub fn read_gaussian_ply_reader<R: Read>(
     };
 
     let stride = plan.layout.stride;
-    let max_chunk_rows = (STREAM_CHUNK_TARGET_BYTES / stride.max(1)).clamp(1, PAGE_LEN);
-    let mut raw_buf: Vec<u8> = Vec::new();
     let mut scratch = RecordScratch::default();
+    let mut anchored_origin_shift: Option<[f64; 3]> = None;
 
-    let mut rows_read = 0usize;
-    let mut bytes_read = 0usize;
+    if stride <= STREAM_READ_BUFFER_MAX_BYTES {
+        let max_chunk_rows = (STREAM_READ_BUFFER_MAX_BYTES / stride.max(1)).clamp(1, PAGE_LEN);
+        let mut raw_buf: Vec<u8> = Vec::new();
+        let mut rows_read = 0usize;
+        let mut bytes_read = 0usize;
 
-    while rows_read < plan.vertex_count {
-        let chunk_rows = (plan.vertex_count - rows_read).min(max_chunk_rows);
-        let chunk_bytes = chunk_rows * stride;
-        raw_buf.resize(chunk_bytes, 0);
+        while rows_read < plan.vertex_count {
+            let chunk_rows = (plan.vertex_count - rows_read).min(max_chunk_rows);
+            let chunk_bytes = chunk_rows * stride;
+            raw_buf.resize(chunk_bytes, 0);
 
-        let filled = read_exact_or_eof(&mut buf_reader, &mut raw_buf)?;
-        if filled < chunk_bytes {
-            return Err(GaussianPlyIoError::Contract(
-                ContractError::TruncatedPayload {
-                    expected_bytes: plan.expected_bytes,
-                    actual_bytes: bytes_read.saturating_add(filled),
-                },
-            ));
+            let filled = read_exact_or_eof(&mut buf_reader, &mut raw_buf)?;
+            if filled < chunk_bytes {
+                return Err(GaussianPlyIoError::Contract(
+                    ContractError::TruncatedPayload {
+                        expected_bytes: plan.expected_bytes,
+                        actual_bytes: bytes_read.saturating_add(filled),
+                    },
+                ));
+            }
+            bytes_read += filled;
+
+            for local_i in 0..chunk_rows {
+                let base = local_i * stride;
+                let record_bytes = &raw_buf[base..base + stride];
+                process_gaussian_record(
+                    record_bytes,
+                    rows_read + local_i,
+                    &plan.layout,
+                    plan.sh_degree,
+                    plan.transform.as_mut(),
+                    plan.auto_anchor_origin,
+                    &mut anchored_origin_shift,
+                    builder.as_mut(),
+                    &mut scratch,
+                )?;
+            }
+            rows_read += chunk_rows;
         }
-        bytes_read += filled;
+    } else {
+        let vertex = header.element("vertex").expect("validated vertex element");
+        let wide_specs = build_wide_prop_specs(vertex, plan.sh_degree)?;
+        let mut chunk_buf = vec![0u8; STREAM_READ_BUFFER_MAX_BYTES];
+        let mut bytes_read = 0usize;
 
-        for local_i in 0..chunk_rows {
-            let base = local_i * stride;
-            let record_bytes = &raw_buf[base..base + stride];
-            process_gaussian_record(
-                record_bytes,
-                rows_read + local_i,
-                &plan.layout,
+        for idx in 0..plan.vertex_count {
+            let values = read_wide_gaussian_row_streaming(
+                &mut buf_reader,
+                &wide_specs,
+                stride,
+                idx,
+                plan.expected_bytes,
+                &mut bytes_read,
+                &mut chunk_buf,
+                &mut scratch,
+            )?;
+            commit_gaussian_values(
+                values,
+                idx,
                 plan.sh_degree,
-                plan.transform.as_ref(),
+                plan.transform.as_mut(),
+                plan.auto_anchor_origin,
+                &mut anchored_origin_shift,
                 builder.as_mut(),
                 &mut scratch,
             )?;
         }
-        rows_read += chunk_rows;
     }
 
     // Deterministically reject trailing unexpected bytes past the declared vertex payload.
@@ -472,17 +530,12 @@ pub fn read_gaussian_ply_reader<R: Read>(
         ));
     }
 
-    let (resolved_frame, source_transform) = plan.frame_resolution?;
-    let gaussians = builder
-        .expect("builder created when frame resolution succeeded")
-        .finish()?;
-
-    Ok(GaussianPlyDocument {
-        gaussians,
-        frame: resolved_frame,
-        source_transform,
+    Ok(finalize_imported_document(
+        plan,
+        anchored_origin_shift,
+        builder,
         header,
-    })
+    )?)
 }
 
 /// Import a binary little-endian 3DGS PLY from a filesystem path.
@@ -558,7 +611,7 @@ pub fn write_gaussian_ply_writer<W: Write>(
         }
     })?;
 
-    let mut buf_writer = BufWriter::with_capacity(STREAM_CHUNK_TARGET_BYTES, writer);
+    let mut buf_writer = BufWriter::with_capacity(STREAM_READ_BUFFER_MAX_BYTES, writer);
     buf_writer.write_all(header_str.as_bytes())?;
     emit_active_gaussian_records(gaussians, &plan, |record_bytes| {
         buf_writer.write_all(record_bytes)?;
@@ -604,7 +657,7 @@ pub fn write_gaussian_ply_path(
     })?;
 
     let file = File::create(path)?;
-    let mut buf_writer = BufWriter::with_capacity(STREAM_CHUNK_TARGET_BYTES, file);
+    let mut buf_writer = BufWriter::with_capacity(STREAM_READ_BUFFER_MAX_BYTES, file);
     buf_writer.write_all(header_str.as_bytes())?;
     emit_active_gaussian_records(gaussians, &plan, |record_bytes| {
         buf_writer.write_all(record_bytes)?;
@@ -676,6 +729,7 @@ struct GaussianImportPlan {
     layout: GaussianRecordLayout,
     frame_resolution: Result<(FrameMetadata, Option<SourceTransform>), ContractError>,
     transform: Option<PreparedGaussianTransform>,
+    auto_anchor_origin: bool,
 }
 
 struct GaussianExportPlan {
@@ -704,6 +758,7 @@ impl Default for RecordScratch {
 fn prepare_gaussian_import(
     header: &PlyHeader,
     header_frame: &FrameMetadata,
+    header_origin_explicit: bool,
     options: &GaussianPlyImportOptions,
 ) -> Result<GaussianImportPlan, ContractError> {
     let vertex = header
@@ -758,11 +813,20 @@ fn prepare_gaussian_import(
 
     let layout = build_record_layout(vertex, stride, sh_degree)?;
 
-    let effective_frame = options.frame.as_ref().unwrap_or(header_frame);
+    let (effective_frame, origin_shift_explicit) = match options.frame.as_ref() {
+        Some(f) => (f, f.origin_shift != [0.0; 3]),
+        None => (
+            header_frame,
+            header_origin_explicit || header_frame.origin_shift != [0.0; 3],
+        ),
+    };
     let frame_resolution = resolve_frame_and_transform(effective_frame, options.requirement);
-    let transform = match &frame_resolution {
-        Ok((_, Some(tx))) => Some(PreparedGaussianTransform::forward(tx)?),
-        _ => None,
+    let (transform, auto_anchor_origin) = match &frame_resolution {
+        Ok((_, Some(tx))) => {
+            let auto_anchor = !origin_shift_explicit && tx.source_to_canonical() != Mat4::IDENTITY;
+            (Some(PreparedGaussianTransform::forward(tx)?), auto_anchor)
+        }
+        _ => (None, false),
     };
 
     Ok(GaussianImportPlan {
@@ -772,6 +836,32 @@ fn prepare_gaussian_import(
         layout,
         frame_resolution,
         transform,
+        auto_anchor_origin,
+    })
+}
+
+fn finalize_imported_document(
+    plan: GaussianImportPlan,
+    anchored_origin_shift: Option<[f64; 3]>,
+    builder: Option<ColumnBatchBuilder>,
+    header: PlyHeader,
+) -> Result<GaussianPlyDocument, ContractError> {
+    let (mut resolved_frame, mut source_transform) = plan.frame_resolution?;
+    if let Some(shift) = anchored_origin_shift {
+        resolved_frame.origin_shift = shift;
+        if let Some(tx) = source_transform.take() {
+            source_transform = Some(tx.with_origin_shift(shift)?);
+        }
+    }
+    let gaussians = builder
+        .expect("builder created when frame resolution succeeded")
+        .finish()?;
+
+    Ok(GaussianPlyDocument {
+        gaussians,
+        frame: resolved_frame,
+        source_transform,
+        header,
     })
 }
 
@@ -949,12 +1039,196 @@ fn resolve_frame_and_transform(
     }
 }
 
+struct RawRecordValues {
+    pos: [f64; 3],
+    sh_dc: [f32; 3],
+    opacity: f32,
+    scales: [f64; 3],
+    rot: [f64; 4],
+}
+
+#[derive(Clone, Copy)]
+enum WidePropTarget {
+    X,
+    Y,
+    Z,
+    FDc(u8),
+    FRest(u8),
+    Opacity,
+    Scale(u8),
+    Rot(u8),
+    Skip,
+}
+
+struct WidePropSpec {
+    size: u8,
+    ty: PlyScalarType,
+    label: &'static str,
+    target: WidePropTarget,
+}
+
+fn build_wide_prop_specs(
+    vertex: &PlyElement,
+    sh_degree: ShDegree,
+) -> Result<Vec<WidePropSpec>, ContractError> {
+    let rest_len = sh_degree.rest_total_rgb();
+    let mut specs = Vec::with_capacity(vertex.properties.len());
+    for prop in &vertex.properties {
+        let PlyProperty::Scalar { ty, name } = prop else {
+            return Err(ContractError::MalformedHeader {
+                detail: "vertex element must consist of fixed-size scalar properties".to_string(),
+            });
+        };
+        let target = match name.as_str() {
+            "x" => WidePropTarget::X,
+            "y" => WidePropTarget::Y,
+            "z" => WidePropTarget::Z,
+            "f_dc_0" => WidePropTarget::FDc(0),
+            "f_dc_1" => WidePropTarget::FDc(1),
+            "f_dc_2" => WidePropTarget::FDc(2),
+            "opacity" => WidePropTarget::Opacity,
+            "scale_0" => WidePropTarget::Scale(0),
+            "scale_1" => WidePropTarget::Scale(1),
+            "scale_2" => WidePropTarget::Scale(2),
+            "rot_0" => WidePropTarget::Rot(0),
+            "rot_1" => WidePropTarget::Rot(1),
+            "rot_2" => WidePropTarget::Rot(2),
+            "rot_3" => WidePropTarget::Rot(3),
+            other => {
+                if let Some(suffix) = other.strip_prefix("f_rest_")
+                    && let Ok(rest_idx) = suffix.parse::<usize>()
+                    && rest_idx < rest_len
+                {
+                    WidePropTarget::FRest(rest_idx as u8)
+                } else {
+                    WidePropTarget::Skip
+                }
+            }
+        };
+        specs.push(WidePropSpec {
+            size: ty.byte_size() as u8,
+            ty: *ty,
+            label: canonical_field_label(name),
+            target,
+        });
+    }
+    Ok(specs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_wide_gaussian_row_streaming<R: Read>(
+    reader: &mut R,
+    specs: &[WidePropSpec],
+    stride: usize,
+    idx: usize,
+    expected_bytes: usize,
+    bytes_read: &mut usize,
+    chunk_buf: &mut [u8],
+    scratch: &mut RecordScratch,
+) -> Result<RawRecordValues, GaussianPlyIoError> {
+    let mut values = RawRecordValues {
+        pos: [0.0; 3],
+        sh_dc: [0.0; 3],
+        opacity: 0.0,
+        scales: [0.0; 3],
+        rot: [0.0; 4],
+    };
+
+    let mut row_remaining = stride;
+    let mut prop_i = 0usize;
+    let mut carry = [0u8; 8];
+    let mut carry_len = 0usize;
+
+    while row_remaining > 0 {
+        let to_read = row_remaining.min(chunk_buf.len());
+        let filled = read_exact_or_eof(reader, &mut chunk_buf[..to_read])?;
+        if filled < to_read {
+            return Err(GaussianPlyIoError::Contract(
+                ContractError::TruncatedPayload {
+                    expected_bytes,
+                    actual_bytes: bytes_read.saturating_add(filled),
+                },
+            ));
+        }
+        *bytes_read += filled;
+        row_remaining -= filled;
+
+        let mut pos = 0usize;
+        while prop_i < specs.len() && pos < filled {
+            let spec = &specs[prop_i];
+            let sz = usize::from(spec.size);
+            let needed = sz - carry_len;
+            if filled - pos < needed {
+                let avail = filled - pos;
+                carry[carry_len..carry_len + avail].copy_from_slice(&chunk_buf[pos..filled]);
+                carry_len += avail;
+                break;
+            }
+            let raw = if carry_len == 0 {
+                let slice = &chunk_buf[pos..pos + sz];
+                pos += sz;
+                slice
+            } else {
+                carry[carry_len..sz].copy_from_slice(&chunk_buf[pos..pos + needed]);
+                pos += needed;
+                carry_len = 0;
+                &carry[..sz]
+            };
+
+            match spec.ty {
+                PlyScalarType::Float => {
+                    let v = f32::from_le_bytes(raw.try_into().expect("4-byte float"));
+                    if !v.is_finite() {
+                        return Err(GaussianPlyIoError::Contract(
+                            ContractError::NonFiniteValue {
+                                field: spec.label,
+                                index: Some(idx),
+                            },
+                        ));
+                    }
+                    match spec.target {
+                        WidePropTarget::X => values.pos[0] = f64::from(v),
+                        WidePropTarget::Y => values.pos[1] = f64::from(v),
+                        WidePropTarget::Z => values.pos[2] = f64::from(v),
+                        WidePropTarget::FDc(c) => values.sh_dc[usize::from(c)] = v,
+                        WidePropTarget::FRest(k) => scratch.rest_in[usize::from(k)] = f64::from(v),
+                        WidePropTarget::Opacity => values.opacity = v,
+                        WidePropTarget::Scale(a) => values.scales[usize::from(a)] = f64::from(v),
+                        WidePropTarget::Rot(c) => values.rot[usize::from(c)] = f64::from(v),
+                        WidePropTarget::Skip => {}
+                    }
+                }
+                PlyScalarType::Double => {
+                    let v = f64::from_le_bytes(raw.try_into().expect("8-byte double"));
+                    if !v.is_finite() {
+                        return Err(GaussianPlyIoError::Contract(
+                            ContractError::NonFiniteValue {
+                                field: spec.label,
+                                index: Some(idx),
+                            },
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            prop_i += 1;
+        }
+    }
+
+    debug_assert_eq!(prop_i, specs.len());
+    debug_assert_eq!(carry_len, 0);
+    Ok(values)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_gaussian_record(
     record_bytes: &[u8],
     idx: usize,
     layout: &GaussianRecordLayout,
     sh_degree: ShDegree,
-    transform: Option<&PreparedGaussianTransform>,
+    transform: Option<&mut PreparedGaussianTransform>,
+    auto_anchor_origin: bool,
+    anchored_origin_shift: &mut Option<[f64; 3]>,
     builder: Option<&mut ColumnBatchBuilder>,
     scratch: &mut RecordScratch,
 ) -> Result<(), ContractError> {
@@ -975,55 +1249,95 @@ fn process_gaussian_record(
         }
     }
 
-    let scales_raw = [
-        f64::from(read_f32_le(record_bytes, layout.scale[0])),
-        f64::from(read_f32_le(record_bytes, layout.scale[1])),
-        f64::from(read_f32_le(record_bytes, layout.scale[2])),
-    ];
-    let log_scale = LogScale::new_indexed(scales_raw, Some(idx))?;
+    let values = RawRecordValues {
+        pos: [
+            f64::from(read_f32_le(record_bytes, layout.x)),
+            f64::from(read_f32_le(record_bytes, layout.y)),
+            f64::from(read_f32_le(record_bytes, layout.z)),
+        ],
+        sh_dc: [
+            read_f32_le(record_bytes, layout.f_dc[0]),
+            read_f32_le(record_bytes, layout.f_dc[1]),
+            read_f32_le(record_bytes, layout.f_dc[2]),
+        ],
+        opacity: read_f32_le(record_bytes, layout.opacity),
+        scales: [
+            f64::from(read_f32_le(record_bytes, layout.scale[0])),
+            f64::from(read_f32_le(record_bytes, layout.scale[1])),
+            f64::from(read_f32_le(record_bytes, layout.scale[2])),
+        ],
+        rot: [
+            f64::from(read_f32_le(record_bytes, layout.rot[0])),
+            f64::from(read_f32_le(record_bytes, layout.rot[1])),
+            f64::from(read_f32_le(record_bytes, layout.rot[2])),
+            f64::from(read_f32_le(record_bytes, layout.rot[3])),
+        ],
+    };
+    for (k, &off) in layout.f_rest.iter().enumerate() {
+        scratch.rest_in[k] = f64::from(read_f32_le(record_bytes, off));
+    }
 
-    let rot_raw = [
-        f64::from(read_f32_le(record_bytes, layout.rot[0])),
-        f64::from(read_f32_le(record_bytes, layout.rot[1])),
-        f64::from(read_f32_le(record_bytes, layout.rot[2])),
-        f64::from(read_f32_le(record_bytes, layout.rot[3])),
-    ];
+    commit_gaussian_values(
+        values,
+        idx,
+        sh_degree,
+        transform,
+        auto_anchor_origin,
+        anchored_origin_shift,
+        builder,
+        scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_gaussian_values(
+    values: RawRecordValues,
+    idx: usize,
+    sh_degree: ShDegree,
+    transform: Option<&mut PreparedGaussianTransform>,
+    auto_anchor_origin: bool,
+    anchored_origin_shift: &mut Option<[f64; 3]>,
+    builder: Option<&mut ColumnBatchBuilder>,
+    scratch: &mut RecordScratch,
+) -> Result<(), ContractError> {
+    let log_scale = LogScale::new_indexed(values.scales, Some(idx))?;
     let rotation =
-        QuaternionWxyz::from_raw_preserve_sign_indexed(rot_raw, Some(idx))?.canonicalize();
+        QuaternionWxyz::from_raw_preserve_sign_indexed(values.rot, Some(idx))?.canonicalize();
 
     let Some(builder) = builder else {
         return Ok(());
     };
 
-    let pos_raw = [
-        f64::from(read_f32_le(record_bytes, layout.x)),
-        f64::from(read_f32_le(record_bytes, layout.y)),
-        f64::from(read_f32_le(record_bytes, layout.z)),
-    ];
-    let sh_dc = [
-        read_f32_le(record_bytes, layout.f_dc[0]),
-        read_f32_le(record_bytes, layout.f_dc[1]),
-        read_f32_le(record_bytes, layout.f_dc[2]),
-    ];
-    let opacity = read_f32_le(record_bytes, layout.opacity);
     let rest_len = sh_degree.rest_total_rgb();
-    for (k, &off) in layout.f_rest.iter().enumerate() {
-        scratch.rest_in[k] = f64::from(read_f32_le(record_bytes, off));
-    }
 
     let (pos_out, scale_out, rot_out) = match transform {
-        Some(tx) => tx.apply(
-            pos_raw,
-            log_scale,
-            rotation,
-            sh_degree,
-            &scratch.rest_in[..rest_len],
-            &mut scratch.rest_out[..rest_len],
-            idx,
-        )?,
+        Some(tx) => {
+            if auto_anchor_origin && anchored_origin_shift.is_none() {
+                let p_world_0 = tx.matrix.mul_point3(values.pos);
+                for (axis, field) in ["x", "y", "z"].into_iter().enumerate() {
+                    if !p_world_0[axis].is_finite() {
+                        return Err(ContractError::NonFiniteValue {
+                            field,
+                            index: Some(idx),
+                        });
+                    }
+                }
+                tx.set_origin_shift(p_world_0);
+                *anchored_origin_shift = Some(p_world_0);
+            }
+            tx.apply(
+                values.pos,
+                log_scale,
+                rotation,
+                sh_degree,
+                &scratch.rest_in[..rest_len],
+                &mut scratch.rest_out[..rest_len],
+                idx,
+            )?
+        }
         None => {
             scratch.rest_out[..rest_len].copy_from_slice(&scratch.rest_in[..rest_len]);
-            (pos_raw, log_scale, rotation)
+            (values.pos, log_scale, rotation)
         }
     };
 
@@ -1054,8 +1368,8 @@ fn process_gaussian_record(
         center_f32,
         scale_f32,
         rot_f32,
-        opacity,
-        sh_dc,
+        values.opacity,
+        values.sh_dc,
         &scratch.rest_f32[..rest_len],
     );
     Ok(())
@@ -1076,6 +1390,7 @@ enum LinearAction {
     },
     Affine {
         linear: Mat3,
+        polar_so3: Mat3,
         sh_rot: ShRotation,
     },
 }
@@ -1132,8 +1447,17 @@ impl PreparedGaussianTransform {
             }
         } else {
             let (q_polar, _sym) = linear.polar_decomposition()?;
+            let polar_so3 = if q_polar.determinant() < 0.0 {
+                q_polar.negate()
+            } else {
+                q_polar
+            };
             let sh_rot = ShRotation::from_orthogonal(q_polar)?;
-            LinearAction::Affine { linear, sh_rot }
+            LinearAction::Affine {
+                linear,
+                polar_so3,
+                sh_rot,
+            }
         };
         Ok(Self {
             action,
@@ -1142,6 +1466,11 @@ impl PreparedGaussianTransform {
             origin_shift,
             direction,
         })
+    }
+
+    fn set_origin_shift(&mut self, origin_shift: [f64; 3]) {
+        self.origin_shift = origin_shift;
+        self.is_identity_full = self.matrix == Mat4::IDENTITY && origin_shift == [0.0; 3];
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1205,7 +1534,11 @@ impl PreparedGaussianTransform {
                 }
                 Ok((new_pos, new_scale, new_rot))
             }
-            LinearAction::Affine { linear, sh_rot } => {
+            LinearAction::Affine {
+                linear,
+                polar_so3,
+                sh_rot,
+            } => {
                 let r = rotation.to_rotation_matrix();
                 let s = log_scale.to_linear();
                 let m = linear.mul_mat(&r).mul_mat(&Mat3::from_diagonal(s));
@@ -1214,9 +1547,11 @@ impl PreparedGaussianTransform {
                     let c2 = u.col(2);
                     u.cols[2] = [-c2[0], -c2[1], -c2[2]];
                 }
-                let new_rot = QuaternionWxyz::from_rotation_matrix(u)?;
+                let r_ref = polar_so3.mul_mat(&r);
+                let (u_aligned, sigma_aligned) = align_svd_frame(u, sigma, r_ref)?;
+                let new_rot = QuaternionWxyz::from_rotation_matrix(u_aligned)?;
                 let mut log_sigma = [0.0; 3];
-                for (axis, &sv) in sigma.iter().enumerate() {
+                for (axis, &sv) in sigma_aligned.iter().enumerate() {
                     if !sv.is_finite() {
                         return Err(ContractError::NonFiniteValue {
                             field: "scale",
@@ -1238,6 +1573,165 @@ impl PreparedGaussianTransform {
             }
         }
     }
+}
+
+/// Align an `SO(3)` SVD frame `(u_raw, sigma_raw)` (with `sigma_raw[0] >= sigma_raw[1] >= sigma_raw[2]`)
+/// to a reference proper rotation `r_ref` while preserving `U * diag(sigma)^2 * U^T` identically:
+/// - 3-fold degenerate (sphere): returns `r_ref` directly.
+/// - 2-fold degenerate (disk/spheroid): locks the unique principal axis and solves exact 2D polar
+///   alignment inside the degenerate eigenspace.
+/// - Non-degenerate: maximizes `tr(r_ref^T * u_raw * P)` over all 24 proper signed permutations
+///   `P` of the octahedral group `O+ subset SO(3)`, applying the exact same column permutation to `sigma_raw`.
+fn align_svd_frame(
+    u_raw: Mat3,
+    sigma_raw: [f64; 3],
+    r_ref: Mat3,
+) -> Result<(Mat3, [f64; 3]), ContractError> {
+    let s_max = sigma_raw[0];
+    if s_max <= 0.0 || !s_max.is_finite() {
+        return Ok((u_raw, sigma_raw));
+    }
+    let tol = SVD_DEGENERACY_REL_TOL * s_max;
+    let eq01 = (sigma_raw[0] - sigma_raw[1]).abs() <= tol;
+    let eq12 = (sigma_raw[1] - sigma_raw[2]).abs() <= tol;
+
+    if eq01 && eq12 {
+        return Ok((r_ref, sigma_raw));
+    }
+    if eq01 {
+        let s_deg = 0.5 * (sigma_raw[0] + sigma_raw[1]);
+        return align_2fold_degenerate(u_raw.col(2), u_raw.col(0), sigma_raw[2], s_deg, r_ref);
+    }
+    if eq12 {
+        let s_deg = 0.5 * (sigma_raw[1] + sigma_raw[2]);
+        return align_2fold_degenerate(u_raw.col(0), u_raw.col(1), sigma_raw[0], s_deg, r_ref);
+    }
+
+    // All 3 singular values are distinct: search the 24 proper signed permutations of O+ subset SO(3).
+    const PERMS: [([usize; 3], f64); 6] = [
+        ([0, 1, 2], 1.0),
+        ([1, 2, 0], 1.0),
+        ([2, 0, 1], 1.0),
+        ([0, 2, 1], -1.0),
+        ([2, 1, 0], -1.0),
+        ([1, 0, 2], -1.0),
+    ];
+
+    let mut dots = [[0.0; 3]; 3];
+    for (col_ref, row_dots) in dots.iter_mut().enumerate() {
+        let rc = r_ref.col(col_ref);
+        for (col_u, slot) in row_dots.iter_mut().enumerate() {
+            *slot = dot3(rc, u_raw.col(col_u));
+        }
+    }
+
+    let mut best_trace = f64::NEG_INFINITY;
+    let mut best_perm = [0usize, 1, 2];
+    let mut best_signs = [1.0f64; 3];
+
+    for (perm, parity) in PERMS {
+        for s0 in [-1.0_f64, 1.0_f64] {
+            for s1 in [-1.0_f64, 1.0_f64] {
+                let s2 = parity * s0 * s1;
+                let trace = s0 * dots[0][perm[0]] + s1 * dots[1][perm[1]] + s2 * dots[2][perm[2]];
+                if trace > best_trace {
+                    best_trace = trace;
+                    best_perm = perm;
+                    best_signs = [s0, s1, s2];
+                }
+            }
+        }
+    }
+
+    let u_cols = [
+        scale_vec3(u_raw.col(best_perm[0]), best_signs[0]),
+        scale_vec3(u_raw.col(best_perm[1]), best_signs[1]),
+        scale_vec3(u_raw.col(best_perm[2]), best_signs[2]),
+    ];
+    let sigma_aligned = [
+        sigma_raw[best_perm[0]],
+        sigma_raw[best_perm[1]],
+        sigma_raw[best_perm[2]],
+    ];
+    Ok((Mat3::from_cols(u_cols), sigma_aligned))
+}
+
+fn align_2fold_degenerate(
+    u_unique: [f64; 3],
+    u_deg: [f64; 3],
+    s_unique: f64,
+    s_deg: f64,
+    r_ref: Mat3,
+) -> Result<(Mat3, [f64; 3]), ContractError> {
+    // Pick the reference axis most aligned with the unique principal eigenvector.
+    let mut best_k = 0usize;
+    let mut best_abs = -1.0_f64;
+    let mut best_dot = 1.0_f64;
+    for k in 0..3 {
+        let d = dot3(r_ref.col(k), u_unique);
+        if d.abs() > best_abs {
+            best_abs = d.abs();
+            best_dot = d;
+            best_k = k;
+        }
+    }
+    let sgn = if best_dot < 0.0 { -1.0 } else { 1.0 };
+    let e_k = normalize3(scale_vec3(u_unique, sgn))?;
+
+    let (i, j) = match best_k {
+        0 => (1, 2),
+        1 => (2, 0),
+        _ => (0, 1),
+    };
+
+    // Orthonormal basis (b1, b2) of e_k^perp with b1 x b2 = e_k.
+    let proj = dot3(u_deg, e_k);
+    let orth = [
+        u_deg[0] - proj * e_k[0],
+        u_deg[1] - proj * e_k[1],
+        u_deg[2] - proj * e_k[2],
+    ];
+    let b1 = normalize3(orth)?;
+    let b2 = normalize3(cross3(e_k, b1))?;
+
+    // Exact 2D Procrustes rotation maximizing dot(e_i, r_i) + dot(e_j, r_j).
+    let r_i = r_ref.col(i);
+    let r_j = r_ref.col(j);
+    let c = dot3(b1, r_i) + dot3(b2, r_j);
+    let s = dot3(b2, r_i) - dot3(b1, r_j);
+    let h = c.hypot(s);
+    let (cos_t, sin_t) = if h > 1e-12 {
+        (c / h, s / h)
+    } else {
+        (1.0, 0.0)
+    };
+
+    let e_i = [
+        cos_t * b1[0] + sin_t * b2[0],
+        cos_t * b1[1] + sin_t * b2[1],
+        cos_t * b1[2] + sin_t * b2[2],
+    ];
+    let e_j = [
+        -sin_t * b1[0] + cos_t * b2[0],
+        -sin_t * b1[1] + cos_t * b2[1],
+        -sin_t * b1[2] + cos_t * b2[2],
+    ];
+
+    let mut cols = [[0.0; 3]; 3];
+    cols[best_k] = e_k;
+    cols[i] = e_i;
+    cols[j] = e_j;
+
+    let mut sigmas = [0.0; 3];
+    sigmas[best_k] = s_unique;
+    sigmas[i] = s_deg;
+    sigmas[j] = s_deg;
+
+    Ok((Mat3::from_cols(cols), sigmas))
+}
+
+fn scale_vec3(v: [f64; 3], s: f64) -> [f64; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
 }
 
 fn rotate_rest_planar_into(
