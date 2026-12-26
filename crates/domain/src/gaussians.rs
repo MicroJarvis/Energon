@@ -58,8 +58,50 @@ impl Gaussians {
         &self.active
     }
 
+    pub fn active_count(&self) -> usize {
+        self.active
+            .words()
+            .chunks()
+            .flatten()
+            .map(|&w| w.count_ones() as usize)
+            .sum()
+    }
+
     pub fn center(&self, row: u32) -> Result<[f32; 3], StorageError> {
         xyz(&self.active, &self.columns.centers, row)
+    }
+
+    pub fn log_scale(&self, row: u32) -> Result<[f32; 3], StorageError> {
+        xyz(&self.active, &self.columns.log_scales, row)
+    }
+
+    pub fn rotation_wxyz(&self, row: u32) -> Result<[f32; 4], StorageError> {
+        self.active.require_active(row)?;
+        let row = row as usize;
+        Ok([
+            self.columns.rotations_wxyz[0].get(row)?,
+            self.columns.rotations_wxyz[1].get(row)?,
+            self.columns.rotations_wxyz[2].get(row)?,
+            self.columns.rotations_wxyz[3].get(row)?,
+        ])
+    }
+
+    pub fn opacity_logit(&self, row: u32) -> Result<f32, StorageError> {
+        self.active.require_active(row)?;
+        self.columns.opacity_logits.get(row as usize)
+    }
+
+    pub fn sh_dc(&self, row: u32) -> Result<[f32; 3], StorageError> {
+        xyz(&self.active, &self.columns.sh_dc, row)
+    }
+
+    pub fn sh_rest(&self, row: u32, component: usize) -> Result<f32, StorageError> {
+        self.active.require_active(row)?;
+        self.columns
+            .sh_rest
+            .get(component)
+            .ok_or(StorageError::OutOfBounds)?
+            .get(row as usize)
     }
 
     pub fn set_center(&mut self, row: u32, center: [f32; 3]) -> Result<(), StorageError> {
