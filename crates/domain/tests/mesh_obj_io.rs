@@ -466,3 +466,137 @@ fn editable_columns_and_lossless_roundtrip_pass_independent_decimal_bounds() {
     assert!(angle.to_degrees() < 0.1);
     assert_eq!(export(&mesh), input);
 }
+
+// Independent fixed-point oracle for the review fixtures. Never parse the
+// golden token or the tolerance through either binary floating-point type.
+fn millionths(token: &str) -> i128 {
+    let (whole, fraction) = token.split_once('.').unwrap_or((token, ""));
+    assert!(fraction.len() <= 6);
+    whole.parse::<i128>().unwrap() * 1_000_000 + format!("{fraction:0<6}").parse::<i128>().unwrap()
+}
+
+#[test]
+fn decimal_uv_budget_includes_digits_lost_before_binary64() {
+    let original = "34359738368.000003";
+    let rounded = "34359738368";
+    let error = millionths(original) - millionths(rounded);
+    assert_eq!(error, 3);
+    assert!(error > 1); // 1 micro-UV
+    for token in [original, "-34359738368.000003", "34359738368000003e-6"] {
+        reject(
+            &format!("{TRI}vt {token} 0\nf 1/1 2/1 3/1\n"),
+            4,
+            Problem::Precision("vt"),
+        );
+    }
+    let exact = format!("{TRI}vt {rounded} 0\nf 1/1 2/1 3/1\n");
+    assert_eq!(export(&read(&exact)), exact);
+    let mut mesh = read(&exact);
+    mesh.set_corner_uv(0, 0, [f32::MAX, 0.]).unwrap();
+    assert!(matches!(
+        write_mesh_obj_bytes(&mesh),
+        Err(MeshObjError::Export {
+            field: "vt",
+            row: 0,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn decimal_position_budget_uses_original_edge_in_world_units() {
+    let left = "1099511627776";
+    let right = "1099511627776.0001";
+    let dx = millionths(right) - millionths(left);
+    let height = millionths("1");
+    assert_eq!(dx, 100);
+    // Compare dx > 10^-6 D exactly, with both sides squared.
+    assert!(dx.pow(2) * 1_000_000_i128.pow(2) > dx.pow(2) + height.pow(2));
+    let input = format!("v {left} 0 0\nv {right} 0 0\nv {left} 1 0\nf 1 2 3\n");
+    reject(&input, 2, Problem::Precision("v"));
+    reject(
+        &input.replace(right, "1.0995116277760001e12"),
+        2,
+        Problem::Precision("v"),
+    );
+    // The edge may be inside epsilon when a far-away vertex expands the
+    // box. A collapsed face still must not be accepted.
+    reject(
+        &format!("{input}v 0 0 0\n"),
+        2,
+        Problem::Precision("triangle"),
+    );
+    let exact = input.replace(right, "1099511627776.125");
+    assert_eq!(export(&read(&exact)), exact);
+    reject("v 1e-1000 0 0", 1, Problem::Precision("x"));
+}
+
+#[test]
+fn decimal_uncertainty_is_transformed_and_exact_source_degeneracy_survives() {
+    let tx = SourceTransform::from_matrix(
+        Mat4::from_linear_translation(
+            Mat3::from_rows([[1., -1., 0.], [0., 0.01, 0.], [0., 0., 1.]]),
+            [0.; 3],
+        ),
+        LengthUnit::Meter,
+        SignedAxis::PosY,
+    )
+    .unwrap();
+    let input = "v 1099511627776 1099511627776 0\nv 1099511627776.0001 1099511627776.0001 1\nv 1099511627777 1099511627776 0\nf 1 2 3\n";
+    assert!(matches!(
+        read_mesh_obj_bytes(input.as_bytes(), &tx),
+        Err(MeshObjError::Input {
+            line: 2,
+            problem: Problem::Precision("v")
+        })
+    ));
+    let flat = "v 0 0 0\nv 1 1 1\nv 2 2 2\nf 1 1 2\nf 1 2 3\n";
+    assert_eq!(export(&read(flat)), flat);
+}
+
+#[test]
+fn edited_uv_sharing_compares_both_zero_signs_and_preserves_source_ids() {
+    for (a, b, source, same) in [
+        ([0.5, 0.], [0.5, -0.], 1, true),
+        ([-0., 0.5], [0., 0.5], 1, true),
+        ([0.5, -0.], [0.5, -0.], 1, true),
+        ([0.5, 0.], [0.5, 0.25], 1, false),
+        ([0.5, 0.], [0.5, -0.], 2, false),
+    ] {
+        let mut mesh = read(&format!(
+            "{TRI}vt 1 1\nvt 1 1\nf 1/1 2/1 3/1\nf 1/{source} 3/1 2/1\n"
+        ));
+        mesh.set_corner_uv(0, 0, a).unwrap();
+        mesh.set_corner_uv(0, 3, b).unwrap();
+        let reread = read(&export(&mesh));
+        assert_eq!(reread.corner_uv(0, 0), Ok(a));
+        assert_eq!(reread.corner_uv(0, 3), Ok(b));
+        assert_eq!(
+            reread.obj_corner_indices(0) == reread.obj_corner_indices(3),
+            same
+        );
+        assert_eq!(reread.obj_corner_indices(1), Ok((Some(0), None)));
+    }
+}
+
+#[test]
+fn physical_line_limit_includes_lf_crlf_or_no_terminator_for_both_names() {
+    const LIMIT: usize = 1024 * 1024;
+    for tag in ["g", "o"] {
+        for eol in ["\n", "\r\n", ""] {
+            let name = "x".repeat(LIMIT - 2 - eol.len());
+            let before = format!("{TRI}f 1 2 3\n");
+            let valid = format!("{before}{tag} {name}{eol}");
+            let text = export(&read(&valid));
+            let last = text.strip_prefix(&before).unwrap();
+            assert!(last.len() <= LIMIT);
+            assert!(last.trim_end_matches('\n') == format!("{tag} {name}"));
+            assert!(export(&read(&text)) == text);
+            reject(
+                &format!("{before}{tag} {name}x{eol}"),
+                5,
+                Problem::InvalidRecord("line exceeds 1 MiB"),
+            );
+        }
+    }
+}

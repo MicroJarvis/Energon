@@ -118,9 +118,10 @@ python3 tools/test_license_audit.py -v
 ## 静态三角网格 OBJ 读写（M0-C3）
 
 - `energon_domain::read_mesh_obj_bytes` 和 `read_mesh_obj_reader` 接收字节切片或 `Read` 输入及已确认的 `&SourceTransform`。仅已知右手 +Y、米制的文件可用恒等变换。未指定偏移的非恒等变换、精度不足或远离原点的恒等输入会用首顶点世界位置作 `origin_shift`。世界位置等于 `Mesh::position` 加此偏移。位置误差上限为导入时世界包围盒对角线的百万分之一。法线按逆转置归一化，反射时同步调整三个索引通道的绕序。
-- 输入为 UTF-8，每行最多 1 MiB。支持三分量 `v`、双分量 `vt`、三分量 `vn` 和三角面。整份文件统一使用 `v`、`v/vt`、`v//vn` 或 `v/vt/vn` 面角格式。正索引从 1 开始，负索引相对当前行之前对应表的末端。缺失通道、额外分量、续行、非有限值、零法线、空网格和未知指令均明确拒绝。OBJ 无总行数，完整合法面后的截断无法单靠语法识别，需另核对上游摘要或计数。
+- 输入为 UTF-8，每个物理行最多 1 MiB，计入 LF 或 CRLF，满长且无换行的末尾声明导出时不补换行。支持三分量 `v`、双分量 `vt`、三分量 `vn` 和三角面。整份文件统一使用 `v`、`v/vt`、`v//vn` 或 `v/vt/vn` 面角格式。正索引从 1 开始，负索引相对当前行之前对应表的末端。缺失通道、额外分量、续行、非有限值、零法线、空网格和未知指令均明确拒绝。OBJ 无总行数，完整合法面后的截断无法单靠语法识别，需另核对上游摘要或计数。
+- 导入时按原文估计十进制到二进制及写回文本的误差上界，与可编辑列的量化误差一并检查。UV 误差上限为 10⁻⁶，位置按源变换的绝对系数折算到世界空间。无法保证精度或无法排除舍入造成的三角形塌缩时，按源行返回 `ObjProblem::Precision`。这是保守检查，可能拒绝实际误差达标的极大坐标或近退化输入。
 - `Mesh::obj_names(face)` 返回该面所属的 `o`、`g`（可含多组）与 `s` 状态。按规范绕序用 `corner_uv(0, corner)` 和 `corner_normal(corner)` 取值，`obj_corner_indices(corner)` 返回原始 UV 与法线的零基索引。源数值表和面角索引均计入事务数据页预算。M0 不加载材质包，遇到 `mtllib` 或 `usemtl` 即返回 `MeshObjError::Input` 与 `ObjProblem::Material`，保留一基行号、指令和引用文本，不访问外部路径。
-- `write_mesh_obj_bytes` 和 `write_mesh_obj_writer` 恢复源坐标和面角顺序，压紧活跃顶点与面，保留源 UV、法线表及重名分组声明。独立编辑共享 UV 会新增索引。可写入直接创建的规范网格，拒绝无法保留的属性及跨格式导出。注释、空白和数字拼写不保留。流式写入失败须丢弃部分输出。
+- `write_mesh_obj_bytes` 和 `write_mesh_obj_writer` 恢复源坐标和面角顺序，压紧活跃顶点与面，保留源 UV、法线表及重名分组声明。同源 UV 的等值编辑继续共享索引，正负零视为相等。异值编辑会拆分索引，异源等值不会合并。可写入直接创建的规范网格，拒绝无法保留的属性及跨格式导出。注释、空白和数字拼写不保留。流式写入失败须丢弃部分输出。
 - 运行 `cargo test --locked --offline -p energon-domain --test mesh_obj_io` 检查坐标、接缝、编辑和拒绝路径。运行 `python3 -B tools/check_mesh_obj.py`（Python 3.11+）临时生成全部五份 M03，核对冻结 SHA-256，独立逐行比较索引、组归属及数值，并用 A3 检查管壁、切口和 UV。单文件示例 `cargo run --locked --offline -p energon-domain --example mesh_obj_roundtrip -- input.obj output.obj` 仅适用于已知规范坐标，输出须为新文件。
 
 ## 已锁定项目基线（2026-12-26）

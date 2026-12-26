@@ -99,11 +99,24 @@ impl Precision {
         }
     }
 
-    pub(crate) fn observe(&mut self, point: [f64; 3], offset: [f64; 3], stored: [f32; 3]) -> bool {
+    pub(crate) fn observe(&mut self, point: [f64; 3], offset: [f64; 3], stored: [f32; 3]) {
+        self.observe_with_error(point, offset, stored, [0.; 3]);
+    }
+
+    // The true extrema can each be closer to the center than the parsed
+    // coordinates. Bound the diagonal from below and the point error from
+    // above so rounding cannot inflate its own tolerance.
+    pub(crate) fn observe_with_error(
+        &mut self,
+        point: [f64; 3],
+        offset: [f64; 3],
+        stored: [f32; 3],
+        uncertainty: [f64; 3],
+    ) -> bool {
         let error = std::array::from_fn(|i| {
-            self.low[i] = self.low[i].min(point[i]);
-            self.high[i] = self.high[i].max(point[i]);
-            (f64::from(stored[i]) - offset[i]) - point[i]
+            self.low[i] = self.low[i].min(point[i] + uncertainty[i]);
+            self.high[i] = self.high[i].max(point[i] - uncertainty[i]);
+            ((f64::from(stored[i]) - offset[i]) - point[i]).abs() + uncertainty[i]
         });
         let distance = length(error);
         if !distance.is_finite() || distance > self.max_error {
@@ -119,7 +132,9 @@ impl Precision {
     }
 
     pub(crate) fn checked_diagonal(&self) -> Option<f64> {
-        let diagonal = length(std::array::from_fn(|i| self.high[i] - self.low[i]));
+        let diagonal = length(std::array::from_fn(|i| {
+            (self.high[i] - self.low[i]).max(0.)
+        }));
         (diagonal.is_finite() && self.max_error <= 1e-6 * diagonal).then_some(diagonal)
     }
 }

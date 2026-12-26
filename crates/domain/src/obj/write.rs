@@ -1,6 +1,7 @@
 use super::{
+    MAX_LINE,
     MeshObjError::{Export, Unsupported},
-    Result, Source,
+    Result, Source, decimal,
 };
 use crate::{
     Mesh,
@@ -28,6 +29,7 @@ fn position(mesh: &Mesh, id: u32) -> Result<[f64; 3]> {
     let source = obj.positions.get(row);
     let before = project(relative(frame, source), frame.anchor_local);
     if before == current {
+        // Import already budgeted both parsing and shortest-decimal output.
         return Ok(source);
     }
 
@@ -49,10 +51,15 @@ fn position(mesh: &Mesh, id: u32) -> Result<[f64; 3]> {
     let target_error = length(std::array::from_fn(|i| {
         (f64::from(current[i]) - frame.anchor_local[i]) - point[i]
     }));
+    let text_error = length(decimal::world_bound(
+        tx.linear(),
+        edited.map(decimal::output_bound),
+    ));
     if edited == source
         || !delta_error.is_finite()
         || !target_error.is_finite()
-        || delta_error.max(target_error) > 1e-6 * frame.diagonal_m
+        || !text_error.is_finite()
+        || delta_error.max(target_error) + text_error > 1e-6 * frame.diagonal_m
     {
         return Err(Export {
             field: "v",
@@ -86,10 +93,14 @@ fn write_names(
     while *previous < next {
         *previous += 1;
         if let Some((tag, value)) = &obj.names[*previous].declaration {
-            if value.is_empty() {
-                writeln!(out, "{tag}")?;
-            } else {
-                writeln!(out, "{tag} {value}")?;
+            write!(out, "{tag}")?;
+            if !value.is_empty() {
+                write!(out, " {value}")?;
+            }
+            // Only a final, unterminated declaration can occupy the entire
+            // physical line. Normalizing whitespace never increases its size.
+            if tag.len() + usize::from(!value.is_empty()) + value.len() < MAX_LINE {
+                writeln!(out)?;
             }
         }
     }
@@ -128,7 +139,10 @@ impl UvTable {
         }
         // Never merge distinct vt IDs, even when numerically equal. Split
         // a shared ID only for corners whose current values have changed.
-        let key = (original.unwrap_or(corner), values.map(f32::to_bits));
+        let key = (
+            original.unwrap_or(corner),
+            values.map(|x| if x == 0. { 0 } else { x.to_bits() }),
+        );
         if let Some(id) = self.edits.get(&key) {
             return Ok(Some(*id));
         }
@@ -137,6 +151,13 @@ impl UvTable {
             .checked_add(1)
             .ok_or(Unsupported("too many UVs"))?;
         let [u, v] = values.map(f64::from);
+        if decimal::output_bound(u).hypot(decimal::output_bound(v)) > 1e-6 {
+            return Err(Export {
+                field: "vt",
+                row: corner as usize,
+                detail: "edit exceeds decimal UV precision",
+            });
+        }
         writeln!(out, "vt {u} {v}")?;
         if original.is_some() {
             self.edits.insert(key, self.count);

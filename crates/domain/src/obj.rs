@@ -1,8 +1,12 @@
 //! Static triangle OBJ in a caller-specified source frame. No material or
 //! texture files are opened. Numeric source tables and corner references
 //! travel with Mesh through snapshots, edits and tombstone deletion.
+mod decimal;
 mod read;
 mod write;
+
+// Physical bytes including the terminator, if present.
+const MAX_LINE: usize = 1024 * 1024;
 
 pub use read::{read_mesh_obj_bytes, read_mesh_obj_reader};
 pub use write::{write_mesh_obj_bytes, write_mesh_obj_writer};
