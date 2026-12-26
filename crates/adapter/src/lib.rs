@@ -1,4 +1,12 @@
-//! Shared CPU startup checks. Protocol handling belongs to D4.
+//! CPU startup and protocol planning. No executor or scene mutation here.
+
+#[cfg(test)]
+mod a4;
+mod json;
+pub mod plan;
+pub mod registry;
+pub mod request;
+pub mod snapshot;
 
 use energon_domain::{DisplayColumns, DisplaySnapshot};
 use std::{env, process::ExitCode};
