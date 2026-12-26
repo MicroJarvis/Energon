@@ -3,6 +3,7 @@
 //! Column::chunks together with the domain's active mask.
 
 pub mod gaussian;
+pub mod gaussian_ply;
 mod gaussians;
 mod mesh;
 pub mod ply;
@@ -20,6 +21,14 @@ pub use gaussian::{
     SH0_REST_PER_CHANNEL, SH1_REST_PER_CHANNEL, SH2_REST_PER_CHANNEL, SH3_REST_PER_CHANNEL,
     SH3_REST_TOTAL_RGB, ShDegree, ShRotation, dc_from_linear_base_color, eval_sh_basis,
     eval_sh_channel, eval_sh_raw_channel, eval_sh_rgb, linear_base_color_from_dc, logit, sigmoid,
+};
+pub use gaussian_ply::{
+    GaussianPlyDocument, GaussianPlyExportOptions, GaussianPlyImportOptions, GaussianPlyIoError,
+    GaussianPlyWriteSummary, MAX_PLY_HEADER_BYTES, STREAM_READ_BUFFER_MAX_BYTES,
+    format_ply_frame_comments, parse_ply_frame_comments, read_gaussian_ply_bytes,
+    read_gaussian_ply_path, read_gaussian_ply_reader, write_gaussian_ply_bytes,
+    write_gaussian_ply_document_bytes, write_gaussian_ply_document_path,
+    write_gaussian_ply_document_writer, write_gaussian_ply_path, write_gaussian_ply_writer,
 };
 pub use gaussians::{GaussianColumns, Gaussians};
 pub use mesh::{Mesh, MeshColumns};
