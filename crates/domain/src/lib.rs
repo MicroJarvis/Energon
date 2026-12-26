@@ -3,6 +3,7 @@
 //! Column::chunks together with the domain's active mask.
 
 pub mod gaussian;
+pub mod gaussian_diagnostics;
 pub mod gaussian_ply;
 mod gaussians;
 mod mesh;
