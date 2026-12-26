@@ -299,6 +299,7 @@ impl<M, G> Drop for Lease<'_, M, G> {
 }
 
 struct Draft<'a, M: Asset, G> {
+    // Field drop order keeps the lease charged until every private page is gone.
     changes: Changes<M::Field>,
     lease: Lease<'a, M, G>,
 }
@@ -363,7 +364,10 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
     }
 
     pub fn commit(self) -> Result<Outcome, Failure> {
-        let Draft { changes, mut lease } = self.draft?;
+        // Keep the draft intact across early returns. The later lock guard
+        // drops first, then the draft drops its changes before its lease.
+        let mut draft = self.draft?;
+        let changes = &draft.changes;
         if self.cursor != self.targets.len() {
             return Err(changes.failure(
                 Fault::InvalidPlan,
@@ -371,7 +375,7 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
                 Some(self.targets[self.cursor]),
             ));
         }
-        let mut live = lease.store.lock();
+        let mut live = draft.lease.store.lock();
         let root = &live.root;
         for &(step, id, rev) in &self.reads {
             if root.state.metadata(id).map(|m| m.rev) != Some(rev) {
@@ -409,7 +413,7 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
         for (&id, &next) in &revisions {
             state.metadata.get_mut(&id).unwrap().rev = next;
         }
-        let added = changes.apply(&mut state);
+        let added = draft.changes.apply(&mut state);
         let mut history = root.history.clone();
         history.push(root.state.clone());
         let next = Arc::new(Root {
@@ -418,8 +422,8 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
         });
         // Every changed destination adds exactly one page. All old physical
         // pages are still reachable through history, including long reads.
-        live.reserved -= lease.bytes;
-        lease.bytes = 0;
+        live.reserved -= draft.lease.bytes;
+        draft.lease.bytes = 0;
         live.resident += added;
         live.root = next;
         Ok(Outcome::Committed { rev, revisions })

@@ -92,10 +92,18 @@ impl<T: Scalar> PagePatch<T> {
 }
 
 #[cfg(test)]
+mod release;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn dense_page_lifecycle() {
+        sorted_overwrites_promote_once_above_quarter_page_and_revert_exactly();
+        release::dense_pages_retain_their_lease_through_every_early_commit_exit();
+    }
+
     fn sorted_overwrites_promote_once_above_quarter_page_and_revert_exactly() {
         let base = Column::filled(PAGE_LEN, 0u32);
         let mut patch = PagePatch::new(0);
