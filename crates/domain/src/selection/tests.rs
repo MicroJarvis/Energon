@@ -1,0 +1,81 @@
+use super::*;
+use crate::{Axis, GaussianColumns, MeshColumns, SourceTransform};
+use energon_core::Column;
+use std::sync::Arc;
+
+#[test]
+fn mesh_world_shift_and_missing_attributes() {
+    let mut mesh = Mesh::new(MeshColumns {
+        positions: std::array::from_fn(|_| Column::filled(1, 0.25)),
+        ..MeshColumns::default()
+    })
+    .unwrap();
+    let shift = [1e9, -1e9, 5.];
+    Arc::get_mut(&mut mesh.source).unwrap().transform = SourceTransform::identity()
+        .with_origin_shift(shift)
+        .unwrap();
+    let mut scene = Scene::default();
+    let m = scene.insert(Object::Mesh(mesh)).unwrap();
+    let mut index = SelectionIndex::new(&scene, m, Domain::Vertex).unwrap();
+    let world = shift.map(|v| v + 0.25);
+    let hit = index
+        .preview(&Predicate::Aabb {
+            min: world,
+            max: world,
+        })
+        .unwrap();
+    assert!(hit.members().iter().eq([0]));
+    for attr in [Attribute::Normal(Axis::Y), Attribute::Color(Channel::Red)] {
+        let pred = Predicate::Compare(attr, Comparison::Gt, 0.);
+        assert!(matches!(
+            index.preview(&Predicate::Not(pred.into())),
+            Err(SelectionError::MissingAttribute)
+        ));
+    }
+    let mut faces = SelectionIndex::new(&scene, m, Domain::Face).unwrap();
+    assert!(matches!(
+        faces.preview(&Predicate::Compare(Attribute::Group, Comparison::Eq, 1.)),
+        Err(SelectionError::MissingAttribute)
+    ));
+}
+
+#[test]
+fn gaussian_invalid_active_values_cannot_poison_page_summaries() {
+    let columns = GaussianColumns {
+        centers: std::array::from_fn(|_| Column::from_slice(&[0., f32::NAN])),
+        rotations_wxyz: std::array::from_fn(|i| Column::filled(2, if i == 0 { 1. } else { 0. })),
+        log_scales: std::array::from_fn(|_| Column::from_slice(&[0., -1000.])),
+        opacity_logits: Column::from_slice(&[0., f32::INFINITY]),
+        sh_dc: std::array::from_fn(|_| Column::from_slice(&[0., f32::NAN])),
+        ..GaussianColumns::default()
+    };
+    let mut scene = Scene::default();
+    let g = scene
+        .insert(Object::Gaussians(Gaussians::new(0, columns).unwrap()))
+        .unwrap();
+    let preds = [
+        Predicate::Sphere {
+            center: [0.; 3],
+            radius: 0.,
+        },
+        Predicate::Compare(Attribute::Opacity, Comparison::Gt, 0.),
+        Predicate::Compare(Attribute::ScaleMax, Comparison::Gt, 0.),
+        Predicate::Compare(Attribute::Color(Channel::Green), Comparison::Gt, 0.),
+    ];
+    let mut index = SelectionIndex::new(&scene, g, Domain::Gaussian).unwrap();
+    for pred in &preds {
+        assert!(matches!(
+            index.preview(pred),
+            Err(SelectionError::InvalidValue)
+        ));
+        assert_eq!(index.index_payload_bytes(), 0);
+    }
+    let Object::Gaussians(gs) = scene.get_mut(g).unwrap() else {
+        unreachable!()
+    };
+    gs.delete(1).unwrap();
+    let mut live = SelectionIndex::new(&scene, g, Domain::Gaussian).unwrap();
+    for pred in &preds {
+        assert!(live.preview(pred).unwrap().members().iter().eq([0]));
+    }
+}

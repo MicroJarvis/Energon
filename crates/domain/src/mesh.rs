@@ -35,6 +35,7 @@ pub(crate) struct MeshSource {
 
 #[derive(Clone)]
 pub struct Mesh {
+    pub(crate) stamp: crate::selection::Stamp,
     pub(crate) source: Arc<MeshSource>,
     columns: MeshColumns,
     vertices: ActiveRows,
@@ -87,6 +88,7 @@ impl Asset for Mesh {
             unreachable!()
         };
         patch.apply(&mut self.columns.positions[axis as usize]);
+        self.stamp.edit();
     }
 }
 
@@ -133,6 +135,7 @@ impl Mesh {
             }
         }
         Ok(Self {
+            stamp: crate::selection::Stamp::new(),
             source: Arc::new(MeshSource {
                 transform: SourceTransform::identity(),
                 diagonal_m: 0.,
@@ -190,7 +193,9 @@ impl Mesh {
     }
 
     pub fn set_position(&mut self, vertex: u32, xyz: [f32; 3]) -> Result<(), StorageError> {
-        set_components(&self.vertices, &mut self.columns.positions, vertex, xyz)
+        set_components(&self.vertices, &mut self.columns.positions, vertex, xyz)?;
+        self.stamp.edit();
+        Ok(())
     }
 
     pub fn triangle(&self, face: u32) -> Result<[u32; 3], StorageError> {
@@ -225,11 +230,17 @@ impl Mesh {
             .get_mut(set)
             .ok_or(StorageError::OutOfBounds)?;
         u.set(corner as usize, uv[0])?;
-        v.set(corner as usize, uv[1])
+        v.set(corner as usize, uv[1])?;
+        self.stamp.edit();
+        Ok(())
     }
 
     pub fn delete_face(&mut self, face: u32) -> Result<bool, StorageError> {
-        self.faces.delete(face)
+        let changed = self.faces.delete(face)?;
+        if changed {
+            self.stamp.topology_changed();
+        }
+        Ok(changed)
     }
 
     /// Keep live triangles valid without compacting or renumbering any rows.
@@ -237,6 +248,7 @@ impl Mesh {
         if !self.vertices.delete(vertex)? {
             return Ok(false);
         }
+        self.stamp.topology_changed();
         for (corner, &index) in self.columns.corner_vertices.chunks().flatten().enumerate() {
             if index == vertex {
                 self.faces.delete(corner as u32 / 3)?;

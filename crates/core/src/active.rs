@@ -56,19 +56,30 @@ impl ActiveRows {
         self.words
             .chunks()
             .flatten()
+            .copied()
             .enumerate()
-            .flat_map(|(i, &word)| {
-                let mut bits = word;
-                std::iter::from_fn(move || {
-                    if bits == 0 {
-                        return None;
-                    }
-                    let bit = bits.trailing_zeros();
-                    bits &= bits - 1;
-                    Some(i as u32 * 32 + bit)
-                })
-            })
+            .flat_map(live_bits)
     }
+
+    /// Live rows belonging to one scalar column page, without scanning preceding pages.
+    pub fn iter_page(&self, page: usize) -> impl Iterator<Item = u32> + '_ {
+        const WORDS: usize = crate::PAGE_LEN / 32;
+        let start = page.saturating_mul(WORDS);
+        (start..start.saturating_add(WORDS).min(self.words.len()))
+            .map(|i| (i, self.words.get(i).unwrap()))
+            .flat_map(live_bits)
+    }
+}
+
+fn live_bits((i, mut bits): (usize, u32)) -> impl Iterator<Item = u32> {
+    std::iter::from_fn(move || {
+        if bits == 0 {
+            return None;
+        }
+        let bit = bits.trailing_zeros();
+        bits &= bits - 1;
+        Some(i as u32 * 32 + bit)
+    })
 }
 
 #[cfg(test)]

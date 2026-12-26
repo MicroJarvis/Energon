@@ -129,6 +129,11 @@ impl<M, G> Root<M, G> {
         &self.state
     }
 
+    /// Scope handles even when independent stores start from the same table.
+    pub fn session_id(&self) -> u64 {
+        self.session
+    }
+
     pub fn tx_id(&self) -> Option<TxId> {
         self.head
     }

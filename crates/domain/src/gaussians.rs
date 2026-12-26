@@ -20,6 +20,7 @@ pub struct GaussianColumns {
 
 #[derive(Clone)]
 pub struct Gaussians {
+    pub(crate) stamp: crate::selection::Stamp,
     columns: GaussianColumns,
     sh_degree: u8,
     active: ActiveRows,
@@ -60,12 +61,14 @@ impl Asset for Gaussians {
             Field::Position(axis) => &mut self.columns.centers[axis as usize],
             Field::OpacityLogit => &mut self.columns.opacity_logits,
         });
+        self.stamp.edit();
     }
 }
 
 impl SplatAsset for Gaussians {
     fn apply_deletions(&mut self, patch: PagePatch<u32>) {
         self.active.apply_deletions(patch);
+        self.stamp.topology_changed();
     }
 }
 
@@ -90,6 +93,7 @@ impl Gaussians {
             n,
         )?;
         Ok(Self {
+            stamp: crate::selection::Stamp::new(),
             columns,
             sh_degree,
             active: ActiveRows::new(row_count(n)?),
@@ -112,11 +116,15 @@ impl Gaussians {
     }
 
     pub fn set_center(&mut self, row: u32, center: [f32; 3]) -> Result<(), StorageError> {
-        set_components(&self.active, &mut self.columns.centers, row, center)
+        set_components(&self.active, &mut self.columns.centers, row, center)?;
+        self.stamp.edit();
+        Ok(())
     }
 
     pub fn set_log_scale(&mut self, row: u32, scale: [f32; 3]) -> Result<(), StorageError> {
-        set_components(&self.active, &mut self.columns.log_scales, row, scale)
+        set_components(&self.active, &mut self.columns.log_scales, row, scale)?;
+        self.stamp.edit();
+        Ok(())
     }
 
     pub fn set_rotation_wxyz(&mut self, row: u32, rotation: [f32; 4]) -> Result<(), StorageError> {
@@ -125,16 +133,22 @@ impl Gaussians {
             &mut self.columns.rotations_wxyz,
             row,
             rotation,
-        )
+        )?;
+        self.stamp.edit();
+        Ok(())
     }
 
     pub fn set_opacity_logit(&mut self, row: u32, logit: f32) -> Result<(), StorageError> {
         self.active.require_active(row)?;
-        self.columns.opacity_logits.set(row as usize, logit)
+        self.columns.opacity_logits.set(row as usize, logit)?;
+        self.stamp.edit();
+        Ok(())
     }
 
     pub fn set_sh_dc(&mut self, row: u32, dc: [f32; 3]) -> Result<(), StorageError> {
-        set_components(&self.active, &mut self.columns.sh_dc, row, dc)
+        set_components(&self.active, &mut self.columns.sh_dc, row, dc)?;
+        self.stamp.edit();
+        Ok(())
     }
 
     pub fn set_sh_rest(
@@ -148,10 +162,16 @@ impl Gaussians {
             .sh_rest
             .get_mut(component)
             .ok_or(StorageError::OutOfBounds)?
-            .set(row as usize, value)
+            .set(row as usize, value)?;
+        self.stamp.edit();
+        Ok(())
     }
 
     pub fn delete(&mut self, row: u32) -> Result<bool, StorageError> {
-        self.active.delete(row)
+        let changed = self.active.delete(row)?;
+        if changed {
+            self.stamp.topology_changed();
+        }
+        Ok(changed)
     }
 }

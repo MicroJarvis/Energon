@@ -1,0 +1,336 @@
+//! Snapshot-bound, read-only selection. Use `at` for a store root, `new` for
+//! an unpublished scene. Indexes borrow their input. They cannot be retargeted
+//! and frozen results never retain any asset pages. Always resolve against
+//! the intended entry snapshot and include its revision in the transaction.
+//!
+//! World-space points are canonical meters (Gaussian centers are already
+//! canonical). Screen IDs come from a caller's explicit visibility pass.
+//! No global "current selection", automatic re-query or domain conversion.
+
+mod geometry;
+mod query;
+mod rebind;
+#[cfg(test)]
+mod tests;
+
+pub use energon_core::{
+    Handle as ObjectHandle,
+    selection::{Domain, SetOp},
+};
+pub use query::{Attribute, Channel, Comparison, Predicate};
+pub use rebind::{Mapping, Rebound};
+
+use crate::{Gaussians, Mesh, Object, Scene};
+use energon_core::{ActiveRows, StorageError, selection::Members, transaction::Root};
+use std::{
+    cell::OnceCell,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+/// Content tickets distinguish independent mutations of cloned scene roots.
+/// History can restore the same content with a *new* published object rev.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    data: u64,
+    topology: u64,
+}
+
+fn ticket() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("asset revision exhausted")
+}
+
+impl Stamp {
+    pub(crate) fn new() -> Self {
+        let data = ticket();
+        Self {
+            data,
+            topology: data,
+        }
+    }
+    pub(crate) fn edit(&mut self) {
+        self.data = ticket();
+    }
+    pub(crate) fn topology_changed(&mut self) {
+        *self = Self::new();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionError {
+    Storage(StorageError),
+    InvalidDomain,
+    InvalidPredicate,
+    MissingAttribute,
+    InvalidValue,
+    StaleSelection,
+    StaleTopology,
+    StaleView,
+    StaleRev,
+    /// A one-to-one correspondence was not proved. Require a new preview.
+    AmbiguousMapping,
+    EmptySelection,
+}
+
+impl From<StorageError> for SelectionError {
+    fn from(e: StorageError) -> Self {
+        Self::Storage(e)
+    }
+}
+
+type Result<T> = std::result::Result<T, SelectionError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Binding {
+    pub object: ObjectHandle,
+    pub rev: u64,
+    pub topology_rev: u64,
+    pub domain: Domain,
+    session: Option<u64>,
+    data: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct View {
+    pub camera: u64,
+    pub view_rev: u64,
+    pub layer: u64,
+    pub depth_policy: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Screen {
+    view: View,
+    occluders: Vec<(ObjectHandle, u64)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FrozenSelection {
+    binding: Binding,
+    screen: Option<Screen>,
+    members: Members,
+    predicate: Option<Predicate>,
+}
+
+impl FrozenSelection {
+    pub fn binding(&self) -> Binding {
+        self.binding
+    }
+    pub fn view(&self) -> Option<View> {
+        self.screen.as_ref().map(|s| s.view)
+    }
+    /// Original query for inspection. Explicit IDs and derived sets have no dynamic predicate.
+    pub fn predicate(&self) -> Option<&Predicate> {
+        self.predicate.as_ref()
+    }
+    /// Original preview, even after edits. Use SelectionIndex::resolve for writes.
+    pub fn members(&self) -> &Members {
+        &self.members
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Write {
+    RequireNonEmpty,
+    AllowEmptyColorEdit,
+}
+
+#[derive(Debug)]
+pub enum Target<'a> {
+    Members(&'a Members),
+    Unchanged,
+}
+
+pub struct SelectionIndex<'a> {
+    scene: &'a Scene,
+    root: Option<&'a Root<Mesh, Gaussians>>,
+    object: &'a Object<Mesh, Gaussians>,
+    binding: Binding,
+    screen: Option<Screen>,
+    rows: &'a ActiveRows,
+    limit: u32,
+    components: OnceCell<Vec<u32>>,
+    pages: query::Pages,
+}
+
+impl<'a> SelectionIndex<'a> {
+    pub fn new(scene: &'a Scene, id: ObjectHandle, domain: Domain) -> Result<Self> {
+        let object = scene.get(id)?;
+        let (stamp, rows, count) = match (object, domain) {
+            (Object::Mesh(m), Domain::Vertex | Domain::Component) => {
+                (m.stamp, m.vertices(), m.columns().positions[0].len())
+            }
+            (Object::Mesh(m), Domain::Face) => {
+                (m.stamp, m.faces(), m.columns().corner_vertices.len() / 3)
+            }
+            (Object::Gaussians(g), Domain::Gaussian) => {
+                (g.stamp, g.active(), g.columns().opacity_logits.len())
+            }
+            _ => return Err(SelectionError::InvalidDomain),
+        };
+        Ok(Self {
+            scene,
+            root: None,
+            object,
+            rows,
+            limit: count as u32,
+            binding: Binding {
+                object: id,
+                rev: stamp.data,
+                topology_rev: stamp.topology,
+                domain,
+                session: None,
+                data: stamp.data,
+            },
+            screen: None,
+            components: OnceCell::new(),
+            pages: query::Pages::default(),
+        })
+    }
+
+    pub fn at(root: &'a Root<Mesh, Gaussians>, id: ObjectHandle, domain: Domain) -> Result<Self> {
+        let mut index = Self::new(root.state().objects(), id, domain)?;
+        index.binding.session = Some(root.session_id());
+        index.root = Some(root);
+        index.binding.rev = index.revision(id)?;
+        Ok(index)
+    }
+
+    pub fn binding(&self) -> Binding {
+        self.binding
+    }
+
+    fn revision(&self, id: ObjectHandle) -> Result<u64> {
+        if let Some(root) = self.root {
+            return root
+                .state()
+                .metadata(id)
+                .map(|m| m.rev)
+                .ok_or(SelectionError::StaleRev);
+        }
+        Ok(match self.scene.get(id)? {
+            Object::Mesh(m) => m.stamp.data,
+            Object::Gaussians(g) => g.stamp.data,
+        })
+    }
+
+    /// Pin every additional visibility input. A changed camera, viewport,
+    /// layer, depth policy or occluder invalidates even an explicit rebind.
+    pub fn with_view(mut self, view: View, occluders: &[ObjectHandle]) -> Result<Self> {
+        let occluders = occluders
+            .iter()
+            .map(|&id| Ok((id, self.revision(id)?)))
+            .collect::<Result<_>>()?;
+        self.screen = Some(Screen { view, occluders });
+        Ok(self)
+    }
+
+    pub fn explicit(&self, ids: impl IntoIterator<Item = u32>) -> Result<FrozenSelection> {
+        let members = Members::ordered(self.limit, ids)?;
+        for id in members.iter() {
+            self.require_active(id)?;
+        }
+        Ok(self.freeze(members, None))
+    }
+
+    fn freeze(&self, members: Members, predicate: Option<Predicate>) -> FrozenSelection {
+        FrozenSelection {
+            binding: self.binding,
+            screen: self.screen.clone(),
+            members,
+            predicate,
+        }
+    }
+
+    fn require_active(&self, row: u32) -> Result<()> {
+        self.rows.require_active(row)?;
+        if self.binding.domain == Domain::Component && self.component(row) != row {
+            return Err(SelectionError::Storage(StorageError::InactiveRow));
+        }
+        Ok(())
+    }
+
+    fn check_scope(&self, s: &FrozenSelection) -> Result<()> {
+        if s.binding.object != self.binding.object || s.binding.session != self.binding.session {
+            return Err(SelectionError::StaleSelection);
+        }
+        if s.binding.domain != self.binding.domain {
+            return Err(SelectionError::InvalidDomain);
+        }
+        if s.view() != self.screen.as_ref().map(|v| v.view) {
+            return Err(SelectionError::StaleView);
+        }
+        if s.screen != self.screen {
+            return Err(SelectionError::StaleRev);
+        }
+        Ok(())
+    }
+
+    pub fn validate<'s>(&self, s: &'s FrozenSelection) -> Result<&'s Members> {
+        self.check_scope(s)?;
+        if s.binding.topology_rev != self.binding.topology_rev {
+            return Err(SelectionError::StaleTopology);
+        }
+        if s.binding != self.binding {
+            return Err(SelectionError::StaleSelection);
+        }
+        Ok(&s.members)
+    }
+
+    pub fn resolve<'s>(&self, s: &'s FrozenSelection, write: Write) -> Result<Target<'s>> {
+        let rows = self.validate(s)?;
+        if write == Write::AllowEmptyColorEdit && self.binding.domain != Domain::Gaussian {
+            return Err(SelectionError::InvalidDomain);
+        }
+        if !rows.is_empty() {
+            return Ok(Target::Members(rows));
+        }
+        match write {
+            Write::AllowEmptyColorEdit => Ok(Target::Unchanged),
+            Write::RequireNonEmpty => Err(SelectionError::EmptySelection),
+        }
+    }
+
+    pub fn combine(
+        &self,
+        left: &FrozenSelection,
+        op: SetOp,
+        right: &FrozenSelection,
+    ) -> Result<FrozenSelection> {
+        let members = self
+            .validate(left)?
+            .combine(op, self.validate(right)?, self.limit)?;
+        Ok(self.freeze(members, None))
+    }
+
+    fn component(&self, vertex: u32) -> u32 {
+        let Object::Mesh(mesh) = self.object else {
+            unreachable!()
+        };
+        self.components.get_or_init(|| components(mesh))[vertex as usize]
+    }
+}
+
+fn components(mesh: &Mesh) -> Vec<u32> {
+    fn find(parent: &mut [u32], mut v: u32) -> u32 {
+        while parent[v as usize] != v {
+            parent[v as usize] = parent[parent[v as usize] as usize];
+            v = parent[v as usize];
+        }
+        v
+    }
+    let mut parent: Vec<_> = (0..mesh.columns().positions[0].len() as u32).collect();
+    for f in mesh.faces().iter() {
+        let [a, b, c] = mesh.triangle(f).unwrap();
+        for v in [b, c] {
+            let x = find(&mut parent, a);
+            let y = find(&mut parent, v);
+            parent[x.max(y) as usize] = x.min(y);
+        }
+    }
+    for v in mesh.vertices().iter() {
+        find(&mut parent, v);
+    }
+    parent
+}

@@ -6,6 +6,7 @@ pub mod gaussian;
 mod gaussians;
 mod mesh;
 pub mod ply;
+pub mod selection;
 
 use energon_core::{ActiveRows, Column, ObjectTable, StorageError};
 
