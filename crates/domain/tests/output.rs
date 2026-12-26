@@ -5,10 +5,12 @@ use energon_core::{
     transaction::{Metadata, Options, Step},
 };
 use energon_domain::{
-    Axis, AxisConvention, Field, GaussianColumns, Gaussians, LengthUnit, Mesh, Object, Scene,
-    SceneStore, SourceTransform,
+    Axis, AxisConvention, Field, FrameMetadata, GaussianColumns, GaussianPlyDocument,
+    GaussianPlyImportOptions, Gaussians, LengthUnit, Mat3, Mat4, Mesh, Object, Scene, SceneStore,
+    SignedAxis, SourceTransform,
     output::{At, Cause, FileState, Format, Phase, Readback, Receipt, publish},
     read_gaussian_ply_bytes, read_mesh_obj_bytes, read_mesh_ply_bytes, write_gaussian_ply_bytes,
+    write_gaussian_ply_document_bytes,
 };
 use std::{
     fs,
@@ -143,22 +145,43 @@ fn obj_preserves_group_normal_and_split_uv_in_the_edited_snapshot() {
     assert_ne!(result.obj_corner_indices(0), result.obj_corner_indices(3));
 }
 
+fn splats(x: [f32; 3], degree: u8, rest: usize) -> Gaussians {
+    let col = |x| Column::filled(3, x);
+    Gaussians::new(
+        degree,
+        GaussianColumns {
+            centers: [Column::from_slice(&x), col(0.), col(0.)],
+            log_scales: [col(-2.), col(-1.), col(0.)],
+            rotations_wxyz: [col(1.), col(0.), col(0.), col(0.)],
+            opacity_logits: col(0.5),
+            sh_dc: [col(0.), col(0.25), col(0.5)],
+            sh_rest: (0..rest).map(|i| col(i as f32 / 64.)).collect(),
+        },
+    )
+    .unwrap()
+}
+
+fn import_splats(tx: &SourceTransform, x: [f32; 3]) -> GaussianPlyDocument {
+    let bytes = write_gaussian_ply_bytes(
+        &splats(x, 0, 0),
+        &SourceTransform::identity(),
+        &Default::default(),
+    )
+    .unwrap();
+    let options = GaussianPlyImportOptions::default().with_frame(FrameMetadata {
+        unit: Some(tx.unit()),
+        source_up: Some(tx.source_up()),
+        source_to_canonical: Some(tx.source_to_canonical()),
+        canonical_to_source: Some(tx.canonical_to_source()),
+        origin_shift: tx.origin_shift(),
+    });
+    read_gaussian_ply_bytes(&bytes, &options).unwrap()
+}
+
 #[test]
 fn gaussian_sh0_and_sh3_use_the_import_frame_with_current_values_and_deletions() {
     for (degree, rest) in [(0, 0), (3, 45)] {
-        let col = |x| Column::filled(3, x);
-        let g = Gaussians::new(
-            degree,
-            GaussianColumns {
-                centers: [Column::from_slice(&[0., 1., 2.]), col(0.), col(0.)],
-                log_scales: [col(-2.), col(-1.), col(0.)],
-                rotations_wxyz: [col(1.), col(0.), col(0.), col(0.)],
-                opacity_logits: col(0.5),
-                sh_dc: [col(0.), col(0.25), col(0.5)],
-                sh_rest: (0..rest).map(|i| col(i as f32 / 64.)).collect(),
-            },
-        )
-        .unwrap();
+        let g = splats([0., 1., 2.], degree, rest);
         let input = write_gaussian_ply_bytes(&g, &frame(), &Default::default()).unwrap();
         let import = || read_gaussian_ply_bytes(&input, &Default::default()).unwrap();
         let doc = import();
@@ -252,11 +275,169 @@ property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float
 property uchar label\nend_header\n";
     let options = energon_domain::GaussianPlyImportOptions::default()
         .with_frame(energon_domain::FrameMetadata::canonical_world());
-    let doc = read_gaussian_ply_bytes(bytes, &options).unwrap();
+    let mut doc = read_gaussian_ply_bytes(bytes, &options).unwrap();
     let case = Case::new(Object::Gaussians(doc.gaussians.clone()));
     let receipt = case.export(Format::GaussianPly(&doc), "lossy.ply");
     assert!(
         matches!(receipt.error,Some((Phase::Encode,Cause::Unsupported(message))) if message.contains("label"))
     );
+    doc.header.elements[0].properties.pop();
+    assert_eq!(
+        case.export(Format::GaussianPly(&doc), "hidden.ply").error,
+        Some((Phase::Encode, Cause::BadArgs))
+    );
+    assert!(write_gaussian_ply_document_bytes(&doc, &Default::default()).is_err());
     assert_eq!(fs::read_dir(&case.dir).unwrap().count(), 0);
+}
+
+#[test]
+fn public_document_swaps_never_rebind_scene_rows_or_affine_cache() {
+    let shear = SourceTransform::from_matrix(
+        Mat4::from_linear_translation(
+            Mat3::from_cols([[1., 0.25, 0.], [0.25, 2., 0.], [0., 0., 1.]]),
+            [0.; 3],
+        ),
+        LengthUnit::Meter,
+        SignedAxis::PosY,
+    )
+    .unwrap();
+    for tx in [SourceTransform::identity(), shear] {
+        let original = import_splats(&tx, [0., 1., 2.]);
+        let mut case = Case::new(Object::Gaussians(original.gaussians.clone()));
+        let mut foreign = import_splats(&frame(), [4., 5., 6.]);
+        let mut frame_swap = original.clone();
+        frame_swap.frame = foreign.frame.clone();
+        frame_swap.source_transform = foreign.source_transform.clone();
+        foreign.gaussians = original.gaussians.clone();
+        // Even identical metadata and identical values belong to separate imports.
+        let mut duplicate = import_splats(&tx, [0., 1., 2.]);
+        duplicate.gaussians = original.gaussians.clone();
+        let mut reverse = original.clone();
+        reverse.gaussians = import_splats(&tx, [0., 1., 2.]).gaussians;
+        for edited in [false, true] {
+            if edited {
+                case.edit(true);
+            }
+            let root = case.store.snapshot();
+            for mixed in [&frame_swap, &foreign, &duplicate, &reverse] {
+                let r = case.export(Format::GaussianPly(mixed), "mixed.ply");
+                assert_eq!(r.error, Some((Phase::Encode, Cause::BadArgs)));
+                assert_eq!(r.staged_readback, Readback::NotRequested);
+                assert!(write_gaussian_ply_document_bytes(mixed, &Default::default()).is_err());
+            }
+            assert!(Arc::ptr_eq(&root, &case.store.snapshot()));
+            assert_eq!(fs::read_dir(&case.dir).unwrap().count(), 0);
+            let bytes = case.output(Format::GaussianPly(&original), "correct.ply");
+            let output = read_gaussian_ply_bytes(&bytes, &Default::default()).unwrap();
+            let expected = if edited { 0.25 } else { 0. };
+            // The inverse shear rounds back to source f32.
+            assert!((output.world_center(0).unwrap()[0] - expected).abs() <= 1e-8);
+            fs::remove_file(case.dir.join("correct.ply")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn crop_before_insertion_preserves_source_centers_even_when_local_columns_collide() {
+    let tx = frame().with_origin_shift([-0.99, 0., 0.]).unwrap();
+    let original = import_splats(&tx, [0.000001, 0., -100.]);
+    let mut cropped = original.clone();
+    assert_eq!(cropped.gaussians.center(0), cropped.gaussians.center(1));
+    assert!(cropped.world_center(0).unwrap()[0] > 1.);
+    assert_eq!(cropped.crop_world_box([-1.; 3], [1.; 3]), Ok(1));
+    let case = Case::new(Object::Gaussians(cropped.gaussians));
+    assert!(case.store.snapshot().history().is_empty());
+    let bytes = case.output(Format::GaussianPly(&original), "cropped.ply");
+    let mut read = read_gaussian_ply_bytes(&bytes, &Default::default()).unwrap();
+    assert_eq!(read.frame, original.frame);
+    assert_eq!(read.active_count(), 2);
+    assert_eq!(read.crop_world_box([-1.; 3], [1.; 3]), Ok(0));
+    for i in 0..2 {
+        assert_eq!(read.world_center(i), original.world_center(i + 1));
+    }
+}
+
+#[test]
+fn import_survives_undo_redo_and_a_fresh_store_with_no_history() {
+    let source = import_splats(&frame(), [0., 100., 200.]);
+    let mut case = Case::new(Object::Gaussians(source.gaussians.clone()));
+    let format = Format::GaussianPly(&source);
+    case.edit(true);
+    let edited = case.output(format, "edited.ply");
+    fs::remove_file(case.dir.join("edited.ply")).unwrap();
+    let undo = case.store.undo(case.store.snapshot().tx_id()).unwrap();
+    assert_eq!(case.export(format, "stale.ply").code(), Some("stale_rev"));
+    case.at.rev = undo.revisions[&case.at.object];
+    let bytes = case.output(format, "undo.ply");
+    assert_eq!(
+        read_gaussian_ply_bytes(&bytes, &Default::default())
+            .unwrap()
+            .active_count(),
+        3
+    );
+    fs::remove_file(case.dir.join("undo.ply")).unwrap();
+    let redo = case.store.redo(Some(undo.tx_id)).unwrap();
+    case.at.rev = redo.revisions[&case.at.object];
+    assert_eq!(case.output(format, "redo.ply"), edited);
+
+    let current = case
+        .store
+        .snapshot()
+        .state()
+        .objects()
+        .get(case.at.object)
+        .unwrap()
+        .clone();
+    drop(case);
+    let fresh = Case::new(current);
+    assert!(fresh.store.snapshot().history().is_empty());
+    assert_eq!(fresh.output(format, "restored.ply"), edited);
+}
+
+#[test]
+fn trailing_slashes_and_dots_cannot_hide_a_directory_symlink() {
+    let case = triangle();
+    let real = case.dir.join("real");
+    fs::DirBuilder::new().mode(0o700).create(&real).unwrap();
+    symlink("real", case.dir.join("alias")).unwrap();
+    for spelling in ["alias", "alias/", "alias/.", "alias//", "alias/.//./"] {
+        let r = publish(
+            &case.store,
+            case.at,
+            Format::MeshPly,
+            &case.dir.join(spelling),
+            Path::new("out.ply"),
+        );
+        assert_eq!(r.error, Some((Phase::Create, Cause::BadArgs)), "{spelling}");
+    }
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+    let r = publish(
+        &case.store,
+        case.at,
+        Format::MeshPly,
+        &real.join("./"),
+        Path::new("out.ply"),
+    );
+    assert_eq!(r.code(), None);
+}
+
+#[test]
+fn modified_document_cannot_relax_world_precision_or_hide_lost_edits() {
+    for start in [1e8_f32, 1e20] {
+        let tx = SourceTransform::identity()
+            .with_origin_shift([f64::from(start), 0., 0.])
+            .unwrap();
+        let mut doc = import_splats(&tx, [start, start + 8., start + 16.]);
+        let mut case = Case::new(Object::Gaussians(doc.gaussians.clone()));
+        case.edit(true); // The 0.25 m displacement cannot survive source f32.
+        doc.gaussians.set_center(2, [1e12, 0., 0.]).unwrap();
+        let r = case.export(Format::GaussianPly(&doc), "lossy.ply");
+        assert_eq!(
+            r.error,
+            Some((Phase::StagedRead, Cause::Mismatch("center")))
+        );
+        assert_eq!(r.file, FileState::Failed);
+        assert_eq!(r.readback, Readback::NotRequested);
+        assert_eq!(fs::read_dir(&case.dir).unwrap().count(), 0);
+    }
 }

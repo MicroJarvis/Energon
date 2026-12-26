@@ -64,6 +64,8 @@ impl ImportedCenters {
 #[derive(Clone)]
 pub struct Gaussians {
     pub(crate) stamp: crate::selection::Stamp,
+    // Unlike selection stamps, this identity survives edits and tombstones.
+    pub(crate) import: Option<Arc<crate::gaussian_ply::GaussianImport>>,
     // Keep the spatial frame when a PLY document enters a scene or snapshot.
     pub(crate) origin_shift: Option<[f64; 3]>,
     pub(crate) imported_centers: Option<Arc<ImportedCenters>>,
@@ -146,6 +148,7 @@ impl Gaussians {
         )?;
         Ok(Self {
             stamp: crate::selection::Stamp::new(),
+            import: None,
             origin_shift: Some([0.; 3]),
             imported_centers: None,
             columns,

@@ -217,10 +217,13 @@ fn run(
         let manifest = Manifest::encode(&root, at.object, format)?;
 
         phase = Phase::Create;
-        if !directory.symlink_metadata()?.is_dir() {
+        // A trailing slash or "/." would make lstat follow a directory
+        // symlink. Strip those spellings without resolving any links.
+        let leaf = directory.components().collect::<PathBuf>();
+        if !leaf.symlink_metadata()?.is_dir() {
             return Err(Cause::BadArgs);
         }
-        let dir = directory.canonicalize()?;
+        let dir = leaf.canonicalize()?;
         let target = dir.join(name);
         let handle = File::open(&dir)?;
         let metadata = handle.metadata()?;

@@ -145,9 +145,9 @@ cargo test --locked --offline --release -p energon-domain --test gaussian_ply_io
 
 `energon_domain::output::publish(&store, At { object, rev }, format, directory, name)` 接收场景句柄、对象版本、显式格式、已授权目录及单个文件名。参见[三格式集成测试](crates/domain/tests/output.rs)。导出只读固定根，不推进版本或历史。回执中的 `at` 保留请求版本，场景结果为 `unchanged`、零编辑。
 
-- `Format::MeshPly` 和 `MeshObj` 使用网格保留的源变换。`GaussianPly(&doc)` 使用 C4 原始导入文档的源变换与仿射缓存。建场景时插入 `Object::Gaussians(doc.gaussians.clone())` 并保留原文档。导出核对内容标识和坐标信息，用固定根的活跃行和当前值编码。缺失变换、无关文档或不能保留的额外属性都拒绝发布。
-- 适用于支持硬链接和目录同步的本地 Unix 文件系统。调用方应保证目录和祖先路径可信且稳定，避免其他进程替换目录或改写暂存内容。拒绝目录本身为符号链接、组或其他用户可写的目录及多级文件名。目录下独占创建 0700 子目录及 0600 文件，完整写入并 `sync_all`，关闭后从磁盘独立读取和解码。场景锁仅用于取根、最终复核对象版本和通过 `hard_link` 创建目标。已有文件、硬链接、符号链接和并发抢先创建的目标均不覆盖。文件系统不支持该操作时返回错误。
-- 发布后重开目标并再次验证。两次分别核对文件身份、长度、完整编码字节和解码后的快照内容。网格检查压紧索引、位置、法线、RGB、UV 接缝和面组。高斯从文件头恢复变换，核对 SH0/SH3、活跃点数、中心、尺度、等价旋转、透明度原始 logit 和全部系数。内存中保留编码清单及一次回读的字节和解码结果，未测大型资产峰值。
+- `Format::MeshPly` 和 `MeshObj` 使用网格保留的源变换。`GaussianPly(&doc)` 使用 C4 原始导入文档的源变换与仿射缓存。每次导入创建一份不可变记录，文档和高斯列存共享其身份、源变换、属性清单、导入时世界包围盒对角线和仿射缓存。可先对 `doc.clone()` 裁剪，再将副本的高斯插入场景，发布时传入原始 `&doc`。导出只用固定根的当前活跃行和编辑值，不依赖历史。独立重读同一份输入产生新的导入身份，不能与旧场景混用。替换公开字段造成身份、坐标或属性清单不一致时拒绝发布。
+- 适用于支持硬链接和目录同步的本地 Unix 文件系统。调用方应保证目录和祖先路径可信且稳定，避免其他进程替换目录或改写暂存内容。检查目录本身前先去掉尾随的 `/` 和 `/.`。拒绝符号链接目录、组或其他用户可写的目录及多级文件名。目录下独占创建 0700 子目录及 0600 文件，完整写入并 `sync_all`，关闭后从磁盘独立读取和解码。场景锁仅用于取根、最终复核对象版本和通过 `hard_link` 创建目标。已有文件、硬链接、符号链接和并发抢先创建的目标均不覆盖。文件系统不支持该操作时返回错误。
+- 发布后重开目标并再次验证。两次分别核对文件身份、长度、完整编码字节和解码后的快照内容。网格检查压紧索引、位置、法线、RGB、UV 接缝和面组。高斯从文件头恢复变换，按 F5 的原始中心和已编辑分量分别验证世界坐标及原点偏移，核对 SH0/SH3、活跃点数、中心、尺度、等价旋转、透明度原始 logit 和全部系数。内存中保留编码清单及一次回读的字节和解码结果，未测大型资产峰值。
 - 用 `receipt.code().is_none()` 判断全部成功。`error` 保留阶段和首错，区分过期、写入前失败、部分写入、同步失败、内容不符及重开失败。`staged_readback` 和 `readback` 独立。发布后出错仍保留 `Published` 及目标文件。只清理本次暂存文件和空子目录，清理和父目录同步失败分别记录在 `cleanup_error` 和 `directory_sync_error`，不宣称可靠落盘。先复核目标和版本，禁止重做场景编辑。当前不处理崩溃恢复或多文件联合发布。
 
 ### C5 复跑
@@ -189,7 +189,8 @@ for profile in dev release; do
     --test transaction --test mesh_ply_io --test mesh_obj_io --test gaussian_ply_io \
     -- --test-threads=1 race_reports unrelated_commit no_writes_still \
     mirrored_nonuniform large_source_auto editing_a_shared reflected_non_uniform \
-    roundtrip_non_identity export_rejects_corrupted shear_roundtrip
+    roundtrip_non_identity export_rejects_corrupted shear_roundtrip affine_source_cache \
+    shifted_preview closed_faces shifted_transaction invalid_or_unresolved sub_ulp_offsets sh3_payload
 done
 ```
 

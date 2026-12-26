@@ -3,8 +3,9 @@
 //! decoded values with the snapshot also detects losses in the encoder.
 use super::{Cause, Format};
 use crate::{
-    GaussianPlyDocument, Gaussians, Mat3, Mesh, Object, QuaternionWxyz,
+    Gaussians, Mat3, Mesh, Object, QuaternionWxyz,
     coord::{dot3, normalize3},
+    gaussian_ply::GaussianImport,
     mesh::frame::{affine_difference, length},
     parse_ply_header, read_gaussian_ply_bytes, read_mesh_obj_bytes, read_mesh_ply_bytes,
     write_gaussian_ply_document_bytes, write_mesh_obj_bytes, write_mesh_ply_bytes,
@@ -15,7 +16,7 @@ use std::collections::HashMap;
 enum Expected<'a> {
     MeshPly(&'a Mesh),
     MeshObj(&'a Mesh),
-    GaussianPly(&'a Gaussians, &'a GaussianPlyDocument),
+    GaussianPly(&'a Gaussians, &'a GaussianImport),
 }
 
 pub(super) struct Manifest<'a> {
@@ -48,18 +49,8 @@ impl<'a> Manifest<'a> {
                 Expected::MeshObj(m),
             ),
             (Object::Gaussians(g), Format::GaussianPly(source)) => {
-                // C4 keeps frame/cache on the document, outside the scene table.
-                // Never borrow them from an unrelated (even same-sized) import.
-                if source.gaussians.stamp != g.stamp {
-                    let history = root.history();
-                    let initial = history.first().and_then(|s| s.objects().get(id).ok());
-                    if !matches!(initial, Some(Object::Gaussians(base)) if base.stamp == source.gaussians.stamp)
-                    {
-                        return Err(Cause::BadArgs);
-                    }
-                }
-                let tx = source.source_transform().ok_or(Cause::BadArgs)?;
-                if source.frame.require_source_transform("export").as_ref() != Ok(tx) {
+                let import = source.import_for(g).ok_or(Cause::BadArgs)?;
+                if import.transform.is_none() || !import.diagonal_m.is_finite() {
                     return Err(Cause::BadArgs);
                 }
                 let mut doc = source.clone();
@@ -70,14 +61,14 @@ impl<'a> Manifest<'a> {
                 // store does not retain. Refuse to silently drop any of them.
                 let output = parse_ply_header(&bytes).map_err(unsupported)?;
                 let fields = &output.element("vertex").ok_or(Cause::BadArgs)?.properties;
-                let original = source.header.element("vertex").ok_or(Cause::BadArgs)?;
+                let original = import.header.element("vertex").ok_or(Cause::BadArgs)?;
                 if let Some(missing) = original.properties.iter().find(|p| !fields.contains(p)) {
                     return Err(unsupported(format!(
                         "cannot preserve Gaussian property {}",
                         missing.name()
                     )));
                 }
-                (bytes, Expected::GaussianPly(g, source))
+                (bytes, Expected::GaussianPly(g, import))
             }
             _ => return Err(Cause::BadArgs),
         };
@@ -100,14 +91,16 @@ impl<'a> Manifest<'a> {
                     .map_err(|_| Mismatch("OBJ"))?;
                 check_mesh(mesh, &live)?;
             }
-            Expected::GaussianPly(g, source) => {
+            Expected::GaussianPly(g, import) => {
                 // No frame override: require the exported header to stand on its own.
                 let doc = read_gaussian_ply_bytes(actual, &Default::default())
                     .map_err(|_| Mismatch("Gaussian PLY"))?;
-                if doc.source_transform() != source.source_transform() {
+                if doc.source_transform() != import.transform.as_ref()
+                    || doc.gaussians.origin_shift() != g.origin_shift()
+                {
                     return Err(Mismatch("Gaussian frame"));
                 }
-                check_gaussians(g, &doc.gaussians, &source.gaussians)?;
+                check_gaussians(g, &doc.gaussians, import.diagonal_m)?;
             }
         }
         if actual != self.bytes {
@@ -217,23 +210,12 @@ fn check_mesh(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
     Ok(())
 }
 
-fn check_gaussians(src: &Gaussians, live: &Gaussians, original: &Gaussians) -> Result<(), Cause> {
+fn check_gaussians(src: &Gaussians, live: &Gaussians, diagonal_m: f64) -> Result<(), Cause> {
     use Cause::Mismatch;
     if src.sh_degree() != live.sh_degree() || src.active_count() != live.active_count() {
         return Err(Mismatch("Gaussian layout"));
     }
-    let mut lo = [f64::INFINITY; 3];
-    let mut hi = [f64::NEG_INFINITY; 3];
-    // Use the pre-edit world extent. A crop must not collapse the budget,
-    // and an outlying edit must not relax its own bound.
-    for row in original.active().iter() {
-        let center = original.center(row).unwrap().map(f64::from);
-        for i in 0..3 {
-            lo[i] = lo[i].min(center[i]);
-            hi[i] = hi[i].max(center[i]);
-        }
-    }
-    let epsilon = 1e-6 * length(std::array::from_fn(|i| hi[i] - lo[i]));
+    let epsilon = 1e-6 * diagonal_m;
     fn coefficients(g: &Gaussians) -> impl Iterator<Item = &energon_core::Column<f32>> {
         g.columns().sh_dc.iter().chain(&g.columns().sh_rest)
     }
@@ -243,9 +225,10 @@ fn check_gaussians(src: &Gaussians, live: &Gaussians, original: &Gaussians) -> R
             .map_err(|_| Mismatch("rotation"))
     };
     for (old, new) in src.active().iter().zip(live.active().iter()) {
-        let a = src.center(old).unwrap().map(f64::from);
-        let b = live.center(new).unwrap().map(f64::from);
-        if length(std::array::from_fn(|i| a[i] - b[i])) > epsilon {
+        let (a, shift_a) = src.world_parts(old).unwrap();
+        let (b, shift_b) = live.world_parts(new).unwrap();
+        let distance = length(affine_difference(Mat3::IDENTITY, a, b, shift_a, shift_b));
+        if !distance.is_finite() || distance > epsilon {
             return Err(Mismatch("center"));
         }
         if src.opacity_logit(old) != live.opacity_logit(new) {

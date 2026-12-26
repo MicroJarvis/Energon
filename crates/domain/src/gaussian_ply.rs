@@ -19,6 +19,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Maximum PLY header byte budget accepted when reading from a stream (1 MiB).
 pub const MAX_PLY_HEADER_BYTES: usize = 1024 * 1024;
@@ -235,16 +236,27 @@ impl AffineSourceCache {
     }
 }
 
+/// Created once per successful import, even for identity frames. The
+/// document and every descendant scene object share this exact allocation.
+pub(crate) struct GaussianImport {
+    frame: FrameMetadata,
+    pub(crate) transform: Option<SourceTransform>,
+    pub(crate) header: PlyHeader,
+    pub(crate) diagonal_m: f64,
+    affine_source_cache: Option<AffineSourceCache>,
+}
+
 /// Imported 3DGS PLY document holding canonical columnar [`Gaussians`] storage alongside its
 /// preserved source [`FrameMetadata`], validated [`SourceTransform`] (when available), and
-/// parsed [`PlyHeader`].
+/// parsed [`PlyHeader`]. Cloning preserves the immutable import identity.
+/// Crop and document export reject reassigned metadata or foreign rows.
 #[derive(Clone)]
 pub struct GaussianPlyDocument {
     pub gaussians: Gaussians,
     pub frame: FrameMetadata,
     pub source_transform: Option<SourceTransform>,
     pub header: PlyHeader,
-    affine_source_cache: Option<AffineSourceCache>,
+    import: Arc<GaussianImport>,
 }
 
 impl fmt::Debug for GaussianPlyDocument {
@@ -261,6 +273,27 @@ impl fmt::Debug for GaussianPlyDocument {
 }
 
 impl GaussianPlyDocument {
+    // Public document fields are retained for C4 callers. Never treat even a
+    // self-consistent replacement frame or header as proof of provenance.
+    pub(crate) fn import_for(&self, rows: &Gaussians) -> Option<&GaussianImport> {
+        let tx = self.import.transform.as_ref();
+        let belongs = |g: &Gaussians| {
+            g.import
+                .as_ref()
+                .is_some_and(|i| Arc::ptr_eq(i, &self.import))
+                && g.origin_shift() == tx.map(SourceTransform::origin_shift)
+                && g.imported_centers
+                    .as_ref()
+                    .is_none_or(|c| Some(&c.transform) == tx)
+        };
+        (belongs(rows)
+            && belongs(&self.gaussians)
+            && self.frame == self.import.frame
+            && self.source_transform == self.import.transform
+            && self.header == self.import.header)
+            .then_some(&self.import)
+    }
+
     /// Keep live Gaussian centres inside a closed world-space box in metres.
     /// Returns the count removed. Export with [`write_gaussian_ply_document_writer`]
     /// to preserve the source frame and original row correspondence.
@@ -273,14 +306,7 @@ impl GaussianPlyDocument {
             .frame
             .require_source_transform("world_crop")
             .map_err(WorldCropError::Frame)?;
-        if self.source_transform() != Some(&tx)
-            || self.gaussians.origin_shift() != Some(tx.origin_shift())
-            || self
-                .gaussians
-                .imported_centers
-                .as_ref()
-                .is_some_and(|c| c.transform != tx)
-        {
+        if self.source_transform() != Some(&tx) || self.import_for(&self.gaussians).is_none() {
             return Err(WorldCropError::InconsistentFrame);
         }
         self.gaussians
@@ -315,10 +341,15 @@ impl GaussianPlyDocument {
         &self,
         operation: &'static str,
     ) -> Result<SourceTransform, ContractError> {
-        if let Some(tx) = &self.source_transform {
+        let import =
+            self.import_for(&self.gaussians)
+                .ok_or_else(|| ContractError::MalformedHeader {
+                    detail: "Gaussian document no longer matches its import".into(),
+                })?;
+        if let Some(tx) = &import.transform {
             return Ok(tx.clone());
         }
-        self.frame.require_source_transform(operation)
+        import.frame.require_source_transform(operation)
     }
 }
 
@@ -822,6 +853,7 @@ pub fn write_gaussian_ply_document_bytes(
 ) -> Result<Vec<u8>, ContractError> {
     let tx = doc.require_source_transform("export_gaussian_ply")?;
     let cache = doc
+        .import
         .affine_source_cache
         .as_ref()
         .filter(|c| c.source_linear == tx.linear());
@@ -837,6 +869,7 @@ pub fn write_gaussian_ply_document_writer<W: Write>(
 ) -> Result<GaussianPlyWriteSummary, GaussianPlyIoError> {
     let tx = doc.require_source_transform("export_gaussian_ply")?;
     let cache = doc
+        .import
         .affine_source_cache
         .as_ref()
         .filter(|c| c.source_linear == tx.linear());
@@ -852,6 +885,7 @@ pub fn write_gaussian_ply_document_path(
 ) -> Result<GaussianPlyWriteSummary, GaussianPlyIoError> {
     let tx = doc.require_source_transform("export_gaussian_ply")?;
     let cache = doc
+        .import
         .affine_source_cache
         .as_ref()
         .filter(|c| c.source_linear == tx.linear());
@@ -1022,9 +1056,21 @@ fn finalize_imported_document(
             source_transform = Some(tx.with_origin_shift(shift)?);
         }
     }
-    let mut gaussians = builder
-        .expect("builder created when frame resolution succeeded")
-        .finish(source_transform.as_ref())?;
+    let builder = builder.expect("builder created when frame resolution succeeded");
+    let diagonal_m = if plan.vertex_count == 0 {
+        0.
+    } else {
+        crate::mesh::frame::length(std::array::from_fn(|i| builder.hi[i] - builder.lo[i]))
+    };
+    let mut gaussians = builder.finish(source_transform.as_ref())?;
+    let import = Arc::new(GaussianImport {
+        frame: resolved_frame.clone(),
+        transform: source_transform.clone(),
+        header: header.clone(),
+        diagonal_m,
+        affine_source_cache,
+    });
+    gaussians.import = Some(import.clone());
     gaussians.origin_shift = source_transform.as_ref().map(SourceTransform::origin_shift);
 
     Ok(GaussianPlyDocument {
@@ -1032,7 +1078,7 @@ fn finalize_imported_document(
         frame: resolved_frame,
         source_transform,
         header,
-        affine_source_cache,
+        import,
     })
 }
 
@@ -1484,10 +1530,21 @@ fn commit_gaussian_values(
 
     let rest_len = sh_degree.rest_total_rgb();
 
+    // Freeze the pre-edit extent before origin subtraction and f32 rounding.
+    // Neither an edited document clone nor a crop can change this budget.
+    let world = transform
+        .as_deref()
+        .filter(|tx| !tx.is_identity_full)
+        .map_or(values.pos, |tx| tx.matrix.mul_point3(values.pos));
+    for (i, value) in world.into_iter().enumerate() {
+        builder.lo[i] = builder.lo[i].min(value);
+        builder.hi[i] = builder.hi[i].max(value);
+    }
+
     let (pos_out, scale_out, rot_out) = match transform {
         Some(tx) => {
             if auto_anchor_origin && anchored_origin_shift.is_none() {
-                let p_world_0 = tx.matrix.mul_point3(values.pos);
+                let p_world_0 = world;
                 for (axis, field) in ["x", "y", "z"].into_iter().enumerate() {
                     if !p_world_0[axis].is_finite() {
                         return Err(ContractError::NonFiniteValue {
@@ -2006,6 +2063,8 @@ struct SourceCenterBatch {
 /// Paged column batch builder that stages at most `PAGE_LEN` (4096) rows at a time,
 /// flushing directly into 16 KiB `Column<f32>` pages without upfront allocation from untrusted counts.
 struct ColumnBatchBuilder {
+    lo: [f64; 3],
+    hi: [f64; 3],
     sh_degree: ShDegree,
     columns: GaussianColumns,
     source_centers: Option<SourceCenterBatch>,
@@ -2030,6 +2089,8 @@ impl ColumnBatchBuilder {
             sh_rest: (0..rest_count).map(|_| Column::default()).collect(),
         };
         Self {
+            lo: [f64::INFINITY; 3],
+            hi: [f64::NEG_INFINITY; 3],
             sh_degree,
             columns,
             source_centers: plan
