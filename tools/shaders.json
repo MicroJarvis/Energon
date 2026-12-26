@@ -1,4 +1,9 @@
 {
+  "crates/gpu/shaders/mesh.wgsl": {
+    "license": "MIT",
+    "sha256": "8f540f1d54a1f56b21fea5f6d20765407ae34691aa5a3b30c0fc029e474a6fda",
+    "source": "Energon M0-G2 mesh diagnostics"
+  },
   "crates/gpu/shaders/probe.wgsl": {
     "license": "MIT",
     "sha256": "56748784acaf9d4866cb3fe17f56f0e345652a8f7c2dbb699976e06a649f48a5",
