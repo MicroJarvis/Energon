@@ -107,6 +107,23 @@ python3 tools/test_license_audit.py -v
 - 记录只在同一进程、同一 `SceneStore` 内有效，元数据不计入 B2 数据页预算。适配器停止会话接入后调用 `expire_session`，执行者或查询仍持有记录时返回 false，待其退出后再调用。成功后清除计划和回执，保留过期标记，旧会话请求返回 `session_expired`。会话 ID 禁止复用。覆盖场景事务与撤销重做，外部文件发布、进程崩溃恢复及工具解析另行处理。
 - 运行 `cargo test --locked --offline -p energon-domain --test idempotency` 复核[真实事务集成测试](crates/domain/tests/idempotency.rs)，包括百万高斯边界、并发抢占、换根前中断、回执丢失及后续改版重试。
 
+## 高斯 PLY 世界坐标闭盒裁剪（M0-F5）
+
+用 `read_gaussian_ply_path` 和已确认的 `GaussianPlyImportOptions` 读入文件。调用 `doc.crop_world_box(min_m, max_m)`，两个参数均为世界坐标下的三轴米制数组。盒面、棱和角上的中心保留，中心在外的椭球即使与盒相交也会移除。函数返回本次移除的数量。已有删除保持有效，成员的原始行号可通过 `doc.gaussians.active().iter()` 读取。缺失单位、变换不一致、非法盒或非法活跃中心会使操作失败，保留原有数据。
+
+导入时已完成轴向和单位转换。`Gaussians::origin_shift()` 返回编辑坐标的原点偏移。非恒等变换或偏移非零时，场景按页保留三列原始坐标，计入内存预算，每行增加 12 字节，快照共享这些页。选区查询和裁剪对未改动的轴直接使用源坐标变换后的世界值，对已改动的轴使用当前局部值和偏移。这样可以避免更换原点时的单精度舍入改变盒面归属。
+
+用 `write_gaussian_ply_document_writer` 在新目标中按原始行序输出活跃成员，保留源变换与高斯属性。以下命令复查五份各含百万条记录的 G02 样本。
+
+```sh
+export ENERGON_M0_CORPUS_DIR="$(mktemp -d)"
+for n in 1 2 3 4 5; do
+    python3 -B benchmarks/m0/generate.py "$ENERGON_M0_CORPUS_DIR" --case "G02-$n" || exit 1
+    python3 -B benchmarks/m0/verify.py "$ENERGON_M0_CORPUS_DIR" --case "G02-$n" || exit 1
+done
+cargo test --locked --offline --release -p energon-domain --test gaussian_ply_io world_box -- --include-ignored --nocapture
+```
+
 ## 三角网格 PLY 读写（M0-C2）
 
 - `energon_domain::read_mesh_ply_bytes` 和 `read_mesh_ply_reader` 接收字节切片或稳定的 `Read + Seek` 输入，另传已确认的 `&SourceTransform`。单位与轴向由调用方提供。仅已知右手 +Y、米制的源文件可直接使用 `SourceTransform::identity()`。
