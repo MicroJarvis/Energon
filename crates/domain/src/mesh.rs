@@ -1,5 +1,10 @@
+use crate::Field;
 use crate::{LayoutError, row_count, set_components, validate_lengths, xyz};
-use energon_core::{ActiveRows, Column, StorageError};
+use energon_core::{
+    ActiveRows, Column, PageId, StorageError,
+    transaction::{Asset, PagePatch},
+};
+use std::collections::HashSet;
 
 /// Triangle corners are flattened in face order. A seam shares a vertex
 /// index, never a corner row. Group and material IDs index importer tables.
@@ -18,6 +23,51 @@ pub struct Mesh {
     columns: MeshColumns,
     vertices: ActiveRows,
     faces: ActiveRows,
+}
+
+impl Asset for Mesh {
+    type Field = Field;
+
+    fn collect_pages<'a>(&'a self, pages: &mut HashSet<PageId<'a>>) {
+        let c = &self.columns;
+        for col in c
+            .positions
+            .iter()
+            .chain(c.uv_sets.iter().flatten())
+            .chain(c.corner_normals.iter().flatten())
+        {
+            pages.extend(col.page_ids());
+        }
+        for col in [
+            &c.corner_vertices,
+            self.vertices.words(),
+            self.faces.words(),
+        ]
+        .into_iter()
+        .chain(&c.face_materials)
+        .chain(&c.face_groups)
+        {
+            pages.extend(col.page_ids());
+        }
+    }
+
+    fn active_rows(&self) -> &ActiveRows {
+        self.vertices()
+    }
+
+    fn column(&self, field: Field) -> Option<&Column<f32>> {
+        match field {
+            Field::Position(axis) => Some(&self.columns.positions[axis as usize]),
+            Field::OpacityLogit => None,
+        }
+    }
+
+    fn apply(&mut self, field: Field, patch: PagePatch<f32>) {
+        let Field::Position(axis) = field else {
+            unreachable!()
+        };
+        patch.apply(&mut self.columns.positions[axis as usize]);
+    }
 }
 
 impl Mesh {

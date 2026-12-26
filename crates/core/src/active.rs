@@ -22,6 +22,10 @@ impl ActiveRows {
         &self.words
     }
 
+    pub fn apply_deletions(&mut self, patch: crate::transaction::PagePatch<u32>) {
+        patch.apply(&mut self.words);
+    }
+
     pub fn is_active(&self, row: u32) -> Result<bool, StorageError> {
         if row >= self.len {
             return Err(StorageError::OutOfBounds);

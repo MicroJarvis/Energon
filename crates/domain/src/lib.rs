@@ -30,6 +30,14 @@ pub use ply::{
 
 pub type Scene = ObjectTable<Mesh, Gaussians>;
 pub type SceneSnapshot = Snapshot<Scene>;
+pub type SceneStore = energon_core::transaction::Store<Mesh, Gaussians>;
+
+/// Fixed-topology scalar targets. Position addresses a vertex or a splat center.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Field {
+    Position(Axis),
+    OpacityLogit,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutError {

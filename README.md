@@ -73,6 +73,14 @@ python3 tools/test_license_audit.py -v
 - `Mesh::new` 验证顶点、三角面和面角列。面 `f` 使用从 `3*f` 起的三个角点，删除顶点会同时标记关联面失活。`Gaussians::new` 校验各标量列行数和 SH0–3 对应的 0、9、24、45 个高阶列。两类对象均保留失活行，按域调用 `ActiveRows::iter` 只枚举有效行。
 - G1 通过 `SceneSnapshot::read_at(rev)` 借用指定版本，版本错误返回 `None`。从对象的 `columns()` 取各列的 `chunks()` 获取只读有效长度切片，同时上传对应活跃位的 `words().chunks()`。原始切片保留失活行，尾页不含填充。示例见 [场景集成测试](crates/domain/tests/scene.rs)。场景提交和预算预留由 B2 负责，设备上传由 G1 负责。
 
+## 单写批事务（M0-B2）
+
+- 用 `energon_domain::SceneStore::new` 接管 B1 场景，指定入口场景版本、数据页总字节上限和各对象的显示名与版本。短名和句柄保持固定。用 `snapshot()` 固定不可变根，`state()` 读取当前状态，`history()` 依次保留每次提交前的完整状态。
+- `begin(options, plan)` 预检 1–64 步并拒绝不可逆项。每个 `Step::On(handle, rev)` 固定一个对象，后续 `Action` 沿用该对象。每步调用一次 `step`，包含 `On`。闭包只能通过编辑器读写暂存场景，调用方须在闭包外处理文件发布等外部副作用。断言失败返回 `Err(Fault::AssertFailed)`，显式取消调用 `cancel()`。两者都封闭整批，后续提交返回首错。
+- `commit()` 在写锁内按顺序复核所有 `On`，再检查可选的严格场景版本 `if_rev`。未指定时可保留未读对象的并发提交。只有净变化才换根并新增一条历史。提交后的场景版本标识这笔提交。撤销重做与协议回执分别留给 B3、B4。
+- `usage()` 返回场景及历史的唯一数据页字节数和在途预留字节数。批次先预留 `reserve_bytes`，再按新增目标页补足，受 `budget_bytes` 与场景总上限共同约束。页表、覆盖索引、名称和分配器开销另计。PV4 的合成预留值用于协议判定，真实 Mesh X 列和高斯失活位各写一页需要 32 KiB。覆盖条目按偏移排序，超过一页字节数的 25% 时合并，提交后不保留覆盖链。
+- 运行 `cargo test --locked --offline -p energon-domain --test transaction` 复核[双资产测试](crates/domain/tests/transaction.rs)，运行 `cargo test --locked --offline -p energon-core column::patch` 复核稀疏转整页。
+
 ## 已锁定项目基线（2026-12-26）
 
 - **产品定位**：借鉴 Sculta 的 Agent 协作范式（极少常驻工具、按需能力发现、管道/批量紧凑指令、语义与属性选区、内联数值契约、Delta-first 回执、严格事务回滚、默认零图），核心瞄准**已有 3D 模型（Mesh + 3DGS）**的处理、编辑、变形与渲染。

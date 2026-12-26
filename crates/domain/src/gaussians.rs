@@ -1,5 +1,10 @@
+use crate::Field;
 use crate::{LayoutError, row_count, set_components, validate_lengths, xyz};
-use energon_core::{ActiveRows, Column, StorageError};
+use energon_core::{
+    ActiveRows, Column, PageId, StorageError,
+    transaction::{Asset, PagePatch, SplatAsset},
+};
+use std::collections::HashSet;
 
 /// Raw Gaussian parameters. No normalization, sigmoid or SH conversion occurs
 /// in storage. DC is RGB. Rest columns are channel-major, then basis order.
@@ -18,6 +23,50 @@ pub struct Gaussians {
     columns: GaussianColumns,
     sh_degree: u8,
     active: ActiveRows,
+}
+
+impl Asset for Gaussians {
+    type Field = Field;
+
+    fn collect_pages<'a>(&'a self, pages: &mut HashSet<PageId<'a>>) {
+        let c = &self.columns;
+        for col in c
+            .centers
+            .iter()
+            .chain(&c.log_scales)
+            .chain(&c.rotations_wxyz)
+            .chain(&c.sh_dc)
+            .chain(&c.sh_rest)
+            .chain([&c.opacity_logits])
+        {
+            pages.extend(col.page_ids());
+        }
+        pages.extend(self.active.words().page_ids());
+    }
+
+    fn active_rows(&self) -> &ActiveRows {
+        self.active()
+    }
+
+    fn column(&self, field: Field) -> Option<&Column<f32>> {
+        Some(match field {
+            Field::Position(axis) => &self.columns.centers[axis as usize],
+            Field::OpacityLogit => &self.columns.opacity_logits,
+        })
+    }
+
+    fn apply(&mut self, field: Field, patch: PagePatch<f32>) {
+        patch.apply(match field {
+            Field::Position(axis) => &mut self.columns.centers[axis as usize],
+            Field::OpacityLogit => &mut self.columns.opacity_logits,
+        });
+    }
+}
+
+impl SplatAsset for Gaussians {
+    fn apply_deletions(&mut self, patch: PagePatch<u32>) {
+        self.active.apply_deletions(patch);
+    }
 }
 
 impl Gaussians {

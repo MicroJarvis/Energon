@@ -3,6 +3,7 @@
 
 pub mod coord;
 pub mod error;
+pub mod transaction;
 
 pub use coord::{
     Axis, AxisConvention, CANONICAL_FORWARD, CANONICAL_HANDEDNESS, CANONICAL_UNIT, CANONICAL_UP,

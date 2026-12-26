@@ -4,6 +4,9 @@
 use crate::StorageError;
 use std::{marker::PhantomData, sync::Arc};
 
+mod patch;
+pub use patch::PagePatch;
+
 pub const PAGE_BYTES: usize = 16 * 1024;
 pub const PAGE_LEN: usize = PAGE_BYTES / size_of::<f32>();
 
