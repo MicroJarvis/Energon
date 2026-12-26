@@ -1,6 +1,8 @@
 //! PLY schema classification, binary payload contract validation, and strict "refuse to guess"
 //! rejection rules for Mesh PLY, 3DGS PLY, and OBJ index bounds.
 
+pub mod mesh_io;
+
 use crate::gaussian::{LogScale, QuaternionWxyz, ShDegree};
 use energon_core::coord::FrameMetadata;
 use energon_core::error::ContractError;

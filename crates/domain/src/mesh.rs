@@ -1,16 +1,19 @@
-use crate::Field;
+use crate::{Field, SourceTransform};
 use crate::{LayoutError, row_count, set_components, validate_lengths, xyz};
 use energon_core::{
     ActiveRows, Column, PageId, StorageError,
     transaction::{Asset, PagePatch},
 };
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 /// Triangle corners are flattened in face order. A seam shares a vertex
 /// index, never a corner row. Group and material IDs index importer tables.
 #[derive(Clone, Default)]
 pub struct MeshColumns {
     pub positions: [Column<f32>; 3],
+    pub vertex_normals: Option<[Column<f32>; 3]>,
+    /// Packed as u32::from_le_bytes([red, green, blue, 0]).
+    pub vertex_rgb: Option<Column<u32>>,
     pub corner_vertices: Column<u32>,
     pub uv_sets: Vec<[Column<f32>; 2]>,
     pub corner_normals: Option<[Column<f32>; 3]>,
@@ -18,8 +21,18 @@ pub struct MeshColumns {
     pub face_groups: Option<Column<u32>>,
 }
 
+/// Original rows stay aligned with physical vertex IDs across deletions and history.
+/// Only transformed assets need the extra pages to undo lossy f32 conversion.
+pub(crate) struct MeshSource {
+    pub transform: SourceTransform,
+    pub ply_layout: Option<crate::ply::mesh_io::Layout>,
+    pub positions: Option<[Column<f32>; 3]>,
+    pub normals: Option<[Column<f32>; 3]>,
+}
+
 #[derive(Clone)]
 pub struct Mesh {
+    pub(crate) source: Arc<MeshSource>,
     columns: MeshColumns,
     vertices: ActiveRows,
     faces: ActiveRows,
@@ -33,6 +46,9 @@ impl Asset for Mesh {
         for col in c
             .positions
             .iter()
+            .chain(c.vertex_normals.iter().flatten())
+            .chain(self.source.positions.iter().flatten())
+            .chain(self.source.normals.iter().flatten())
             .chain(c.uv_sets.iter().flatten())
             .chain(c.corner_normals.iter().flatten())
         {
@@ -44,6 +60,7 @@ impl Asset for Mesh {
             self.faces.words(),
         ]
         .into_iter()
+        .chain(&c.vertex_rgb)
         .chain(&c.face_materials)
         .chain(&c.face_groups)
         {
@@ -87,6 +104,15 @@ impl Mesh {
             return Err(LayoutError::InvalidTriangle);
         }
         validate_lengths(&columns.positions, vertices)?;
+        validate_lengths(columns.vertex_normals.iter().flatten(), vertices)?;
+        if let Some(rgb) = &columns.vertex_rgb {
+            if rgb.len() != vertices {
+                return Err(LayoutError::LengthMismatch);
+            }
+            if rgb.chunks().flatten().any(|&color| color > 0x00ff_ffff) {
+                return Err(LayoutError::InvalidVertexColor);
+            }
+        }
         validate_lengths(
             columns
                 .uv_sets
@@ -104,10 +130,21 @@ impl Mesh {
             }
         }
         Ok(Self {
+            source: Arc::new(MeshSource {
+                transform: SourceTransform::identity(),
+                ply_layout: None,
+                positions: None,
+                normals: None,
+            }),
             columns,
             vertices: ActiveRows::new(vertex_count),
             faces: ActiveRows::new(faces as u32),
         })
+    }
+
+    /// Positions are stored in canonical meters relative to this frame's origin shift.
+    pub fn source_transform(&self) -> &SourceTransform {
+        &self.source.transform
     }
 
     /// Physical rows, including tombstones. Apply the matching masks below.
@@ -123,6 +160,27 @@ impl Mesh {
 
     pub fn position(&self, vertex: u32) -> Result<[f32; 3], StorageError> {
         xyz(&self.vertices, &self.columns.positions, vertex)
+    }
+
+    pub fn vertex_normal(&self, vertex: u32) -> Result<Option<[f32; 3]>, StorageError> {
+        self.vertices.require_active(vertex)?;
+        self.columns
+            .vertex_normals
+            .as_ref()
+            .map(|c| xyz(&self.vertices, c, vertex))
+            .transpose()
+    }
+
+    pub fn vertex_rgb(&self, vertex: u32) -> Result<Option<[u8; 3]>, StorageError> {
+        self.vertices.require_active(vertex)?;
+        self.columns
+            .vertex_rgb
+            .as_ref()
+            .map(|c| {
+                let [r, g, b, _] = c.get(vertex as usize)?.to_le_bytes();
+                Ok([r, g, b])
+            })
+            .transpose()
     }
 
     pub fn set_position(&mut self, vertex: u32, xyz: [f32; 3]) -> Result<(), StorageError> {

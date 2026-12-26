@@ -34,6 +34,8 @@ fn objects(n: usize) -> (Scene, Handle, Handle) {
             Column::from_slice(&[0., 0., 1.]),
             Column::filled(3, 0.),
         ],
+        vertex_normals: None,
+        vertex_rgb: None,
         corner_vertices: Column::from_slice(&[0, 1, 2]),
         uv_sets: vec![[Column::filled(3, 0.1), Column::filled(3, 0.2)]],
         corner_normals: Some(std::array::from_fn(|i| {

@@ -22,6 +22,10 @@ pub use gaussian::{
 };
 pub use gaussians::{GaussianColumns, Gaussians};
 pub use mesh::{Mesh, MeshColumns};
+pub use ply::mesh_io::{
+    MeshPlyError, read_mesh_ply_bytes, read_mesh_ply_reader, write_mesh_ply_bytes,
+    write_mesh_ply_writer,
+};
 pub use ply::{
     FrameRequirement, ObjValidationSummary, PlyAssetKind, PlyElement, PlyFormat, PlyHeader,
     PlyProperty, PlyScalarType, PlyShPolicy, PlyValidationSummary, classify_ply_header,
@@ -44,6 +48,7 @@ pub enum LayoutError {
     TooManyRows,
     LengthMismatch,
     InvalidTriangle,
+    InvalidVertexColor,
     InvalidShDegree,
     InvalidShCount,
 }

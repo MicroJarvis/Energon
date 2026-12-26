@@ -10,6 +10,8 @@ fn seam() -> MeshColumns {
             Column::from_slice(&[0., 0., 1., 1.]),
             Column::filled(4, 0.),
         ],
+        vertex_normals: None,
+        vertex_rgb: None,
         corner_vertices: Column::from_slice(&[0, 1, 2, 0, 2, 3]),
         uv_sets: vec![
             [

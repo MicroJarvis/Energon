@@ -107,6 +107,14 @@ python3 tools/test_license_audit.py -v
 - 记录只在同一进程、同一 `SceneStore` 内有效，元数据不计入 B2 数据页预算。适配器停止会话接入后调用 `expire_session`，执行者或查询仍持有记录时返回 false，待其退出后再调用。成功后清除计划和回执，保留过期标记，旧会话请求返回 `session_expired`。会话 ID 禁止复用。覆盖场景事务与撤销重做，外部文件发布、进程崩溃恢复及工具解析另行处理。
 - 运行 `cargo test --locked --offline -p energon-domain --test idempotency` 复核[真实事务集成测试](crates/domain/tests/idempotency.rs)，包括百万高斯边界、并发抢占、换根前中断、回执丢失及后续改版重试。
 
+## 三角网格 PLY 读写（M0-C2）
+
+- `energon_domain::read_mesh_ply_bytes` 和 `read_mesh_ply_reader` 接收字节切片或稳定的 `Read + Seek` 输入，另传已确认的 `&SourceTransform`。单位与轴向由调用方提供。仅已知右手 +Y、米制的源文件可直接使用 `SourceTransform::identity()`。
+- 支持 PLY 1.0 小端二进制，头部最多 1 MiB。先声明 `vertex` 再声明 `face`。顶点包含 float32 XYZ，可选完整的 float32 法线和 uchar RGB，字段可重排。每面只含一个 `vertex_indices` 列表，长度为无符号整数 3，索引为 8、16 或 32 位整数。先检查计数、载荷总长和索引，再解码顶点。拒绝额外属性、缺组分、非有限值、零法线和截断文件。
+- `Mesh::position` 给出相对原点的规范米制坐标，加上 `mesh.source_transform().origin_shift()` 即为世界位置。非恒等变换未设偏移时，取首顶点世界位置为原点。转换后精度超过包围盒对角线的百万分之一时拒绝导入。法线按逆转置变换并归一化，镜像变换同步翻转绕序。需要还原的源位置、法线与顶点属性一起按页计入场景预算。
+- `write_mesh_ply_bytes` 和 `write_mesh_ply_writer` 默认恢复源坐标、属性顺序及索引类型，仅输出活跃行并重排索引。注释、换行和类型别名不保留。UV、面角法线、材质和分组无法在此子集中保真，导出前拒绝。写入器出错时调用方须丢弃部分输出。
+- 运行 `cargo test --locked --offline -p energon-domain --test mesh_ply_io` 检查变换、属性、事务、删除和错误路径。运行 `python3 -B tools/check_mesh_ply.py`（Python 3.11+）在临时目录生成五份 X02 网格，逐份对照冻结摘要并用 A3 读取器检查六面方向、颜色、面积及包围盒。单文件示例 `cargo run --offline --locked -p energon-domain --example mesh_ply_roundtrip -- input.ply output.ply` 仅适用于已知规范坐标的源文件，输出必须为新文件。
+
 ## 已锁定项目基线（2026-12-26）
 
 - **产品定位**：借鉴 Sculta 的 Agent 协作范式（极少常驻工具、按需能力发现、管道/批量紧凑指令、语义与属性选区、内联数值契约、Delta-first 回执、严格事务回滚、默认零图），核心瞄准**已有 3D 模型（Mesh + 3DGS）**的处理、编辑、变形与渲染。
