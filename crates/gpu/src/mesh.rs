@@ -1,6 +1,6 @@
 //! Mesh diagnostics over exactly one borrowed revision. See ../README.md for
 //! the pixel contract. No material, vertex RGB or implicit normal generation.
-use crate::{Camera, Failure, Headless, Readback, target};
+use crate::{Camera, Failure, Headless, Readback, camera::CameraUniform, target};
 use energon_core::{
     coord::{cross3, dot3, norm3},
     transaction::Root,
@@ -49,10 +49,48 @@ pub struct MeshFrame {
 }
 
 type Corner = [f32; 6];
-type Matrix = [[f32; 4]; 4];
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| a[i] - b[i])
+}
+
+// Expand (B-A) x (C-A) before subtracting. Each product of two finite
+// f32 coordinates is exact in f64 (at most 48 significant bits). Grow a
+// nonoverlapping expansion with TwoSum so even total cancellation of the
+// leading terms preserves the exact zero test. No area cutoff is needed.
+fn area_vector(points: [[f32; 3]; 3]) -> [f64; 3] {
+    let [a, b, c] = points.map(|p| p.map(f64::from));
+    std::array::from_fn(|axis| {
+        let i = (axis + 1) % 3;
+        let j = (axis + 2) % 3;
+        let terms = [
+            a[i] * b[j],
+            -a[j] * b[i],
+            b[i] * c[j],
+            -b[j] * c[i],
+            c[i] * a[j],
+            -c[j] * a[i],
+        ];
+        let mut parts = [0.; 6];
+        let mut len = 0;
+        for mut high in terms {
+            let mut next = 0;
+            for k in 0..len {
+                let x = parts[k];
+                let sum = high + x;
+                let large = sum - x;
+                let low = (high - large) + (x - (sum - large));
+                if low != 0. {
+                    parts[next] = low;
+                    next += 1;
+                }
+                high = sum;
+            }
+            parts[next] = high;
+            len = next + 1;
+        }
+        parts[..len].iter().sum()
+    })
 }
 
 // A zero inside the normal triangle makes normalization undefined. Test for
@@ -85,7 +123,7 @@ fn check_normals(normals: [[f32; 3]; 3]) -> bool {
 fn corners(
     mesh: &Mesh,
     mode: MeshMode,
-    matrix: &Matrix,
+    camera: &CameraUniform,
     budget: u64,
     max_buffer: u64,
 ) -> Result<Vec<Corner>, Failure> {
@@ -94,7 +132,7 @@ fn corners(
         return Err(Failure::InvalidMesh("no active triangles".into()));
     }
     let size = count as u64 * size_of::<Corner>() as u64;
-    if size > max_buffer || size + size_of::<Matrix>() as u64 > budget {
+    if size > max_buffer || size + size_of::<CameraUniform>() as u64 > budget {
         return Err(Failure::ResourceLimit);
     }
     let mut out = Vec::new();
@@ -112,14 +150,15 @@ fn corners(
             if !p.iter().all(|x| x.is_finite()) {
                 return Err(invalid("non-finite position"));
             }
-            for (r, offset) in matrix[3].iter().enumerate() {
-                let bound = offset.abs()
-                    + (matrix[0][r] * p[0]).abs()
-                    + (matrix[1][r] * p[1]).abs()
-                    + (matrix[2][r] * p[2]).abs();
-                if !bound.is_finite() {
-                    return Err(invalid("clip coordinates exceed f32 range"));
-                }
+            let bound = |[x, y, z, t]: [f32; 4]| {
+                t.abs() + (x * p[0]).abs() + (y * p[1]).abs() + (z * p[2]).abs()
+            };
+            let [x, y, distance, planes] = *camera;
+            if !bound(x).is_finite()
+                || !bound(y).is_finite()
+                || !((bound(distance) + planes[0]) * planes[2]).is_finite()
+            {
+                return Err(invalid("clip coordinates exceed f32 range"));
             }
             points[i] = p;
             if mode == MeshMode::Shaded {
@@ -130,8 +169,7 @@ fn corners(
                     .ok_or_else(|| invalid("shaded requires vertex normals"))?;
             }
         }
-        let [a, b, c] = points.map(|p| p.map(f64::from));
-        let n = cross3(sub(b, a), sub(c, a));
+        let n = area_vector(points);
         let length = norm3(n);
         if length == 0. {
             return Err(invalid("degenerate triangle"));
@@ -259,11 +297,11 @@ impl Headless {
             )));
         };
         let camera = request.camera;
-        let matrix = camera.local_to_clip(mesh.source_transform().origin_shift())?;
+        let parameters = camera.uniform(mesh.source_transform().origin_shift())?;
         let data = corners(
             mesh,
             request.mode,
-            &matrix,
+            &parameters,
             request.upload_budget,
             self.device.limits().max_buffer_size,
         )?;
@@ -276,11 +314,11 @@ impl Headless {
             BufferUsages::VERTEX,
         )?;
         let count = data.len() as u32;
-        let upload_bytes = (size_of_val(data.as_slice()) + size_of::<Matrix>()) as u64;
+        let upload_bytes = (size_of_val(data.as_slice()) + size_of::<CameraUniform>()) as u64;
         drop(data);
         let uniform = self.upload_buffer(
-            matrix.len(),
-            std::iter::once(matrix.as_slice()),
+            parameters.len(),
+            std::iter::once(parameters.as_slice()),
             BufferUsages::UNIFORM,
         )?;
         let group = self.device.create_bind_group(&BindGroupDescriptor {
@@ -340,11 +378,47 @@ mod tests {
     use energon_core::Column;
     use energon_domain::{Mat4, MeshColumns};
 
+    fn test_camera() -> Camera {
+        Camera {
+            width: 16,
+            height: 16,
+            near_m: 1.,
+            far_m: 5.,
+            world_to_view: Mat4::IDENTITY,
+            projection: crate::Projection::Orthographic { height_m: 2. },
+        }
+    }
+
     fn triangle() -> MeshColumns {
         MeshColumns {
             positions: [[0., 1., 0.], [0., 0., 1.], [-2.; 3]].map(|v| Column::from_slice(&v)),
             corner_vertices: Column::from_slice(&[0, 1, 2]),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn exact_area_survives_cancellation_on_every_axis() {
+        let u = 2_f32.powi(-56);
+        for (c, z) in [
+            ([9. * u, 3. * u, -2.], 0.),
+            ([u, 0., -2.], 2_f64.powi(-58)),
+            ([f32::from_bits(1), 0., -2.], 2_f64.powi(-151)),
+        ] {
+            let mut points = [[0.75, 0.25, -2.], [0., 0., -2.], c];
+            let mut expected = [0., 0., z];
+            for _ in 0..3 {
+                for _ in 0..3 {
+                    assert_eq!(area_vector(points), expected);
+                    let [a, b, c] = points;
+                    assert_eq!(area_vector([b, a, c]), expected.map(|v| -v));
+                    points.rotate_left(1);
+                }
+                for p in &mut points {
+                    p.rotate_left(1);
+                }
+                expected.rotate_left(1);
+            }
         }
     }
 
@@ -362,16 +436,16 @@ mod tests {
 
     #[test]
     fn reject_invalid_active_geometry_and_missing_or_undefined_shading() {
-        let matrix = Mat4::IDENTITY.cols.map(|c| c.map(|v| v as f32));
-        let prepare = |mesh: &Mesh, mode| corners(mesh, mode, &matrix, 136, 72);
+        let parameters = test_camera().uniform([0.; 3]).unwrap();
+        let prepare = |mesh: &Mesh, mode| corners(mesh, mode, &parameters, 136, 72);
         let mut mesh = Mesh::new(triangle()).unwrap();
         assert!(prepare(&mesh, Flat).is_ok());
         assert_eq!(
-            corners(&mesh, Flat, &matrix, 135, 72),
+            corners(&mesh, Flat, &parameters, 135, 72),
             Err(Failure::ResourceLimit)
         );
         assert_eq!(
-            corners(&mesh, Flat, &matrix, 136, 71),
+            corners(&mesh, Flat, &parameters, 136, 71),
             Err(Failure::ResourceLimit)
         );
         assert!(matches!(
@@ -418,14 +492,7 @@ mod tests {
             .insert(Object::Mesh(Mesh::new(triangle()).unwrap()))
             .unwrap();
         let snapshot = SceneSnapshot::new(4, scene);
-        let camera = Camera {
-            width: 16,
-            height: 16,
-            near_m: 1.,
-            far_m: 5.,
-            world_to_view: Mat4::IDENTITY,
-            projection: crate::Projection::Orthographic { height_m: 2. },
-        };
+        let camera = test_camera();
         let req = MeshRequest {
             revision: 4,
             object: "m1",

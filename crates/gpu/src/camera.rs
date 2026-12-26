@@ -20,6 +20,10 @@ pub struct Camera {
     pub height: u32,
 }
 
+/// Four vec4 rows matching the shader: clip X, clip Y, positive view
+/// distance, then (near, far, clip Z slope, perspective flag).
+pub(crate) type CameraUniform = [[f32; 4]; 4];
+
 impl Camera {
     /// Validate the complete camera and derive the matrix for rendering and replay.
     pub fn view_to_clip(self) -> Result<Mat4, Failure> {
@@ -73,16 +77,42 @@ impl Camera {
         ]))
     }
 
-    /// Compose the C2 origin shift before narrowing to GPU precision.
+    fn local_to_view(self, origin_m: [f64; 3]) -> Mat4 {
+        let local = Mat4::from_linear_translation(Mat3::IDENTITY, origin_m);
+        self.world_to_view.mul_mat(&local)
+    }
+
+    /// Conventional column-major projection for replay. Do not use the
+    /// independently rounded Z slope and offset for clip-plane decisions.
     pub fn local_to_clip(self, origin_m: [f64; 3]) -> Result<[[f32; 4]; 4], Failure> {
         let projection = self.view_to_clip()?;
-        let local = Mat4::from_linear_translation(Mat3::IDENTITY, origin_m);
-        let matrix = projection.mul_mat(&self.world_to_view.mul_mat(&local));
+        let matrix = projection.mul_mat(&self.local_to_view(origin_m));
         let cols = matrix.cols.map(|col| col.map(|x| x as f32));
         if !cols.iter().flatten().all(|x| x.is_finite()) {
             return Err(Failure::InvalidCamera("local_to_clip overflows f32"));
         }
         Ok(cols)
+    }
+
+    pub(crate) fn uniform(self, origin_m: [f64; 3]) -> Result<CameraUniform, Failure> {
+        let projection = self.view_to_clip()?;
+        let view = self.local_to_view(origin_m);
+        let clip = projection.mul_mat(&view);
+        let rows = [
+            clip.cols.map(|col| col[0] as f32),
+            clip.cols.map(|col| col[1] as f32),
+            view.cols.map(|col| -col[2] as f32),
+            [
+                self.near_m as f32,
+                self.far_m as f32,
+                -projection.cols[2][2] as f32,
+                -projection.cols[2][3] as f32,
+            ],
+        ];
+        if !rows.iter().flatten().all(|x| x.is_finite()) {
+            return Err(Failure::InvalidCamera("camera uniform overflows f32"));
+        }
+        Ok(rows)
     }
 }
 

@@ -316,6 +316,193 @@ fn smooth_cube_distinguishes_modes_in_all_four_views() {
     }
 }
 
+const CLIP_CAMERA: Camera = Camera {
+    width: 65,
+    height: 65,
+    projection: Projection::Orthographic { height_m: 2. },
+    near_m: 3.,
+    far_m: 23.,
+    world_to_view: Mat4::IDENTITY,
+};
+const PERSPECTIVE: Projection = Projection::Perspective {
+    fov_y_radians: std::f64::consts::FRAC_PI_2,
+};
+
+fn triangle(points: [[f32; 3]; 3], indices: [u32; 3]) -> SceneSnapshot {
+    snapshot(
+        Mesh::new(MeshColumns {
+            positions: std::array::from_fn(|axis| Column::from_slice(&points.map(|p| p[axis]))),
+            vertex_normals: Some([0., 0., 1.].map(|v| Column::filled(3, v))),
+            corner_vertices: Column::from_slice(&indices),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+}
+
+#[test]
+#[ignore = "requires a hardware Metal or Vulkan adapter"]
+fn degeneracy_is_independent_of_the_first_vertex() {
+    let mut gpu = Headless::open().unwrap();
+    let camera = Camera {
+        near_m: 1.,
+        far_m: 5.,
+        ..CLIP_CAMERA
+    };
+    let u = 2_f32.powi(-56);
+    for indices in [[0, 1, 2], [1, 2, 0], [2, 0, 1]] {
+        let scene = |c| triangle([[0.75, 0.25, -2.], [0., 0., -2.], c], indices);
+        let collinear = scene([9. * u, 3. * u, -2.]);
+        let thin = scene([u, 0., -2.]);
+        for mode in MODES {
+            let err = gpu
+                .render_mesh(&collinear, request(camera, mode))
+                .unwrap_err();
+            assert_eq!(err.code(), "invalid_mesh");
+            // Its area is positive, but the projection covers no pixel centre.
+            assert!(
+                draw(&mut gpu, &thin, camera, mode)
+                    .depth
+                    .iter()
+                    .all(|&z| z == 1.)
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware Metal or Vulkan adapter"]
+fn near_inclusive_far_exclusive_for_nonbinary_slopes() {
+    let mut gpu = Headless::open().unwrap();
+    for (projection, n, f, endpoint, inside) in [
+        (CLIP_CAMERA.projection, 3., 23., 3., 1201),
+        (PERSPECTIVE, 3., 23., 3., 145),
+        (CLIP_CAMERA.projection, 1., 42., 42., 1201),
+        (PERSPECTIVE, 7., 10., 10., 13),
+        // On Metal, w * reciprocal(w) can round below 1 for w=41.
+        (PERSPECTIVE, 1., 41., 41., 1),
+    ] {
+        let camera = Camera {
+            projection,
+            near_m: n,
+            far_m: f,
+            ..CLIP_CAMERA
+        };
+        for mode in MODES {
+            let counts = [-0.01, 0., 0.01].map(|delta| {
+                let d = (endpoint + delta) as f32;
+                let scene = triangle(
+                    [[-0.75, -0.75, -d], [0.75, -0.75, -d], [0., 0.75, -d]],
+                    [0, 1, 2],
+                );
+                let pixels = draw(&mut gpu, &scene, camera, mode);
+                let d = f64::from(d);
+                let scale = if projection == PERSPECTIVE { f / d } else { 1. };
+                let z = if (n..f).contains(&d) {
+                    (d - n) / (f - n) * scale
+                } else {
+                    1.
+                };
+                let count = pixels.depth.iter().filter(|&&v| v < 1.).count();
+                assert_eq!(
+                    count,
+                    if z < 1. { inside } else { 0 },
+                    "{mode:?} {projection:?} d={d}"
+                );
+                assert!((f64::from(pixels.depth[32 * 65 + 32]) - z).abs() < 2e-6);
+                if d == n {
+                    assert_eq!(pixels.depth[32 * 65 + 32], 0.);
+                }
+                if z == 1. {
+                    assert!(
+                        pixels
+                            .rgba
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|p| p == &[99, 99, 99, 255])
+                    );
+                }
+                count
+            });
+            println!("clip {projection:?} {mode:?} n={n} f={f} d={endpoint} +/-0.01 {counts:?}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware Metal or Vulkan adapter"]
+fn clipping_preserves_the_visible_part_of_crossing_triangles() {
+    let mut gpu = Headless::open().unwrap();
+    for projection in [CLIP_CAMERA.projection, PERSPECTIVE] {
+        let camera = Camera {
+            projection,
+            ..CLIP_CAMERA
+        };
+        let perspective = projection == PERSPECTIVE;
+        for (bottom, top) in [(2., 8.), (16., 32.)] {
+            // Both projections have NDC corners (+/-0.75,-0.75), (0,0.75).
+            let radius = |d: f64| if perspective { 0.75 * d } else { 0.75 };
+            let a = radius(bottom) as f32;
+            let b = radius(top) as f32;
+            let scene = triangle(
+                [
+                    [-a, -a, -(bottom as f32)],
+                    [a, -a, -(bottom as f32)],
+                    [0., b, -(top as f32)],
+                ],
+                [0, 1, 2],
+            );
+            // NDC depth is affine in screen Y. Intersect with the clipping
+            // planes before snapping the new vertices to Metal's 1/256 px grid.
+            let depth = |d: f64| (d - 3.) / 20. * if perspective { 23. / d } else { 1. };
+            let (z0, z1) = (depth(bottom), depth(top));
+            let y_at = |z: f64| ((56.875 - 48.75 * (z - z0) / (z1 - z0)) * 256.).round() / 256.;
+            let (lo, hi) = (z0.max(0.), z1.min(1.));
+            let (y0, y1) = (y_at(lo), y_at(hi));
+            for mode in MODES {
+                let pixels = draw(&mut gpu, &scene, camera, mode);
+                let mut grid_error = 0_f64;
+                let mut max_error = 0_f64;
+                let mut covered = 0;
+                for (i, &value) in pixels.depth.iter().enumerate() {
+                    let x = ((i % 65) as f64 - 32.) / 32.5;
+                    let t = ((32. - (i / 65) as f64) / 32.5 + 0.75) / 1.5;
+                    // Perspective is affine in reciprocal distance along a screen line.
+                    let d = if perspective {
+                        1. / ((1. - t) / bottom + t / top)
+                    } else {
+                        bottom + (top - bottom) * t
+                    };
+                    let visible = (0.0..=1.).contains(&t)
+                        && x.abs() < 0.75 * (1. - t)
+                        && (3.0..23.).contains(&d);
+                    assert_eq!(
+                        value < 1.,
+                        visible,
+                        "{projection:?} {mode:?} {bottom}->{top} pixel {i}"
+                    );
+                    if visible {
+                        covered += 1;
+                        let y = (i / 65) as f64 + 0.5;
+                        let snapped = lo + (hi - lo) * (y - y0) / (y1 - y0);
+                        grid_error = grid_error.max((f64::from(value) - snapped).abs());
+                        max_error = max_error.max((f64::from(value) - depth(d)).abs());
+                    }
+                }
+                println!(
+                    "cross {projection:?} {mode:?} {bottom}->{top} covered={covered} dz={max_error:e} grid_dz={grid_error:e}"
+                );
+                assert!((1..1201).contains(&covered));
+                assert!(max_error < 1e-4);
+                if cfg!(target_vendor = "apple") {
+                    assert!(grid_error < 2e-6);
+                }
+            }
+        }
+    }
+}
+
 fn layers(indices: &[u32], front_z: f32, back_z: f32) -> Mesh {
     let f = [front_z; 3];
     let b = [back_z; 3];
