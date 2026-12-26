@@ -198,7 +198,7 @@ fn empty_stacks_and_exhausted_revisions_are_atomic() {
         assert!(Arc::ptr_eq(&initial, &store.snapshot()));
         let head = rename(&store, m, "changed");
         let current = store.snapshot();
-        assert_eq!(head.to_string(), "t1");
+        assert_eq!(head.to_string(), format!("t{}", scene_rev + 1));
         assert_eq!(store.undo(None), Err(aborted_history(HeadConflict)));
         assert_eq!(store.redo(Some(head)), Err(aborted_history(EmptyRedo)));
         assert!(Arc::ptr_eq(&current, &store.snapshot()));
@@ -299,7 +299,7 @@ fn mesh_and_splats_restore_exact_tables_and_invalidate_only_changed_caches() {
         .unwrap();
         head = receipt.tx_id;
         assert_eq!(receipt.edit, edit);
-        assert_eq!(head.to_string(), format!("t{}", 4 + i));
+        assert_eq!(head.to_string(), format!("t{}", 12 + i));
         let now = store.snapshot();
         let s = now.state();
         let old = target.state();
@@ -388,7 +388,7 @@ fn only_net_edits_fork_and_old_readers_keep_individual_pages_charged() {
     assert!(Arc::ptr_eq(&fork, &store.snapshot()));
     assert_eq!(store.usage(), (39 * PAGE_BYTES, 0));
     let new = move_x(&store, m, 3.);
-    assert_eq!(new.to_string(), "t6");
+    assert_eq!(new.to_string(), "t14");
     let now = store.snapshot();
     assert_eq!((now.undo_len(), now.redo_len()), (2, 0));
     assert_eq!(now.history().len(), 2);

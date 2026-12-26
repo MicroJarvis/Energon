@@ -77,9 +77,19 @@ python3 tools/test_license_audit.py -v
 
 - 用 `energon_domain::SceneStore::new` 接管 B1 场景，指定入口场景版本、数据页总字节上限和各对象的显示名与版本。短名和句柄保持固定。用 `snapshot()` 固定不可变根，`state()` 读取当前状态，`history()` 依次保留每次提交前的完整状态。
 - `begin(options, plan)` 预检 1–64 步并拒绝不可逆项。每个 `Step::On(handle, rev)` 固定一个对象，后续 `Action` 沿用该对象。每步调用一次 `step`，包含 `On`。闭包只能通过编辑器读写暂存场景，调用方须在闭包外处理文件发布等外部副作用。断言失败返回 `Err(Fault::AssertFailed)`，显式取消调用 `cancel()`。两者都封闭整批，后续提交返回首错。
-- `commit()` 在写锁内按顺序复核所有 `On`，再检查可选的严格场景版本 `if_rev`。未指定时可保留未读对象的并发提交。只有净变化才换根并新增一条历史。提交后的场景版本标识这笔提交。撤销重做与协议回执分别留给 B3、B4。
+- `commit()` 在写锁内按顺序复核所有 `On`，再检查可选的严格场景版本 `if_rev`。未指定时可保留未读对象的并发提交。只有净变化才换根并新增一条历史。提交后的场景版本标识这笔提交。撤销重做由 B3 负责。带 key 的场景请求通过下方 B4 接口执行。
 - `usage()` 返回场景及历史的唯一数据页字节数和在途预留字节数。批次先预留 `reserve_bytes`，再按新增目标页补足，受 `budget_bytes` 与场景总上限共同约束。页表、覆盖索引、名称和分配器开销另计。PV4 的合成预留值用于协议判定，真实 Mesh X 列和高斯失活位各写一页需要 32 KiB。覆盖条目按偏移排序，超过一页字节数的 25% 时合并，提交后不保留覆盖链。
 - 运行 `cargo test --locked --offline -p energon-domain --test transaction` 复核[双资产测试](crates/domain/tests/transaction.rs)，运行 `cargo test --locked --offline -p energon-core column::patch` 复核稀疏转整页。
+
+## 会话幂等与超时恢复（M0-B4）
+
+- D4 先验证会话与工具，再把 JSON 或管道编译为同一份 [`CanonicalPlan`](crates/core/src/idempotency.rs)。`tool` 是规范工具名。`parameters` 是完整非空的规范字节串，须明确类型和字段边界、统一对象键序、补齐默认值、保留操作和数组顺序，包含影响执行的注册表语义、操作参数、选区、单位和标志。禁止用摘要、原文或仅有操作名的序列代替。内核逐字节比较，并另行比较实际交给 B2 的 `steps`（含句柄、代次和版本）及全部 `options`（含场景版本、预留和预算）。D4 应使用请求固定的版本，勿用当前版本重建身份或在查重前拒绝旧版本。
+- `store.begin_request(session_id, key, plan)` 先在此场景库按非空会话和 key 查重。只有 `Ok(batch)` 获准执行。每个声明步骤消费一次 `batch.step(...)` 并取得下一批次句柄，闭包只通过编辑器执行对应规范操作。最后 `batch.commit(changed)` 传入执行器按操作语义统计的净变更数。内核决定是否换根，并在写锁内记录提交版本、对象版本表和变更数。事务号沿用 A4 的 `t{场景版本}`。失败和无变化计零。无 key 的 B2 接口不参与去重。
+- 会话内的撤销和重做使用 `store.tx_request(session_id, key, direction, head)`，其中 `head` 取自已确认回执的 `Commit.tx_id`。它与编辑共用 key，重试先返回原回执，新请求才检查事务头和原编辑的会话归属。历史操作的 `changed` 统计受影响的对象数。直接调用 `undo`、`redo` 和 `tx` 仅适用于内核单会话场景。
+- `Err(status)` 无执行权。同参在途返回 `InFlight`（协议 `pending`），终态返回原回执。异参一律 `key_conflict`，第 1 步、`aborted`、零写入，不替换原记录。`receipt(session_id, key)` 对应 inspect 回执查询，未知键返回 `None`。`Unchanged` 保留原因，`Rejected` 保留本批首错、步骤、对象和处置。包括预检拒绝、取消在内的终态均不重新执行，修订或重做须用新 key。
+- `interrupt(session_id, key, Interrupt::Cancel | Interrupt::Timeout)` 发出协作式信号。在途操作在步骤边界和换根前检查，执行者退出前仍为 pending。直接 `batch.cancel()`、丢弃批次或 panic 展开也会清理暂存、返还预算、记录拒绝。提交前超时按 `cancelled` 处理，无暂存为 `aborted`，已暂存为 `rolled_back`。提交后取消保留结果，超时标记 `TimedOutAfterCommit`。它与 `Committed` 通过 `scene()` 都报告 `committed`，`committed()` 返回同一笔回执，响应丢失先按 key 查询。
+- 记录只在同一进程、同一 `SceneStore` 内有效，元数据不计入 B2 数据页预算。适配器停止会话接入后调用 `expire_session`，执行者或查询仍持有记录时返回 false，待其退出后再调用。成功后清除计划和回执，保留过期标记，旧会话请求返回 `session_expired`。会话 ID 禁止复用。覆盖场景事务与撤销重做，外部文件发布、进程崩溃恢复及工具解析另行处理。
+- 运行 `cargo test --locked --offline -p energon-domain --test idempotency` 复核[真实事务集成测试](crates/domain/tests/idempotency.rs)，包括百万高斯边界、并发抢占、换根前中断、回执丢失及后续改版重试。
 
 ## 已锁定项目基线（2026-12-26）
 

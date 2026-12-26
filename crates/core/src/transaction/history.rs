@@ -1,6 +1,6 @@
 //! Immutable edit edges, with a separate publication head. Traversing an
 //! edge consumes a fresh head even when it restores the same page identities.
-use super::{Failure, Fault, Handle, HashMap, Live, State, StorageError, Store, aborted};
+use super::{Failure, Fault, Handle, HashMap, Live, State, StorageError, Store, Ticket, aborted};
 use std::{
     fmt,
     sync::{
@@ -13,6 +13,12 @@ use std::{
 pub struct TxId {
     session: u64,
     number: u64,
+}
+
+impl TxId {
+    pub(crate) fn revision(self) -> u64 {
+        self.number
+    }
 }
 
 impl fmt::Display for TxId {
@@ -77,6 +83,7 @@ struct Replay {
 // A snapshot pins only its applied prefix. In particular, taking a snapshot
 // *after* undo must not keep discarded redo pages alive on a later fork.
 pub(super) struct Edit<M, G> {
+    owner: Option<Arc<str>>,
     tx_id: TxId,
     before: Arc<State<M, G>>,
     after: Arc<State<M, G>>,
@@ -148,8 +155,8 @@ impl<M, G> Root<M, G> {
 
     pub(super) fn next_id(&self) -> Result<TxId, StorageError> {
         let number = self
-            .head
-            .map_or(0, |id| id.number)
+            .state
+            .rev
             .checked_add(1)
             .ok_or(StorageError::IdExhausted)?;
         Ok(TxId {
@@ -180,8 +187,10 @@ impl<M, G> Live<M, G> {
         state: Arc<State<M, G>>,
         tx_id: TxId,
         touched: Box<[Handle]>,
+        owner: Option<Arc<str>>,
     ) -> Vec<Arc<Edit<M, G>>> {
         let edit = Arc::new(Edit {
+            owner,
             tx_id,
             before: self.root.state.clone(),
             after: state.clone(),
@@ -207,6 +216,7 @@ impl<M, G> Live<M, G> {
         &mut self,
         direction: Direction,
         expected_head: Option<TxId>,
+        ticket: Option<&Ticket>,
     ) -> Result<HistoryReceipt, Failure> {
         let root = &self.root;
         if expected_head != root.head {
@@ -221,17 +231,16 @@ impl<M, G> Live<M, G> {
             Direction::Redo => (root.cursor, root.cursor + 1),
         };
         let edit = &self.history.edits[index];
+        if ticket.is_some_and(|t| edit.owner.as_ref() != Some(&t.session)) {
+            return Err(HistoryError::HeadConflict.failure());
+        }
         let target = match direction {
             Direction::Undo => &edit.before,
             Direction::Redo => &edit.after,
         };
         let overflow = |id| aborted(Fault::Storage(StorageError::IdExhausted), 1, id);
         let tx_id = root.next_id().map_err(|_| overflow(None))?;
-        let rev = root
-            .state
-            .rev
-            .checked_add(1)
-            .ok_or_else(|| overflow(None))?;
+        let rev = tx_id.revision();
         // Start from live version stamps, never from historical revisions.
         // Every untouched object retains its cache, including after long walks.
         let mut versions = root.state.versions.clone();
@@ -257,6 +266,9 @@ impl<M, G> Live<M, G> {
             rev,
             revisions,
         };
+        let publication = ticket
+            .map(|t| t.prepare(tx_id, &receipt.revisions, edit.touched.len() as u64))
+            .transpose()?;
         self.root = Arc::new(Root {
             state,
             session: root.session,
@@ -265,17 +277,29 @@ impl<M, G> Live<M, G> {
             len: root.len,
             tip: cursor.checked_sub(1).map(|i| self.history.edits[i].clone()),
         });
+        if let Some(publication) = publication {
+            publication.finish();
+        }
         Ok(receipt)
     }
 }
 
 impl<M, G> Store<M, G> {
+    pub(crate) fn traverse_request(
+        &self,
+        direction: Direction,
+        head: TxId,
+        ticket: &Ticket,
+    ) -> Result<HistoryReceipt, Failure> {
+        self.lock().traverse(direction, Some(head), Some(ticket))
+    }
+
     pub fn undo(&self, expected_head: Option<TxId>) -> Result<HistoryReceipt, Failure> {
-        self.lock().traverse(Direction::Undo, expected_head)
+        self.lock().traverse(Direction::Undo, expected_head, None)
     }
 
     pub fn redo(&self, expected_head: Option<TxId>) -> Result<HistoryReceipt, Failure> {
-        self.lock().traverse(Direction::Redo, expected_head)
+        self.lock().traverse(Direction::Redo, expected_head, None)
     }
 
     /// PV5 tx-only retry scope. A session-wide dispatcher that already owns
@@ -296,7 +320,7 @@ impl<M, G> Store<M, G> {
             }
             return replay.result.clone();
         }
-        let result = live.traverse(direction, expected_head);
+        let result = live.traverse(direction, expected_head, None);
         live.history.receipts.insert(
             key.to_owned(),
             Replay {

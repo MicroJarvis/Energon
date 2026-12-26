@@ -20,6 +20,7 @@ mod history;
 mod versions;
 
 pub use crate::column::PagePatch;
+use crate::idempotency::{Registry, Ticket};
 use crate::{ActiveRows, Column, Handle, Object, ObjectTable, PAGE_BYTES, PageId, StorageError};
 use edit::Changes;
 pub use edit::Editor;
@@ -50,14 +51,14 @@ pub trait SplatAsset: Asset {
     fn apply_deletions(&mut self, patch: PagePatch<u32>);
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     On(Handle, u64),
     Action,
     Irreversible,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     /// Optional strict scene fence, in addition to mandatory object revisions.
     pub if_rev: Option<u64>,
@@ -70,6 +71,8 @@ pub struct Options {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     InvalidPlan,
+    KeyConflict,
+    SessionExpired,
     NonAtomic,
     StaleRev,
     ResourceLimit,
@@ -109,7 +112,7 @@ fn aborted(fault: Fault, step: usize, object: Option<Handle>) -> Failure {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnchangedReason {
     NoWrites,
     Reverted,
@@ -155,6 +158,7 @@ struct Live<M, G> {
 
 pub struct Store<M, G> {
     live: Mutex<Live<M, G>>,
+    pub(crate) requests: Registry,
     limit: usize,
 }
 
@@ -197,6 +201,7 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
         });
         let root = Arc::new(Root::new(state)?);
         Ok(Self {
+            requests: Registry::default(),
             live: Mutex::new(Live {
                 root,
                 history: History::new(),
@@ -352,16 +357,20 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
 
     /// Cancellation after a completed step is attributed to that step.
     pub fn cancel(&mut self) -> Failure {
+        let failure = self.cancellation();
+        self.draft = Err(failure);
+        failure
+    }
+
+    pub(crate) fn cancellation(&self) -> Failure {
         let draft = match &self.draft {
             Err(first) => return *first,
             Ok(draft) => draft,
         };
         let step = self.cursor.max(1);
-        let failure = draft
+        draft
             .changes
-            .failure(Fault::Cancelled, step, Some(self.targets[step - 1]));
-        self.draft = Err(failure);
-        failure
+            .failure(Fault::Cancelled, step, Some(self.targets[step - 1]))
     }
 
     pub fn commit(self) -> Result<Outcome, Failure> {
@@ -371,6 +380,13 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
     /// Return the ID from the same publication point, without a racy second
     /// snapshot. Unchanged batches have no new transaction ID.
     pub fn commit_with_id(self) -> Result<(Outcome, Option<TxId>), Failure> {
+        self.commit_with(None)
+    }
+
+    pub(crate) fn commit_with(
+        self,
+        request: Option<(&Ticket, u64)>,
+    ) -> Result<(Outcome, Option<TxId>), Failure> {
         // Keep the draft intact across early returns. The later lock guard
         // drops first, then the draft drops its changes before its lease.
         let mut draft = self.draft?;
@@ -406,10 +422,7 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
         let tx_id = root
             .next_id()
             .map_err(|e| changes.failure(e.into(), 1, None))?;
-        let rev =
-            root.state.rev.checked_add(1).ok_or_else(|| {
-                changes.failure(Fault::Storage(StorageError::IdExhausted), 1, None)
-            })?;
+        let rev = tx_id.revision();
         let mut revisions = HashMap::new();
         for &(step, id, old) in &self.reads {
             if dirty.contains(&id) {
@@ -424,11 +437,32 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
         let mut state = (*root.state).clone();
         state.rev = rev;
         draft.changes.apply(&mut state, &revisions, &live.resident);
-        let retired = live.publish(Arc::new(state), tx_id, dirty.into_iter().collect());
-        // Only after every destination is charged, release the reservation.
-        // Retiring a branch can run destructors. Keep it outside the lock.
+        // All destination pages are now charged individually, even if the
+        // last cancellation check below discards this private state.
         live.reserved -= draft.lease.bytes;
         draft.lease.bytes = 0;
+        let publication = if let Some((ticket, changed)) = request {
+            match ticket.prepare(tx_id, &revisions, changed) {
+                Ok(publication) => Some(publication),
+                Err(failure) => {
+                    drop(live);
+                    return Err(failure);
+                }
+            }
+        } else {
+            None
+        };
+        let retired = live.publish(
+            Arc::new(state),
+            tx_id,
+            dirty.into_iter().collect(),
+            request.map(|(t, _)| t.session.clone()),
+        );
+        if let Some(publication) = publication {
+            publication.finish();
+        }
+        // The receipt and history are both visible before releasing the
+        // writer. Dropping a discarded redo branch can run destructors.
         drop(live);
         drop(retired);
         Ok((Outcome::Committed { rev, revisions }, Some(tx_id)))
