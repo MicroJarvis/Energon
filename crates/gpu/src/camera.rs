@@ -25,7 +25,7 @@ pub struct Camera {
 pub(crate) type CameraUniform = [[f32; 4]; 4];
 
 impl Camera {
-    /// Validate the complete camera and derive the matrix for rendering and replay.
+    /// Validate the camera and derive the projection for the effective f32 planes.
     pub fn view_to_clip(self) -> Result<Mat4, Failure> {
         use Failure::InvalidCamera;
         if self.width == 0 || self.height == 0 {
@@ -41,10 +41,16 @@ impl Camera {
                 "world_to_view must be a finite rigid right-handed transform",
             ));
         }
-        let (n, f) = (self.near_m, self.far_m);
-        if !(0. < n && n < f && f.is_finite()) {
+        if !(0. < self.near_m && self.near_m < self.far_m && self.far_m.is_finite()) {
             return Err(InvalidCamera("expected finite 0 < near_m < far_m"));
         }
+        // Derive the slope and offset from the same planes the shader tests.
+        // Rounding a narrow interval's endpoints can change its width substantially.
+        let (n, f) = (self.near_m as f32, self.far_m as f32);
+        if !n.is_normal() || !f.is_normal() || n >= f {
+            return Err(InvalidCamera("projection exceeds f32 range or precision"));
+        }
+        let (n, f) = (f64::from(n), f64::from(f));
         let dz = 1. / (n - f);
         let (y, z, w, offset) = match self.projection {
             Projection::Orthographic { height_m } if height_m > 0. && height_m.is_finite() => {
@@ -62,11 +68,7 @@ impl Camera {
             }
         };
         let x = y * self.height as f64 / self.width as f64;
-        if ![x, y, z, n * z, n, f]
-            .iter()
-            .all(|v| (*v as f32).is_normal())
-            || n as f32 >= f as f32
-        {
+        if ![x, y, z, n * z].iter().all(|v| (*v as f32).is_normal()) {
             return Err(InvalidCamera("projection exceeds f32 range or precision"));
         }
         Ok(Mat4::from_cols([
@@ -158,6 +160,42 @@ mod tests {
         .local_to_clip([1e10 + 3., 0., 0.])
         .unwrap();
         assert_eq!(matrix[3], [1., 0., 7. / 16., 1.]);
+    }
+
+    #[test]
+    fn replay_and_uniform_share_the_uploaded_interval() {
+        let u = 2_f64.powi(-26);
+        for projection in [
+            CAMERA.projection,
+            Projection::Perspective {
+                fov_y_radians: std::f64::consts::FRAC_PI_2,
+            },
+        ] {
+            let camera = Camera {
+                near_m: 1. + 3. * u,
+                far_m: 1. + 21. * u,
+                projection,
+                ..CAMERA
+            };
+            let effective = Camera {
+                near_m: 1.,
+                far_m: 1. + 24. * u,
+                ..camera
+            };
+            let origin = [1., 2., 3.];
+            assert_eq!(
+                camera.view_to_clip().unwrap(),
+                effective.view_to_clip().unwrap()
+            );
+            assert_eq!(
+                camera.local_to_clip(origin).unwrap(),
+                effective.local_to_clip(origin).unwrap()
+            );
+            assert_eq!(
+                camera.uniform(origin).unwrap(),
+                effective.uniform(origin).unwrap()
+            );
+        }
     }
 
     #[test]

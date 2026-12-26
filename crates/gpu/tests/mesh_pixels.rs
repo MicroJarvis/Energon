@@ -432,15 +432,119 @@ fn near_inclusive_far_exclusive_for_nonbinary_slopes() {
 
 #[test]
 #[ignore = "requires a hardware Metal or Vulkan adapter"]
-fn clipping_preserves_the_visible_part_of_crossing_triangles() {
+fn interior_depth_survives_the_clip_divide_and_depth_rounding() {
     let mut gpu = Headless::open().unwrap();
-    for projection in [CLIP_CAMERA.projection, PERSPECTIVE] {
+    let u = 2_f64.powi(-26);
+    let large = 2_f64.powi(75);
+    for (projection, near_m, far_m, sample) in [
+        (CLIP_CAMERA.projection, 1., 8., 8_f32.next_down()),
+        (PERSPECTIVE, 61., 102., 102_f32.next_down()),
+        (PERSPECTIVE, 1., 316., 315.99),
+        // Even when ideal z rounds to the clear code, d is strictly inside.
+        (PERSPECTIVE, 1., 4096., 4095.99),
+        (
+            CLIP_CAMERA.projection,
+            1. + 3. * u,
+            1. + 21. * u,
+            (1. + 16. * u) as f32,
+        ),
+        (
+            PERSPECTIVE,
+            1. + 3. * u,
+            1. + 21. * u,
+            (1. + 16. * u) as f32,
+        ),
+        // The same three-step interval at a scale where the rasterizer's
+        // reciprocal w alone is insufficient to reconstruct depth on Metal.
+        (
+            PERSPECTIVE,
+            (1.125 + 3. * u) * large,
+            (1.125 + 21. * u) * large,
+            ((1.125 + 16. * u) * large) as f32,
+        ),
+    ] {
         let camera = Camera {
+            near_m,
+            far_m,
             projection,
             ..CLIP_CAMERA
         };
+        let (n, f) = (near_m as f32, far_m as f32);
+        let effective = Camera {
+            near_m: n.into(),
+            far_m: f.into(),
+            ..camera
+        };
+        for d in [n.next_down(), n, sample, f, f.next_up()] {
+            let a = if projection == PERSPECTIVE {
+                0.75 * d
+            } else {
+                0.75
+            };
+            let scene = triangle([[-a, -a, -d], [a, -a, -d], [0., a, -d]], [0, 1, 2]);
+            let inside = (n..f).contains(&d);
+            let scale = if projection == PERSPECTIVE {
+                f64::from(f) / f64::from(d)
+            } else {
+                1.
+            };
+            let z =
+                (f64::from(d) - effective.near_m) * scale / (effective.far_m - effective.near_m);
+            for mode in MODES {
+                let image = draw(&mut gpu, &scene, camera, mode);
+                if camera != effective {
+                    assert_eq!(image, draw(&mut gpu, &scene, effective, mode));
+                }
+                let mut count = 0;
+                for (i, &depth) in image.depth.iter().enumerate() {
+                    let x = (i % 65) as f64 - 32.;
+                    let y = 32. - (i / 65) as f64;
+                    let covered = inside && y >= -24.375 && 2. * x.abs() + y <= 24.375;
+                    assert_eq!(depth < 1., covered, "{camera:?} {mode:?} d={d} pixel {i}");
+                    if covered {
+                        count += 1;
+                        if d == n {
+                            assert_eq!(depth, 0.);
+                        } else if camera == effective {
+                            assert_eq!(depth, (z as f32).min(1_f32.next_down()));
+                        } else {
+                            assert!((f64::from(depth) - z).abs() <= 2e-6);
+                        }
+                    } else {
+                        assert_eq!(depth, 1.);
+                        assert_eq!(image.rgba[4 * i..4 * i + 4], [99, 99, 99, 255]);
+                    }
+                }
+                assert_eq!(count, if inside { 1201 } else { 0 });
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a hardware Metal or Vulkan adapter"]
+fn clipping_preserves_the_visible_part_of_crossing_triangles() {
+    let mut gpu = Headless::open().unwrap();
+    for projection in [CLIP_CAMERA.projection, PERSPECTIVE] {
         let perspective = projection == PERSPECTIVE;
-        for (bottom, top) in [(2., 8.), (16., 32.)] {
+        for (n, f, bottom, top) in [
+            (3., 23., 2., 8.),
+            (3., 23., 16., 32.),
+            // One f32 step inside and two outside. Rounding clip.z to the
+            // nearest value can move the intersection from 1/3 to 1/4.
+            (
+                61.,
+                102.,
+                f64::from(102_f32.next_down()),
+                f64::from(102_f32.next_up().next_up()),
+            ),
+        ] {
+            let camera = Camera {
+                projection,
+                near_m: n,
+                far_m: f,
+                ..CLIP_CAMERA
+            };
             // Both projections have NDC corners (+/-0.75,-0.75), (0,0.75).
             let radius = |d: f64| if perspective { 0.75 * d } else { 0.75 };
             let a = radius(bottom) as f32;
@@ -455,7 +559,7 @@ fn clipping_preserves_the_visible_part_of_crossing_triangles() {
             );
             // NDC depth is affine in screen Y. Intersect with the clipping
             // planes before snapping the new vertices to Metal's 1/256 px grid.
-            let depth = |d: f64| (d - 3.) / 20. * if perspective { 23. / d } else { 1. };
+            let depth = |d: f64| (d - n) / (f - n) * if perspective { f / d } else { 1. };
             let (z0, z1) = (depth(bottom), depth(top));
             let y_at = |z: f64| ((56.875 - 48.75 * (z - z0) / (z1 - z0)) * 256.).round() / 256.;
             let (lo, hi) = (z0.max(0.), z1.min(1.));
@@ -474,9 +578,8 @@ fn clipping_preserves_the_visible_part_of_crossing_triangles() {
                     } else {
                         bottom + (top - bottom) * t
                     };
-                    let visible = (0.0..=1.).contains(&t)
-                        && x.abs() < 0.75 * (1. - t)
-                        && (3.0..23.).contains(&d);
+                    let visible =
+                        (0.0..=1.).contains(&t) && x.abs() < 0.75 * (1. - t) && (n..f).contains(&d);
                     assert_eq!(
                         value < 1.,
                         visible,
@@ -519,6 +622,33 @@ fn layers(indices: &[u32], front_z: f32, back_z: f32) -> Mesh {
         ..Default::default()
     })
     .unwrap()
+}
+
+#[test]
+#[ignore = "requires a hardware Metal or Vulkan adapter"]
+fn distinct_depths_just_inside_far_occlude_in_either_order() {
+    let mut gpu = Headless::open().unwrap();
+    for (projection, far) in [(CLIP_CAMERA.projection, 8_f32), (PERSPECTIVE, 1.5)] {
+        let camera = Camera {
+            projection,
+            near_m: 1.,
+            far_m: far.into(),
+            ..CLIP_CAMERA
+        };
+        let back = far.next_down();
+        let front = back.next_down();
+        let scene = |indices: &[u32]| snapshot(layers(indices, -front, -back));
+        let center = 32 * 65 + 32;
+        for mode in MODES {
+            let nearer = draw(&mut gpu, &scene(&[0, 1, 2]), camera, mode);
+            let farther = draw(&mut gpu, &scene(&[3, 4, 5]), camera, mode);
+            assert!(nearer.depth[center] < farther.depth[center]);
+            assert!(farther.depth[center] < 1.);
+            for order in [[0, 1, 2, 3, 4, 5], [3, 4, 5, 0, 1, 2]] {
+                assert_eq!(draw(&mut gpu, &scene(&order), camera, mode), nearer);
+            }
+        }
+    }
 }
 
 #[test]
