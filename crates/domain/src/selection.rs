@@ -85,13 +85,12 @@ type Result<T> = std::result::Result<T, SelectionError>;
 pub(crate) fn closed_box(
     lo: [f64; 3],
     hi: [f64; 3],
-    shift: [f64; 3],
-) -> Result<impl Fn([f64; 3]) -> bool> {
+) -> Result<impl Fn([f64; 3], [f64; 3]) -> bool> {
     let bounds = geometry::Bounds { lo, hi };
     if !bounds.valid() {
         return Err(SelectionError::InvalidPredicate);
     }
-    Ok(move |point| geometry::Shape::Box(bounds).contains(point, shift))
+    Ok(move |point, shift| geometry::Shape::Box(bounds).contains(point, shift))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

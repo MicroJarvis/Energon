@@ -111,7 +111,9 @@ python3 tools/test_license_audit.py -v
 
 用 `read_gaussian_ply_path` 和已确认的 `GaussianPlyImportOptions` 读入文件。调用 `doc.crop_world_box(min_m, max_m)`，两个参数均为世界坐标下的三轴米制数组。盒面、棱和角上的中心保留，中心在外的椭球即使与盒相交也会移除。函数返回本次移除的数量。已有删除保持有效，成员的原始行号可通过 `doc.gaussians.active().iter()` 读取。缺失单位、变换不一致、非法盒或非法活跃中心会使操作失败，保留原有数据。
 
-导入时已完成轴向和单位转换。场景中的 `Gaussians::origin_shift()` 提供从存储坐标还原世界坐标所需的偏移。选区查询和裁剪都使用该偏移。用 `write_gaussian_ply_document_writer` 在新目标中按原始行序输出活跃成员，保留源变换与高斯属性。以下命令复查五份各含百万条记录的 G02 样本。
+导入时已完成轴向和单位转换。`Gaussians::origin_shift()` 返回编辑坐标的原点偏移。非恒等变换或偏移非零时，场景按页保留三列原始坐标，计入内存预算，每行增加 12 字节，快照共享这些页。选区查询和裁剪对未改动的轴直接使用源坐标变换后的世界值，对已改动的轴使用当前局部值和偏移。这样可以避免更换原点时的单精度舍入改变盒面归属。
+
+用 `write_gaussian_ply_document_writer` 在新目标中按原始行序输出活跃成员，保留源变换与高斯属性。以下命令复查五份各含百万条记录的 G02 样本。
 
 ```sh
 export ENERGON_M0_CORPUS_DIR="$(mktemp -d)"

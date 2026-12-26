@@ -181,19 +181,13 @@ impl SelectionIndex<'_> {
         }
     }
 
-    fn point(&self, row: u32) -> Result<Point> {
-        match self.object {
-            Object::Gaussians(g) => xyz(&g.columns().centers, row),
-            Object::Mesh(m) => xyz(&m.columns().positions, row),
-        }
-    }
-
     fn triangle(&self, face: u32) -> Result<[Point; 3]> {
         let Object::Mesh(m) = self.object else {
             return Err(InvalidDomain);
         };
         let [a, b, c] = m.triangle(face)?;
-        Ok([self.point(a)?, self.point(b)?, self.point(c)?])
+        let positions = &m.columns().positions;
+        Ok([xyz(positions, a)?, xyz(positions, b)?, xyz(positions, c)?])
     }
 
     fn spatial(&mut self, predicate: &Predicate, intersect: bool) -> Result<RowSet> {
@@ -214,7 +208,12 @@ impl SelectionIndex<'_> {
         };
         let shift = match self.object {
             Object::Mesh(m) => m.source_transform().origin_shift(),
-            Object::Gaussians(g) => g.origin_shift().ok_or(MissingAttribute)?,
+            Object::Gaussians(g) => {
+                g.origin_shift().ok_or(MissingAttribute)?;
+                // Gaussian page bounds are in world space. Each edited axis
+                // can have a different residual shift for the final test.
+                [0.; 3]
+            }
         };
         let mut out = RowSet::new(self.limit);
         let n = (self.limit as usize).div_ceil(PAGE_LEN);
@@ -230,24 +229,37 @@ impl SelectionIndex<'_> {
             }
             let mut bounds = Bounds::EMPTY;
             for row in self.rows.iter_page(page) {
-                let hit = if self.binding.domain == Domain::Face {
-                    let tri = self.triangle(row)?;
-                    if build.is_some() {
-                        for p in tri {
-                            bounds.add(p);
+                let hit = match self.object {
+                    Object::Mesh(_) if self.binding.domain == Domain::Face => {
+                        let tri = self.triangle(row)?;
+                        if build.is_some() {
+                            for p in tri {
+                                bounds.add(p);
+                            }
+                        }
+                        if intersect {
+                            shape.triangle(tri, shift)
+                        } else {
+                            shape.centroid(tri, shift)
                         }
                     }
-                    if intersect {
-                        shape.triangle(tri, shift)
-                    } else {
-                        shape.centroid(tri, shift)
+                    Object::Mesh(m) => {
+                        let p = xyz(&m.columns().positions, row)?;
+                        if build.is_some() {
+                            bounds.add(p);
+                        }
+                        shape.contains(p, shift)
                     }
-                } else {
-                    let p = self.point(row)?;
-                    if build.is_some() {
-                        bounds.add(p);
+                    Object::Gaussians(g) => {
+                        let (p, offset) = g.world_parts(row)?;
+                        if !p.into_iter().all(f64::is_finite) {
+                            return Err(InvalidValue);
+                        }
+                        if build.is_some() {
+                            bounds.add(std::array::from_fn(|i| p[i] + offset[i]));
+                        }
+                        shape.contains(p, offset)
                     }
-                    shape.contains(p, shift)
                 };
                 if hit {
                     out.insert(self.id(row))?;

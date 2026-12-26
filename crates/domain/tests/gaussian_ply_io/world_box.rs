@@ -45,6 +45,177 @@ fn shifted_preview_and_crop_agree_on_six_faces_corners_and_outside_ellipsoids() 
 }
 
 #[test]
+fn closed_faces_survive_anchor_changes_and_source_roundtrip() {
+    for reorder in [false, true] {
+        let mut rows = m0_g02_1_records(16);
+        let mut frame = room_frame();
+        if reorder {
+            rows.swap(0, 7);
+        } else {
+            frame.origin_shift = [-0.99, 0., 0.];
+        }
+        let mut doc = read_gaussian_ply_reader(
+            Cursor::new(build_standard_gaussian_ply(&rows, 0)),
+            &GaussianPlyImportOptions::default().with_frame(frame),
+        )
+        .unwrap();
+        let expected: Vec<u32> = (0..16)
+            .filter(|&i| i != 6 && i != if reorder { 0 } else { 7 })
+            .collect();
+        assert_eq!(
+            doc.world_center(if reorder { 7 } else { 0 }).unwrap()[0],
+            -1.
+        );
+        assert_eq!(doc.world_center(1).unwrap()[0], 1.);
+        let mut scene = Scene::default();
+        let id = scene
+            .insert(Object::Gaussians(doc.gaussians.clone()))
+            .unwrap();
+        let mut index = SelectionIndex::new(&scene, id, Domain::Gaussian).unwrap();
+        for _ in 0..2 {
+            let preview = index
+                .preview(&Predicate::Aabb { min: LO, max: HI })
+                .unwrap();
+            assert!(preview.members().iter().eq(expected.iter().copied()));
+        }
+        assert_eq!(doc.crop_world_box(LO, HI), Ok(2));
+        assert!(doc.gaussians.active().iter().eq(expected.iter().copied()));
+        let out = write_gaussian_ply_document_bytes(&doc, &Default::default()).unwrap();
+        for (row, id) in parse_raw_standard_records(&out, 0).iter().zip(expected) {
+            assert_eq!(row.pos, rows[id as usize].pos);
+        }
+        let mut read = read_gaussian_ply_bytes(&out, &Default::default()).unwrap();
+        assert_eq!(read.crop_world_box(LO, HI), Ok(0));
+    }
+}
+
+#[test]
+fn source_rounding_collisions_and_single_axis_edits_across_pages() {
+    use energon_core::transaction::Asset;
+    let mut rows = vec![m0_g02_1_records(2)[1].clone(); PAGE_LEN + 3];
+    // The original x and a point 10 nm outside round to the same local f32.
+    for row in &mut rows[..=PAGE_LEN] {
+        row.pos[0] = 0.000001;
+    }
+    let mut frame = room_frame();
+    frame.origin_shift = [-0.99, 0., 0.];
+    let mut doc = read_gaussian_ply_bytes(
+        &build_standard_gaussian_ply(&rows, 0),
+        &GaussianPlyImportOptions::default().with_frame(frame),
+    )
+    .unwrap();
+    let mut pages = std::collections::HashSet::new();
+    doc.gaussians.collect_pages(&mut pages);
+    assert_eq!(pages.len(), (14 + 3) * 2 + 1);
+    let inside = PAGE_LEN as u32 + 1;
+    let mut p = doc.gaussians.center(inside).unwrap();
+    assert_eq!(doc.gaussians.center(0).unwrap(), p);
+    assert!(doc.world_center(0).unwrap()[0] > 1.);
+    p[1] = 0.25;
+    doc.gaussians.set_center(inside, p).unwrap();
+    p[0] = p[0].next_up();
+    doc.gaussians.set_center(inside + 1, p).unwrap();
+    assert!(doc.world_center(inside + 1).unwrap()[0] > 1.);
+    let point = [1., 0.25, 0.];
+    assert_eq!(doc.world_center(inside).unwrap(), point);
+    let mut scene = Scene::default();
+    let id = scene
+        .insert(Object::Gaussians(doc.gaussians.clone()))
+        .unwrap();
+    let mut index = SelectionIndex::new(&scene, id, Domain::Gaussian).unwrap();
+    for query in [
+        Predicate::Aabb { min: LO, max: HI },
+        Predicate::Aabb {
+            min: point,
+            max: point,
+        },
+        Predicate::Sphere {
+            center: point,
+            radius: 0.,
+        },
+    ] {
+        assert!(index.preview(&query).unwrap().members().iter().eq([inside]));
+    }
+    assert_eq!(doc.crop_world_box(LO, HI), Ok(PAGE_LEN + 2));
+    assert!(doc.gaussians.active().iter().eq([inside]));
+    let out = write_gaussian_ply_document_bytes(&doc, &Default::default()).unwrap();
+    let read = read_gaussian_ply_bytes(&out, &Default::default()).unwrap();
+    assert_eq!(read.world_center(0).unwrap(), point);
+}
+
+#[test]
+fn shifted_transaction_edits_and_undo_use_the_matching_snapshot() {
+    use energon_core::{
+        Axis, PAGE_BYTES,
+        transaction::{Metadata, Options, Step},
+    };
+    use energon_domain::{Field, SceneStore};
+    let mut frame = room_frame();
+    frame.origin_shift = [-0.99, 0., 0.];
+    let doc = read_gaussian_ply_bytes(
+        &build_standard_gaussian_ply(&m0_g02_1_records(2), 0),
+        &GaussianPlyImportOptions::default().with_frame(frame),
+    )
+    .unwrap();
+    let mut scene = Scene::default();
+    let id = scene
+        .insert(Object::Gaussians(doc.gaussians.clone()))
+        .unwrap();
+    let store = SceneStore::new(scene, 4, 19 * PAGE_BYTES, |name| Metadata {
+        name: name.to_owned(),
+        rev: 1,
+    })
+    .unwrap();
+    let before = store.snapshot();
+    let mut tx = store
+        .begin(
+            Options {
+                if_rev: None,
+                reserve_bytes: PAGE_BYTES,
+                budget_bytes: PAGE_BYTES,
+            },
+            &[Step::On(id, 1)],
+        )
+        .unwrap();
+    tx.step(|e| e.write(Field::Position(Axis::X), 1, 2.))
+        .unwrap();
+    tx.commit().unwrap();
+    let after = store.snapshot();
+    assert_eq!(store.usage().0, 19 * PAGE_BYTES);
+    store.undo(after.tx_id()).unwrap();
+    let restored = store.snapshot();
+    store.redo(restored.tx_id()).unwrap();
+    for (root, ids) in [
+        (before, vec![0, 1]),
+        (after, vec![0]),
+        (restored, vec![0, 1]),
+        (store.snapshot(), vec![0]),
+    ] {
+        let mut index = SelectionIndex::at(&root, id, Domain::Gaussian).unwrap();
+        let selected = index
+            .preview(&Predicate::Aabb { min: LO, max: HI })
+            .unwrap();
+        assert!(selected.members().iter().eq(ids.iter().copied()));
+        let Object::Gaussians(mut g) = root.state().objects().get(id).unwrap().clone() else {
+            unreachable!()
+        };
+        g.crop_world_box(LO, HI).unwrap();
+        assert!(g.active().iter().eq(ids));
+    }
+    // A raw export with another target transform must honor that target.
+    let out = write_gaussian_ply_bytes(
+        &doc.gaussians,
+        &SourceTransform::identity(),
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        parse_raw_standard_records(&out, 0)[1].pos,
+        doc.gaussians.center(1).unwrap()
+    );
+}
+
+#[test]
 fn invalid_or_unresolved_input_never_commits_a_partial_mask() {
     let mut doc = room(16);
     for (lo, hi) in [(HI, LO), ([f64::NAN; 3], HI), (LO, [f64::INFINITY; 3])] {
@@ -192,10 +363,11 @@ fn frozen_g02_members_and_independent_readback() {
         }));
         assert!(doc.gaussians.active().iter().eq(expected), "{case}");
         let bytes = write_gaussian_ply_document_bytes(&doc, &Default::default()).unwrap();
-        let read = read_gaussian_ply_bytes(&bytes, &Default::default()).unwrap();
+        let mut read = read_gaussian_ply_bytes(&bytes, &Default::default()).unwrap();
         assert_eq!(read.frame, doc.frame);
         assert_eq!(read.sh_degree(), ShDegree::Sh0);
         assert_eq!(read.active_count(), 300_777);
+        assert_eq!(read.crop_world_box(LO, HI), Ok(0));
         for (new, old) in read
             .gaussians
             .active()
