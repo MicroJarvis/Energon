@@ -214,7 +214,7 @@ impl SelectionIndex<'_> {
         };
         let shift = match self.object {
             Object::Mesh(m) => m.source_transform().origin_shift(),
-            Object::Gaussians(_) => [0.; 3],
+            Object::Gaussians(g) => g.origin_shift().ok_or(MissingAttribute)?,
         };
         let mut out = RowSet::new(self.limit);
         let n = (self.limit as usize).div_ceil(PAGE_LEN);

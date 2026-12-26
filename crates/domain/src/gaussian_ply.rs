@@ -261,6 +261,28 @@ impl fmt::Debug for GaussianPlyDocument {
 }
 
 impl GaussianPlyDocument {
+    /// Keep live Gaussian centres inside a closed world-space box in metres.
+    /// Returns the count removed. Export with [`write_gaussian_ply_document_writer`]
+    /// to preserve the source frame and original row correspondence.
+    pub fn crop_world_box(
+        &mut self,
+        min_m: [f64; 3],
+        max_m: [f64; 3],
+    ) -> Result<usize, WorldCropError> {
+        let tx = self
+            .frame
+            .require_source_transform("world_crop")
+            .map_err(WorldCropError::Frame)?;
+        if self.source_transform() != Some(&tx)
+            || self.gaussians.origin_shift() != Some(tx.origin_shift())
+        {
+            return Err(WorldCropError::InconsistentFrame);
+        }
+        self.gaussians
+            .crop_world_box(min_m, max_m)
+            .map_err(WorldCropError::Selection)
+    }
+
     /// Complete SH degree of the stored Gaussians.
     pub fn sh_degree(&self) -> ShDegree {
         ShDegree::from_rest_total_rgb(self.gaussians.columns().sh_rest.len())
@@ -298,6 +320,14 @@ impl GaussianPlyDocument {
         }
         self.frame.require_source_transform(operation)
     }
+}
+
+/// A missing or inconsistent import frame cannot authorize a world-space crop.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorldCropError {
+    Frame(ContractError),
+    InconsistentFrame,
+    Selection(crate::selection::SelectionError),
 }
 
 /// Summary returned when exporting a 3DGS PLY asset.
@@ -991,9 +1021,10 @@ fn finalize_imported_document(
             source_transform = Some(tx.with_origin_shift(shift)?);
         }
     }
-    let gaussians = builder
+    let mut gaussians = builder
         .expect("builder created when frame resolution succeeded")
         .finish()?;
+    gaussians.origin_shift = source_transform.as_ref().map(SourceTransform::origin_shift);
 
     Ok(GaussianPlyDocument {
         gaussians,

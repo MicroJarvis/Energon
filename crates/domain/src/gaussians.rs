@@ -21,6 +21,8 @@ pub struct GaussianColumns {
 #[derive(Clone)]
 pub struct Gaussians {
     pub(crate) stamp: crate::selection::Stamp,
+    // Keep the spatial frame when a PLY document enters a scene or snapshot.
+    pub(crate) origin_shift: Option<[f64; 3]>,
     columns: GaussianColumns,
     sh_degree: u8,
     active: ActiveRows,
@@ -73,6 +75,7 @@ impl SplatAsset for Gaussians {
 }
 
 impl Gaussians {
+    /// Construct canonical, unshifted data in world metres.
     pub fn new(sh_degree: u8, columns: GaussianColumns) -> Result<Self, LayoutError> {
         if sh_degree > 3 {
             return Err(LayoutError::InvalidShDegree);
@@ -94,6 +97,7 @@ impl Gaussians {
         )?;
         Ok(Self {
             stamp: crate::selection::Stamp::new(),
+            origin_shift: Some([0.; 3]),
             columns,
             sh_degree,
             active: ActiveRows::new(row_count(n)?),
@@ -109,6 +113,44 @@ impl Gaussians {
     }
     pub fn active(&self) -> &ActiveRows {
         &self.active
+    }
+
+    /// Add this offset to stored centres to get world metres. Unresolved
+    /// source coordinates from an import-only load have no world origin.
+    pub fn origin_shift(&self) -> Option<[f64; 3]> {
+        self.origin_shift
+    }
+
+    /// Retain live centres in the closed world-space box in metres. Gaussian
+    /// extent does not affect membership. Only the active mask changes, once
+    /// the entire input is valid. A no-op preserves frozen selections.
+    /// Returns the number removed.
+    pub fn crop_world_box(
+        &mut self,
+        min_m: [f64; 3],
+        max_m: [f64; 3],
+    ) -> Result<usize, crate::selection::SelectionError> {
+        use crate::selection::{SelectionError, closed_box};
+
+        let shift = self.origin_shift.ok_or(SelectionError::MissingAttribute)?;
+        let contains = closed_box(min_m, max_m, shift)?;
+        let mut active = self.active.clone();
+        let mut removed = 0;
+        for row in self.active.iter() {
+            let p = self.center(row)?.map(f64::from);
+            if !p.into_iter().all(f64::is_finite) {
+                return Err(SelectionError::InvalidValue);
+            }
+            if !contains(p) {
+                active.delete(row)?;
+                removed += 1;
+            }
+        }
+        if removed != 0 {
+            self.active = active;
+            self.stamp.topology_changed();
+        }
+        Ok(removed)
     }
 
     pub fn active_count(&self) -> usize {
