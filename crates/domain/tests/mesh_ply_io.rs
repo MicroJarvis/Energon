@@ -408,6 +408,56 @@ fn large_shear_cancellation_keeps_small_edges_and_nonzero_anchor() {
     }
 }
 
+fn cancelling_frame() -> SourceTransform {
+    let k = 2_f64.powi(-38);
+    SourceTransform::from_matrix(
+        Mat4::from_linear_translation(
+            Mat3::from_rows([[1., -1. + k, 0.], [0., k, 0.], [0., 0., 1.]]),
+            [0.; 3],
+        ),
+        LengthUnit::Meter,
+        SignedAxis::PosY,
+    )
+    .unwrap()
+}
+
+#[test]
+fn cancelling_linear_terms_preserve_edges_in_any_vertex_order() {
+    let far = [1e9, 1e9, 0.];
+    let z = [0., 0., 1. / 256.];
+    let expected = 1e9 * 2_f64.powi(-38);
+    for (points, index) in [([[0.; 3], far, z], 1), ([far, z, [0.; 3]], 0)] {
+        let data = triangle(points, [1., -1., 0.]);
+        let mesh = read_mesh_ply_bytes(&data, &cancelling_frame()).unwrap();
+        let offset = mesh.source_transform().origin_shift();
+        let p = mesh.position(index).unwrap();
+        // (x - y) + k*y == k*y when the two source coordinates coincide.
+        for i in 0..2 {
+            assert!((f64::from(p[i]) + offset[i] - expected).abs() < 1e-9);
+        }
+        assert_eq!(write_mesh_ply_bytes(&mesh).unwrap(), data);
+    }
+}
+
+#[test]
+fn cancelling_linear_terms_cannot_mask_a_lossy_edit() {
+    let edge = 1. / 256.;
+    let data = triangle([[0.; 3], [edge, 0., 0.], [0., 0., edge]], [0., -1., 0.]);
+    let mut mesh = read_mesh_ply_bytes(&data, &cancelling_frame()).unwrap();
+    let ky = 1e9 * 2_f32.powi(-38);
+    // Both X and Y encode as 1e9. The true world X is ky, not the next
+    // target suggested by independently rounding the two large products.
+    mesh.set_position(0, [ky + 27. / 536870912., ky, 0.])
+        .unwrap();
+    assert!(matches!(
+        write_mesh_ply_bytes(&mesh),
+        Err(MeshPlyError::Unsupported(_))
+    ));
+    mesh.set_position(0, [ky, ky, 0.]).unwrap();
+    let (positions, _, _) = decode(&write_mesh_ply_bytes(&mesh).unwrap());
+    assert_eq!(&positions[0][..3], &[1e9, 1e9, 0.]);
+}
+
 #[test]
 fn submillimeter_rounding_must_fit_the_world_tolerance() {
     let tx = SourceTransform::from_convention(
@@ -515,4 +565,31 @@ fn output_flush_failure_is_propagated() {
         write_mesh_ply_writer(&read(TRI).unwrap(), Broken),
         Err(MeshPlyError::Io(_))
     ));
+}
+
+#[test]
+fn small_middle_term_survives_cancellation_of_outer_terms() {
+    let s = 2_f32.powi(36);
+    let u = 2_f32.powi(-17);
+    let tx = SourceTransform::from_matrix(
+        Mat4::from_linear_translation(
+            Mat3::from_rows([[1., 1., -1.], [0., 1., 0.], [0., 0., 2_f64.powi(-36)]]),
+            [0.; 3],
+        ),
+        LengthUnit::Meter,
+        SignedAxis::PosY,
+    )
+    .unwrap();
+    let file = |p| triangle([[0.; 3], p, [0., 1., 0.]], [0., 0., 1.]);
+    let bytes = file([s, u, s]);
+    let mesh = read_mesh_ply_bytes(&bytes, &tx).unwrap();
+    assert_eq!(mesh.position(1), Ok([u, u, 1.]));
+    assert_eq!(write_mesh_ply_bytes(&mesh).unwrap(), bytes);
+    let mut mesh = read_mesh_ply_bytes(&file([1., 0., 0.]), &tx).unwrap();
+    mesh.set_position(0, [0., u, 1.]).unwrap();
+    assert!(write_mesh_ply_bytes(&mesh).is_err());
+    assert!(write_mesh_ply_writer(&mesh, io::sink()).is_err());
+    mesh.set_position(0, [u, u, 1.]).unwrap();
+    let (points, _, _) = decode(&write_mesh_ply_bytes(&mesh).unwrap());
+    assert_eq!(&points[0][..3], &[s, u, s]);
 }

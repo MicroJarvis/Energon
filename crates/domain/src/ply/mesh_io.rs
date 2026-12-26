@@ -215,37 +215,75 @@ fn append(columns: &mut [Column<f32>; 3], values: [f32; 3]) {
     }
 }
 
-// Evaluate just the anchor with compensated summation. A large source
-// component, translation and shift may cancel, exposing a tiny shear term.
-fn shifted_anchor(tx: &SourceTransform, p: [f64; 3]) -> [f64; 3] {
-    let t = tx.source_to_canonical().translation();
+// A * (p - q) + t - shift. Keep the low parts of both products and sums:
+// cancellation can expose them even for two non-anchor vertices. Each row
+// has at most 6 products (two terms each) and 2 translations.
+fn affine_difference(
+    linear: Mat3,
+    p: [f64; 3],
+    q: [f64; 3],
+    t: [f64; 3],
+    shift: [f64; 3],
+) -> [f64; 3] {
     std::array::from_fn(|i| {
-        let mut sum = t[i];
-        let mut residual = 0.;
-        let mut add = |v: f64| {
-            let next = sum + v;
-            residual += if sum.abs() >= v.abs() {
-                (sum - next) + v
-            } else {
-                (v - next) + sum
-            };
-            sum = next;
+        let mut parts = [0_f64; 14];
+        let mut len = 0;
+        let mut add = |mut x: f64| {
+            if x == 0. {
+                return;
+            }
+            let mut kept = 0;
+            for j in 0..len {
+                let mut y = parts[j];
+                // FastTwoSum requires the larger magnitude first. Keep
+                // nonzero residuals in order of increasing magnitude.
+                if x.abs() < y.abs() {
+                    std::mem::swap(&mut x, &mut y);
+                }
+                let sum = x + y;
+                let low = y - (sum - x);
+                if low != 0. {
+                    parts[kept] = low;
+                    kept += 1;
+                }
+                x = sum;
+            }
+            parts[kept] = x;
+            len = kept + 1;
         };
-        add(-tx.origin_shift()[i]);
-        for (a, x) in tx.linear().row(i).into_iter().zip(p) {
-            let product = a * x;
-            add(product);
-            add(a.mul_add(x, -product));
+        add(t[i]);
+        add(-shift[i]);
+        for (j, a) in linear.row(i).into_iter().enumerate() {
+            if a != 0. && p[j] != q[j] {
+                for value in [p[j], -q[j]] {
+                    let product = a * value;
+                    add(product);
+                    add(a.mul_add(value, -product));
+                }
+            }
         }
-        sum + residual
+        parts[..len].iter().sum()
     })
 }
 
-// Transform relative vectors before applying any large translations. Reuse
-// exactly this projection to distinguish edits from rounding on export.
+fn shifted_anchor(tx: &SourceTransform, p: [f64; 3]) -> [f64; 3] {
+    affine_difference(
+        tx.linear(),
+        p,
+        [0.; 3],
+        tx.source_to_canonical().translation(),
+        tx.origin_shift(),
+    )
+}
+
 fn relative(source: &MeshSource, xyz: [f32; 3]) -> [f64; 3] {
-    let d = std::array::from_fn(|i| f64::from(xyz[i]) - source.anchor_source[i]);
-    source.transform.linear().mul_vec3(d)
+    affine_difference(
+        source.transform.linear(),
+        xyz.map(f64::from),
+        source.anchor_source,
+        [0.; 3],
+        [0.; 3],
+    )
 }
 
 fn project(point: [f64; 3], offset: [f64; 3]) -> [f32; 3] {
@@ -410,14 +448,24 @@ fn source_position(mesh: &Mesh, id: u32) -> Result<[f32; 3]> {
 
     // Map the actual edit, preserving the original sub-f32 residual, even
     // on axes that were not touched by a transaction.
-    let delta = std::array::from_fn(|i| f64::from(current[i]) - f64::from(before[i]));
-    let d = tx.world_to_source_vector(delta)?;
-    let edited = std::array::from_fn(|i| (f64::from(source[i]) + d[i]) as f32);
-    let edited = finite(edited, XYZ, row)?;
+    let delta: [f64; 3] = std::array::from_fn(|i| f64::from(current[i]) - f64::from(before[i]));
+    let edited = affine_difference(
+        tx.linear_inv(),
+        current.map(f64::from),
+        before.map(f64::from),
+        source.map(f64::from),
+        [0.; 3],
+    );
+    let edited = finite(edited.map(|v| v as f32), XYZ, row)?;
     // A change on one axis can conceal rounding away an edit on another.
     // Compare the encoded displacement in world units before reporting success.
-    let encoded = std::array::from_fn(|i| f64::from(edited[i]) - f64::from(source[i]));
-    let restored = tx.source_to_world_vector(encoded)?;
+    let restored = affine_difference(
+        tx.linear(),
+        edited.map(f64::from),
+        source.map(f64::from),
+        [0.; 3],
+        [0.; 3],
+    );
     let error = length(std::array::from_fn(|i| restored[i] - delta[i]));
     let relative_edited = relative(&mesh.source, edited);
     let target_error = length(std::array::from_fn(|i| {
