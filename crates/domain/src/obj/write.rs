@@ -1,18 +1,18 @@
 use super::{
     MAX_LINE,
     MeshObjError::{Export, Unsupported},
-    Result, Source, decimal,
+    Result, Source, decimal, geometry, read_mesh_obj_bytes,
 };
 use crate::{
     Mesh,
-    mesh::frame::{affine_difference, length, project, relative},
+    mesh::frame::{affine_difference, length, shifted_anchor},
 };
 use std::{
     collections::HashMap,
     io::{self, BufWriter, Write},
 };
 
-fn position(mesh: &Mesh, id: u32) -> Result<[f64; 3]> {
+fn position(mesh: &Mesh, id: u32) -> Result<([f64; 3], f64)> {
     let row = id as usize;
     let current = mesh.position(id).expect("active vertex");
     if !current.iter().all(|v| v.is_finite()) {
@@ -24,13 +24,30 @@ fn position(mesh: &Mesh, id: u32) -> Result<[f64; 3]> {
     }
     let frame = &mesh.source;
     let Some(obj) = &frame.obj else {
-        return Ok(current.map(f64::from));
+        return Ok((current.map(f64::from), 0.));
     };
     let source = obj.positions.get(row);
-    let before = project(relative(frame, source), frame.anchor_local);
+    let mask = obj
+        .inexact
+        .as_ref()
+        .map_or(0, |bits| bits.get(row).unwrap());
+    let uncertainty = decimal::world_bound(
+        frame.transform.linear(),
+        std::array::from_fn(|i| {
+            if mask & (1 << i) == 0 {
+                0.
+            } else {
+                decimal::rounding_bound(source[i])
+            }
+        }),
+    );
+    let local = shifted_anchor(&frame.transform, source);
+    let before = local.map(|x| x as f32);
     if before == current {
-        // Import already budgeted both parsing and shortest-decimal output.
-        return Ok(source);
+        let error = length(std::array::from_fn(|i| {
+            (local[i] - f64::from(current[i])).abs() + uncertainty[i]
+        }));
+        return Ok((source, error));
     }
 
     // Apply only the actual edit. Keep the decimal source residual, including
@@ -47,10 +64,8 @@ fn position(mesh: &Mesh, id: u32) -> Result<[f64; 3]> {
     let delta_error = length(std::array::from_fn(|i| {
         restored[i] - (f64::from(current[i]) - f64::from(before[i]))
     }));
-    let point = relative(frame, edited);
-    let target_error = length(std::array::from_fn(|i| {
-        (f64::from(current[i]) - frame.anchor_local[i]) - point[i]
-    }));
+    let point = shifted_anchor(tx, edited);
+    let target_error = length(std::array::from_fn(|i| f64::from(current[i]) - point[i]));
     let text_error = length(decimal::world_bound(
         tx.linear(),
         edited.map(decimal::output_bound),
@@ -59,7 +74,6 @@ fn position(mesh: &Mesh, id: u32) -> Result<[f64; 3]> {
         || !delta_error.is_finite()
         || !target_error.is_finite()
         || !text_error.is_finite()
-        || delta_error.max(target_error) + text_error > 1e-6 * frame.diagonal_m
     {
         return Err(Export {
             field: "v",
@@ -67,7 +81,10 @@ fn position(mesh: &Mesh, id: u32) -> Result<[f64; 3]> {
             detail: "edit exceeds source precision",
         });
     }
-    Ok(edited)
+    Ok((
+        edited,
+        (delta_error + length(uncertainty)).max(target_error) + text_error,
+    ))
 }
 
 fn write_tables(out: &mut impl Write, obj: &Source) -> io::Result<()> {
@@ -169,13 +186,75 @@ impl UvTable {
 /// Return a complete source-frame OBJ for the live triangles.
 pub fn write_mesh_obj_bytes(mesh: &Mesh) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    write_mesh_obj_writer(mesh, &mut bytes)?;
+    let (row, error) = emit(mesh, &mut bytes)?;
+    // Validate the actual decimal tokens, live box and new anchor using
+    // the caller's original frame. This also covers unedited survivors.
+    let mut tx = mesh.source_transform().clone();
+    if mesh
+        .source
+        .obj
+        .as_ref()
+        .is_some_and(|obj| obj.automatic_shift)
+    {
+        tx = tx.with_origin_shift([0.; 3]).expect("finite shift");
+    }
+    let live = read_mesh_obj_bytes(&bytes, &tx)?;
+    let epsilon = 1e-6 * live.source.diagonal_m;
+    if !error.is_finite() || error > epsilon {
+        return Err(Export {
+            field: "v",
+            row,
+            detail: "position exceeds live precision",
+        });
+    }
+    for (old, new) in mesh.vertices().iter().zip(live.vertices().iter()) {
+        let difference = affine_difference(
+            crate::Mat3::IDENTITY,
+            mesh.position(old).unwrap().map(f64::from),
+            live.position(new).unwrap().map(f64::from),
+            mesh.source_transform().origin_shift(),
+            live.source_transform().origin_shift(),
+        );
+        let distance = length(difference);
+        if !distance.is_finite() || distance > epsilon {
+            return Err(Export {
+                field: "v",
+                row: old as usize,
+                detail: "round trip exceeds live precision",
+            });
+        }
+    }
+    // A proven flat triangle is valid input, but only if it was already
+    // flat in the edited columns before conversion to source coordinates.
+    let area = |m: &Mesh, face| {
+        let vertices = m
+            .triangle(face)
+            .unwrap()
+            .map(|id| m.position(id).unwrap().map(f64::from));
+        geometry::nondegenerate(vertices, [[0.; 3]; 3])
+    };
+    for (old, new) in mesh.faces().iter().zip(live.faces().iter()) {
+        let before = area(mesh, old);
+        if before.is_none() || before != area(&live, new) {
+            return Err(Export {
+                field: "f",
+                row: old as usize,
+                detail: "triangle precision",
+            });
+        }
+    }
     Ok(bytes)
 }
 
-/// Stream a source OBJ or canonical Mesh::new mesh. Discard partial output
-/// on error. Never flatten multiple UV sets, materials or unnamed group IDs.
-pub fn write_mesh_obj_writer(mesh: &Mesh, writer: impl Write) -> Result<()> {
+/// Stage and validate the full OBJ before writing. Discard partial output
+/// on I/O failure. No bytes are sent if validation fails.
+pub fn write_mesh_obj_writer(mesh: &Mesh, mut writer: impl Write) -> Result<()> {
+    writer.write_all(&write_mesh_obj_bytes(mesh)?)?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn emit(mesh: &Mesh, writer: impl Write) -> Result<(usize, f64)> {
     let columns = mesh.columns();
     let source = mesh.source.obj.as_ref();
     if mesh.source.ply_layout.is_some()
@@ -195,8 +274,12 @@ pub fn write_mesh_obj_writer(mesh: &Mesh, writer: impl Write) -> Result<()> {
 
     let mut out = BufWriter::new(writer);
     let mut vertices = vec![0; columns.positions[0].len()];
+    let mut worst = (0, 0.);
     for (new, id) in mesh.vertices().iter().enumerate() {
-        let [x, y, z] = position(mesh, id)?;
+        let ([x, y, z], error) = position(mesh, id)?;
+        if error > worst.1 {
+            worst = (id as usize, error);
+        }
         writeln!(out, "v {x} {y} {z}")?;
         vertices[id as usize] = new as u32 + 1;
     }
@@ -274,5 +357,5 @@ pub fn write_mesh_obj_writer(mesh: &Mesh, writer: impl Write) -> Result<()> {
         write_names(&mut out, obj, &mut state, obj.names.len() - 1)?;
     }
     out.flush()?;
-    Ok(())
+    Ok(worst)
 }

@@ -2,6 +2,7 @@
 //! texture files are opened. Numeric source tables and corner references
 //! travel with Mesh through snapshots, edits and tombstone deletion.
 mod decimal;
+mod geometry;
 mod read;
 mod write;
 
@@ -189,7 +190,12 @@ struct Scope {
 
 #[derive(Default)]
 pub(crate) struct Source {
+    // A zero shift lets each new import choose its own live anchor.
+    automatic_shift: bool,
     positions: Exact<3>,
+    // Mask of axes whose original spelling was not certified exact. A
+    // rounded value may itself have an exact shortest spelling on export.
+    inexact: Option<Column<u32>>,
     uv: Exact<2>,
     normals: Exact<3>,
     vt: Option<Column<u32>>,
@@ -206,6 +212,7 @@ impl Source {
             .chain(&self.uv.axes)
             .chain(&self.normals.axes)
             .flatten()
+            .chain(&self.inexact)
             .chain(&self.vt)
             .chain(&self.vn)
         {

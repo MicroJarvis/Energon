@@ -1,9 +1,11 @@
-use super::{MAX_LINE, MeshObjError, ObjProblem as Problem, Result, Scope, Source, decimal};
+use super::{
+    MAX_LINE, MeshObjError, ObjProblem as Problem, Result, Scope, Source, decimal, geometry,
+};
 use crate::{
     ContractError, Mat4, Mesh, MeshColumns, SourceTransform,
     mesh::{
         MeshSource,
-        frame::{Precision, length, project, relative, shifted_anchor},
+        frame::{Precision, length, relative, shifted_anchor},
     },
 };
 use energon_core::Column;
@@ -24,20 +26,7 @@ fn numbers<const N: usize>(
     let mut errors = [0.; N];
     for (i, field) in fields.into_iter().enumerate() {
         let token = tokens.next().ok_or(Problem::Missing(field))?;
-        let value = token
-            .parse::<f64>()
-            .map_err(|_| Problem::InvalidRecord(field))?;
-        if !value.is_finite() {
-            return Err(Problem::Contract(ContractError::NonFiniteValue {
-                field,
-                index: Some(row),
-            }));
-        }
-        values[i] = value;
-        errors[i] = decimal::bound(token, value);
-        if !errors[i].is_finite() {
-            return Err(Problem::Precision(field));
-        }
+        (values[i], errors[i]) = decimal::parse(token, field, row)?;
     }
     if tokens.next().is_some() {
         return Err(Problem::InvalidRecord("extra numeric component"));
@@ -58,14 +47,9 @@ fn append<const N: usize>(columns: &mut [Column<f32>; N], values: [f32; N]) {
     }
 }
 
-fn collinear([a, b, c]: [[f64; 3]; 3]) -> bool {
-    let edge = |p: [f64; 3]| std::array::from_fn(|i| p[i] - a[i]);
-    crate::coord::cross3(edge(b), edge(c)) == [0.; 3]
-}
-
 struct VertexInfo {
     line: usize,
-    uncertainty: [f64; 3],
+    source_error: [f64; 3],
 }
 
 #[derive(Default)]
@@ -205,9 +189,19 @@ impl Reader {
                 let row = check_count(self.source.positions.len())?;
                 let (xyz, errors) = numbers(args, ["x", "y", "z"], row)?;
                 self.source.positions.push(xyz);
+                let mask = errors
+                    .iter()
+                    .enumerate()
+                    .fold(0, |bits, (i, &error)| bits | (u32::from(error != 0.) << i));
+                if mask != 0 || self.source.inexact.is_some() {
+                    self.source
+                        .inexact
+                        .get_or_insert_with(|| Column::filled(row, 0))
+                        .extend_from_slice(&[mask]);
+                }
                 self.vertices.push(VertexInfo {
                     line,
-                    uncertainty: decimal::world_bound(tx.linear(), errors),
+                    source_error: errors,
                 });
             }
             "vt" => {
@@ -283,8 +277,12 @@ impl Reader {
         let mut worst = 0;
         self.columns.positions = Default::default();
         for row in 0..self.source.positions.len() {
-            let point = relative(frame, self.source.positions.get(row));
-            let stored = project(point, frame.anchor_local);
+            let source = self.source.positions.get(row);
+            let point = relative(frame, source);
+            // Keep translation and shift in the same compensated sum as
+            // the coordinates. Adding back a rounded distant anchor can
+            // otherwise erase an entire edge near the world origin.
+            let stored = shifted_anchor(&frame.transform, source).map(|x| x as f32);
             if !stored.iter().all(|x| x.is_finite()) {
                 return Err(at(row, Problem::Precision("v")));
             }
@@ -292,7 +290,7 @@ impl Reader {
                 point,
                 frame.anchor_local,
                 stored,
-                self.vertices[row].uncertainty,
+                decimal::world_bound(frame.transform.linear(), self.vertices[row].source_error),
             ) {
                 worst = row;
             }
@@ -325,19 +323,17 @@ impl Reader {
                     .each_ref()
                     .map(|col| f64::from(col.get(row).expect("validated index")))
             });
-            let uncertain = rows
-                .into_iter()
-                .find(|&row| self.vertices[row].uncertainty != [0.; 3]);
-            // Check both representations. Rounding into the editable columns
-            // can also mask a collapse that already occurred during parsing.
-            let stored_flat = collinear(stored);
-            if !stored_flat && uncertain.is_none() {
-                continue;
-            }
-            let source_flat = collinear(rows.map(|row| self.source.positions.get(row)));
-            if (source_flat && uncertain.is_some()) || (stored_flat && !source_flat) {
+            let source = rows.map(|row| self.source.positions.get(row));
+            let errors = rows.map(|row| self.vertices[row].source_error);
+            let original = geometry::nondegenerate(source, errors);
+            if original.is_none() || geometry::nondegenerate(stored, [[0.; 3]; 3]) != original {
+                let row = rows
+                    .into_iter()
+                    .filter(|&row| self.vertices[row].source_error != [0.; 3])
+                    .max()
+                    .unwrap_or_else(|| a.max(b).max(c));
                 return Err(MeshObjError::Input {
-                    line: self.vertices[uncertain.unwrap_or(c)].line,
+                    line: self.vertices[row].line,
                     problem: Problem::Precision("triangle"),
                 });
             }
@@ -382,6 +378,7 @@ impl Reader {
         } else {
             self.project_positions(&mut frame, auto)?;
         }
+        self.source.automatic_shift = can_shift;
         frame.obj = Some(self.source);
         let mut mesh = Mesh::new(self.columns)
             .map_err(|_| MeshObjError::Unsupported("invalid mesh columns"))?;

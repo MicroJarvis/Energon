@@ -555,6 +555,130 @@ fn decimal_uncertainty_is_transformed_and_exact_source_degeneracy_survives() {
 }
 
 #[test]
+fn long_exponents_cancel_only_after_counting_every_decimal_place() {
+    // Integer counts give the exact exponents, independently of f64 parsing.
+    let pair = |places: usize, exponent: usize| {
+        [
+            format!("1{}e-{exponent}", "0".repeat(places)),
+            format!("0.{}1e{exponent}", "0".repeat(places - 1)),
+        ]
+    };
+    for exponent in [655360, 655361, 655369] {
+        assert!(exponent - 65536 >= 589824);
+        let [tiny, huge] = pair(65536, exponent);
+        for (tag, field, index) in [("v", "x", 3), ("vt", "u", 0), ("vn", "nx", 0)] {
+            let fixture = |token: &str| {
+                let tail = if tag == "vt" { "0" } else { "1 0" };
+                format!("{TRI}{tag} {token} {tail}\nf 1 2 3\n")
+            };
+            reject(&fixture(&tiny), 4, Problem::Precision(field));
+            reject(
+                &fixture(&huge),
+                4,
+                Problem::Contract(ContractError::NonFiniteValue {
+                    field,
+                    index: Some(index),
+                }),
+            );
+        }
+    }
+    let fixture = |x: &str| {
+        format!("v 0 0 0\nv 1 0 0\nv {x} 1 0\nvt {x} 0\nvn {x} 1 0\nf 1/1/1 2/1/1 3/1/1\n")
+    };
+    reject(
+        &fixture(&pair(65536, 655360)[0]),
+        3,
+        Problem::Precision("x"),
+    );
+    for places in [65536, 700000] {
+        for one in pair(places, places) {
+            assert_eq!(export(&read(&fixture(&one))), fixture("1"));
+        }
+    }
+    reject(
+        "v 1.23456789012345678901234567890123456789 0 0",
+        1,
+        Problem::Precision("x"),
+    );
+}
+
+#[test]
+fn shortest_decimal_must_not_erase_the_exact_area() {
+    let cross = |y: &str| {
+        // x1,y1,x2 are tenths; y2 is in 10^-17 units.
+        let units = format!("{:0<17}", y.strip_prefix("0.").unwrap())
+            .parse::<i128>()
+            .unwrap();
+        units - 3 * 3 * 10_i128.pow(16)
+    };
+    let y = "0.90000000000000001";
+    assert_eq!(cross(y), 1); // 10^-18
+    assert_eq!(cross("0.9"), 0);
+    reject(
+        &format!("v 0 0 0\nv 0.1 0.3 0\nv 0.3 {y} 0\nf 1 2 3\n"),
+        3,
+        Problem::Precision("triangle"),
+    );
+}
+
+#[test]
+fn distant_first_vertex_preserves_the_unit_edge_in_columns_and_text() {
+    let large = "10000000000000000";
+    let input = format!("v {large} {large} 0\nv 0 0 0\nv 1 0 0\nf 1 2 3\n");
+    let mesh = read(&input.replace(large, "1e16"));
+    let a = mesh.position(0).unwrap();
+    let b = mesh.position(1).unwrap();
+    let c = mesh.position(2).unwrap();
+    assert_eq!(b, [0.; 3]);
+    assert_eq!(c, [1., 0., 0.]);
+    // Use the short edge as the base and integer arithmetic as an oracle.
+    let exact_area = large.parse::<i128>().unwrap();
+    let stored_area = (c[0] as i128 - b[0] as i128) * (a[1] as i128 - b[1] as i128);
+    assert!((stored_area - exact_area).abs() * 1_000_000 < exact_area);
+    assert_eq!(export(&mesh), input);
+    assert_eq!(read(&export(&mesh)).position(2), Ok(c));
+}
+
+#[test]
+fn compaction_checks_the_live_box_before_publishing_any_bytes() {
+    let input = "v 10000000000.1 0 0\nv 10000000001.1 0 0\nv 10000000000.1 1 0\nv 10000000010.1 1 0\nf 1 2 3\nf 2 4 3\n";
+    let mut mesh = read(input);
+    assert_eq!(export(&mesh), input);
+    mesh.delete_vertex(3).unwrap(); // D shrinks from sqrt(101) to sqrt(2).
+    let mut bytes = Vec::new();
+    assert!(matches!(
+        write_mesh_obj_writer(&mesh, &mut bytes),
+        Err(MeshObjError::Input {
+            line: 2,
+            problem: Problem::Precision("v")
+        })
+    ));
+    assert!(bytes.is_empty());
+
+    let mut exact = read(&input.replace(".1 ", ".125 "));
+    exact.delete_vertex(3).unwrap();
+    let text = export(&exact);
+    assert_eq!(read(&text).vertices().iter().count(), 3);
+    assert_eq!(export(&read(&text)), text);
+
+    // A successfully re-parsed integer spelling can hide loss incurred
+    // on the original input. Keep that budget for surviving vertices.
+    let mut rounded = read(
+        "v 1099511627776 0 0\nv 1099511627777.0001 0 0\nv 1099511627776 1 0\nv 1099511628776 1 0\nf 1 2 3\n",
+    );
+    assert!(export(&rounded).contains("v 1099511627777 0 0\n"));
+    rounded.delete_vertex(3).unwrap();
+    assert!(matches!(
+        write_mesh_obj_bytes(&rounded),
+        Err(MeshObjError::Export {
+            field: "v",
+            row: 1,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn edited_uv_sharing_compares_both_zero_signs_and_preserves_source_ids() {
     for (a, b, source, same) in [
         ([0.5, 0.], [0.5, -0.], 1, true),
