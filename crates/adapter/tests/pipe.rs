@@ -297,6 +297,13 @@ fn typed_tolerances_are_closed_and_never_implicitly_relaxed() {
         ("deviation_max", r#""-1mm""#),
         ("deviation_max", r#""1parsec""#),
         ("deviation_max", r#""1e308km""#),
+        ("deviation_max", r#""1e309mm""#),
+        ("deviation_max", r#""1e-325km""#),
+        ("deviation_max", r#""2e-321mm""#),
+        ("deviation_max", r#""5e-324in""#),
+        ("deviation_max", r#""01ft""#),
+        ("deviation_max", r#""1e+mm""#),
+        ("deviation_max", r#""9 mm""#),
         ("deviation_max", "1e309"),
         ("deviation_max", "1e-999"),
         ("deviation_max", "NaN"),
@@ -344,6 +351,90 @@ fn typed_tolerances_are_closed_and_never_implicitly_relaxed() {
                 Err(error(code, 2))
             );
         }
+    }
+}
+
+#[test]
+fn equivalent_lengths_preserve_guard_writes_and_first_error() {
+    struct Offset(f64);
+    impl Draft for Offset {
+        fn apply(&mut self, _: usize, step: &Step) -> Result<(), Code> {
+            match (step.command.op, &step.args[..]) {
+                (Op::On, _) => (),
+                (Op::MoveX, [Argument::Metres(dx)]) => self.0 += dx,
+                _ => return Err(Unsupported),
+            }
+            Ok(())
+        }
+
+        fn measure(&self, metric: &Metric) -> Result<Evidence, Code> {
+            assert_eq!(metric.name, "deviation_max");
+            Ok(Evidence::Exact(Reading::Metres(self.0)))
+        }
+    }
+
+    let ctx = scene();
+    let limit = 0.009_f64;
+    let above = limit.next_up();
+    for (op, tail) in [("assert", String::new()), ("when", format!(",[{MOVE}]"))] {
+        let json = format!(r#"[{M},{{"op":"{op}","args":["deviation_max","<=","0.009m"{tail}]}}]"#);
+        for length in ["9mm", "9.00E-3m", "90e-2cm", "9e+3µm", "0.000009km"] {
+            let pipe = format!(r#"m1@4|{op}("deviation_max","<=","{length}"{tail})"#);
+            for ready in [
+                pair(&json, &pipe, &ctx).unwrap(),
+                plan::preflight(&json, &ctx).unwrap(),
+            ] {
+                let at_limit = ready.stage(Offset(limit)).unwrap();
+                assert!(at_limit.skipped.is_empty());
+                let over_limit = ready.stage(Offset(above));
+                if op == "when" {
+                    assert_eq!(at_limit.draft.0, limit + 1.);
+                    let skipped = over_limit.unwrap();
+                    assert_eq!(skipped.skipped, [3]);
+                    assert_eq!(skipped.draft.0, above);
+                } else {
+                    assert_eq!(over_limit.err(), Some(error(AssertFailed, 2)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn equivalent_lengths_share_distance_predicate_and_tint_bounds() {
+    let ctx = scene();
+    let json = format!(
+        r#"[{M},{{"op":"select","args":["vertex","x>=-0.3048m"]}},
+            {{"op":"move_x","args":["selection",0.009]}},
+            {G},{{"op":"tint","args":[0.009,0.009,1,1]}}]"#
+    );
+    let pipe = r#"m1@4|select("vertex","x>=-1.2E1inches")|move_x("selection","9000um")
+                   |g1@7|tint("9mm","0.009m",1,1)"#;
+    pair(&json, pipe, &ctx).unwrap();
+
+    for (length, metres) in [
+        ("1foot", "0.3048"),
+        ("-3.0e+0ft", "-0.9144"),
+        (
+            "12.0000000000000010000000000000000000000000in",
+            "0.3048000000000000254",
+        ),
+        ("1.7976931348623157e305km", "1.7976931348623157e308"),
+        ("3e-321mm", "5e-324"),
+        ("-0e9999999999999999999999feet", "-0"),
+        // Halfway between 1 and its successor, then just above the tie.
+        (
+            "1.00000000000000011102230246251565404236316680908203125e3mm",
+            "1",
+        ),
+        (
+            "1.00000000000000011102230246251565404236316680908203126e3mm",
+            "1.0000000000000002",
+        ),
+    ] {
+        let json = format!(r#"[{M},{{"op":"move_x","args":[{metres}]}}]"#);
+        let pipe = format!(r#"m1@4|move_x("{length}")"#);
+        pair(&json, &pipe, &ctx).unwrap();
     }
 }
 

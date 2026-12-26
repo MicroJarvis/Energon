@@ -5,7 +5,7 @@
 - `registry::COMMANDS` 每行是一种精确位置签名，`parameters.len()` 同时是这条签名的最小和最大参数数。按 `topic` 查能力，按 `lookup(name, arity)` 取签名，度量的目标、作用域和阈值类型另见 `METRICS`。表中包括专用于拒绝的不可逆操作及暂不支持的度量。注册表描述可识别的计划语法，不承诺已安装执行后端。
 - `plan::preflight(p, &context)` 读取裸 JSON 数组。`plan::preflight_pipe(p, &context)` 读取裸管道。两者共用 `Builder`、位置参数解析、签名、类型转换和上下文检查。条件体平铺在 when 后，`Argument::Body(n)` 给出真分支长度。数组下标加一即错误步号。条件不嵌套、不换目标。即使条件可能为假也检查体内可逆性、引用和参数。
 - B4 可用 `plan::parse(p)` 或 `plan::parse_pipe(p)` 获得与实时版本无关的计划，先比对会话、工具、key 与计划，再用 `Plan::check` 核对入口依赖。D4 可用 `request::preflight(tool, args, &context)` 校验独立工具的参数对象。eval 先完整校验外层信封，再按 p 的数组或字符串类型分派。strict 省略或为 true。tx 与 output 覆盖 A4 的封闭子集，render 支持单一模式和 384 像素，export 要求单对象与校验配置。inspect 支持主题、ID 和空查询。没有新增 CLI 或 MCP 路由。
-- 版本与短 ID 序号是正 u64。A4 的数值距离按米解释，显式单位经领域层 `LengthUnit` 转成米。比率以分子和十进制分母保存，消除尾零后最多 18 位小数，拒绝静默舍入。计数保留 u64。谓词支持单个 opacity 比较或带单位的 x/y/z 比较。未注册的表达式和命令不能执行。JSON 递归值深度限 32。
+- 版本与短 ID 序号是正 u64。A4 的数值距离按米解释。带单位的距离、坐标谓词和长度阈值由 `LengthUnit` 严格识别单位，按原始十进制数换算成米后一次舍入到 f64。输入和换算结果都拒绝非有限值与非零数下溢为零。比率以分子和十进制分母保存，消除尾零后最多 18 位小数，拒绝静默舍入。计数保留 u64。谓词支持单个 opacity 比较或带单位的 x/y/z 比较。未注册的表达式和命令不能执行。JSON 递归值深度限 32。
 - `Context` 由快照所有者提供，限当前会话。已有对象按 on 的入口版本固定，load 只建立新目标。切换目标、消费选区或写入会清除局部选区证明。对可能已修改的对象复用入口句柄须显式 rebind。分支后只有两条路径上都存在的选区才可继续使用。已知空选区的直接删除在预检拒绝，受条件保护时须在实际执行删除前复核。新载入资产的单位、成员映射、可见层和深度策略、度量证据、资源预留及发布前复核仍由后续阶段负责。
 
 ## 管道与暂存
@@ -21,6 +21,13 @@ m1@4 | mesh.simplify(50000) | assert("deviation_max","<=","0.2mm")
 按协议 §03–04，数值容差由第三个参数给出，依度量类型检查，例如长度上界、损失率上界或精确计数。没有额外 epsilon 参数或默认放宽。比率用 u128 交叉相乘，分母为零报 `undefined_metric`。缺少度量能力或未检查报 `unsupported`，仅采样、证据类型错误、区间跨越判定边界报 `indeterminate`。区间必须整体满足或整体违反，等于和不等于也检查阈值是否位于区间内。
 
 `Prepared::stage(draft)` 在调用方提供的隔离草稿上按序调用 `condition::Draft::apply` 和 `measure`。when 为假时返回的 `skipped` 列出跳过的子步骤号。assert 为假报 `assert_failed`。任何错误都会丢弃草稿并报告原始步号。实现者须保证草稿无外部副作用，按当前目标、选区和工作版本提供可靠度量，写入前复核成员和空集。成功只交回私有草稿，发布、版本推进、历史和回执由事务与入口层负责。
+
+在仓库根目录用 Rust 1.99.0 复跑长度回归。对 `deviation_max <=`，`9mm`、`9.00E-3m` 和 `0.009m` 产生相同阈值。测量值等于阈值时允许写入。测量值为相邻的更大值 `0.009000000000000001` 时，示例测试中的 when 跳过第 3 步，assert 在第 2 步失败。
+
+```sh
+cargo test --locked --offline -p energon-adapter --test pipe
+cargo test --locked --offline --release -p energon-adapter --test pipe
+```
 
 ## 对照 A4
 

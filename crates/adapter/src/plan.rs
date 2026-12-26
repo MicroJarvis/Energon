@@ -174,16 +174,49 @@ fn metres(value: &Value) -> Check<f64> {
     if let Value::Number(n) = value {
         return finite(n);
     }
-    let mut reader = Reader(value.text()?);
-    let raw = finite(reader.number()?)?;
+    explicit_metres(value.text()?)
+}
+
+fn explicit_metres(s: &str) -> Check<f64> {
+    let mut reader = Reader(s);
+    // Reader checks syntax and source range. Scale the original decimal
+    // token so only the final conversion to metres rounds the plan value.
+    let token = reader.number()?;
     let unit = LengthUnit::from_str_strict(reader.0).map_err(|_| BadArgs)?;
-    let result = unit
-        .convert_to(raw, LengthUnit::Meter)
-        .map_err(|_| BadArgs)?;
-    if !result.is_finite() || (raw != 0. && result == 0.) {
-        return Err(BadArgs);
+    let (factor, shift): (u32, i128) = match unit {
+        LengthUnit::Meter => return finite(token),
+        LengthUnit::Centimeter => (1, -2),
+        LengthUnit::Millimeter => (1, -3),
+        LengthUnit::Micrometer => (1, -6),
+        LengthUnit::Kilometer => (1, 3),
+        LengthUnit::Inch => (254, -4),
+        LengthUnit::Foot => (3048, -4),
+    };
+    let (mantissa, exp) = token.split_once(['e', 'E']).unwrap_or((token, "0"));
+    // Zero permits arbitrarily large exponents and retains its sign.
+    if !mantissa.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+        return finite(mantissa);
     }
-    Ok(result)
+    let exp = i128::from(exp.parse::<i64>().map_err(|_| BadArgs)?) + shift;
+    if factor == 1 {
+        return finite(&format!("{mantissa}e{exp}"));
+    }
+
+    // Inches and feet also need an exact integer product. Keep every
+    // digit, including those beyond the precision of any fixed-size int.
+    let (sign, magnitude) = mantissa
+        .strip_prefix('-')
+        .map_or(("", mantissa), |n| ("-", n));
+    let places = magnitude.split_once('.').map_or(0, |(_, f)| f.len());
+    let mut digits = magnitude.replace('.', "").into_bytes();
+    let mut carry = 0;
+    for d in digits.iter_mut().rev() {
+        let product = u32::from(*d - b'0') * factor + carry;
+        *d = b'0' + (product % 10) as u8;
+        carry = product / 10;
+    }
+    let digits = std::str::from_utf8(&digits).map_err(|_| BadArgs)?;
+    finite(&format!("{sign}{carry}{digits}e{}", exp - places as i128))
 }
 
 // Limit decimal precision explicitly instead of rounding a threshold across
@@ -228,15 +261,16 @@ fn predicate(domain: Domain, s: &str) -> Check<Argument> {
         .into_iter()
         .find(|s| rest.starts_with(s))
         .ok_or(BadArgs)?;
-    let mut r = Reader(rest[op.len()..].trim());
-    let n = r.number()?;
+    let literal = rest[op.len()..].trim();
     let value = match field {
         "opacity" if domain == Domain::Splat => {
+            let mut r = Reader(literal);
+            let n = r.number()?;
             r.end()?;
             ratio(n)?;
             finite(n)?
         }
-        "x" | "y" | "z" => metres(&Value::String(format!("{n}{}", r.0)))?,
+        "x" | "y" | "z" => explicit_metres(literal)?,
         _ => return Err(BadArgs),
     };
     Ok(Argument::Predicate {
