@@ -36,8 +36,9 @@ fn point(id: usize) -> [f32; 3] {
 fn g02_million_exact_ids_and_g01_protected_range() {
     const N: usize = 1_000_000;
     let mut columns = gs_columns(N);
-    // Overlay synthetic dim rows to exercise G01-5's half-open protection
-    // and boundary ranges. This tests selection, not a density classifier.
+    // G01-5 manifest labels: dim canopy [930000,940000), protected
+    // [940000,950000), noise / allowed manual IDs [950000,1000000).
+    // Overlay synthetic low logits for all three bands on the G02 centers.
     for start in (0..N).step_by(PAGE_LEN) {
         let end = (start + PAGE_LEN).min(N);
         for (axis, column) in columns.centers.iter_mut().enumerate() {
@@ -45,7 +46,7 @@ fn g02_million_exact_ids_and_g01_protected_range() {
             column.write(start, &page).unwrap();
         }
         let logits: Vec<_> = (start..end)
-            .map(|i| if i >= 940000 { -4. } else { 0. })
+            .map(|i| if i >= 930000 { -4. } else { 0. })
             .collect();
         columns.opacity_logits.write(start, &logits).unwrap();
     }
@@ -91,19 +92,44 @@ fn g02_million_exact_ids_and_g01_protected_range() {
         Compare(Row, Ge, 940000.).into(),
         Compare(Row, Lt, 950000.).into(),
     );
-    let pred = Difference(Compare(Opacity, Lt, 0.05).into(), protected.into());
+    let low = Compare(Opacity, Lt, 0.05);
+    // The explicit ID restriction exercises the manual boundary, not F4 detection.
+    let restricted = And(low.clone().into(), Compare(Row, Ge, 940000.).into());
+    let pred = Difference(restricted.into(), protected.clone().into());
     let start = Instant::now();
     let selected = idx.preview(&pred).unwrap();
     let elapsed = start.elapsed();
     assert!(selected.members().iter().eq(950000..1000000));
     assert_eq!(selected.members().payload_bytes(), 0); // inline span
+    let protection = idx.preview(&protected).unwrap();
+    assert!(protection.members().iter().eq(940000..950000));
+    let broad = idx
+        .preview(&Difference(low.into(), protected.into()))
+        .unwrap();
+    assert!(
+        broad
+            .members()
+            .iter()
+            .eq((930000..940000).chain(950000..1000000))
+    );
+    let overlap = idx
+        .combine(&selected, SetOp::Intersection, &protection)
+        .unwrap();
+    assert!(matches!(
+        idx.resolve(&overlap, Write::RequireNonEmpty),
+        Err(EmptySelection)
+    ));
     let manual = idx.explicit(950000..1000000).unwrap();
+    assert!(matches!(
+        idx.explicit([1000000]),
+        Err(Storage(StorageError::OutOfBounds))
+    ));
     assert!(manual.members().iter().eq(selected.members().iter()));
     assert_eq!(manual.members().payload_bytes(), 0);
     assert_eq!(idx.explicit(0..50001).unwrap().members().len(), 50001);
     assert_eq!(idx.index_payload_bytes(), pages * (48 + 16 + 16));
     eprintln!(
-        "G01-5 synthetic {elapsed:?} rows={} index_bytes={} peak_mask_payload_bytes={}",
+        "G01-5 synthetic {elapsed:?} rows={} index_bytes={} query_mask_bound_bytes={}",
         selected.members().len(),
         idx.index_payload_bytes(),
         3 * mask

@@ -79,3 +79,42 @@ fn gaussian_invalid_active_values_cannot_poison_page_summaries() {
         assert!(live.preview(pred).unwrap().members().iter().eq([0]));
     }
 }
+
+#[test]
+fn tiny_mesh_offsets_survive_large_origin_and_page_pruning() {
+    let mut mesh = Mesh::new(MeshColumns {
+        positions: [
+            Column::from_slice(&[-1., 0., 1.]),
+            Column::filled(3, 0.),
+            Column::filled(3, 0.),
+        ],
+        corner_vertices: Column::from_slice(&[0, 1, 2]),
+        ..MeshColumns::default()
+    })
+    .unwrap();
+    let shift = [f64::MAX, 0., 0.];
+    Arc::get_mut(&mut mesh.source).unwrap().transform = SourceTransform::identity()
+        .with_origin_shift(shift)
+        .unwrap();
+    let mut scene = Scene::default();
+    let id = scene.insert(Object::Mesh(mesh)).unwrap();
+    let mut vertices = SelectionIndex::new(&scene, id, Domain::Vertex).unwrap();
+    let mut faces = SelectionIndex::new(&scene, id, Domain::Face).unwrap();
+    for shape in [
+        Predicate::Aabb {
+            min: shift,
+            max: shift,
+        },
+        Predicate::Sphere {
+            center: shift,
+            radius: 0.,
+        },
+    ] {
+        for _ in 0..2 {
+            assert!(vertices.preview(&shape).unwrap().members().iter().eq([1]));
+            assert!(faces.preview(&shape).unwrap().members().iter().eq([0]));
+            let intersect = Predicate::Intersect(shape.clone().into());
+            assert!(faces.preview(&intersect).unwrap().members().iter().eq([0]));
+        }
+    }
+}

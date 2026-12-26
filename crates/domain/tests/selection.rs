@@ -11,10 +11,14 @@ use energon_domain::{
 };
 use std::sync::Arc;
 
+#[path = "selection/grid.rs"]
+mod grid;
 #[path = "selection/million.rs"]
 mod million;
 #[path = "selection/pv3.rs"]
 mod pv3;
+#[path = "selection/spatial.rs"]
+mod spatial;
 
 fn gs_columns(n: usize) -> GaussianColumns {
     GaussianColumns {
@@ -169,7 +173,11 @@ fn m03_cut_includes_outside_centroids_and_keeps_groups_and_orientation() {
     tube.delete_face(4).unwrap();
     let m = scene.insert(Object::Mesh(tube)).unwrap();
     let mut faces = SelectionIndex::new(&scene, m, Face).unwrap();
-    check(&faces.preview(&unit_box()).unwrap(), &[0, 1, 2, 3]);
+    check(&faces.preview(&unit_box()).unwrap(), &[]);
+    check(
+        &faces.preview(&Intersect(unit_box().into())).unwrap(),
+        &[0, 1, 2, 3],
+    );
     check(&faces.preview(&Compare(Group, Eq, 3.)).unwrap(), &[3]);
     check(
         &faces.preview(&Compare(Normal(Z), Gt, 0.)).unwrap(),
@@ -183,10 +191,13 @@ fn m03_cut_includes_outside_centroids_and_keeps_groups_and_orientation() {
     );
     check(
         &faces
-            .preview(&Sphere {
-                center: [-1., 0., 0.],
-                radius: 0.,
-            })
+            .preview(&Intersect(
+                Sphere {
+                    center: [-1., 0., 0.],
+                    radius: 0.,
+                }
+                .into(),
+            ))
             .unwrap(),
         &[0],
     );

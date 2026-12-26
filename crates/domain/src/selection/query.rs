@@ -59,14 +59,22 @@ impl Comparison {
     }
 }
 
-/// Geometry is closed. Faces use actual triangle intersection. For component
+/// Geometry is closed. Faces use the world-space centroid by default. For component
 /// queries each leaf selects component IDs having a matching live vertex.
 /// Boolean operations then combine IDs in the requested domain only.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Predicate {
     All,
-    Aabb { min: Point, max: Point },
-    Sphere { center: Point, radius: f64 },
+    Aabb {
+        min: Point,
+        max: Point,
+    },
+    Sphere {
+        center: Point,
+        radius: f64,
+    },
+    /// Explicit triangle intersection for one Aabb or Sphere on the face domain.
+    Intersect(Box<Self>),
     Compare(Attribute, Comparison, f64),
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
@@ -132,18 +140,12 @@ impl SelectionIndex<'_> {
                 }
                 Ok(out)
             }
-            Aabb { min, max } => {
-                let bounds = Bounds { lo: *min, hi: *max };
-                if !bounds.valid() {
-                    return Err(InvalidPredicate);
+            Aabb { .. } | Sphere { .. } => self.spatial(p, false),
+            Intersect(shape) => {
+                if self.binding.domain != Domain::Face {
+                    return Err(InvalidDomain);
                 }
-                self.spatial(Shape::Box(bounds))
-            }
-            Sphere { center, radius } => {
-                if !center.iter().all(|x| x.is_finite()) || !radius.is_finite() || *radius < 0. {
-                    return Err(InvalidPredicate);
-                }
-                self.spatial(Shape::Sphere(*center, *radius))
+                self.spatial(shape, true)
             }
             Compare(attr, op, value) => {
                 if !value.is_finite() {
@@ -182,11 +184,7 @@ impl SelectionIndex<'_> {
     fn point(&self, row: u32) -> Result<Point> {
         match self.object {
             Object::Gaussians(g) => xyz(&g.columns().centers, row),
-            Object::Mesh(m) => {
-                let local = xyz(&m.columns().positions, row)?;
-                let origin = m.source_transform().origin_shift();
-                Ok(std::array::from_fn(|i| local[i] + origin[i]))
-            }
+            Object::Mesh(m) => xyz(&m.columns().positions, row),
         }
     }
 
@@ -198,7 +196,26 @@ impl SelectionIndex<'_> {
         Ok([self.point(a)?, self.point(b)?, self.point(c)?])
     }
 
-    fn spatial(&mut self, shape: Shape) -> Result<RowSet> {
+    fn spatial(&mut self, predicate: &Predicate, intersect: bool) -> Result<RowSet> {
+        let shape = match *predicate {
+            Predicate::Aabb { min, max } => {
+                let bounds = Bounds { lo: min, hi: max };
+                if !bounds.valid() {
+                    return Err(InvalidPredicate);
+                }
+                Shape::Box(bounds)
+            }
+            Predicate::Sphere { center, radius }
+                if center.iter().all(|x| x.is_finite()) && radius.is_finite() && radius >= 0. =>
+            {
+                Shape::Sphere(center, radius)
+            }
+            _ => return Err(InvalidPredicate),
+        };
+        let shift = match self.object {
+            Object::Mesh(m) => m.source_transform().origin_shift(),
+            Object::Gaussians(_) => [0.; 3],
+        };
         let mut out = RowSet::new(self.limit);
         let n = (self.limit as usize).div_ceil(PAGE_LEN);
         let mut build = self.pages.spatial.is_none().then(|| Vec::with_capacity(n));
@@ -207,7 +224,7 @@ impl SelectionIndex<'_> {
                 .pages
                 .spatial
                 .as_ref()
-                .is_some_and(|pages| !shape.overlaps(pages[page]))
+                .is_some_and(|pages| !shape.overlaps(pages[page], shift))
             {
                 continue;
             }
@@ -220,13 +237,17 @@ impl SelectionIndex<'_> {
                             bounds.add(p);
                         }
                     }
-                    shape.triangle(tri)
+                    if intersect {
+                        shape.triangle(tri, shift)
+                    } else {
+                        shape.centroid(tri, shift)
+                    }
                 } else {
                     let p = self.point(row)?;
                     if build.is_some() {
                         bounds.add(p);
                     }
-                    shape.contains(p)
+                    shape.contains(p, shift)
                 };
                 if hit {
                     out.insert(self.id(row))?;
