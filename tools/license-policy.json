@@ -1,0 +1,19 @@
+{
+  "allow_in_preference_order": [
+    "MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC",
+    "Zlib", "Unicode-3.0", "Unlicense", "CC0-1.0"
+  ],
+  "or_reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+  "dual_license": {
+    "declared": "MIT OR Apache-2.0",
+    "selected": "MIT"
+  },
+  "private_packages": {
+    "crates/adapter/Cargo.toml": "energon-adapter",
+    "crates/cli/Cargo.toml": "energon-cli",
+    "crates/core/Cargo.toml": "energon-core",
+    "crates/domain/Cargo.toml": "energon-domain",
+    "crates/gpu/Cargo.toml": "energon-gpu",
+    "crates/mcp/Cargo.toml": "energon-mcp"
+  }
+}
