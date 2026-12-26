@@ -7,6 +7,8 @@ pub mod gaussian_ply;
 mod gaussians;
 mod mesh;
 pub mod obj;
+#[cfg(unix)]
+pub mod output;
 pub mod ply;
 pub mod selection;
 
