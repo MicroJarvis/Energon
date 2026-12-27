@@ -4,6 +4,7 @@
 
 pub mod gaussian;
 pub mod gaussian_diagnostics;
+pub mod gaussian_floater_cleanup;
 pub mod gaussian_ply;
 mod gaussians;
 mod mesh;
@@ -25,6 +26,11 @@ pub use gaussian::{
     SH0_REST_PER_CHANNEL, SH1_REST_PER_CHANNEL, SH2_REST_PER_CHANNEL, SH3_REST_PER_CHANNEL,
     SH3_REST_TOTAL_RGB, ShDegree, ShRotation, dc_from_linear_base_color, eval_sh_basis,
     eval_sh_channel, eval_sh_raw_channel, eval_sh_rgb, linear_base_color_from_dc, logit, sigmoid,
+};
+pub use gaussian_floater_cleanup::{
+    FloaterCleanupConfig, FloaterCommit, FloaterError, FloaterPreview, FloaterRowClass,
+    FloaterStatistics, commit_floating_cleanup, preview_floating_cleanup,
+    preview_floating_cleanup_at,
 };
 pub use gaussian_ply::{
     GaussianPlyDocument, GaussianPlyExportOptions, GaussianPlyImportOptions, GaussianPlyIoError,
