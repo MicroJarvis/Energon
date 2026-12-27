@@ -477,6 +477,17 @@ impl Dispatcher {
                 }
                 selection = Some(entry.frozen.clone());
             }
+            // Dynamic and guarded selections are known only on the executed
+            // path. Let the draft report whether earlier writes rolled back.
+            if step.command.op == Op::Delete
+                && selection.as_ref().is_some_and(|s| s.members().is_empty())
+            {
+                return error_receipt_scene(
+                    Status::Rejected(batch.cancel()).scene().unwrap(),
+                    plan::Code::EmptySelection.as_str(),
+                    step_number,
+                );
+            }
             let result = batch.step(|editor| {
                 execute_real_step(editor, step, handle, selection.as_ref(), &root, progress)
             });
@@ -940,9 +951,6 @@ fn execute_real_step(
             let Some(selection) = selection else {
                 return Err(energon_domain::Fault::InvalidPlan);
             };
-            if selection.members().is_empty() {
-                return Err(energon_domain::Fault::AssertFailed);
-            }
             for row in selection.members().iter() {
                 if !editor.active(row)? || !editor.delete_splat(row)? {
                     return Err(energon_domain::Fault::AssertFailed);

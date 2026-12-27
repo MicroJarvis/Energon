@@ -521,3 +521,168 @@ fn compare_routes<T: std::fmt::Debug + PartialEq>(run: impl Fn(&str, bool) -> T)
         }
     }
 }
+
+#[test]
+fn empty_delete_preserves_the_batch_disposition_and_leaves_the_child_free() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        // One SH0 splat with logit 0 (alpha 0.5), unit scales and identity rotation.
+        let fields =
+            "x y z f_dc_0 f_dc_1 f_dc_2 opacity scale_0 scale_1 scale_2 rot_0 rot_1 rot_2 rot_3"
+                .split_whitespace()
+                .map(|field| format!("property float {field}\n"))
+                .collect::<String>();
+        let mut input =
+            format!("ply\nformat binary_little_endian 1.0\nelement vertex 1\n{fields}end_header\n")
+                .into_bytes();
+        let mut row = [0f32; 14];
+        row[10] = 1.;
+        let original = row
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        input.extend_from_slice(&original);
+        fs::write(c.dir.join("in.ply"), &input).unwrap();
+        assert_eq!(
+            c.eval("load", &[("load", r#""in.ply","gs","world""#.into())], ""),
+            &parse(r#"{"ok":true,"scene":"unchanged","changed":0}"#)
+        );
+        let on = ("on", r#""g1",1"#.to_owned());
+        let empty = ("select", r#""splat","opacity<0""#.to_owned());
+        let preview = c.eval("preview", &[on.clone(), empty.clone()], "");
+        let preview = preview.object().unwrap();
+        assert_eq!(preview["n"], parse("0"));
+        let frozen = ("use", format!("{:?}", preview["sel"].text().unwrap()));
+        let delete = ("delete", String::new());
+        let pass = ("assert", r#""fraction","==",0"#.to_owned());
+        let fail = ("assert", r#""changed","==",0"#.to_owned());
+        let write = ("gs.opacity", r#""whole",0.25"#.to_owned());
+        let guard = |cmp: &str| {
+            (
+                "when",
+                format!(r#""fraction","{cmp}",0,[{{"op":"delete","args":[]}}]"#),
+            )
+        };
+        let selection = "inspect the selection and choose a non-empty target";
+        let assertion = "inspect witness and revise the assertion";
+        let mut proofs = Vec::new();
+        for (key, tail, expected) in [
+            (
+                "dynamic",
+                vec![empty.clone(), delete.clone()],
+                Some(("empty_selection", "aborted", selection)),
+            ),
+            (
+                "passed",
+                vec![empty.clone(), pass.clone(), delete.clone()],
+                Some(("empty_selection", "aborted", selection)),
+            ),
+            (
+                "entered",
+                vec![empty.clone(), guard("==")],
+                Some(("empty_selection", "aborted", selection)),
+            ),
+            (
+                "frozen-entered",
+                vec![frozen.clone(), guard("==")],
+                Some(("empty_selection", "aborted", selection)),
+            ),
+            (
+                "staged",
+                vec![write.clone(), empty.clone(), delete.clone()],
+                Some(("empty_selection", "rolled_back", selection)),
+            ),
+            (
+                "plain",
+                vec![empty.clone(), delete.clone()],
+                Some(("empty_selection", "aborted", selection)),
+            ),
+            (
+                "frozen",
+                vec![frozen.clone(), pass, delete],
+                Some(("empty_selection", "aborted", selection)),
+            ),
+            (
+                "assertion",
+                vec![empty.clone(), ("assert", r#""fraction",">",0"#.into())],
+                Some(("assert_failed", "aborted", assertion)),
+            ),
+            (
+                "staged-assertion",
+                vec![write.clone(), fail],
+                Some(("assert_failed", "rolled_back", assertion)),
+            ),
+            ("skip", vec![frozen, guard(">")], None),
+            (
+                "empty-opacity",
+                vec![empty, ("gs.opacity", r#""selection",0.25"#.into())],
+                None,
+            ),
+            (
+                "net-zero",
+                vec![write, ("gs.opacity", r#""whole",0.5"#.into())],
+                None,
+            ),
+        ] {
+            let ops = [vec![on.clone()], tail].concat();
+            let child = format!("child-{key}");
+            let request = if key == "plain" {
+                String::new()
+            } else {
+                export(&child, "out.ply")
+            };
+            let index = c.transcript.len();
+            let result = c.eval(key, &ops, &request);
+            if let Some((code, scene, recovery)) = expected {
+                // Each when contains exactly one additional flattened step.
+                let step = ops.len() + usize::from(ops.last().unwrap().0 == "when");
+                reject(result, code, step, scene);
+                assert_eq!(
+                    result.object().unwrap()["recovery"].text().unwrap(),
+                    recovery
+                );
+            } else {
+                let obj = result.object().unwrap();
+                assert_eq!(obj["ok"], Value::Bool(true));
+                assert_eq!(obj["scene"].text().unwrap(), "unchanged");
+                assert_eq!(obj["changed"], parse("0"));
+                assert!(!obj.contains_key("output"));
+                if key == "net-zero" {
+                    assert_eq!(obj["why"].text().unwrap(), "Reverted");
+                }
+            }
+            c.files(&["in.ply"]);
+            assert_eq!(c.receipt(&child), &parse(r#"{"ok":true,"receipt":null}"#));
+            c.receipt(key);
+            assert_eq!(c.transcript[index], *c.transcript.last().unwrap());
+            c.core(0, 1);
+            assert_eq!(fs::read(c.dir.join("in.ply")).unwrap(), input);
+            // Publishing the original pinned row under the unused key proves
+            // both that no reservation survived and that the draft was lost.
+            let proof = c.call("output", &output(&child, "proof.ply", 0, 1));
+            assert_eq!(
+                proof,
+                &parse(&format!(
+                    r#"{{"ok":true,"scene":"unchanged","changed":0,"key":"{child}","at":{{"g1":1}},"scene_rev":0,"path":"proof.ply","verify":"gs-v1","file":"published","staged_readback":"passed","readback":"passed"}}"#
+                ))
+            );
+            c.files(&["in.ply", "proof.ply"]);
+            let proof = c.dir.join("proof.ply");
+            let bytes = fs::read(&proof).unwrap();
+            let marker = b"end_header\n";
+            let end = bytes
+                .windows(marker.len())
+                .position(|s| s == marker)
+                .unwrap()
+                + marker.len();
+            assert_eq!(&bytes[end..], original);
+            proofs.push(bytes);
+            fs::remove_file(proof).unwrap();
+            c.eval(key, &ops, &request);
+            assert_eq!(c.transcript[index], *c.transcript.last().unwrap());
+            c.core(0, 1);
+            c.files(&["in.ply"]);
+        }
+        (c.finish(), proofs)
+    });
+}
