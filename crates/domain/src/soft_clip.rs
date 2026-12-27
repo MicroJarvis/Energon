@@ -7,6 +7,12 @@
 //! whose 3σ ellipsoid crosses a box face. A uniform contraction preserves the
 //! stored rotation, keeps the covariance positive definite, and makes the
 //! support-domain bound easy to verify after f32 storage rounding.
+//!
+//! External centers are removed even when the closed ellipsoid touches or
+//! intersects the box. The tolerance only permits residual overflow on kept
+//! rows. No live input is an error, but removing all live rows is valid.
+//! Reject the entire plan if fitting would require stored log scales outside
+//! [-80, 80], including a center on a face with zero allowance.
 
 use crate::{Gaussians, QUATERNION_MIN_NORM, QuaternionWxyz};
 use energon_core::{Mat3, StorageError};
@@ -154,10 +160,16 @@ impl SoftClipPlan {
         if source.origin_shift().is_none() {
             return Err(SoftClipError::MissingWorldFrame);
         }
+        let count = source.active_count();
+        if count == 0 {
+            return Err(SoftClipError::EmptyInput);
+        }
+        let contains = crate::selection::closed_box(params.min, params.max)
+            .map_err(|_| SoftClipError::InvalidBox)?;
         let fingerprint = fingerprint(source)?;
-        let mut rows = Vec::with_capacity(source.active_count());
+        let mut rows = Vec::with_capacity(count);
         for id in source.active().iter() {
-            rows.push(classify_row(source, id, params)?);
+            rows.push(classify_row(source, id, params, &contains)?);
         }
         Ok(Self {
             params,
@@ -262,7 +274,11 @@ pub enum SoftClipError {
     InvalidSigma,
     InvalidTolerance,
     MissingWorldFrame,
-    InvalidGaussian { row: u32 },
+    /// No live input rows. A nonempty input may still yield an empty result.
+    EmptyInput,
+    InvalidGaussian {
+        row: u32,
+    },
     Storage(StorageError),
     StalePlan,
     StaleHistory,
@@ -274,12 +290,39 @@ impl From<StorageError> for SoftClipError {
     }
 }
 
+// Keep the low part of the world sum for distances near a shifted face.
+// Membership itself uses F5's exact closed-box predicate.
+fn relative_bounds(
+    point: [f64; 3],
+    shift: [f64; 3],
+    params: SoftClipParams,
+) -> ([f64; 3], SoftClipParams) {
+    let center = std::array::from_fn(|i| point[i] + shift[i]);
+    let relative = |face: [f64; 3]| {
+        std::array::from_fn(|i| {
+            let high = center[i] - point[i];
+            let low = (point[i] - (center[i] - high)) + (shift[i] - high);
+            (face[i] - center[i]) - low
+        })
+    };
+    (
+        center,
+        SoftClipParams {
+            min: relative(params.min),
+            max: relative(params.max),
+            ..params
+        },
+    )
+}
+
 fn classify_row(
     source: &Gaussians,
     id: u32,
     params: SoftClipParams,
+    contains: &impl Fn([f64; 3], [f64; 3]) -> bool,
 ) -> Result<SoftClipRow, SoftClipError> {
-    let (center, _) = source.world_parts(id)?;
+    let (point, shift) = source.world_parts(id)?;
+    let (center, bounds) = relative_bounds(point, shift, params);
     if !center.iter().all(|v| v.is_finite()) {
         return Err(SoftClipError::InvalidGaussian { row: id });
     }
@@ -294,25 +337,21 @@ fn classify_row(
     }
     let support = support_radius(cov, params.sigma);
     let max_half_axis = linear.iter().copied().fold(0.0, f64::max) * params.sigma;
-    let inside = center
-        .iter()
-        .zip(params.min)
-        .zip(params.max)
-        .all(|((p, lo), hi)| *p >= lo && *p <= hi);
+    let inside = contains(point, shift);
     let (class, external_relation) = if !inside {
-        let relation = if ellipsoid_intersects_box(center, cov, params, id)? {
+        let relation = if ellipsoid_intersects_box(cov, q, linear, bounds) {
             SoftClipExternalRelation::Intersects
         } else {
             SoftClipExternalRelation::Disjoint
         };
         (SoftClipClass::External, Some(relation))
-    } else if max_face_overflow(center, cov, params) > 0.0 {
+    } else if max_face_overflow(cov, bounds) > 0.0 {
         (SoftClipClass::CrossBoundary, None)
     } else {
         (SoftClipClass::Unchanged, None)
     };
     let factor = if class == SoftClipClass::CrossBoundary {
-        contraction_factor(center, cov, params)
+        contraction_factor(cov, bounds)
     } else {
         1.0
     };
@@ -323,6 +362,9 @@ fn classify_row(
     };
     let after_linear = valid_scales(after, id)?;
     let after_covariance = covariance(q, after_linear);
+    if inside && max_face_overflow(after_covariance, bounds) > 0.0 {
+        return Err(SoftClipError::InvalidGaussian { row: id });
+    }
     let support_after = support_radius(after_covariance, params.sigma);
     let max_half_axis_after = after_linear.iter().copied().fold(0.0, f64::max) * params.sigma;
     let changed = after != logs;
@@ -370,211 +412,85 @@ fn covariance(q: QuaternionWxyz, scale: [f64; 3]) -> Mat3 {
     rs.mul_mat(&rs.transpose())
 }
 
+// Minimize ||diag(1/s) Rᵀ x||² on the box relative to the center.
+// For an exterior center the minimum lies on a face, edge or vertex.
+// The unconstrained minimum on x_i=d is d Σ[:,i]/Σ[i,i]. If outside
+// that face, minimize on its edges, clamping to include their endpoints.
+// Avoid inverting Σ: its condition number squares the axis ratio.
 fn ellipsoid_intersects_box(
-    center: [f64; 3],
-    covariance: Mat3,
-    params: SoftClipParams,
-    row: u32,
-) -> Result<bool, SoftClipError> {
-    let bounds = std::array::from_fn(|axis| {
-        (
-            params.min[axis] - center[axis] - params.tolerance,
-            params.max[axis] - center[axis] + params.tolerance,
-        )
-    });
-    for (axis, &coordinate) in center.iter().enumerate() {
-        let radius = variance(covariance, unit(axis)).sqrt() * params.sigma;
-        if coordinate < params.min[axis]
-            && params.min[axis] - coordinate > radius + params.tolerance
-            || coordinate > params.max[axis]
-                && coordinate - params.max[axis] > radius + params.tolerance
-        {
-            return Ok(false);
+    cov: Mat3,
+    q: QuaternionWxyz,
+    scales: [f64; 3],
+    bounds: SoftClipParams,
+) -> bool {
+    let limit = bounds.sigma.powi(2) * (1.0 + 16.0 * f64::EPSILON);
+    let faces = |i: usize| [bounds.min[i], bounds.max[i]];
+    let within = |i: usize, x: f64| bounds.min[i] <= x && x <= bounds.max[i];
+    for i in 0..3 {
+        let d = 0.0_f64.clamp(bounds.min[i], bounds.max[i]);
+        if d * d > limit * cov.at(i, i) {
+            return false;
         }
     }
-    let diagonal =
-        (0..3).all(|row| (0..3).all(|col| row == col || covariance.at(row, col).abs() <= 1.0e-14));
-    if diagonal {
-        let minimum = (0..3)
-            .map(|axis| {
-                let distance = if center[axis] < params.min[axis] {
-                    bounds[axis].0
-                } else if center[axis] > params.max[axis] {
-                    bounds[axis].1
-                } else {
-                    0.0
-                };
-                distance * distance / covariance.at(axis, axis)
-            })
-            .sum::<f64>();
-        return Ok(minimum <= params.sigma * params.sigma * (1.0 + 1.0e-12));
-    }
-    let inverse = covariance
-        .try_inverse()
-        .map_err(|_| SoftClipError::InvalidGaussian { row })?;
-    let minimum = box_quadratic_minimum(inverse, bounds);
-    Ok(minimum <= params.sigma * params.sigma * (1.0 + 1.0e-12))
-}
-
-fn box_quadratic_minimum(matrix: Mat3, bounds: [(f64, f64); 3]) -> f64 {
-    let mut best = f64::INFINITY;
-    for code in 0..27 {
-        let mut status = [0usize; 3];
-        let mut value = code;
-        for state in &mut status {
-            *state = value % 3;
-            value /= 3;
-        }
-        let mut free = [0usize; 3];
-        let mut free_count = 0;
-        for (axis, state) in status.iter().enumerate() {
-            if *state == 1 {
-                free[free_count] = axis;
-                free_count += 1;
+    for i in 0..3 {
+        for d in faces(i) {
+            if d * d <= limit * cov.at(i, i)
+                && (0..3).all(|j| j == i || within(j, d * cov.at(j, i) / cov.at(i, i)))
+            {
+                return true;
             }
         }
-        let mut point = [0.0; 3];
-        for axis in 0..3 {
-            point[axis] = if status[axis] == 0 {
-                bounds[axis].0
-            } else if status[axis] == 2 {
-                bounds[axis].1
-            } else {
-                0.0
-            };
-        }
-        if free_count != 0 {
-            let mut lhs = [[0.0; 3]; 3];
-            let mut rhs = [0.0; 3];
-            for r in 0..free_count {
-                let axis = free[r];
-                for c in 0..free_count {
-                    let other = free[c];
-                    lhs[r][c] = matrix.at(axis, other);
+    }
+    let inv =
+        Mat3::from_diagonal(scales.map(f64::recip)).mul_mat(&q.to_rotation_matrix().transpose());
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let k = (i + 2) % 3;
+        let direction = inv.mul_vec3(unit(i));
+        for y in faces(j) {
+            for z in faces(k) {
+                if !y.is_finite() || !z.is_finite() {
+                    continue;
                 }
-                rhs[r] = -((0..3)
-                    .filter(|fixed| status[*fixed] != 1)
-                    .map(|fixed| matrix.at(axis, fixed) * point[fixed])
-                    .sum::<f64>());
-            }
-            let Some(solution) = solve_small(&lhs, &rhs, free.len()) else {
-                continue;
-            };
-            for index in 0..free_count {
-                let axis = free[index];
-                point[axis] = solution[index];
-            }
-        }
-        let scale = matrix.max_abs().max(1.0);
-        let epsilon = 1.0e-9 * scale;
-        if free[..free_count].iter().any(|&axis| {
-            point[axis] < bounds[axis].0 - epsilon || point[axis] > bounds[axis].1 + epsilon
-        }) {
-            continue;
-        }
-        let gradient = matrix.mul_vec3(point);
-        if (0..3).any(|axis| match status[axis] {
-            0 => gradient[axis] < -epsilon,
-            2 => gradient[axis] > epsilon,
-            _ => gradient[axis].abs() > epsilon,
-        }) {
-            continue;
-        }
-        let value = point
-            .iter()
-            .enumerate()
-            .map(|(axis, &v)| v * gradient[axis])
-            .sum::<f64>();
-        best = best.min(value);
-    }
-    if best.is_finite() {
-        best
-    } else {
-        let mut corner_best = f64::INFINITY;
-        for mask in 0..8 {
-            let point = std::array::from_fn(|axis| {
-                if mask & (1 << axis) == 0 {
-                    bounds[axis].0
-                } else {
-                    bounds[axis].1
+                let mut x = [0.; 3];
+                x[j] = y;
+                x[k] = z;
+                let offset = inv.mul_vec3(x);
+                x[i] = (-dot(offset, direction) / dot(direction, direction))
+                    .clamp(bounds.min[i], bounds.max[i]);
+                let v = inv.mul_vec3(x);
+                if dot(v, v) <= limit {
+                    return true;
                 }
-            });
-            let gradient = matrix.mul_vec3(point);
-            corner_best = corner_best.min(
-                point
-                    .iter()
-                    .enumerate()
-                    .map(|(axis, &value)| value * gradient[axis])
-                    .sum::<f64>(),
-            );
-        }
-        corner_best
-    }
-}
-
-fn solve_small(lhs: &[[f64; 3]; 3], rhs: &[f64; 3], n: usize) -> Option<[f64; 3]> {
-    let mut a = *lhs;
-    let mut b = *rhs;
-    for pivot in 0..n {
-        let row = (pivot..n).max_by(|&left, &right| {
-            a[left][pivot]
-                .abs()
-                .partial_cmp(&a[right][pivot].abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })?;
-        if a[row][pivot].abs() <= 1.0e-18 || !a[row][pivot].is_finite() {
-            return None;
-        }
-        a.swap(pivot, row);
-        b.swap(pivot, row);
-        let pivot_values = a[pivot];
-        for next in (pivot + 1)..n {
-            let factor = a[next][pivot] / pivot_values[pivot];
-            for (offset, value) in a[next][pivot..n].iter_mut().enumerate() {
-                *value -= factor * pivot_values[pivot + offset];
             }
-            b[next] -= factor * b[pivot];
         }
     }
-    let mut x = [0.0; 3];
-    for row in (0..n).rev() {
-        let tail = ((row + 1)..n).map(|col| a[row][col] * x[col]).sum::<f64>();
-        x[row] = (b[row] - tail) / a[row][row];
-    }
-    x[..n].iter().all(|v| v.is_finite()).then_some(x)
+    false
 }
 
 fn support_radius(covariance: Mat3, sigma: f64) -> f64 {
-    let mut max = 0.0_f64;
-    for axis in 0..3 {
-        let n = std::array::from_fn::<_, 3, _>(|i| if i == axis { 1.0 } else { 0.0 });
-        max = max.max(variance(covariance, n).sqrt() * sigma);
-    }
-    max
+    (0..3)
+        .map(|axis| covariance.at(axis, axis).sqrt() * sigma)
+        .fold(0., f64::max)
 }
 
-fn variance(covariance: Mat3, n: [f64; 3]) -> f64 {
-    let v = covariance.mul_vec3(n);
-    n[0] * v[0] + n[1] * v[1] + n[2] * v[2]
-}
-
-fn max_face_overflow(center: [f64; 3], covariance: Mat3, params: SoftClipParams) -> f64 {
+fn max_face_overflow(covariance: Mat3, bounds: SoftClipParams) -> f64 {
     let mut overflow: f64 = 0.0;
-    for (axis, &point) in center.iter().enumerate() {
-        let radius = variance(covariance, unit(axis)).sqrt() * params.sigma;
-        overflow = overflow.max(radius - (point - params.min[axis]) - params.tolerance);
-        overflow = overflow.max(radius - (params.max[axis] - point) - params.tolerance);
+    for axis in 0..3 {
+        let radius = covariance.at(axis, axis).sqrt() * bounds.sigma;
+        let distance = (-bounds.min[axis]).min(bounds.max[axis]);
+        overflow = overflow.max(radius - distance - bounds.tolerance);
     }
     overflow
 }
 
-fn contraction_factor(center: [f64; 3], covariance: Mat3, params: SoftClipParams) -> f64 {
+fn contraction_factor(covariance: Mat3, bounds: SoftClipParams) -> f64 {
     let mut factor: f64 = 1.0;
-    for (axis, &point) in center.iter().enumerate() {
-        let radius = variance(covariance, unit(axis)).sqrt() * params.sigma;
-        let lower = (point - params.min[axis] + params.tolerance) / radius;
-        let upper = (params.max[axis] - point + params.tolerance) / radius;
-        factor = factor.min(lower).min(upper);
+    for axis in 0..3 {
+        let radius = covariance.at(axis, axis).sqrt() * bounds.sigma;
+        let distance = (-bounds.min[axis]).min(bounds.max[axis]);
+        factor = factor.min((distance + bounds.tolerance) / radius);
     }
     factor.clamp(f64::MIN_POSITIVE, 1.0) * (1.0 - F32_ROUNDING_GUARD)
 }
@@ -583,7 +499,13 @@ fn rounded_logs(logs: [f32; 3], factor: f64) -> [f32; 3] {
     std::array::from_fn(|i| {
         let target = f64::from(logs[i]) + factor.ln();
         let rounded = target as f32;
-        rounded.min(logs[i])
+        // At large |log s| one f32 half-ulp exceeds the relative guard.
+        if f64::from(rounded) > target {
+            rounded.next_down()
+        } else {
+            rounded
+        }
+        .min(logs[i])
     })
 }
 
@@ -604,13 +526,19 @@ fn fingerprint(source: &Gaussians) -> Result<u64, SoftClipError> {
         for value in source.rotation_wxyz(id)? {
             hash_u32(&mut hash, value.to_bits());
         }
-        hash_u32(&mut hash, source.opacity_logit(id)?.to_bits());
-        for value in source.sh_dc(id)? {
+        let mut add = |value: f32| {
+            if !value.is_finite() {
+                return Err(SoftClipError::InvalidGaussian { row: id });
+            }
             hash_u32(&mut hash, value.to_bits());
+            Ok(())
+        };
+        add(source.opacity_logit(id)?)?;
+        for value in source.sh_dc(id)? {
+            add(value)?;
         }
-        let rest = 3 * ((usize::from(source.sh_degree()) + 1).pow(2) - 1);
-        for component in 0..rest {
-            hash_u32(&mut hash, source.sh_rest(id, component)?.to_bits());
+        for component in 0..source.columns().sh_rest.len() {
+            add(source.sh_rest(id, component)?)?;
         }
     }
     Ok(hash)
@@ -699,18 +627,14 @@ fn validate_final(target: &Gaussians, plan: &SoftClipPlan) -> Result<(), SoftCli
         if !row.changed {
             continue;
         }
-        let (center, _) = target.world_parts(row.id)?;
+        let (point, shift) = target.world_parts(row.id)?;
+        let (_, bounds) = relative_bounds(point, shift, plan.params);
         let logs = target.log_scale(row.id)?;
         let q = QuaternionWxyz::from_raw(target.rotation_wxyz(row.id)?.map(f64::from))
             .map_err(|_| SoftClipError::InvalidGaussian { row: row.id })?;
         let cov = covariance(q, valid_scales(logs, row.id)?);
-        for (axis, &point) in center.iter().enumerate() {
-            let radius = variance(cov, unit(axis)).sqrt() * plan.params.sigma;
-            if radius > point - plan.params.min[axis] + plan.params.tolerance
-                || radius > plan.params.max[axis] - point + plan.params.tolerance
-            {
-                return Err(SoftClipError::InvalidGaussian { row: row.id });
-            }
+        if max_face_overflow(cov, bounds) > 0.0 {
+            return Err(SoftClipError::InvalidGaussian { row: row.id });
         }
         let qnorm = target
             .rotation_wxyz(row.id)?
@@ -856,31 +780,33 @@ mod tests {
 
     #[test]
     fn invalid_parameters_are_rejected_before_writing() {
-        let source = gaussian(&[[0.5, 0., 0.]], [-2.; 3], [1., 0., 0., 0.]);
-        let before = source.log_scale(0).unwrap();
-        for params in [
-            SoftClipParams {
-                min: [1., 0., 0.],
-                max: [1., 1., 1.],
-                sigma: 3.0,
-                tolerance: 1.0e-6,
-            },
-            SoftClipParams {
-                min: [-1.; 3],
-                max: [1.; 3],
-                sigma: 0.0,
-                tolerance: 1.0e-6,
-            },
-            SoftClipParams {
-                min: [-1.; 3],
-                max: [1.; 3],
-                sigma: 3.0,
-                tolerance: f64::INFINITY,
-            },
-        ] {
-            assert!(SoftClipPlan::preview(&source, params).is_err());
-            assert_eq!(source.log_scale(0).unwrap(), before);
+        let mut source = gaussian(&[[0.9, 0., 0.], [2., 0., 0.]], [-2.; 3], [1., 0., 0., 0.]);
+        let stamp = source.stamp;
+        let p = SoftClipParams::new([-1.; 3], [1.; 3]);
+        let plan = source.soft_clip_preview(p).unwrap();
+        assert_eq!(source.stamp, stamp);
+        for min in [[1., 0., 0.], [2.; 3], [f64::NAN; 3], [f64::NEG_INFINITY; 3]] {
+            assert_eq!(
+                source.soft_clip_world_box(SoftClipParams { min, ..p }),
+                Err(SoftClipError::InvalidBox)
+            );
         }
+        for sigma in [0., -1., 1e6 + 1., f64::INFINITY, f64::NAN] {
+            assert_eq!(
+                source.soft_clip_world_box(SoftClipParams { sigma, ..p }),
+                Err(SoftClipError::InvalidSigma)
+            );
+        }
+        for tolerance in [-1., 1.01, f64::INFINITY, f64::NAN] {
+            assert_eq!(
+                source.soft_clip_world_box(SoftClipParams { tolerance, ..p }),
+                Err(SoftClipError::InvalidTolerance)
+            );
+        }
+        assert_eq!(source.stamp, stamp);
+        assert_eq!(source.active_count(), 2);
+        assert_eq!(source.log_scale(0).unwrap(), [-2.; 3]);
+        assert_eq!(plan.apply(&mut source).unwrap(), plan.report());
     }
 
     #[test]
@@ -912,14 +838,24 @@ mod tests {
     fn invalid_quaternion_and_nonfinite_log_scale_fail_without_writes() {
         for (logs, rotation) in [
             ([-2.0; 3], [0.0, 0.0, 0.0, 0.0]),
+            ([-2.; 3], [1e-8, 0., 0., 0.]),
+            ([-2.; 3], [1., f32::NAN, 0., 0.]),
+            ([-2.; 3], [1., 0., f32::INFINITY, 0.]),
+            ([0., 0., f32::NEG_INFINITY], [1., 0., 0., 0.]),
             ([f32::NAN, -2.0, -2.0], [1.0, 0.0, 0.0, 0.0]),
             ([f32::INFINITY, -2.0, -2.0], [1.0, 0.0, 0.0, 0.0]),
         ] {
-            let source = gaussian(&[[0., 0., 0.]], logs, rotation);
+            let mut source = gaussian(&[[0., 0., 0.]], logs, rotation);
+            let stamp = source.stamp;
             assert!(matches!(
-                SoftClipPlan::preview(&source, SoftClipParams::new([-1.; 3], [1.; 3])),
+                source.soft_clip_world_box(SoftClipParams::new([-1.; 3], [1.; 3])),
                 Err(SoftClipError::InvalidGaussian { row: 0 })
             ));
+            assert_eq!(source.stamp, stamp);
+            assert_eq!(
+                source.log_scale(0).unwrap().map(f32::to_bits),
+                logs.map(f32::to_bits)
+            );
         }
     }
 }
