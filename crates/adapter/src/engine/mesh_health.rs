@@ -24,7 +24,11 @@ fn metric<T: std::fmt::Display>(metric: Metric<T>) -> String {
     }
 }
 
-pub(super) fn inspect(store: Option<&SceneStore>, id: Option<&str>) -> String {
+pub(super) fn inspect(
+    store: Option<&SceneStore>,
+    id: Option<&str>,
+    baseline: Option<&energon_domain::Mesh>,
+) -> String {
     let Some(id) = id else {
         return json_obj(&[
             ("ok", "true"),
@@ -54,6 +58,19 @@ pub(super) fn inspect(store: Option<&SceneStore>, id: Option<&str>) -> String {
     let rev = state.metadata(handle).expect("live mesh").rev;
     let Ok(report) = diagnose(mesh) else {
         return error_receipt("bad_args", 1);
+    };
+    let deviation = match super::mesh_deviation_evidence(mesh, baseline) {
+        super::Evidence::Exact(super::Reading::Metres(value)) => {
+            format!(r#"{{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"bounded","bounds":[{value},{value}]}}"#)
+        }
+        super::Evidence::Bounded {
+            lower: super::Reading::Metres(lower),
+            upper: super::Reading::Metres(upper),
+        } => format!(r#"{{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"bounded","bounds":[{lower},{upper}]}}"#),
+        super::Evidence::Sampled => r#"{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"sampled","value":null}"#.into(),
+        super::Evidence::Unchecked => r#"{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"unchecked","value":null}"#.into(),
+        super::Evidence::Undefined => r#"{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"undefined","value":null}"#.into(),
+        _ => r#"{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"unchecked","value":null}"#.into(),
     };
     json_obj(&[
         ("ok", "true"),
@@ -90,6 +107,7 @@ pub(super) fn inspect(store: Option<&SceneStore>, id: Option<&str>) -> String {
             &format!("{:?}", report.duplicate_faces),
         ),
         ("area_m2", &report.area_m2.to_string()),
+        ("deviation_max", &deviation),
         ("signed_volume_m3", &metric(report.signed_volume_m3)),
         ("volume_m3", &metric(report.volume_m3)),
         ("self_intersections", &metric(report.self_intersections)),

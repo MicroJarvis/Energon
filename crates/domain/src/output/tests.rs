@@ -6,7 +6,7 @@ use energon_core::{
     PAGE_BYTES,
     transaction::{Metadata, Options, Step},
 };
-use std::{fmt::Write as _, sync::Arc};
+use std::{fmt::Write as _, io::Write as _, sync::Arc};
 
 const SOURCE: &[u8] = include_bytes!("../../../../benchmarks/m0/negative/unknown_units.ply");
 const PLAN: &str = include_str!("../../../../benchmarks/m0/protocol/plan.json");
@@ -248,13 +248,22 @@ fn pv8_five_frozen_vectors_with_real_files() {
             revision("g1"),
             root.tx_id().unwrap()
         );
-        println!(
-            r#"{{"id":"PV8.{case}","result":{result},"evidence":{{"after":{after},"source":"{}","staged":{},"published":{},"reopened":{},"edits":[]}}}}"#,
+        let record = format!(
+            r#"{{"id":"PV8.{case}","result":{result},"evidence":{{"after":{after},"source":"{}","staged":{},"published":{},"reopened":{},"edits":[],"source_category":"controlled_test_process"}}}}"#,
             hex(&fs::read(f.dir.join("source.ply")).unwrap()),
             bytes(staged.as_deref()),
             bytes(fs::read(f.dir.join("out.ply")).ok().as_deref()),
             bytes(reopened.as_deref())
         );
+        println!("{record}");
+        if let Ok(path) = std::env::var("ENERGON_H1_PV8_EVIDENCE") {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            writeln!(file, "{record}").unwrap();
+        }
     }
     assert_eq!(count, 5);
 }

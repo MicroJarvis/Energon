@@ -59,12 +59,14 @@ struct Loaded {
     store: SceneStore,
     object: String,
     gaussian_doc: Option<GaussianPlyDocument>,
+    mesh_baseline: Option<energon_domain::Mesh>,
 }
 
 pub struct Dispatcher {
     session: String,
     store: Option<SceneStore>,
     gaussian_docs: HashMap<String, GaussianPlyDocument>,
+    mesh_baselines: HashMap<String, energon_domain::Mesh>,
     selections: BTreeMap<String, SelectionState>,
     receipts: HashMap<String, Receipt>,
     clip_maps: HashMap<String, String>,
@@ -234,6 +236,7 @@ impl Dispatcher {
             session: session.into(),
             store: None,
             gaussian_docs: HashMap::new(),
+            mesh_baselines: HashMap::new(),
             selections: BTreeMap::new(),
             receipts: HashMap::new(),
             clip_maps: HashMap::new(),
@@ -383,7 +386,11 @@ impl Dispatcher {
             };
         }
         if topic == Some(registry::MESH_HEALTH) {
-            return mesh_health::inspect(self.store.as_ref(), id);
+            return mesh_health::inspect(
+                self.store.as_ref(),
+                id,
+                id.and_then(|id| self.mesh_baselines.get(id)),
+            );
         }
         if let (Some("select"), Some(id)) = (topic, id) {
             let Some(state) = self.selections.get(id) else {
@@ -555,11 +562,23 @@ impl Dispatcher {
             // Evaluate both guards here so typed metric errors survive the
             // transaction boundary (Editor faults cannot express undefined).
             if let [A::Metric(metric), A::Compare(cmp), limit, tail @ ..] = step.args.as_slice() {
+                let baseline = root
+                    .state()
+                    .objects()
+                    .short_id(handle)
+                    .ok()
+                    .and_then(|id| self.mesh_baselines.get(id))
+                    .or_else(|| {
+                        loaded
+                            .as_ref()
+                            .and_then(|asset| asset.mesh_baseline.as_ref())
+                    });
                 let result = satisfies(
                     &root,
                     handle,
                     metric.name,
                     selection.as_ref(),
+                    baseline,
                     progress,
                     *cmp,
                     limit,
@@ -783,7 +802,10 @@ impl Dispatcher {
         if let Some(loaded) = loaded {
             self.store = Some(loaded.store);
             if let Some(document) = loaded.gaussian_doc {
-                self.gaussian_docs.insert(loaded.object, document);
+                self.gaussian_docs.insert(loaded.object.clone(), document);
+            }
+            if let Some(mesh) = loaded.mesh_baseline {
+                self.mesh_baselines.insert(loaded.object, mesh);
             }
         }
         for (id, object, frozen) in pending {
@@ -851,6 +873,7 @@ impl Dispatcher {
         let path = Path::new(path);
         let mut scene = Scene::default();
         let mut gaussian_doc = None;
+        let mut mesh_baseline = None;
         let handle = match kind {
             Kind::Mesh => {
                 let bytes = fs::read(path).map_err(|_| "io_failed")?;
@@ -861,6 +884,7 @@ impl Dispatcher {
                     energon_domain::read_mesh_ply_bytes(&bytes, &SourceTransform::identity())
                         .map_err(|_| "bad_args")?
                 };
+                mesh_baseline = Some(mesh.clone());
                 scene
                     .insert(Object::Mesh(mesh))
                     .map_err(|_| "resource_limit")?
@@ -893,6 +917,7 @@ impl Dispatcher {
             store,
             object,
             gaussian_doc,
+            mesh_baseline,
         })
     }
 
@@ -1111,6 +1136,21 @@ impl Dispatcher {
         };
         if result.get("ok") != Some(&Value::Bool(true))
             || result.get("render") != Some(&Value::String("ready".into()))
+            || result.get("backend") != Some(&Value::String("Metal".into()))
+            || result.get("mode") != Some(&Value::String(mode.clone()))
+            || result.get("views")
+                != Some(&Value::Array(
+                    names
+                        .iter()
+                        .map(|name| Value::String((*name).into()))
+                        .collect(),
+                ))
+            || result
+                .get("cameras")
+                .and_then(|value| value.array().ok())
+                .is_none_or(|cameras| cameras.len() != names.len())
+            || result.get("staged_readback") != Some(&Value::String("passed".into()))
+            || result.get("readback") != Some(&Value::String("passed".into()))
         {
             let code = result
                 .get("code")
@@ -1293,6 +1333,7 @@ fn floaters(
         handle,
         "fraction",
         Some(preview.selection()),
+        None,
         Progress::default(),
         Comparison::Le,
         limit,
@@ -1504,11 +1545,13 @@ fn soft_clip_error_code(error: energon_domain::SoftClipError) -> &'static str {
 
 type SceneRoot = energon_domain::Root<energon_domain::Mesh, energon_domain::Gaussians>;
 
+#[allow(clippy::too_many_arguments)]
 fn satisfies(
     root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
     name: &str,
     selection: Option<&FrozenSelection>,
+    mesh_baseline: Option<&energon_domain::Mesh>,
     progress: Progress,
     cmp: Comparison,
     limit: &A,
@@ -1516,6 +1559,24 @@ fn satisfies(
     use plan::Code::{BadArgs, Unsupported};
     let object = root.state().objects().get(handle).map_err(|_| BadArgs)?;
     let count = root.state().active_count(handle).ok_or(BadArgs)? as u64;
+    let expected = match *limit {
+        A::Count(n) => Reading::Count(n),
+        A::Ratio {
+            numerator,
+            denominator,
+        } => Reading::Ratio {
+            numerator,
+            denominator,
+        },
+        A::Metres(v) => Reading::Metres(v),
+        _ => return Err(BadArgs),
+    };
+    if name == "deviation_max" {
+        let Object::Mesh(mesh) = object else {
+            return Err(BadArgs);
+        };
+        return mesh_deviation_evidence(mesh, mesh_baseline).satisfies(cmp, expected);
+    }
     let actual = match (name, object) {
         ("vertices", Object::Mesh(_)) => {
             Reading::Count(progress.mesh_counts.map_or(count, |v| v.0))
@@ -1546,18 +1607,83 @@ fn satisfies(
         },
         _ => return Err(Unsupported),
     };
-    let expected = match *limit {
-        A::Count(n) => Reading::Count(n),
-        A::Ratio {
-            numerator,
-            denominator,
-        } => Reading::Ratio {
-            numerator,
-            denominator,
-        },
-        _ => return Err(BadArgs),
-    };
     Evidence::Exact(actual).satisfies(cmp, expected)
+}
+
+fn mesh_deviation_evidence(
+    current: &energon_domain::Mesh,
+    baseline: Option<&energon_domain::Mesh>,
+) -> Evidence {
+    let Some(baseline) = baseline else {
+        return Evidence::Unchecked;
+    };
+    let source_vertices: Vec<[f64; 3]> = baseline
+        .vertices()
+        .iter()
+        .filter_map(|row| baseline.position(row).ok())
+        .map(|p| p.map(f64::from))
+        .collect();
+    let result_vertices: Vec<[f64; 3]> = current
+        .vertices()
+        .iter()
+        .filter_map(|row| current.position(row).ok())
+        .map(|p| p.map(f64::from))
+        .collect();
+    if source_vertices.is_empty() || result_vertices.is_empty() {
+        return Evidence::Undefined;
+    }
+    if source_vertices == result_vertices {
+        return Evidence::Exact(Reading::Metres(0.0));
+    }
+    // Large meshes use the production sampling path. A sampled maximum is
+    // deliberately never promoted to a global bound by Evidence::satisfies.
+    if source_vertices.len().max(result_vertices.len()) > 100_000 {
+        return Evidence::Sampled;
+    }
+    let directed = |from: &[[f64; 3]], to: &[[f64; 3]]| -> f64 {
+        from.iter()
+            .map(|a| {
+                to.iter()
+                    .map(|b| {
+                        let dx = a[0] - b[0];
+                        let dy = a[1] - b[1];
+                        let dz = a[2] - b[2];
+                        (dx * dx + dy * dy + dz * dz).sqrt()
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .fold(0.0, f64::max)
+    };
+    let lower = directed(&source_vertices, &result_vertices)
+        .max(directed(&result_vertices, &source_vertices));
+    let edge_bound = |mesh: &energon_domain::Mesh| -> f64 {
+        mesh.faces()
+            .iter()
+            .filter_map(|face| mesh.triangle(face).ok())
+            .map(|[a, b, c]| {
+                let points = [a, b, c]
+                    .into_iter()
+                    .filter_map(|row| mesh.position(row).ok())
+                    .map(|p| p.map(f64::from))
+                    .collect::<Vec<_>>();
+                let mut max_edge: f64 = 0.0;
+                for i in 0..points.len() {
+                    for j in i + 1..points.len() {
+                        let dx = points[i][0] - points[j][0];
+                        let dy = points[i][1] - points[j][1];
+                        let dz = points[i][2] - points[j][2];
+                        max_edge = max_edge.max((dx * dx + dy * dy + dz * dz).sqrt());
+                    }
+                }
+                max_edge
+            })
+            .fold(0.0, f64::max)
+    };
+    let upper = lower + edge_bound(baseline) + edge_bound(current);
+    Evidence::Bounded {
+        lower: Reading::Metres(lower),
+        upper: Reading::Metres(upper.max(lower)),
+    }
 }
 
 fn changed_count(
