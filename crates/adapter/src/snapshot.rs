@@ -193,7 +193,7 @@ impl State {
                     }
                     scope = metric.scope;
                 }
-                A::Metres(_) if !target.units_known => return Err(UnitUnknown),
+                A::Metres(_) | A::Point(_) if !target.units_known => return Err(UnitUnknown),
                 A::Predicate { field, .. } if field != "opacity" && !target.units_known => {
                     return Err(UnitUnknown);
                 }
@@ -222,11 +222,20 @@ impl State {
                 | Op::MoveSelectionX
                 | Op::Delete
                 | Op::Rename
+                | Op::ClipBox
                 | Op::Simplify
                 | Op::Tint
                 | Op::Opacity,
                 _,
             ) => {
+                // Whole-surface clipping never silently widens a selection.
+                if command.op == Op::ClipBox && self.selection.is_some() {
+                    return Err(if self.selection == Some(true) {
+                        EmptySelection
+                    } else {
+                        BadArgs
+                    });
+                }
                 // An empty selection may deliberately be protected by a
                 // guard. Check it at execution only if the branch runs.
                 if self.branch.is_none()

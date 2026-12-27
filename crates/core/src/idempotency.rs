@@ -80,6 +80,7 @@ impl Status {
             Fault::StaleRev => "stale_rev",
             Fault::ResourceLimit | Fault::Storage(StorageError::IdExhausted) => "resource_limit",
             Fault::Cancelled => "cancelled",
+            Fault::EmptySelection => "empty_selection",
             Fault::AssertFailed => "assert_failed",
             Fault::InvalidPlan | Fault::InvalidField | Fault::Storage(_) => "bad_args",
         };

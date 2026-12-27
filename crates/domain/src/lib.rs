@@ -52,7 +52,7 @@ pub use gaussian_ply::{
     write_gaussian_ply_document_writer, write_gaussian_ply_path, write_gaussian_ply_writer,
 };
 pub use gaussians::{GaussianColumns, Gaussians};
-pub use mesh::{Mesh, MeshColumns};
+pub use mesh::{Mesh, MeshColumns, clip as mesh_clip};
 pub use obj::{
     MeshObjError, ObjNames, ObjProblem, read_mesh_obj_bytes, read_mesh_obj_reader,
     write_mesh_obj_bytes, write_mesh_obj_writer,

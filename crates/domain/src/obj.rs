@@ -149,6 +149,7 @@ impl Mesh {
 
 // Keep original binary64 rows in pairs of B1 32-bit columns. This preserves
 // decimal OBJ precision without bypassing the transaction data-page budget.
+#[derive(Clone)]
 struct Exact<const N: usize> {
     axes: [[Column<u32>; 2]; N],
 }
@@ -182,13 +183,13 @@ impl<const N: usize> Exact<N> {
 
 // Remember which declaration started each scope, even if a new
 // object has the same name or a group is explicitly reset.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Scope {
     declaration: Option<(&'static str, Arc<str>)>,
     state: ObjNames,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Source {
     // A zero shift lets each new import choose its own live anchor.
     automatic_shift: bool,
@@ -217,6 +218,47 @@ impl Source {
             .chain(&self.vn)
         {
             pages.extend(column.page_ids());
+        }
+    }
+}
+
+// Topology edits retain original decimal tables and name declarations.
+// Only the live corner references are rebuilt in the new face order.
+impl Source {
+    pub(crate) fn reset_corners(&mut self) {
+        for ids in [&mut self.vt, &mut self.vn].into_iter().flatten() {
+            *ids = Column::default();
+        }
+    }
+
+    pub(crate) fn append_position(&mut self, point: [f64; 3]) {
+        self.positions.push(point);
+        if let Some(bits) = &mut self.inexact {
+            bits.extend_from_slice(&[0]);
+        }
+    }
+
+    pub(crate) fn append_uv(&mut self, value: [f32; 2]) -> std::result::Result<u32, crate::Fault> {
+        let id = crate::row_count(self.uv.len() + 1).map_err(|_| crate::Fault::ResourceLimit)? - 1;
+        self.uv.push(value.map(f64::from));
+        Ok(id)
+    }
+
+    pub(crate) fn append_normal(
+        &mut self,
+        value: [f64; 3],
+    ) -> std::result::Result<u32, crate::Fault> {
+        let id =
+            crate::row_count(self.normals.len() + 1).map_err(|_| crate::Fault::ResourceLimit)? - 1;
+        self.normals.push(value);
+        Ok(id)
+    }
+
+    pub(crate) fn append_corner(&mut self, refs: (Option<u32>, Option<u32>)) {
+        for (col, id) in [(&mut self.vt, refs.0), (&mut self.vn, refs.1)] {
+            if let Some(col) = col {
+                col.extend_from_slice(&[id.expect("OBJ layout")]);
+            }
         }
     }
 }

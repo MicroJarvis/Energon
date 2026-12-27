@@ -1,3 +1,4 @@
+pub mod clip;
 pub(crate) mod frame;
 
 use crate::{Field, SourceTransform};
@@ -25,6 +26,7 @@ pub struct MeshColumns {
 
 /// Original rows stay aligned with physical vertex IDs across deletions and history.
 /// OBJ decimal input and transformed PLY retain source data across f32 conversion.
+#[derive(Clone)]
 pub(crate) struct MeshSource {
     pub transform: SourceTransform,
     pub diagonal_m: f64,

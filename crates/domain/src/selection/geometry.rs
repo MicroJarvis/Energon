@@ -2,7 +2,7 @@
 //! face, so one page summary serves both centroid and intersection queries.
 //! Keep origin shift separate until the exact comparison.
 
-mod integer;
+pub(crate) mod integer;
 use integer::{Int, Unit};
 
 pub(super) type Point = [f64; 3];
@@ -160,22 +160,22 @@ fn sphere_filter(p: Point, c: Point, r: f64) -> Option<bool> {
     }
 }
 
-type Vector = [Int; 3];
+pub(crate) type Vector = [Int; 3];
 
 fn square(v: &Int) -> Int {
     v * v
 }
 
-fn sub(a: &Vector, b: &Vector) -> Vector {
+pub(crate) fn sub(a: &Vector, b: &Vector) -> Vector {
     std::array::from_fn(|i| &a[i] - &b[i])
 }
 
-fn dot(a: &Vector, b: &Vector) -> Int {
+pub(crate) fn dot(a: &Vector, b: &Vector) -> Int {
     let xy = &(&a[0] * &b[0]) + &(&a[1] * &b[1]);
     &xy + &(&a[2] * &b[2])
 }
 
-fn cross(a: &Vector, b: &Vector) -> Vector {
+pub(crate) fn cross(a: &Vector, b: &Vector) -> Vector {
     std::array::from_fn(|i| {
         let (j, k) = ((i + 1) % 3, (i + 2) % 3);
         &(&a[j] * &b[k]) - &(&a[k] * &b[j])

@@ -137,3 +137,18 @@ python3 -B tools/check_mesh_health.py target/release/energon
 ENERGON_D5_BIN_DIR="$PWD/target/release" cargo test --locked --offline --workspace --all-targets --release --no-fail-fast -- --include-ignored --test-threads=1
 cargo test --locked --offline --workspace --release --doc
 ```
+
+## M0-F2 网格闭盒裁切
+
+在同一 CLI JSONL 或 MCP 会话内，先用 `inspect` 查询 `mesh.clip_box`。操作接收两个世界坐标三元组，依次为各轴下界和上界，数值单位为米，也接受显式长度字符串。对已加载网格发起的管道可以写成 `m1@1 | mesh.clip_box([-1,-2,-2],[1,2,2])`。以下 CLI 示例直接加载 M03-1，执行裁切，再查询 F1 实测值及映射。
+
+```jsonl
+{"tool":"eval","args":{"key":"cut","p":[{"op":"load","args":["M03-1.obj","mesh"]},{"op":"mesh.clip_box","args":[[-1,-2,-2],[1,2,2]]},{"op":"assert","args":["faces","==",202000]}]}}
+{"tool":"inspect","args":{"topic":"mesh.health","id":"m1"}}
+{"tool":"inspect","args":{"topic":"mesh.clip_box","id":"cut"}}
+```
+
+- 作用于整张网格，拒绝带选区的调用。上下界可相等。闭盒包含贴面和共面部分，跨界三角形逐平面求交并保持输入绕序，切口始终开放。只接触一点或一条边的跨界面、跨界零面积面不生成新面。盒内原面保持原样。无保留面时返回 `empty_selection`，完全包含时为 `unchanged`。两者均不新增历史。
+- 以存储的 f32 局部坐标和 f64 世界原点为准，判交用整数重心坐标，先精确加权再转换，落在两个 f32 之间的切面向盒内舍入。不可表示的边界、非有限输入和无法归一化的插值法线会使批次失败。共享边只创建一个几何交点，各面独立插值多套 UV 和角法线，顶点法线归一化，RGB 按通道就近取整，子面继承组和材质。保留 OBJ 角索引接缝和源坐标导出信息。
+- 成功回执中 `clips` 逐步列出步号、局部裁切和完全移除的原面数、新增和移除的顶点数以及结果面数和顶点数。一次裁切的 `changed` 是前四项计数之和。使用原 eval 键查询同会话的完整映射。各步相对于该步输入，物理 ID 均从 0 开始。`face_sources[结果面]` 给出原面，重复项表示拆分。`removed_faces`、`removed_vertices` 记录消失成员，保留顶点 ID 不变。`new_vertices` 给出新 ID、来源三角形的三个顶点和对应重心权重（f64 近似值）。拓扑改变后原选区失效。映射与回执一样可在撤销重做后按原键回读。
+- 同批的 `move_x`、连续裁切和面数、顶点数断言读取私有工作版本。提交只推进一次版本，后续断言失败丢弃整个草稿。发布到新文件时按 C5 规则用 `mesh-v1` 校验源格式。测试使用上节的语料与四入口环境，单独运行可用 `cargo test --locked --offline -p energon-domain --test mesh_clip -- --include-ignored --test-threads=1`。

@@ -3,6 +3,7 @@
 #[allow(dead_code)]
 #[path = "../../src/json.rs"]
 mod json;
+mod mesh_clip;
 mod mesh_health;
 
 use json::{Reader, Value};

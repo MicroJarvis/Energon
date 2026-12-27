@@ -28,11 +28,17 @@ fn parts(x: f64) -> (u64, u32) {
     (mantissa >> zeros, exponent.saturating_sub(1) + zeros)
 }
 
-pub(super) struct Unit(u32);
+pub(crate) struct Unit(u32);
 
 impl Unit {
     pub fn common(values: impl Iterator<Item = f64>) -> Self {
         Self(values.map(|x| parts(x).1).min().unwrap_or(u32::MAX))
+    }
+
+    pub(crate) fn value(&self, numerator: &Int, denominator: &Int) -> f64 {
+        let (top, a) = numerator.scaled();
+        let (bottom, b) = denominator.scaled();
+        top / bottom * 2f64.powi(a - b + self.0 as i32 - 1074)
     }
 
     pub fn length(&self, x: f64) -> Int {
@@ -54,7 +60,7 @@ impl Unit {
 }
 
 #[derive(Clone)]
-pub(super) enum Int {
+pub(crate) enum Int {
     Small(i128),
     Wide(bool, Vec<u64>),
 }
@@ -80,6 +86,31 @@ impl Int {
 
     pub fn zero(&self) -> bool {
         matches!(self, Self::Small(0))
+    }
+
+    // Keep a separate exponent for determinants wider than binary64.
+    // No cancellation occurs after extracting the leading words.
+    fn scaled(&self) -> (f64, i32) {
+        match self {
+            Self::Small(n) => (*n as f64, 0),
+            Self::Wide(negative, words) => {
+                let start = words.len().saturating_sub(2);
+                let top = words[start..]
+                    .iter()
+                    .rev()
+                    .fold(0u128, |v, &w| (v << 64) | w as u128);
+                (
+                    (if *negative { -1. } else { 1. }) * top as f64,
+                    (64 * start) as i32,
+                )
+            }
+        }
+    }
+
+    pub(crate) fn ratio(&self, denominator: &Self) -> f64 {
+        let (top, a) = self.scaled();
+        let (bottom, b) = denominator.scaled();
+        top / bottom * 2f64.powi(a - b)
     }
 
     fn words(&self) -> Vec<u64> {

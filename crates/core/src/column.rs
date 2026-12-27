@@ -3,9 +3,9 @@
 
 use crate::StorageError;
 use std::{
-    marker::PhantomData,
+    hash::{Hash, Hasher},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -35,9 +35,10 @@ struct Page<T>([T; PAGE_LEN]);
 // state or a history index would miss outstanding clones of individual columns.
 struct Allocation<T> {
     data: Box<Page<T>>,
-    charge: Option<Charge>,
+    charge: OnceLock<Charge>,
 }
 
+#[derive(Debug)]
 struct Charge(Arc<AtomicUsize>);
 
 impl Drop for Charge {
@@ -52,7 +53,7 @@ impl<T: Clone> Clone for Allocation<T> {
         // destinations it publishes, never a detached caller's private copy.
         Self {
             data: self.data.clone(),
-            charge: None,
+            charge: OnceLock::new(),
         }
     }
 }
@@ -61,15 +62,47 @@ impl<T: Copy> Allocation<T> {
     fn filled(value: T) -> Arc<Self> {
         Arc::new(Self {
             data: Box::new(Page([value; PAGE_LEN])),
-            charge: None,
+            charge: OnceLock::new(),
         })
     }
 }
 
 /// A physical allocation, comparable across columns, including active masks.
 /// Only meaningful while the borrowed roots are live. Never serialize this key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PageId<'a>(usize, PhantomData<&'a ()>);
+#[derive(Clone, Copy, Debug)]
+pub struct PageId<'a>(&'a dyn PageCharge);
+
+trait PageCharge: std::fmt::Debug + Send + Sync {
+    fn track(&self, resident: &Arc<AtomicUsize>);
+}
+
+impl PageCharge for OnceLock<Charge> {
+    fn track(&self, resident: &Arc<AtomicUsize>) {
+        self.get_or_init(|| {
+            resident.fetch_add(PAGE_BYTES, Ordering::Relaxed);
+            Charge(resident.clone())
+        });
+    }
+}
+
+impl PartialEq for PageId<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::addr_eq(self.0, other.0)
+    }
+}
+impl Eq for PageId<'_> {}
+impl Hash for PageId<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::ptr::from_ref(self.0).addr().hash(state);
+    }
+}
+
+impl PageId<'_> {
+    // Track a new topology page even if the operation shared it between columns.
+    pub(crate) fn track(self, resident: &Arc<AtomicUsize>) {
+        self.0.track(resident);
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct Column<T: Scalar> {
@@ -111,9 +144,7 @@ impl<T: Scalar> Column<T> {
     }
 
     pub fn page_ids(&self) -> impl ExactSizeIterator<Item = PageId<'_>> {
-        self.pages
-            .iter()
-            .map(|p| PageId(Arc::as_ptr(p) as usize, PhantomData))
+        self.pages.iter().map(|p| PageId(&p.charge))
     }
 
     pub fn get(&self, row: usize) -> Result<T, StorageError> {

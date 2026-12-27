@@ -6,7 +6,7 @@ pub const MAX_STEPS: usize = 64;
 pub const RATIO_PLACES: u32 = 18;
 pub const TOOLS: [&str; 4] = ["inspect", "eval", "tx", "output"];
 pub const MESH_HEALTH: &str = "mesh.health";
-pub const CAPABILITIES: [&str; 3] = ["eval.output", "gs.floaters", MESH_HEALTH];
+pub const CAPABILITIES: [&str; 4] = ["eval.output", "gs.floaters", MESH_HEALTH, "mesh.clip_box"];
 
 /// Read-only inspection topics do not add operations to the edit grammar.
 pub fn inspect_topic(name: &str) -> bool {
@@ -77,6 +77,7 @@ pub enum Parameter {
     EditScope,
     /// Signed finite canonical metres or a string with a length unit.
     Distance,
+    Point,
     /// Dimensionless finite scalar in 0..=f64::MAX.
     NonnegativeGain,
     /// Dimensionless exact decimal in [0, 1], up to RATIO_PLACES.
@@ -152,6 +153,7 @@ commands! {
     Delete, "delete", Selection, Mixed, "select", true, [];
     MoveX, "move_x", Object, Mesh, "deform", true, [Distance];
     MoveSelectionX, "move_x", Selection, Mesh, "deform", true, [SelectionLiteral, Distance];
+    ClipBox, "mesh.clip_box", Object, Mesh, "mesh.clip_box", true, [Point, Point];
     Simplify, "mesh.simplify", Object, Mesh, "mesh.simplify", true, [PositiveU32];
     Opacity, "gs.opacity", Object, Gaussian, "gs", true, [EditScope, NormalizedOpacity];
     Tint, "tint", Object, Gaussian, "gs", true, [Distance, Distance, NonnegativeGain, NonnegativeGain];

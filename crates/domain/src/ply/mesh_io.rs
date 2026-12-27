@@ -390,11 +390,23 @@ impl Layout {
         let vertices = mesh.vertices().iter().count();
         let faces = mesh.faces().iter().count();
         if let Some(layout) = mesh.source.ply_layout {
-            // Compaction can only decrease indices, so the original integer
-            // widths remain sufficient after vertex and face deletion.
+            // New intersections may exceed the source index width.
+            let max = match layout.index {
+                Ty::Char => i8::MAX as usize,
+                Ty::UChar => u8::MAX as usize,
+                Ty::Short => i16::MAX as usize,
+                Ty::UShort => u16::MAX as usize,
+                Ty::Int => i32::MAX as usize,
+                _ => u32::MAX as usize,
+            };
             return Self {
                 vertices,
                 faces,
+                index: if vertices.saturating_sub(1) > max {
+                    Ty::UInt
+                } else {
+                    layout.index
+                },
                 ..layout
             };
         }

@@ -1,10 +1,7 @@
 #[cfg(test)]
 use super::Page;
-use super::{Allocation, Charge, Column, PAGE_BYTES, PAGE_LEN, Scalar};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use super::{Allocation, Column, PAGE_BYTES, PAGE_LEN, PageCharge, Scalar};
+use std::sync::{Arc, atomic::AtomicUsize};
 
 /// A private destination page. Only the transaction can construct it. The
 /// asset installs it into the same column from which it was derived.
@@ -15,6 +12,7 @@ pub struct PagePatch<T: Scalar> {
     resident: Option<Arc<AtomicUsize>>,
 }
 
+#[derive(Clone)]
 enum Data<T> {
     Sparse(Vec<(u16, T)>),
     Dense(Arc<Allocation<T>>),
@@ -26,6 +24,15 @@ impl<T: Scalar> PagePatch<T> {
             index,
             data: Data::Sparse(Vec::new()),
             differences: 0,
+            resident: None,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Self {
+        Self {
+            index: self.index,
+            data: self.data.clone(),
+            differences: self.differences,
             resident: None,
         }
     }
@@ -101,9 +108,7 @@ impl<T: Scalar> PagePatch<T> {
             }
         }
         if let Some(counter) = self.resident {
-            let dest = Arc::get_mut(page).expect("private destination page");
-            counter.fetch_add(PAGE_BYTES, Ordering::Relaxed);
-            dest.charge = Some(Charge(counter));
+            page.charge.track(&counter);
         }
     }
 }

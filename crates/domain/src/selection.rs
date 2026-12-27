@@ -7,7 +7,7 @@
 //! shift. Screen IDs come from a caller's explicit visibility pass.
 //! No global "current selection", automatic re-query or domain conversion.
 
-mod geometry;
+pub(crate) mod geometry;
 mod query;
 mod rebind;
 #[cfg(test)]

@@ -1,0 +1,159 @@
+use super::{Client, Value, compare_routes, fs, parse, reject};
+
+const HEALTH: &str = r#"{"topic":"mesh.health","id":"m1"}"#;
+const MAP: &str = r#"{"topic":"mesh.clip_box","id":"cut"}"#;
+const INPUT: &str =
+    "v -1 0 0\nv 1 0 0\nv 1 2 0\nvt 0 0\nvt 1 0\nvt 1 1\nvn 0 0 1\ng wall\nf 1/1/1 2/2/1 3/3/1\n";
+
+#[test]
+fn mesh_clip_transaction_mapping_export_and_keyed_history() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        fs::write(c.dir.join("in.obj"), INPUT).unwrap();
+        let load = [("load", r#""in.obj","mesh""#.into())];
+        assert_eq!(
+            c.eval("load", &load, "").object().unwrap()["ok"],
+            Value::Bool(true)
+        );
+        let on = ("on", r#""m1",1"#.into());
+        let clip = ("mesh.clip_box", r#"[0,-2,-2],["200cm",2,2]"#.into());
+        let before = c.transcript.len();
+        c.call("inspect", "{}");
+        for (i, args) in ["[3,0,0],[2,0,0]", "[0,0],[2,2,2]", "[0,0,0],[2,true,2]"]
+            .into_iter()
+            .enumerate()
+        {
+            reject(
+                c.eval(
+                    &format!("bad{i}"),
+                    &[on.clone(), ("mesh.clip_box", args.into())],
+                    "",
+                ),
+                "bad_args",
+                2,
+                "aborted",
+            );
+        }
+        reject(
+            c.eval(
+                "empty",
+                &[on.clone(), ("mesh.clip_box", "[1,0,0],[2,2,2]".into())],
+                "",
+            ),
+            "empty_selection",
+            2,
+            "aborted",
+        );
+        reject(
+            c.eval(
+                "fail",
+                &[
+                    on.clone(),
+                    clip.clone(),
+                    ("assert", r#""faces","==",1"#.into()),
+                ],
+                "",
+            ),
+            "assert_failed",
+            3,
+            "rolled_back",
+        );
+        reject(
+            c.call("inspect", r#"{"topic":"mesh.clip_box","id":"fail"}"#),
+            "bad_args",
+            1,
+            "aborted",
+        );
+        c.call("inspect", "{}");
+        assert_eq!(c.transcript[before], *c.transcript.last().unwrap());
+        let ops = [
+            on,
+            clip.clone(),
+            ("assert", r#""faces","==",2"#.into()),
+            ("assert", r#""vertices","==",4"#.into()),
+            ("assert", r#""changed","==",4"#.into()),
+        ];
+        let child =
+            r#","output":{"key":"out","kind":"export","q":{"path":"out.obj","verify":"mesh-v1"}}"#;
+        let committed = c.transcript.len();
+        let r = c.eval("cut", &ops, child).object().unwrap();
+        assert_eq!(r["scene"].text().unwrap(), "committed");
+        assert_eq!(r["tx"].text().unwrap(), "t1");
+        assert_eq!(r["revisions"], parse(r#"{"m1":2}"#));
+        assert_eq!(
+            r["clips"],
+            parse(
+                r#"[{"step":2,"clipped_faces":1,"removed_faces":0,"new_vertices":2,"removed_vertices":1,"faces":2,"vertices":4}]"#
+            )
+        );
+        assert_eq!(
+            r["output"].object().unwrap()["readback"].text().unwrap(),
+            "passed"
+        );
+        let bytes = fs::read(c.dir.join("out.obj")).unwrap();
+        let map = c.transcript.len();
+        let info = c.call("inspect", MAP).object().unwrap()["clips"]
+            .array()
+            .unwrap()[0]
+            .object()
+            .unwrap();
+        assert_eq!(info["face_sources"], parse("[0,0]"));
+        assert_eq!(info["removed_vertices"], parse("[0]"));
+        assert_eq!(info["new_vertices"].array().unwrap().len(), 2);
+        assert_eq!(
+            c.call("inspect", HEALTH).object().unwrap()["area_m2"],
+            parse("1.5")
+        );
+        let undo = r#"{"key":"undo","action":"undo","head":"t1"}"#;
+        let u = c.transcript.len();
+        assert_eq!(
+            c.call("tx", undo).object().unwrap()["tx"].text().unwrap(),
+            "t2"
+        );
+        assert_eq!(
+            c.call("inspect", HEALTH).object().unwrap()["area_m2"],
+            parse("2")
+        );
+        let noop = [
+            ("on", r#""m1",3"#.into()),
+            ("mesh.clip_box", "[-1,-2,-2],[1,2,2]".into()),
+        ];
+        assert_eq!(
+            c.eval("noop", &noop, "").object().unwrap()["scene"]
+                .text()
+                .unwrap(),
+            "unchanged"
+        );
+        c.call("tx", undo);
+        assert_eq!(c.transcript[u], *c.transcript.last().unwrap());
+        let redo = r#"{"key":"redo","action":"redo","head":"t2"}"#;
+        for _ in 0..2 {
+            assert_eq!(
+                c.call("tx", redo).object().unwrap()["tx"].text().unwrap(),
+                "t3"
+            );
+        }
+        c.eval("cut", &ops, child);
+        assert_eq!(c.transcript[committed], *c.transcript.last().unwrap());
+        c.receipt("cut");
+        assert_eq!(c.transcript[committed], *c.transcript.last().unwrap());
+        c.call("inspect", MAP);
+        assert_eq!(c.transcript[map], *c.transcript.last().unwrap());
+        let replay = c.call("inspect", HEALTH).object().unwrap();
+        assert_eq!(replay["area_m2"], parse("1.5"));
+        assert_eq!(replay["src"].text().unwrap(), "m1@4");
+        let r = c
+            .eval("again", &[("on", r#""m1",4"#.into()), clip], "")
+            .object()
+            .unwrap();
+        assert_eq!(r["changed"], parse("0"));
+        assert_eq!(
+            c.call("inspect", "{}").object().unwrap()["tx"]
+                .text()
+                .unwrap(),
+            "t3"
+        );
+        assert_eq!(fs::read(c.dir.join("out.obj")).unwrap(), bytes);
+        (c.finish(), bytes)
+    });
+}

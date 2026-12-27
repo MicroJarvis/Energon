@@ -1,4 +1,4 @@
-//! Fixed-topology scene transactions. Multiple plans may pin a root while a
+//! Scene transactions. Multiple plans may pin a root while a
 //! single writer publishes under the store lock. A plan can only access its
 //! declared targets. Every step, including an `on`, has a one-based index.
 //!
@@ -78,6 +78,7 @@ pub enum Fault {
     ResourceLimit,
     Cancelled,
     AssertFailed,
+    EmptySelection,
     InvalidField,
     History(HistoryError),
     Storage(StorageError),
@@ -325,7 +326,7 @@ impl<M, G> Drop for Lease<'_, M, G> {
 
 struct Draft<'a, M: Asset, G> {
     // Field drop order keeps the lease charged until every private page is gone.
-    changes: Changes<M::Field>,
+    changes: Changes<M::Field, M>,
     lease: Lease<'a, M, G>,
 }
 

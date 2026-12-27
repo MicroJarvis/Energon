@@ -808,3 +808,30 @@ fn supported_limits_and_reversed_key_order() {
     let malformed = r#"{"op":"when","args":["missing","==",0,[{"op":"move_x","args":[NaN]}]]}"#;
     reject(&batch(&[M, malformed]), Unsupported, 2);
 }
+
+#[test]
+fn mesh_clip_never_widens_a_selection_or_assumes_units() {
+    let mut ctx = scene();
+    let clip = r#"{"op":"mesh.clip_box","args":[[-1,-2,-2],[1,2,2]]}"#;
+    reject(&batch(&[G, clip]), BadArgs, 2);
+    let selection = ctx.selections.get_mut("s1").unwrap();
+    selection.object = "m1".into();
+    selection.domain = Domain::Face;
+    selection.rev = 4;
+    for (empty, code) in [(true, EmptySelection), (false, BadArgs)] {
+        ctx.selections.get_mut("s1").unwrap().empty = empty;
+        let err = preflight(&batch(&[M, USE, clip]), &ctx).unwrap_err();
+        assert_eq!(
+            err,
+            Error {
+                code,
+                first_error_step: 3
+            }
+        );
+    }
+    ctx.objects.get_mut("m1").unwrap().units_known = false;
+    assert_eq!(
+        preflight(&batch(&[M, clip]), &ctx).unwrap_err().code,
+        UnitUnknown
+    );
+}

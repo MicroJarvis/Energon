@@ -1,6 +1,7 @@
 //! Shared process adapters for the four-entry protocol.
 //! The transport is deliberately small and dependency-free. Both the CLI JSONL
 //! loop and the MCP JSON-RPC loop call the same Dispatcher.
+mod mesh_clip;
 mod mesh_health;
 
 use crate::{
@@ -57,6 +58,7 @@ pub struct Dispatcher {
     gaussian_docs: HashMap<String, GaussianPlyDocument>,
     selections: BTreeMap<String, SelectionState>,
     receipts: HashMap<String, Receipt>,
+    clip_maps: HashMap<String, String>,
     next_selection: u64,
 }
 
@@ -88,6 +90,7 @@ impl Dispatcher {
             gaussian_docs: HashMap::new(),
             selections: BTreeMap::new(),
             receipts: HashMap::new(),
+            clip_maps: HashMap::new(),
             next_selection: 1,
         }
     }
@@ -231,6 +234,16 @@ impl Dispatcher {
                 |r| r.body.clone(),
             );
         }
+        if topic == Some("mesh.clip_box") {
+            return match id {
+                None => mesh_clip::HELP.into(),
+                Some(key) => self
+                    .clip_maps
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| error_receipt("bad_args", 1)),
+            };
+        }
         if topic == Some(registry::MESH_HEALTH) {
             return mesh_health::inspect(self.store.as_ref(), id);
         }
@@ -372,6 +385,7 @@ impl Dispatcher {
         let mut pending = Vec::new();
         let mut skip = 0usize;
         let mut progress = Progress::default();
+        let mut clips = mesh_clip::Receipts::default();
         for (index, (step, target)) in plan.steps().iter().zip(effective).enumerate() {
             let step_number = index + 1;
             if matches!(target, Step::On(..)) || skip > 0 {
@@ -486,12 +500,29 @@ impl Dispatcher {
                     step_number,
                 );
             }
-            let result = batch
-                .step(|editor| execute_real_step(editor, step, handle, selection.as_ref(), &root));
+            let result = batch.step(|editor| {
+                if let [A::Point(lo), A::Point(hi)] = step.args.as_slice() {
+                    let report = editor
+                        .edit_mesh(|mesh| energon_domain::mesh_clip::clip_box(mesh, *lo, *hi))?;
+                    progress.changed += report.changed() as u64;
+                    progress.mesh_counts =
+                        Some((report.vertices as u64, report.face_sources.len() as u64));
+                    clips.push(step_number, report);
+                    Ok(())
+                } else {
+                    execute_real_step(editor, step, handle, selection.as_ref(), &root)
+                }
+            });
             match result {
                 Ok(next) => {
                     batch = next;
-                    let count = changed_count(step, selection.as_ref(), &root, handle);
+                    let count = if let (Op::MoveX, Some((n, _))) =
+                        (step.command.op, progress.mesh_counts)
+                    {
+                        n
+                    } else {
+                        changed_count(step, selection.as_ref(), &root, handle)
+                    };
                     progress.changed += count;
                     if step.command.op == Op::Delete {
                         progress.deleted += count;
@@ -528,6 +559,9 @@ impl Dispatcher {
             );
             self.next_selection += 1;
         }
+        if let Some(map) = clips.mapping() {
+            self.clip_maps.insert(key.into(), map);
+        }
         let Some(commit) = status.committed() else {
             if let Some(preview) = preview {
                 return preview;
@@ -535,14 +569,14 @@ impl Dispatcher {
             if output.is_some()
                 && let Status::Unchanged(reason) = status
             {
-                return format!(
+                return clips.attach(format!(
                     r#"{{"ok":true,"scene":"unchanged","changed":0,"why":"{reason:?}"}}"#
-                );
+                ));
             }
-            return self.status_body(status, 1);
+            return clips.attach(self.status_body(status, 1));
         };
         let Some(child) = output else {
-            return self.status_body(status, 1);
+            return clips.attach(self.status_body(status, 1));
         };
 
         // D4 admits one loaded asset. Use the original handle-to-name
@@ -570,7 +604,7 @@ impl Dispatcher {
                 verify: child.verify,
             },
         });
-        combine(self.status_body(status, 1), result)
+        clips.attach(combine(self.status_body(status, 1), result))
     }
 
     fn load_asset(&self, path: &str, kind: Kind, world: bool) -> Result<Loaded, &'static str> {
@@ -879,6 +913,7 @@ fn make_selection(
 struct Progress {
     changed: u64,
     deleted: u64,
+    mesh_counts: Option<(u64, u64)>,
 }
 
 fn execute_real_step(
@@ -909,14 +944,7 @@ fn execute_real_step(
             let [A::Metres(distance)] = step.args.as_slice() else {
                 return Err(energon_domain::Fault::InvalidPlan);
             };
-            let Object::Mesh(mesh) = root
-                .state()
-                .objects()
-                .get(handle)
-                .map_err(energon_domain::Fault::Storage)?
-            else {
-                return Err(energon_domain::Fault::InvalidField);
-            };
+            let mesh = editor.mesh()?;
             for row in mesh.vertices().iter() {
                 let value = editor.read(energon_domain::Field::Position(Axis::X), row)?;
                 editor.write(
@@ -988,7 +1016,9 @@ fn execute_real_step(
             }
             Ok(())
         }
-        Op::Simplify | Op::Tint | Op::PublishFile => Err(energon_domain::Fault::InvalidField),
+        Op::ClipBox | Op::Simplify | Op::Tint | Op::PublishFile => {
+            Err(energon_domain::Fault::InvalidField)
+        }
     }
 }
 
@@ -1007,9 +1037,15 @@ fn satisfies(
     let object = root.state().objects().get(handle).map_err(|_| BadArgs)?;
     let count = root.state().active_count(handle).ok_or(BadArgs)? as u64;
     let actual = match (name, object) {
-        ("vertices", Object::Mesh(_)) => Reading::Count(count),
+        ("vertices", Object::Mesh(_)) => {
+            Reading::Count(progress.mesh_counts.map_or(count, |v| v.0))
+        }
         ("splats", Object::Gaussians(_)) => Reading::Count(count - progress.deleted),
-        ("faces", Object::Mesh(mesh)) => Reading::Count(mesh.faces().iter().count() as u64),
+        ("faces", Object::Mesh(mesh)) => Reading::Count(
+            progress
+                .mesh_counts
+                .map_or_else(|| mesh.faces().iter().count() as u64, |v| v.1),
+        ),
         ("volume_loss", Object::Mesh(mesh)) => {
             // V0 must be a valid solid even if the draft has since changed.
             // The signed integral alone cannot establish that condition.
@@ -1077,6 +1113,7 @@ fn failure_code(failure: &energon_domain::Failure) -> (&'static str, usize) {
         energon_domain::Fault::StaleRev => "stale_rev",
         energon_domain::Fault::ResourceLimit => "resource_limit",
         energon_domain::Fault::Cancelled => "cancelled",
+        energon_domain::Fault::EmptySelection => "empty_selection",
         energon_domain::Fault::AssertFailed => "assert_failed",
         _ => "bad_args",
     };

@@ -105,6 +105,7 @@ pub enum Argument {
     Selection(String),
     Scope(Scope),
     Metres(f64),
+    Point([f64; 3]),
     Scalar(f64),
     Count(u64),
     Metric(&'static Metric),
@@ -326,6 +327,12 @@ fn parameter(p: Parameter, v: &Value, prior: &[Argument]) -> Check<Argument> {
             predicate(*d, v.text()?)?
         }
         Distance => A::Metres(metres(v)?),
+        Point => {
+            let [x, y, z] = v.array()? else {
+                return Err(BadArgs);
+            };
+            A::Point([metres(x)?, metres(y)?, metres(z)?])
+        }
         PositiveU32 => {
             let n = v.positive()?;
             if n > u64::from(u32::MAX) {
@@ -393,6 +400,11 @@ fn decode(name: &str, values: &[Value]) -> Check<Step> {
     let mut args = Vec::with_capacity(values.len());
     for (&p, v) in command.parameters.iter().zip(values) {
         args.push(parameter(p, v, &args)?);
+    }
+    if let [Argument::Point(lo), Argument::Point(hi)] = args.as_slice()
+        && (0..3).any(|i| lo[i] > hi[i])
+    {
+        return Err(BadArgs);
     }
     if command.op == registry::Op::Tint
         && let [Argument::Metres(lo), Argument::Metres(hi), ..] = &args[..]
@@ -519,6 +531,7 @@ impl<'a> Builder<'a> {
                 .ok_or(BadArgs)?;
             args.push(match param {
                 Parameter::Body => self.body(r.take_array()?),
+                Parameter::Point => r.value(0)?,
                 _ if r.0.starts_with(['[', '{']) => return Err(BadArgs),
                 _ => r.value(0)?,
             });
