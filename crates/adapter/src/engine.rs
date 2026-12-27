@@ -1096,12 +1096,12 @@ impl Dispatcher {
         let Some(gpu) = trusted_gpu_sibling() else {
             return error_receipt_scene("unchanged", "render_failed", 1);
         };
-        let dir = match render_directory(key) {
+        let mut dir = match render_directory(key) {
             Ok(dir) => dir,
             Err(_) => return error_receipt_scene("unchanged", "render_failed", 1),
         };
-        let input = dir.join("scene.ply");
-        let png = dir.join("render.png");
+        let input = dir.path.join("scene.ply");
+        let png = dir.path.join("render.png");
         let receipt = energon_domain::output::publish(
             store,
             At {
@@ -1109,7 +1109,7 @@ impl Dispatcher {
                 rev,
             },
             Format::MeshPly,
-            &dir,
+            &dir.path,
             Path::new("scene.ply"),
         );
         if receipt.file != FileState::Published
@@ -1143,26 +1143,28 @@ impl Dispatcher {
             Err(_) => return error_receipt_scene("unchanged", "render_failed", 1),
         };
         let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(status)) => break status,
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
-                Ok(None) => {
+                Ok(None) | Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     return error_receipt_scene("unchanged", "render_failed", 1);
                 }
-                Err(_) => return error_receipt_scene("unchanged", "render_failed", 1),
             }
-        }
+        };
         let mut body = String::new();
-        if let Some(mut stdout) = child.stdout.take() {
-            let _ = std::io::Read::read_to_string(&mut stdout, &mut body);
+        if let Some(mut stdout) = child.stdout.take()
+            && std::io::Read::read_to_string(&mut stdout, &mut body).is_err()
+        {
+            return error_receipt_scene("unchanged", "render_failed", 1);
         }
         let Ok(Value::Object(mut result)) = parse_value(body.trim()) else {
             return error_receipt_scene("unchanged", "render_failed", 1);
         };
-        if result.get("ok") != Some(&Value::Bool(true))
+        if !status.success()
+            || result.get("ok") != Some(&Value::Bool(true))
             || result.get("render") != Some(&Value::String("ready".into()))
             || result.get("backend") != Some(&Value::String("Metal".into()))
             || result.get("mode") != Some(&Value::String(mode.clone()))
@@ -1196,7 +1198,15 @@ impl Dispatcher {
             "scene_rev".into(),
             Value::Number(root.state().rev().to_string()),
         );
-        value_json(&Value::Object(result))
+        if result.get("path").and_then(|v| v.text().ok()) != png.to_str() {
+            return error_receipt_scene("unchanged", "render_failed", 1);
+        }
+        let bytes = result.get("png_bytes").and_then(|v| v.positive().ok());
+        let body = value_json(&Value::Object(result));
+        if dir.deliver(&png, bytes).is_err() {
+            return error_receipt_scene("unchanged", "render_failed", 1);
+        }
+        body
     }
 
     fn status_body(&self, status: Status, fallback_step: usize) -> String {
@@ -1253,7 +1263,46 @@ fn trusted_gpu_sibling() -> Option<PathBuf> {
     sibling.is_file().then_some(sibling)
 }
 
-fn render_directory(key: &str) -> io::Result<PathBuf> {
+// A new request owns only the directory it created. Until delivery, even
+// a PNG already published by the GPU is a private intermediate artifact.
+struct RenderDirectory {
+    path: PathBuf,
+    delivered: bool,
+}
+
+impl RenderDirectory {
+    fn deliver(&mut self, png: &Path, bytes: Option<u64>) -> io::Result<()> {
+        let meta = fs::symlink_metadata(png)?;
+        if !meta.is_file() || Some(meta.len()) != bytes {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let data = fs::read(png)?;
+        if !data.starts_with(b"\x89PNG\r\n\x1a\n")
+            || !data.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82")
+            || data.len() as u64 != meta.len()
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        fs::remove_file(self.path.join("scene.ply"))?;
+        for entry in fs::read_dir(&self.path)? {
+            if entry?.path() != png {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        self.delivered = true;
+        Ok(())
+    }
+}
+
+impl Drop for RenderDirectory {
+    fn drop(&mut self) {
+        if !self.delivered {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn render_directory(key: &str) -> io::Result<RenderDirectory> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let root = std::env::temp_dir();
     for _ in 0..32 {
@@ -1274,7 +1323,12 @@ fn render_directory(key: &str) -> io::Result<PathBuf> {
             }
         ));
         match fs::create_dir(&directory) {
-            Ok(()) => return Ok(directory),
+            Ok(()) => {
+                return Ok(RenderDirectory {
+                    path: directory,
+                    delivered: false,
+                });
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }

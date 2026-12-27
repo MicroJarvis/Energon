@@ -402,3 +402,92 @@ fn cli_cancelled_in_flight_request_rolls_back_and_session_continues() {
         let _ = fs::remove_file(input);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn render_keeps_only_delivered_png_and_discards_failed_requests() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mesh = fixture_path("render-cleanup");
+    let root = mesh.with_extension("sandbox");
+    fs::create_dir(&root).unwrap();
+    let tmp = root.join("tmp");
+    fs::create_dir(&tmp).unwrap();
+    let prior = tmp.join("energon-render-prior");
+    fs::create_dir(&prior).unwrap();
+    fs::write(prior.join("scene.ply"), b"unrelated").unwrap();
+    let cli = root.join("energon");
+    fs::copy(env!("CARGO_BIN_EXE_energon"), &cli).unwrap();
+    let gpu = root.join("energon-gpu");
+    // The isolated sibling writes a 1x1 PNG before returning its receipt.
+    fs::write(
+        &gpu,
+        r#"#!/bin/sh
+set -eu
+test -s "$2"
+printf '\211\120\116\107\015\012\032\012\000\000\000\015\111\110\104\122\000\000\000\001\000\000\000\001\010\006\000\000\000\037\025\304\211\000\000\000\013\111\104\101\124\170\234\143\140\000\002\000\000\005\000\001\172\136\253\077\000\000\000\000\111\105\116\104\256\102\140\202' > "$3"
+echo "$3" >> paths
+mode=$5
+case "$3" in
+  *-mismatch/*) mode=shaded ;;
+  *-invalid/*) echo invalid; exit 0 ;;
+  *-leftover/*) touch "$3.stage" ;;
+  *-missing/*) rm "$3" ;;
+esac
+printf '{"ok":true,"render":"ready","backend":"Metal","mode":"%s","views":["front"],"cameras":[{"id":"front"}],"path":"%s","png_bytes":68,"staged_readback":"passed","readback":"passed"}\n' "$mode" "$3"
+case "$3" in *-abnormal/*) exit 17 ;; esac
+"#,
+    ).unwrap();
+    fs::set_permissions(&gpu, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = Command::new(cli)
+        .current_dir(&root)
+        .env("TMPDIR", &tmp)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = format!(
+        "{{\"session\":\"s\",\"tool\":\"eval\",\"args\":{{\"key\":\"load\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}}]}}}}\n",
+        mesh.display()
+    );
+    let cases = [
+        "success", "mismatch", "abnormal", "invalid", "leftover", "missing",
+    ];
+    for key in cases {
+        input.push_str(&format!(
+            "{{\"session\":\"s\",\"tool\":\"output\",\"args\":{{\"key\":\"{key}\",\"kind\":\"render\",\"at\":{{\"m1\":1}},\"q\":{{\"mode\":\"flat\",\"tile\":384,\"views\":[\"front\"]}}}}}}\n"
+        ));
+    }
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), input.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let replies: Vec<_> = stdout.lines().skip(1).collect();
+    let paths = fs::read_to_string(root.join("paths")).unwrap();
+    assert_eq!(replies.len(), cases.len());
+    assert_eq!(paths.lines().count(), cases.len());
+    for ((key, reply), path) in cases.iter().zip(replies).zip(paths.lines()) {
+        let png = Path::new(path);
+        let dir = png.parent().unwrap();
+        assert_eq!(dir.parent(), Some(tmp.as_path()));
+        assert!(
+            reply.contains("\"scene\":\"unchanged\"") && reply.contains("\"changed\":0"),
+            "{reply}"
+        );
+        if *key == "success" {
+            assert!(reply.contains("\"render\":\"ready\"") && reply.contains(path));
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+            assert!(fs::read(png).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        } else {
+            assert!(
+                reply.contains("\"code\":\"render_failed\""),
+                "{key}: {reply}"
+            );
+            assert!(!dir.try_exists().unwrap(), "{path}");
+        }
+    }
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 2);
+    assert_eq!(fs::read(prior.join("scene.ply")).unwrap(), b"unrelated");
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_file(mesh).unwrap();
+}
