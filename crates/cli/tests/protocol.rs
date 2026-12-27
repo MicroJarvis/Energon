@@ -112,6 +112,92 @@ fn cli_real_export_has_file_and_readback_receipt() {
 }
 
 #[test]
+fn cli_json_and_pipe_export_failure_preserves_independent_states() {
+    for (name, pipe) in [("json", false), ("pipe", true)] {
+        let expected_input = fixture_path(&format!("output-{name}-expected"));
+        let expected_output = expected_input.with_file_name(format!(
+            "{}-expected.ply",
+            expected_input.file_stem().unwrap().to_string_lossy()
+        ));
+        let expected_plan = if pipe {
+            format!("load({:?},\"mesh\")", expected_input.display())
+        } else {
+            format!(
+                "[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}}]",
+                expected_input.display()
+            )
+        };
+        let expected_plan = if pipe {
+            format!("{expected_plan:?}")
+        } else {
+            expected_plan
+        };
+        let expected = format!(
+            "{{\"session\":\"r\",\"tool\":\"eval\",\"args\":{{\"key\":\"load\",\"p\":{expected_plan}}}}}\n{{\"session\":\"r\",\"tool\":\"output\",\"args\":{{\"key\":\"publish-1\",\"kind\":\"export\",\"at\":{{\"m1\":1}},\"q\":{{\"path\":{:?},\"verify\":\"mesh-v1\"}}}}}}\n",
+            expected_output.display(),
+        );
+        let expected_lines = run(&expected);
+        assert_eq!(expected_lines.len(), 2);
+        let expected_bytes = fs::read(&expected_output).unwrap_or_else(|error| {
+            panic!(
+                "{name} expected export failed: path={} error={error} responses={expected_lines:?}",
+                expected_output.display()
+            )
+        });
+
+        let input = fixture_path(&format!("output-{name}-two"));
+        let output = input.with_file_name(format!(
+            "{}-same.ply",
+            input.file_stem().unwrap().to_string_lossy()
+        ));
+        let plan = if pipe {
+            format!("load({:?},\"mesh\")", input.display())
+        } else {
+            format!(
+                "[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}}]",
+                input.display()
+            )
+        };
+        let plan = if pipe { format!("{plan:?}") } else { plan };
+        let request = format!(
+            "{{\"session\":\"r\",\"tool\":\"eval\",\"args\":{{\"key\":\"load\",\"p\":{plan}}}}}\n{{\"session\":\"r\",\"tool\":\"output\",\"args\":{{\"key\":\"publish-1\",\"kind\":\"export\",\"at\":{{\"m1\":1}},\"q\":{{\"path\":{:?},\"verify\":\"mesh-v1\"}}}}}}\n{{\"session\":\"r\",\"tool\":\"output\",\"args\":{{\"key\":\"publish-2\",\"kind\":\"export\",\"at\":{{\"m1\":1}},\"q\":{{\"path\":{:?},\"verify\":\"mesh-v1\"}}}}}}\n",
+            output.display(),
+            output.display(),
+        );
+        let lines = run(&request);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], r#"{"ok":true,"scene":"unchanged","changed":0}"#);
+        assert!(
+            lines[1].contains("\"file\":\"published\""),
+            "{name} first export response: {}",
+            lines[1]
+        );
+        assert!(lines[1].contains("\"staged_readback\":\"passed\""));
+        assert!(lines[1].contains("\"readback\":\"passed\""));
+        assert_eq!(
+            lines[2],
+            r#"{"ok":false,"scene":"unchanged","code":"io_failed","first_error_step":1,"step":1,"changed":0,"file":"failed","staged_readback":"passed","readback":"not_requested","recovery":"inspect the output path and retry with a new key"}"#
+        );
+        assert!(!lines[2].contains("\"file\":false"));
+        assert!(!lines[2].contains("\"staged_readback\":false"));
+        assert!(!lines[2].contains("\"readback\":false"));
+        assert_eq!(fs::read(&output).unwrap(), expected_bytes);
+        assert_eq!(
+            fs::read_dir(output.parent().unwrap())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".energon-"))
+                .count(),
+            0
+        );
+        let _ = fs::remove_file(expected_input);
+        let _ = fs::remove_file(expected_output);
+        let _ = fs::remove_file(input);
+        let _ = fs::remove_file(output);
+    }
+}
+
+#[test]
 fn failed_real_batch_discards_loaded_scene_and_key_replays_rejection() {
     let path = fixture_path("atomic-failure");
     let input = format!(

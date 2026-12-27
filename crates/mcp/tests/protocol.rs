@@ -16,6 +16,16 @@ fn mesh_ply() -> Vec<u8> {
     bytes
 }
 
+fn fixture_path(name: &str) -> std::path::PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("energon-mcp-{name}-{nonce}.ply"));
+    fs::write(&path, mesh_ply()).unwrap();
+    path
+}
+
 #[test]
 fn mcp_lists_exactly_four_tools_and_keeps_images_explicit() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_energon-mcp"))
@@ -66,4 +76,154 @@ fn mcp_real_load_and_edit_matches_cli_semantics() {
     assert!(text.contains("\"count\":3"));
     assert_eq!(text.matches("\"scene\":\"committed\"").count(), 2);
     let _ = fs::remove_file(input);
+}
+
+fn mcp_run(request: &str) -> Vec<String> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_energon-mcp"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), request.as_bytes()).unwrap();
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn mcp_json_and_pipe_export_failure_preserves_independent_states() {
+    for (name, pipe) in [("json", false), ("pipe", true)] {
+        let expected_input = fixture_path(&format!("output-{name}-expected"));
+        let expected_output = expected_input.with_file_name(format!(
+            "{}-expected-output.ply",
+            expected_input.file_stem().unwrap().to_string_lossy()
+        ));
+        let expected_plan = if pipe {
+            format!("load({:?},\"mesh\")", expected_input.display())
+        } else {
+            format!(
+                "[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}}]",
+                expected_input.display()
+            )
+        };
+        let expected_plan = if pipe {
+            format!("{expected_plan:?}")
+        } else {
+            expected_plan
+        };
+        let expected = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"session\":\"r\",\"name\":\"eval\",\"arguments\":{{\"key\":\"load\",\"p\":{expected_plan}}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"session\":\"r\",\"name\":\"output\",\"arguments\":{{\"key\":\"publish-1\",\"kind\":\"export\",\"at\":{{\"m1\":1}},\"q\":{{\"path\":{:?},\"verify\":\"mesh-v1\"}}}}}}}}\n",
+            expected_output.display(),
+        );
+        let expected_lines = mcp_run(&expected);
+        assert_eq!(expected_lines.len(), 2);
+        let expected_bytes = fs::read(&expected_output).unwrap();
+
+        let input = fixture_path(&format!("output-{name}-two"));
+        let output = input.with_file_name(format!(
+            "{}-same.ply",
+            input.file_stem().unwrap().to_string_lossy()
+        ));
+        let plan = if pipe {
+            format!("load({:?},\"mesh\")", input.display())
+        } else {
+            format!(
+                "[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}}]",
+                input.display()
+            )
+        };
+        let plan = if pipe { format!("{plan:?}") } else { plan };
+        let request = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"session\":\"r\",\"name\":\"eval\",\"arguments\":{{\"key\":\"load\",\"p\":{plan}}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"session\":\"r\",\"name\":\"output\",\"arguments\":{{\"key\":\"publish-1\",\"kind\":\"export\",\"at\":{{\"m1\":1}},\"q\":{{\"path\":{:?},\"verify\":\"mesh-v1\"}}}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"session\":\"r\",\"name\":\"output\",\"arguments\":{{\"key\":\"publish-2\",\"kind\":\"export\",\"at\":{{\"m1\":1}},\"q\":{{\"path\":{:?},\"verify\":\"mesh-v1\"}}}}}}}}\n",
+            output.display(),
+            output.display(),
+        );
+        let lines = mcp_run(&request);
+        assert_eq!(lines.len(), 3);
+        let expected_success = format!(
+            r#"{{"ok":true,"scene":"unchanged","changed":0,"at":{{"m1": 1}},"file":"published","staged_readback":"passed","readback":"passed","path":{:?},"verify":"mesh-v1"}}"#,
+            output.display()
+        );
+        let expected_failure = r#"{"ok":false,"scene":"unchanged","code":"io_failed","first_error_step":1,"step":1,"changed":0,"file":"failed","staged_readback":"passed","readback":"not_requested","recovery":"inspect the output path and retry with a new key"}"#;
+        assert!(
+            lines[1].contains(&format!("\"structuredContent\":{expected_success}")),
+            "line={}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains(&format!("\"structuredContent\":{expected_failure}")),
+            "line={}",
+            lines[2]
+        );
+        assert!(
+            lines[1].contains("\"structuredContent\":{\"ok\":true"),
+            "line={}",
+            lines[1]
+        );
+        assert!(
+            lines[1].contains("\"file\":\"published\""),
+            "line={}",
+            lines[1]
+        );
+        assert!(
+            lines[1].contains("\"staged_readback\":\"passed\""),
+            "line={}",
+            lines[1]
+        );
+        assert!(
+            lines[1].contains("\"readback\":\"passed\""),
+            "line={}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("\"structuredContent\":{\"ok\":false"),
+            "line={}",
+            lines[2]
+        );
+        assert!(
+            lines[2].contains("\"code\":\"io_failed\""),
+            "line={}",
+            lines[2]
+        );
+        assert!(
+            lines[2].contains("\"first_error_step\":1"),
+            "line={}",
+            lines[2]
+        );
+        assert!(lines[2].contains("\"changed\":0"), "line={}", lines[2]);
+        assert!(
+            lines[2].contains("\"file\":\"failed\""),
+            "line={}",
+            lines[2]
+        );
+        assert!(
+            lines[2].contains("\"staged_readback\":\"passed\""),
+            "line={}",
+            lines[2]
+        );
+        assert!(
+            lines[2].contains("\"readback\":\"not_requested\""),
+            "line={}",
+            lines[2]
+        );
+        assert!(!lines[2].contains("\"file\":false"), "line={}", lines[2]);
+        assert_eq!(fs::read(&output).unwrap(), expected_bytes);
+        assert_eq!(
+            fs::read_dir(output.parent().unwrap())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".energon-"))
+                .count(),
+            0
+        );
+        let _ = fs::remove_file(expected_input);
+        let _ = fs::remove_file(expected_output);
+        let _ = fs::remove_file(input);
+        let _ = fs::remove_file(output);
+    }
 }

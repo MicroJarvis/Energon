@@ -16,7 +16,7 @@ use std::{
     process::ExitCode,
 };
 
-use energon_domain::output::{At, Format};
+use energon_domain::output::{At, FileState, Format, Readback};
 use energon_domain::selection::{
     Attribute, Comparison as SelectionComparison, Domain as SelectionDomain, FrozenSelection,
     Predicate, SelectionIndex,
@@ -631,15 +631,16 @@ impl Dispatcher {
             Path::new(name),
         );
         let code = receipt.code();
-        let file = matches!(receipt.file, energon_domain::output::FileState::Published);
-        let staged = matches!(
-            receipt.staged_readback,
-            energon_domain::output::Readback::Passed
-        );
-        let readback = matches!(receipt.readback, energon_domain::output::Readback::Passed);
-        if !file || !staged || !readback || code.is_some() {
+        let file = file_state_name(receipt.file);
+        let staged = readback_name(receipt.staged_readback);
+        let readback = readback_name(receipt.readback);
+        let accepted = receipt.file == FileState::Published
+            && receipt.staged_readback == Readback::Passed
+            && receipt.readback == Readback::Passed
+            && code.is_none();
+        if !accepted {
             return format!(
-                "{{\"ok\":false,\"scene\":\"unchanged\",\"code\":{:?},\"first_error_step\":1,\"step\":1,\"changed\":0,\"file\":{},\"staged_readback\":{},\"readback\":{},\"recovery\":{:?}}}",
+                "{{\"ok\":false,\"scene\":\"unchanged\",\"code\":{:?},\"first_error_step\":1,\"step\":1,\"changed\":0,\"file\":{:?},\"staged_readback\":{:?},\"readback\":{:?},\"recovery\":{:?}}}",
                 code.unwrap_or("io_failed"),
                 file,
                 staged,
@@ -648,9 +649,12 @@ impl Dispatcher {
             );
         }
         format!(
-            "{{\"ok\":true,\"scene\":\"unchanged\",\"changed\":0,\"at\":{{{:?}: {}}},\"file\":\"published\",\"staged_readback\":\"passed\",\"readback\":\"passed\",\"path\":{:?},\"verify\":{:?}}}",
+            "{{\"ok\":true,\"scene\":\"unchanged\",\"changed\":0,\"at\":{{{:?}: {}}},\"file\":{:?},\"staged_readback\":{:?},\"readback\":{:?},\"path\":{:?},\"verify\":{:?}}}",
             id,
             rev,
+            file,
+            staged,
+            readback,
             path.display(),
             verify
         )
@@ -1121,6 +1125,19 @@ fn recovery(code: &str) -> &'static str {
         _ => "inspect the topic and revise the request with a new key",
     }
 }
+fn file_state_name(state: FileState) -> &'static str {
+    match state {
+        FileState::Failed => "failed",
+        FileState::Published => "published",
+    }
+}
+fn readback_name(state: Readback) -> &'static str {
+    match state {
+        Readback::NotRequested => "not_requested",
+        Readback::Passed => "passed",
+        Readback::Failed => "failed",
+    }
+}
 fn tools_array() -> &'static str {
     &TOOLS_JSON[9..TOOLS_JSON.len() - 1]
 }
@@ -1153,4 +1170,23 @@ fn command_names(topic: &str) -> String {
             .collect::<Vec<_>>()
             .join(",")
     )
+}
+
+#[cfg(test)]
+mod output_state_tests {
+    use super::{file_state_name, readback_name};
+    use energon_domain::output::{FileState, Readback};
+
+    #[test]
+    fn maps_every_file_state_to_its_protocol_string() {
+        assert_eq!(file_state_name(FileState::Failed), "failed");
+        assert_eq!(file_state_name(FileState::Published), "published");
+    }
+
+    #[test]
+    fn maps_every_readback_state_to_its_protocol_string() {
+        assert_eq!(readback_name(Readback::NotRequested), "not_requested");
+        assert_eq!(readback_name(Readback::Passed), "passed");
+        assert_eq!(readback_name(Readback::Failed), "failed");
+    }
 }
