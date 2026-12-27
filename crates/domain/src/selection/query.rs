@@ -26,6 +26,8 @@ pub enum Attribute {
     Normal(Axis),
     Group,
     Component,
+    /// Canonical mesh vertex position axis.
+    Position(Axis),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +282,7 @@ impl SelectionIndex<'_> {
         use Attribute::*;
         match (self.object, self.binding.domain, attr) {
             (_, _, Row)
+            | (Object::Mesh(_), Domain::Vertex | Domain::Component, Position(_))
             | (Object::Gaussians(_), _, Opacity | Scale(_) | ScaleMax | Color(_))
             | (Object::Mesh(_), _, Component)
             | (_, Domain::Face, Normal(_)) => {}
@@ -367,6 +370,9 @@ impl SelectionIndex<'_> {
                 .as_ref()
                 .ok_or(MissingAttribute)?
                 .get(i)? as f64,
+            (Object::Mesh(m), Position(axis)) => {
+                m.columns().positions[axis as usize].get(i)?.into()
+            }
             (Object::Mesh(m), Component) => {
                 let vertex = if self.binding.domain == Domain::Face {
                     m.triangle(row)?[0]

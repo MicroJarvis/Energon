@@ -64,6 +64,55 @@ mod tests {
     };
 
     #[test]
+    fn rebind_after_real_topology_change_reports_ambiguous_mapping() {
+        let path = std::env::temp_dir().join(format!(
+            "energon-rebind-{}-{}.obj",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"v -1 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let mut dispatcher = Dispatcher::default();
+        let load = format!(
+            r#"{{"key":"load","p":[{{"op":"load","args":[{:?},"mesh"]}}]}}"#,
+            path
+        );
+        assert_eq!(
+            parse_value(&dispatcher.dispatch("eval", &load))
+                .unwrap()
+                .object()
+                .unwrap()["scene"]
+                .text()
+                .unwrap(),
+            "unchanged"
+        );
+        let select = r#"{"key":"select","p":[{"op":"on","args":["m1",1]},{"op":"select","args":["vertex","x>=-1m"]}]}"#;
+        assert_eq!(
+            parse_value(&dispatcher.dispatch("eval", select))
+                .unwrap()
+                .object()
+                .unwrap()["sel"]
+                .text()
+                .unwrap(),
+            "s1"
+        );
+        let clip = r#"{"key":"clip","p":[{"op":"on","args":["m1",1]},{"op":"mesh.clip_box","args":[[-0.5,-0.5,-0.5],[0.5,0.5,0.5]]}]}"#;
+        let clipped = parse_value(&dispatcher.dispatch("eval", clip)).unwrap();
+        assert_eq!(
+            clipped.object().unwrap()["scene"].text().unwrap(),
+            "committed"
+        );
+        let rebind = r#"{"key":"rebind","p":[{"op":"on","args":["m1",2]},{"op":"rebind","args":["s1"]},{"op":"move_x","args":["selection","1um"]}]}"#;
+        let result = parse_value(&dispatcher.dispatch("eval", rebind)).unwrap();
+        let result = result.object().unwrap();
+        assert_eq!(result["scene"].text().unwrap(), "aborted");
+        assert_eq!(result["code"].text().unwrap(), "ambiguous_mapping");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn guarded_selection_cannot_widen_to_whole_mesh() {
         // The public predicate builder currently creates only Gaussian
         // selections. Seed a real pinned face selection at the session boundary.

@@ -58,7 +58,7 @@ pub(super) fn encode(rgba: &[u8], json: &str) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(super) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn publish(path: &Path, bytes: &[u8]) -> io::Result<()> {
     stage(path, |f| f.write_all(bytes))
 }
 

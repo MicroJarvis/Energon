@@ -103,7 +103,10 @@ fn cli_real_export_has_file_and_readback_receipt() {
     assert!(lines[2].contains("\"staged_readback\":\"passed\""));
     assert!(lines[2].contains("\"readback\":\"passed\""));
     assert!(lines[3].contains("\"code\":\"io_failed\""));
-    assert!(lines[4].contains("\"code\":\"unsupported\""));
+    assert!(
+        lines[4].contains("\"code\":\"render_failed\"")
+            || lines[4].contains("\"render\":\"ready\"")
+    );
     assert!(!lines[4].contains("\"images\""));
     assert!(Path::new(&output).is_file());
     assert_ne!(fs::read(&input).unwrap(), fs::read(&output).unwrap());

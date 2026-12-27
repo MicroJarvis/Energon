@@ -4,7 +4,7 @@
 
 首次 `load` 会通过 `read_mesh_ply_bytes`、`read_mesh_obj_bytes` 或 `read_gaussian_ply_path` 读取用户提供的合法文件，并以真实 `SceneStore::new` 建立会话。编辑使用 `SceneStore::begin_request`、`RequestBatch::step` 和 `RequestBatch::commit`，移动与透明度写入真实列，删除使用高斯活动掩码。`select` 使用 `SelectionIndex::at` 和 `SelectionIndex::preview` 生成 `FrozenSelection`，后续 `use` 与 `rebind` 重新验证 D3 绑定。
 
-`output` 的 export 入口调用 `output::publish`，由 C5 完成暂存写入、暂存文件回读、原子发布、重开回读和目标保护。render 在没有真实渲染后端时显式返回 `unsupported`，默认响应不包含图像字段。
+`output` 的 export 入口调用 `output::publish`，由 C5 完成暂存写入、暂存文件回读、原子发布、重开回读和目标保护。Mesh `output.render` 会把当前固定对象版本暂存为受信任的同版 PLY，通过当前 CLI/MCP 可执行文件目录中的 sibling `energon-gpu` 进程执行 Metal/Vulkan flat、shaded 或 wire 四视图，验证 PNG 暂存和最终回读后返回 `render:"ready"`、后端、模式、相机清单和 PNG 路径。找不到 sibling、子进程超时、异常退出、设备故障、模式错误或 PNG 回读失败均返回结构化 `render_failed` 或对应 I/O 错误，不回退到旧帧或空图。
 
 - `registry::COMMANDS` 每行是一种精确位置签名，`parameters.len()` 同时是这条签名的最小和最大参数数。按 `topic` 查能力，按 `lookup(name, arity)` 取签名，度量的目标、作用域和阈值类型另见 `METRICS`。表中包括专用于拒绝的不可逆操作及暂不支持的度量。注册表描述可识别的计划语法，不承诺已安装执行后端。
 - `plan::preflight(p, &context)` 读取裸 JSON 数组。`plan::preflight_pipe(p, &context)` 读取裸管道。两者共用 `Builder`、位置参数解析、签名、类型转换和上下文检查。条件体平铺在 when 后，`Argument::Body(n)` 给出真分支长度。数组下标加一即错误步号。条件不嵌套、不换目标。即使条件可能为假也检查体内可逆性、引用和参数。
@@ -53,7 +53,7 @@ cargo test --locked --offline --release -p energon-adapter --test pipe
 
 `crates/cli/tests/protocol.rs` 启动真实 `energon` 子进程，写入合法 Mesh PLY 和带自描述 frame comments 的 Gaussian PLY。测试覆盖 JSON 数组与 Pipe 表达的相同批次、连续会话批次、同键重放与冲突、失败后的空场景、断言失败后的 `rolled_back`、D3 选区冻结和透明度写入、B3 undo/redo，以及 C5 的发布、暂存回读、重开回读和已有目标保护。
 
-`crates/mcp/tests/protocol.rs` 启动真实 `energon-mcp` 子进程，核对恰好四个工具和紧凑工具 schema，并执行 JSON 与 Pipe 形式的真实加载和编辑。两种进程接口都经过同一个 `Dispatcher` 和同一套 `SceneStore`、`RequestBatch`、`SelectionIndex`、`output::publish` 调用链。render 在当前仓库没有真实渲染后端时返回 `unsupported`，响应不添加图像字段。
+`crates/mcp/tests/protocol.rs` 启动真实 `energon-mcp` 子进程，核对恰好四个工具和紧凑工具 schema，并执行 JSON 与 Pipe 形式的真实加载和编辑。两种进程接口都经过同一个 `Dispatcher` 和同一套 `SceneStore`、`RequestBatch`、`SelectionIndex`、`output::publish` 调用链。render 的 GPU 计算在受信任的 sibling `energon-gpu` 进程中完成，CPU adapter 不链接 wgpu。
 
 可复跑的进程测试命令如下。
 

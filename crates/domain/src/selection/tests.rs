@@ -40,6 +40,30 @@ fn mesh_world_shift_and_missing_attributes() {
 }
 
 #[test]
+fn mesh_position_predicates_select_vertex_rows() {
+    let mesh = Mesh::new(MeshColumns {
+        positions: [
+            Column::from_slice(&[-1., 0., 1.]),
+            Column::filled(3, 0.),
+            Column::filled(3, 0.),
+        ],
+        ..MeshColumns::default()
+    })
+    .unwrap();
+    let mut scene = Scene::default();
+    let id = scene.insert(Object::Mesh(mesh)).unwrap();
+    let mut index = SelectionIndex::new(&scene, id, Domain::Vertex).unwrap();
+    let selected = index
+        .preview(&Predicate::Compare(
+            Attribute::Position(Axis::X),
+            Comparison::Ge,
+            0.,
+        ))
+        .unwrap();
+    assert!(selected.members().iter().eq([1, 2]));
+}
+
+#[test]
 fn gaussian_invalid_active_values_cannot_poison_page_summaries() {
     let columns = GaussianColumns {
         centers: std::array::from_fn(|_| Column::from_slice(&[0., f32::NAN])),

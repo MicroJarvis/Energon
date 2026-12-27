@@ -13,18 +13,18 @@ use crate::{
     snapshot::{Context, Object as SnapshotObject},
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{self, BufRead, Write},
-    path::Path,
-    process::ExitCode,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use energon_domain::output::{At, FileState, Format, Readback};
@@ -36,6 +36,8 @@ use energon_domain::{
     Axis, Direction, Editor, GaussianPlyDocument, GaussianPlyImportOptions, Metadata, Object,
     Scene, SceneStore, SourceTransform, Status, Step,
 };
+
+use std::sync::atomic::AtomicU64;
 
 const TOOLS_JSON: &str = r#"{"tools":[{"name":"inspect","description":"Start at topic=core.","inputSchema":{"type":"object","properties":{"topic":{"type":"string"},"id":{"type":"string"},"q":{"type":"object"}},"additionalProperties":false}},{"name":"eval","description":"Atomic ops or pipe.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"p":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":64}]},"strict":{"const":true},"output":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"const":"export"},"q":{"type":"object","properties":{"path":{"type":"string","minLength":1},"verify":{"enum":["mesh-v1","gs-v1"]}},"required":["path","verify"],"additionalProperties":false}},"required":["key","kind","q"],"additionalProperties":false}},"required":["key","p"],"additionalProperties":false}},{"name":"tx","description":"Undo/redo head.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"action":{"enum":["undo","redo"]},"head":{"type":"string","minLength":1}},"required":["key","action","head"],"additionalProperties":false}},{"name":"output","description":"Pinned export.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"enum":["render","export"]},"at":{"type":"object"},"q":{"type":"object"},"scene_rev":{"type":"integer","minimum":0}},"required":["key","kind","at","q"],"additionalProperties":false}}]}"#;
 
@@ -68,12 +70,16 @@ pub struct Dispatcher {
     clip_maps: HashMap<String, String>,
     next_selection: u64,
     controls: Arc<ControlRegistry>,
+    budget_bytes: usize,
 }
 
 /// Process-local session directory shared by both transports.
 pub struct Hub {
     sessions: HashMap<String, Dispatcher>,
     controls: Arc<ControlRegistry>,
+    expired: HashSet<String>,
+    started: HashMap<String, Instant>,
+    session_ttl: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -157,13 +163,37 @@ impl Drop for ActiveRequest {
 
 impl Hub {
     fn with_controls(controls: Arc<ControlRegistry>) -> Self {
+        let session_ttl = std::env::var("ENERGON_H1_SESSION_TTL_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(Duration::from_millis);
         Self {
             sessions: HashMap::new(),
             controls,
+            expired: HashSet::new(),
+            started: HashMap::new(),
+            session_ttl,
         }
     }
 
     pub fn dispatch(&mut self, session: &str, tool: &str, args: &str) -> String {
+        if self.expired.contains(session) {
+            return error_receipt("session_expired", 1);
+        }
+        let now = Instant::now();
+        let started = self.started.entry(session.to_owned()).or_insert(now);
+        if self
+            .session_ttl
+            .is_some_and(|ttl| now.duration_since(*started) >= ttl)
+        {
+            if let Some(dispatcher) = self.sessions.get_mut(session)
+                && let Some(store) = &dispatcher.store
+            {
+                let _ = store.expire_session(session);
+            }
+            self.expired.insert(session.to_owned());
+            return error_receipt("session_expired", 1);
+        }
         self.sessions
             .entry(session.to_owned())
             .or_insert_with(|| Dispatcher::with_controls(session, Arc::clone(&self.controls)))
@@ -196,6 +226,10 @@ impl Dispatcher {
     }
 
     fn with_controls(session: impl Into<String>, controls: Arc<ControlRegistry>) -> Self {
+        let budget_bytes = std::env::var("ENERGON_H1_BUDGET_BYTES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(usize::MAX);
         Self {
             session: session.into(),
             store: None,
@@ -205,6 +239,7 @@ impl Dispatcher {
             clip_maps: HashMap::new(),
             next_selection: 1,
             controls,
+            budget_bytes,
         }
     }
     fn context(&self) -> Context {
@@ -316,18 +351,8 @@ impl Dispatcher {
                     query,
                     ..
                 } => match query {
-                    Output::Render { views, .. } => {
-                        let context = self.context();
-                        if at.iter().any(|(id, rev)| context.pinned(id, *rev).is_err()) {
-                            error_receipt("stale_rev", 1)
-                        } else if views
-                            .iter()
-                            .any(|v| matches!(v, request::View::Camera { .. }))
-                        {
-                            error_receipt("stale_view", 1)
-                        } else {
-                            error_receipt("unsupported", 1)
-                        }
+                    Output::Render { views, mode, tile } => {
+                        self.render(&key, scene_rev, at, views, mode, tile)
                     }
                     Output::Export { path, verify } => {
                         self.publish(&key, scene_rev, at, &path, &verify)
@@ -488,7 +513,7 @@ impl Dispatcher {
             options: energon_domain::Options {
                 if_rev: Some(root.state().rev()),
                 reserve_bytes: 0,
-                budget_bytes: usize::MAX,
+                budget_bytes: self.budget_bytes,
             },
         };
         let mut batch = match store.begin_request(&self.session, key, canonical) {
@@ -549,11 +574,12 @@ impl Dispatcher {
                     (Err(code), _) => Some(code),
                 };
                 if let Some(code) = error {
-                    return error_receipt_scene(
-                        Status::Rejected(batch.cancel()).scene().unwrap(),
-                        code.as_str(),
-                        step_number,
-                    );
+                    let scene = if progress.changed == 0 {
+                        "aborted"
+                    } else {
+                        Status::Rejected(batch.cancel()).scene().unwrap()
+                    };
+                    return error_receipt_scene(scene, code.as_str(), step_number);
                 }
             }
             if matches!(step.command.op, Op::Select | Op::Floaters) {
@@ -604,13 +630,36 @@ impl Dispatcher {
                     let body = error_receipt("stale_selection", step_number);
                     return body;
                 };
-                if entry.source_scene != root.state().rev()
-                    || indexer.validate(&entry.frozen).is_err()
-                {
-                    let body = error_receipt("stale_selection", step_number);
-                    return body;
+                if step.command.op == Op::Rebind {
+                    // A rebind is a proof request. It must use the domain
+                    // mapping verifier instead of silently treating an old
+                    // physical row list as current. This preserves the
+                    // distinction between a stale `use` and an ambiguous
+                    // topology mapping.
+                    let rebound = indexer.rebind(&entry.frozen).map_err(|error| match error {
+                        energon_domain::selection::SelectionError::AmbiguousMapping => {
+                            "ambiguous_mapping"
+                        }
+                        energon_domain::selection::SelectionError::StaleView => "stale_view",
+                        energon_domain::selection::SelectionError::StaleTopology
+                        | energon_domain::selection::SelectionError::StaleSelection
+                        | energon_domain::selection::SelectionError::StaleRev => "stale_selection",
+                        _ => "bad_args",
+                    });
+                    let rebound = match rebound {
+                        Ok(rebound) => rebound,
+                        Err(code) => return error_receipt(code, step_number),
+                    };
+                    selection = Some(rebound.selection);
+                } else {
+                    if entry.source_scene != root.state().rev()
+                        || indexer.validate(&entry.frozen).is_err()
+                    {
+                        let body = error_receipt("stale_selection", step_number);
+                        return body;
+                    }
+                    selection = Some(entry.frozen.clone());
                 }
-                selection = Some(entry.frozen.clone());
             }
             // Dynamic and guarded selections are known only on the executed
             // path. Let the draft report whether earlier writes rolled back.
@@ -643,42 +692,57 @@ impl Dispatcher {
             } else {
                 None
             };
-            let result = batch.step(|editor| {
-                if let Some(plan) = &soft_clip_plan {
-                    for row in plan.rows() {
-                        if row.removed {
-                            editor.delete_splat(row.id)?;
-                        }
-                    }
-                    for row in plan.rows() {
-                        if row.changed {
-                            for (axis, value) in row.after_log_scale.into_iter().enumerate() {
-                                let axis = match axis {
-                                    0 => Axis::X,
-                                    1 => Axis::Y,
-                                    _ => Axis::Z,
-                                };
-                                editor.write(
-                                    energon_domain::Field::LogScale(axis),
-                                    row.id,
-                                    value,
-                                )?;
+            let no_overlap = if let [A::Point(lo), A::Point(hi)] = step.args.as_slice()
+                && step.command.op == Op::ClipBox
+            {
+                mesh_clip_no_overlap(&root, handle, *lo, *hi)
+            } else {
+                false
+            };
+            let result = if no_overlap {
+                // A closed box that misses the whole mesh is a valid read-only
+                // request.  Avoid passing it to the topology editor, whose
+                // empty output fault is reserved for an actually empty target.
+                batch.step(|_| Ok(()))
+            } else {
+                batch.step(|editor| {
+                    if let Some(plan) = &soft_clip_plan {
+                        for row in plan.rows() {
+                            if row.removed {
+                                editor.delete_splat(row.id)?;
                             }
                         }
+                        for row in plan.rows() {
+                            if row.changed {
+                                for (axis, value) in row.after_log_scale.into_iter().enumerate() {
+                                    let axis = match axis {
+                                        0 => Axis::X,
+                                        1 => Axis::Y,
+                                        _ => Axis::Z,
+                                    };
+                                    editor.write(
+                                        energon_domain::Field::LogScale(axis),
+                                        row.id,
+                                        value,
+                                    )?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    } else if let [A::Point(lo), A::Point(hi)] = step.args.as_slice() {
+                        let report = editor.edit_mesh(|mesh| {
+                            energon_domain::mesh_clip::clip_box(mesh, *lo, *hi)
+                        })?;
+                        progress.changed += report.changed() as u64;
+                        progress.mesh_counts =
+                            Some((report.vertices as u64, report.face_sources.len() as u64));
+                        clips.push(step_number, report);
+                        Ok(())
+                    } else {
+                        execute_real_step(editor, step, handle, selection.as_ref(), &root)
                     }
-                    Ok(())
-                } else if let [A::Point(lo), A::Point(hi)] = step.args.as_slice() {
-                    let report = editor
-                        .edit_mesh(|mesh| energon_domain::mesh_clip::clip_box(mesh, *lo, *hi))?;
-                    progress.changed += report.changed() as u64;
-                    progress.mesh_counts =
-                        Some((report.vertices as u64, report.face_sources.len() as u64));
-                    clips.push(step_number, report);
-                    Ok(())
-                } else {
-                    execute_real_step(editor, step, handle, selection.as_ref(), &root)
-                }
-            });
+                })
+            };
             match result {
                 Ok(next) => {
                     batch = next;
@@ -939,6 +1003,134 @@ impl Dispatcher {
         )
     }
 
+    fn render(
+        &self,
+        key: &str,
+        scene_rev: Option<u64>,
+        at: BTreeMap<String, u64>,
+        views: Vec<request::View>,
+        mode: String,
+        tile: u64,
+    ) -> String {
+        if tile != 384 || at.len() != 1 || views.is_empty() || views.len() > 4 {
+            return error_receipt_scene("unchanged", "bad_args", 1);
+        }
+        if views
+            .iter()
+            .any(|view| matches!(view, request::View::Camera { .. }))
+        {
+            return error_receipt_scene("aborted", "stale_view", 1);
+        }
+        if !matches!(mode.as_str(), "flat" | "shaded" | "wire") {
+            return error_receipt_scene("unchanged", "bad_args", 1);
+        }
+        let Some(store) = &self.store else {
+            return error_receipt_scene("unchanged", "stale_rev", 1);
+        };
+        let (id, rev) = at.into_iter().next().unwrap();
+        let root = store.snapshot();
+        let Ok(handle) = root.state().objects().resolve(id.as_str()) else {
+            return error_receipt_scene("unchanged", "stale_rev", 1);
+        };
+        if scene_rev.is_some_and(|pin| root.state().rev() != pin)
+            || root.state().metadata(handle).map(|metadata| metadata.rev) != Some(rev)
+        {
+            return error_receipt_scene("unchanged", "stale_rev", 1);
+        }
+        if !matches!(root.state().objects().get(handle), Ok(Object::Mesh(_))) {
+            return error_receipt_scene("unchanged", "bad_args", 1);
+        }
+        let Some(gpu) = trusted_gpu_sibling() else {
+            return error_receipt_scene("unchanged", "render_failed", 1);
+        };
+        let dir = match render_directory(key) {
+            Ok(dir) => dir,
+            Err(_) => return error_receipt_scene("unchanged", "render_failed", 1),
+        };
+        let input = dir.join("scene.ply");
+        let png = dir.join("render.png");
+        let receipt = energon_domain::output::publish(
+            store,
+            At {
+                object: handle,
+                rev,
+            },
+            Format::MeshPly,
+            &dir,
+            Path::new("scene.ply"),
+        );
+        if receipt.file != FileState::Published
+            || receipt.staged_readback != Readback::Passed
+            || receipt.readback != Readback::Passed
+        {
+            return error_receipt_scene("unchanged", "render_failed", 1);
+        }
+        let names = views
+            .iter()
+            .map(|view| match view {
+                request::View::Preset(name) => name.as_str(),
+                request::View::Camera { .. } => unreachable!(),
+            })
+            .collect::<Vec<_>>();
+        let mut child = match Command::new(gpu)
+            .args([
+                "--render-mesh",
+                input.to_string_lossy().as_ref(),
+                png.to_string_lossy().as_ref(),
+                &root.state().rev().to_string(),
+                &mode,
+                &names.join(","),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => return error_receipt_scene("unchanged", "render_failed", 1),
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return error_receipt_scene("unchanged", "render_failed", 1);
+                }
+                Err(_) => return error_receipt_scene("unchanged", "render_failed", 1),
+            }
+        }
+        let mut body = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = std::io::Read::read_to_string(&mut stdout, &mut body);
+        }
+        let Ok(Value::Object(mut result)) = parse_value(body.trim()) else {
+            return error_receipt_scene("unchanged", "render_failed", 1);
+        };
+        if result.get("ok") != Some(&Value::Bool(true))
+            || result.get("render") != Some(&Value::String("ready".into()))
+        {
+            let code = result
+                .get("code")
+                .and_then(|value| value.text().ok())
+                .unwrap_or("render_failed");
+            return error_receipt_scene("unchanged", code, 1);
+        }
+        result.insert("scene".into(), Value::String("unchanged".into()));
+        result.insert("changed".into(), Value::Number("0".into()));
+        result.insert(
+            "at".into(),
+            Value::Object(BTreeMap::from([(id, Value::Number(rev.to_string()))])),
+        );
+        result.insert(
+            "scene_rev".into(),
+            Value::Number(root.state().rev().to_string()),
+        );
+        value_json(&Value::Object(result))
+    }
+
     fn status_body(&self, status: Status, fallback_step: usize) -> String {
         match status {
             Status::Committed(commit) | Status::TimedOutAfterCommit(commit) => {
@@ -979,6 +1171,70 @@ impl Dispatcher {
     fn remember(&mut self, key: String, fingerprint: String, body: String) {
         self.receipts.insert(key, Receipt { fingerprint, body });
     }
+}
+
+fn trusted_gpu_sibling() -> Option<PathBuf> {
+    let executable = std::env::current_exe().ok()?;
+    let directory = executable.parent()?;
+    let name = if cfg!(windows) {
+        "energon-gpu.exe"
+    } else {
+        "energon-gpu"
+    };
+    let sibling = directory.join(name);
+    sibling.is_file().then_some(sibling)
+}
+
+fn render_directory(key: &str) -> io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir();
+    for _ in 0..32 {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let safe_key = key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(32)
+            .collect::<String>();
+        let directory = root.join(format!(
+            "energon-render-{}-{}-{}",
+            std::process::id(),
+            id,
+            if safe_key.is_empty() {
+                "request"
+            } else {
+                &safe_key
+            }
+        ));
+        match fs::create_dir(&directory) {
+            Ok(()) => return Ok(directory),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
+fn mesh_clip_no_overlap(
+    root: &SceneRoot,
+    handle: energon_domain::selection::ObjectHandle,
+    lo: [f64; 3],
+    hi: [f64; 3],
+) -> bool {
+    let Ok(Object::Mesh(mesh)) = root.state().objects().get(handle) else {
+        return false;
+    };
+    let mut bounds = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for vertex in mesh.vertices().iter() {
+        let Ok(position) = mesh.position(vertex) else {
+            return false;
+        };
+        for (axis, coordinate) in position.iter().enumerate() {
+            let value = f64::from(*coordinate);
+            bounds.0[axis] = bounds.0[axis].min(value);
+            bounds.1[axis] = bounds.1[axis].max(value);
+        }
+    }
+    (0..3).any(|axis| bounds.1[axis] < lo[axis] || bounds.0[axis] > hi[axis])
 }
 
 /// Keep the child in the receipt directory in full. On success only
@@ -1068,6 +1324,9 @@ fn make_selection(
     let mut index = SelectionIndex::at(root, handle, domain).map_err(|_| "bad_args")?;
     let attribute = match (field.as_str(), domain) {
         ("opacity", SelectionDomain::Gaussian) => Attribute::Opacity,
+        ("x", SelectionDomain::Vertex | SelectionDomain::Component) => Attribute::Position(Axis::X),
+        ("y", SelectionDomain::Vertex | SelectionDomain::Component) => Attribute::Position(Axis::Y),
+        ("z", SelectionDomain::Vertex | SelectionDomain::Component) => Attribute::Position(Axis::Z),
         _ => return Err("unsupported"),
     };
     let cmp = match cmp {

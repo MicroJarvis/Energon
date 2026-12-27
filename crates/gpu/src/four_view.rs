@@ -1,7 +1,7 @@
 //! Fixed-grid, explicit diagnostics. Only the live view book can resolve a
 //! screen query. Neither an old frame nor an imported camera grants access.
 mod manifest;
-mod png;
+pub(crate) mod png;
 pub use manifest::{Manifest, Reference, x02_cameras};
 
 use crate::{
@@ -22,6 +22,15 @@ use std::{
 pub const TILE: usize = 384;
 pub const SIDE: usize = TILE * 2;
 pub const PRESETS: [&str; 4] = ["front", "right", "back", "left"];
+
+/// Encode and publish the fixed 768² four-view PNG used by the trusted GPU
+/// sibling process. The adapter keeps the process boundary explicit and does
+/// not link wgpu into its CPU protocol binary.
+pub fn write_png(path: &Path, rgba: &[u8], manifest: &str) -> io::Result<Vec<u8>> {
+    let bytes = png::encode(rgba, manifest)?;
+    png::publish(path, &bytes)?;
+    Ok(bytes)
+}
 
 type SceneRoot = Root<Mesh, Gaussians>;
 const STALE: Failure = Failure::Selection(SelectionError::StaleView);

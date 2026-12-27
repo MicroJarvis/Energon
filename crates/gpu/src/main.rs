@@ -1,7 +1,7 @@
 //! Keep the offline CPU check separate from the hardware probe.
 
 use energon_domain::{DisplayColumns, DisplaySnapshot};
-use std::{env, process::ExitCode};
+use std::{env, fs, path::Path, process::ExitCode};
 
 fn upload_size(snapshot: &DisplaySnapshot<'_>, revision: u64) -> Option<usize> {
     let columns = snapshot.read_at(revision)?;
@@ -9,6 +9,17 @@ fn upload_size(snapshot: &DisplaySnapshot<'_>, revision: u64) -> Option<usize> {
 }
 
 fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    if args.next().as_deref() == Some("--render-mesh".as_ref()) {
+        let args = args.collect::<Vec<_>>();
+        return match render_mesh_process(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err((code, detail)) => {
+                println!(r#"{{"ok":false,"code":{code:?},"detail":{detail:?}}}"#);
+                ExitCode::FAILURE
+            }
+        };
+    }
     if env::args_os().skip(1).eq(["--gpu-check"]) {
         return match gpu_check() {
             Ok(()) => ExitCode::SUCCESS,
@@ -33,6 +44,126 @@ fn main() -> ExitCode {
     };
     println!("rev=1 upload_bytes={bytes} device=uninitialized");
     ExitCode::SUCCESS
+}
+
+fn render_mesh_process(args: &[std::ffi::OsString]) -> Result<(), (&'static str, String)> {
+    if args.len() != 5 {
+        return Err((
+            "bad_args",
+            "expected input output scene_rev mode views".into(),
+        ));
+    }
+    let input = Path::new(&args[0]);
+    let output = Path::new(&args[1]);
+    let scene_rev = args[2]
+        .to_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| ("bad_args", "invalid scene revision".into()))?;
+    let mode = args[3]
+        .to_str()
+        .ok_or_else(|| ("bad_args", "invalid mode".into()))?
+        .parse::<energon_gpu::MeshMode>()
+        .map_err(|e| (e.code(), format!("{e:?}")))?;
+    let views = args[4]
+        .to_str()
+        .ok_or_else(|| ("bad_args", "invalid view list".into()))?
+        .split(',')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if views.is_empty()
+        || views.len() > 4
+        || views
+            .iter()
+            .any(|v| !matches!(v.as_str(), "front" | "right" | "back" | "left"))
+    {
+        return Err(("bad_args", "expected one to four X02 views".into()));
+    }
+    let bytes = fs::read(input).map_err(|e| ("io_failed", e.to_string()))?;
+    let mesh =
+        energon_domain::read_mesh_ply_bytes(&bytes, &energon_domain::SourceTransform::identity())
+            .map_err(|e| ("bad_args", format!("mesh decode: {e:?}")))?;
+    let mut scene = energon_domain::Scene::default();
+    scene
+        .insert(energon_domain::Object::Mesh(mesh))
+        .map_err(|e| ("bad_args", format!("mesh insert: {e:?}")))?;
+    let snapshot = energon_domain::SceneSnapshot::new(scene_rev, scene);
+    let mut gpu = energon_gpu::Headless::open().map_err(|e| (e.code(), format!("{e:?}")))?;
+    let all_cameras = energon_gpu::four_view::x02_cameras();
+    let names = ["front", "right", "back", "left"];
+    let mut rgba = vec![0u8; energon_gpu::four_view::SIDE * energon_gpu::four_view::SIDE * 4];
+    let tile = energon_gpu::four_view::TILE;
+    let mode_name = format!("{mode:?}").to_ascii_lowercase();
+    let mut backend = None;
+    for (slot, name) in views.iter().enumerate() {
+        let index = names
+            .iter()
+            .position(|candidate| candidate == name)
+            .unwrap();
+        let camera = all_cameras[index];
+        let frame = gpu
+            .render_mesh(
+                &snapshot,
+                energon_gpu::MeshRequest {
+                    revision: scene_rev,
+                    object: "m1",
+                    camera,
+                    mode,
+                    upload_budget: 256 * 1024 * 1024,
+                },
+            )
+            .map_err(|e| (e.code(), format!("{e:?}")))?;
+        backend = Some(format!("{:?}", frame.backend));
+        let col = slot % 2;
+        let row = slot / 2;
+        for y in 0..tile {
+            let src = y * tile * 4;
+            let dst = ((row * tile + y) * energon_gpu::four_view::SIDE + col * tile) * 4;
+            rgba[dst..dst + tile * 4].copy_from_slice(&frame.pixels.rgba[src..src + tile * 4]);
+        }
+    }
+    let backend = backend.unwrap_or_else(|| "unknown".into());
+    let camera_manifest = views
+        .iter()
+        .enumerate()
+        .map(|(slot, name)| {
+            format!(
+                r#"{{"id":{name:?},"view_rev":1,"viewport":[{},{},384,384]}}"#,
+                (slot % 2) * 384,
+                (slot / 2) * 384
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let manifest = format!(
+        r#"{{"format":"energon-adapter-render-1","backend":{backend:?},"scene_rev":{scene_rev},"mode":{mode_name:?},"views":[{}],"cameras":[{}],"size":[768,768]}}"#,
+        views
+            .iter()
+            .map(|v| format!("{v:?}"))
+            .collect::<Vec<_>>()
+            .join(","),
+        camera_manifest
+    );
+    let encoded = energon_gpu::four_view::write_png(output, &rgba, &manifest)
+        .map_err(|e| ("io_failed", e.to_string()))?;
+    let reopened = fs::read(output).map_err(|e| ("io_failed", e.to_string()))?;
+    if reopened != encoded {
+        return Err((
+            "roundtrip_mismatch",
+            "PNG reopen differed from published bytes".into(),
+        ));
+    }
+    println!(
+        r#"{{"ok":true,"render":"ready","backend":{backend:?},"scene_rev":{scene_rev},"mode":{mode_name:?},"views":[{}],"cameras":[{}],"path":{:?},"png_bytes":{},"staged_readback":"passed","readback":"passed"}}"#,
+        views
+            .iter()
+            .map(|v| format!("{v:?}"))
+            .collect::<Vec<_>>()
+            .join(","),
+        camera_manifest,
+        output.display().to_string(),
+        encoded.len()
+    );
+    Ok(())
 }
 
 fn gpu_check() -> Result<(), energon_gpu::Failure> {
