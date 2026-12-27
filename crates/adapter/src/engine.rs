@@ -18,6 +18,13 @@ use std::{
     io::{self, BufRead, Write},
     path::Path,
     process::ExitCode,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
 };
 
 use energon_domain::output::{At, FileState, Format, Readback};
@@ -60,20 +67,121 @@ pub struct Dispatcher {
     receipts: HashMap<String, Receipt>,
     clip_maps: HashMap<String, String>,
     next_selection: u64,
+    controls: Arc<ControlRegistry>,
 }
 
 /// Process-local session directory shared by both transports.
-#[derive(Default)]
 pub struct Hub {
     sessions: HashMap<String, Dispatcher>,
+    controls: Arc<ControlRegistry>,
+}
+
+#[derive(Default)]
+struct ControlRegistry {
+    active: Mutex<HashMap<(String, String), Arc<AtomicBool>>>,
+    pending: Mutex<std::collections::HashSet<(String, String)>>,
+    requests: Mutex<HashMap<String, (String, String)>>,
+}
+
+impl ControlRegistry {
+    fn register(&self, session: &str, key: &str) -> Arc<AtomicBool> {
+        let token = Arc::new(AtomicBool::new(false));
+        if self
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&(session.to_owned(), key.to_owned()))
+        {
+            token.store(true, Ordering::Release);
+        }
+        self.active
+            .lock()
+            .unwrap()
+            .insert((session.to_owned(), key.to_owned()), token.clone());
+        token
+    }
+
+    fn unregister(&self, session: &str, key: &str) {
+        self.active
+            .lock()
+            .unwrap()
+            .remove(&(session.to_owned(), key.to_owned()));
+    }
+
+    fn cancel(&self, session: &str, key: &str) {
+        let id = (session.to_owned(), key.to_owned());
+        if let Some(token) = self.active.lock().unwrap().get(&id) {
+            token.store(true, Ordering::Release);
+        } else {
+            self.pending.lock().unwrap().insert(id);
+        }
+    }
+
+    fn bind_request(&self, request_id: &str, session: &str, key: &str) {
+        self.requests
+            .lock()
+            .unwrap()
+            .insert(request_id.to_owned(), (session.to_owned(), key.to_owned()));
+    }
+
+    fn unbind_request(&self, request_id: &str) {
+        self.requests.lock().unwrap().remove(request_id);
+    }
+
+    fn cancel_request(&self, request_id: &str) {
+        if let Some((session, key)) = self.requests.lock().unwrap().get(request_id).cloned() {
+            self.cancel(&session, &key);
+        }
+    }
+
+    fn timeout_after(self: &Arc<Self>, session: String, key: String, millis: u64) {
+        let controls = Arc::clone(self);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(millis));
+            controls.cancel(&session, &key);
+        });
+    }
+}
+
+struct ActiveRequest {
+    controls: Arc<ControlRegistry>,
+    session: String,
+    key: String,
+}
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        self.controls.unregister(&self.session, &self.key);
+    }
 }
 
 impl Hub {
+    fn with_controls(controls: Arc<ControlRegistry>) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            controls,
+        }
+    }
+
     pub fn dispatch(&mut self, session: &str, tool: &str, args: &str) -> String {
         self.sessions
             .entry(session.to_owned())
-            .or_insert_with(|| Dispatcher::new(session))
+            .or_insert_with(|| Dispatcher::with_controls(session, Arc::clone(&self.controls)))
             .dispatch(tool, args)
+    }
+
+    fn bind_request(&self, request_id: &str, session: &str, key: &str) {
+        self.controls.bind_request(request_id, session, key);
+    }
+
+    fn unbind_request(&self, request_id: &str) {
+        self.controls.unbind_request(request_id);
+    }
+}
+
+impl Default for Hub {
+    fn default() -> Self {
+        Self::with_controls(Arc::new(ControlRegistry::default()))
     }
 }
 
@@ -84,6 +192,10 @@ impl Default for Dispatcher {
 }
 impl Dispatcher {
     pub fn new(session: impl Into<String>) -> Self {
+        Self::with_controls(session, Arc::new(ControlRegistry::default()))
+    }
+
+    fn with_controls(session: impl Into<String>, controls: Arc<ControlRegistry>) -> Self {
         Self {
             session: session.into(),
             store: None,
@@ -92,6 +204,7 @@ impl Dispatcher {
             receipts: HashMap::new(),
             clip_maps: HashMap::new(),
             next_selection: 1,
+            controls,
         }
     }
     fn context(&self) -> Context {
@@ -317,6 +430,12 @@ impl Dispatcher {
         )
     }
     fn eval(&mut self, key: &str, fingerprint: &str, prepared: Prepared) -> String {
+        let token = self.controls.register(&self.session, key);
+        let _active = ActiveRequest {
+            controls: Arc::clone(&self.controls),
+            session: self.session.clone(),
+            key: key.to_owned(),
+        };
         let Prepared { plan, output, .. } = prepared;
         for (i, step) in plan.steps().iter().enumerate() {
             match step.command.op {
@@ -388,6 +507,10 @@ impl Dispatcher {
         let mut clips = mesh_clip::Receipts::default();
         for (index, (step, target)) in plan.steps().iter().zip(effective).enumerate() {
             let step_number = index + 1;
+            if token.load(Ordering::Acquire) {
+                let _ = store.interrupt(&self.session, key, energon_domain::Interrupt::Cancel);
+                return self.status_body(Status::Rejected(batch.cancel()), step_number);
+            }
             if matches!(target, Step::On(..)) || skip > 0 {
                 if let Step::On(handle, _) = target {
                     current = Some(handle);
@@ -584,6 +707,10 @@ impl Dispatcher {
                     return body;
                 }
             }
+        }
+        if token.load(Ordering::Acquire) {
+            let _ = store.interrupt(&self.session, key, energon_domain::Interrupt::Cancel);
+            return self.status_body(Status::Rejected(batch.cancel()), plan.steps().len());
         }
         let status = batch.commit(progress.changed);
         if status.committed().is_none() && !matches!(status, Status::Unchanged(_)) {
@@ -1239,22 +1366,32 @@ pub fn run_cli(name: &str) -> ExitCode {
     }
 }
 fn cli_jsonl() -> ExitCode {
-    serve(cli_line)
+    serve(cli_line, false)
 }
 
 pub fn run_mcp() -> ExitCode {
-    serve(mcp_line)
+    serve(mcp_line, true)
 }
 
 // A client must be able to read a preview and send its handle back
 // over the same live connection, before EOF.
-fn serve(reply: fn(&mut Hub, &str) -> String) -> ExitCode {
-    let mut hub = Hub::default();
+fn serve(reply: fn(&mut Hub, &str) -> String, mcp: bool) -> ExitCode {
+    let controls = Arc::new(ControlRegistry::default());
+    let mut hub = Hub::with_controls(Arc::clone(&controls));
+    let (sender, receiver) = mpsc::channel();
+    let stdin = io::stdin();
+    thread::spawn(move || {
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            if !handle_control_line(&controls, &line, mcp) && sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
     let mut out = io::stdout().lock();
-    for line in io::stdin().lock().lines() {
-        let Ok(line) = line else {
-            return ExitCode::FAILURE;
-        };
+    while let Ok(line) = receiver.recv() {
         if line.trim().is_empty() {
             continue;
         }
@@ -1268,6 +1405,80 @@ fn serve(reply: fn(&mut Hub, &str) -> String) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// Transport controls are deliberately outside the four-tool registry. CLI
+/// uses a session/key envelope, while MCP follows notifications/cancelled and
+/// uses requestId binding from the active tools/call. Neither route exposes a
+/// new tool or a production fault-injection operation.
+fn handle_control_line(controls: &Arc<ControlRegistry>, line: &str, mcp: bool) -> bool {
+    let Ok(value) = parse_value(line) else {
+        return false;
+    };
+    let Ok(object) = value.object() else {
+        return false;
+    };
+    if mcp {
+        if object.get("method").and_then(|value| value.text().ok())
+            != Some("notifications/cancelled")
+        {
+            return false;
+        }
+        let Some(params) = object.get("params").and_then(|value| value.object().ok()) else {
+            return true;
+        };
+        let Some(request_id) = params.get("requestId").map(value_json) else {
+            return true;
+        };
+        let timeout = params
+            .get("reason")
+            .and_then(|value| value.object().ok())
+            .and_then(|reason| reason.get("code"))
+            .and_then(|value| value.text().ok())
+            == Some("timeout");
+        if timeout {
+            let millis = params
+                .get("reason")
+                .and_then(|value| value.object().ok())
+                .and_then(|reason| reason.get("ms"))
+                .and_then(|value| value.number().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            if let Some((session, key)) =
+                controls.requests.lock().unwrap().get(&request_id).cloned()
+            {
+                controls.timeout_after(session, key, millis);
+            } else {
+                // A zero-delay timeout is retained as a pending cancellation.
+                controls.cancel_request(&request_id);
+            }
+        } else {
+            controls.cancel_request(&request_id);
+        }
+        return true;
+    }
+    let Some(session) = object.get("session").and_then(|value| value.text().ok()) else {
+        return false;
+    };
+    let Some(control) = object.get("control").and_then(|value| value.object().ok()) else {
+        return false;
+    };
+    let Some(key) = control.get("key").and_then(|value| value.text().ok()) else {
+        return true;
+    };
+    match control.get("action").and_then(|value| value.text().ok()) {
+        Some("cancel") => controls.cancel(session, key),
+        Some("timeout") => {
+            let millis = control
+                .get("ms")
+                .and_then(|value| value.number().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            controls.timeout_after(session.to_owned(), key.to_owned(), millis);
+        }
+        _ => (),
+    }
+    true
 }
 
 fn cli_line(d: &mut Hub, line: &str) -> String {
@@ -1327,7 +1538,13 @@ fn mcp_line(d: &mut Hub, line: &str) -> String {
                 .get("arguments")
                 .map(value_json)
                 .unwrap_or_else(|| "{}".into());
+            if let Ok(Value::Object(arguments)) = parse_value(&args)
+                && let Some(key) = arguments.get("key").and_then(|value| value.text().ok())
+            {
+                d.bind_request(&id, session, key);
+            }
             let body = d.dispatch(session, name, &args);
+            d.unbind_request(&id);
             let is_error = matches!(parse_value(&body), Ok(Value::Object(ref o)) if o.get("ok") == Some(&Value::Bool(false)));
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"isError\":{},\"structuredContent\":{},\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}}}",

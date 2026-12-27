@@ -8,6 +8,12 @@ use energon_domain::{
 use std::sync::Arc;
 
 fn fixture() -> (SceneStore, energon_core::Handle, energon_core::Handle) {
+    fixture_with_protected_nan(false)
+}
+
+fn fixture_with_protected_nan(
+    protected_nan: bool,
+) -> (SceneStore, energon_core::Handle, energon_core::Handle) {
     let mut centers = Vec::new();
     for z in 0..3 {
         for y in 0..3 {
@@ -19,7 +25,7 @@ fn fixture() -> (SceneStore, energon_core::Handle, energon_core::Handle) {
     centers.push([20.0, 20.0, 20.0]);
     centers.push([20.1, 20.1, 20.1]);
     let n = centers.len();
-    let columns = GaussianColumns {
+    let mut columns = GaussianColumns {
         centers: std::array::from_fn(|axis| {
             Column::from_slice(&centers.iter().map(|p| p[axis]).collect::<Vec<_>>())
         }),
@@ -31,6 +37,9 @@ fn fixture() -> (SceneStore, energon_core::Handle, energon_core::Handle) {
         sh_dc: std::array::from_fn(|_| Column::filled(n, 0.0)),
         sh_rest: Vec::new(),
     };
+    if protected_nan {
+        columns.opacity_logits.set(28, f32::NAN).unwrap();
+    }
     let gs = Gaussians::new(0, columns).unwrap();
     let mut scene = Scene::default();
     let handle = scene.insert(DomainObject::Gaussians(gs.clone())).unwrap();
@@ -89,6 +98,25 @@ fn over_limit_rejects_before_any_write() {
     .unwrap_err();
     assert!(matches!(error, FloaterError::DeleteLimitExceeded { .. }));
     assert!(Arc::ptr_eq(&before, &store.snapshot()));
+}
+
+#[test]
+fn strict_preview_rejects_protected_nan_before_deleting_normal_candidate() {
+    let (store, handle, _) = fixture_with_protected_nan(true);
+    let before = store.snapshot();
+    let before_rev = before.state().rev();
+    let before_object_rev = before.state().metadata(handle).unwrap().rev;
+    let error = preview(&store, handle, FloaterCleanupConfig::default()).unwrap_err();
+    assert_eq!(error, FloaterError::InvalidValue);
+    let after = store.snapshot();
+    assert!(std::sync::Arc::ptr_eq(&before, &after));
+    assert_eq!(after.state().rev(), before_rev);
+    assert_eq!(
+        after.state().metadata(handle).unwrap().rev,
+        before_object_rev
+    );
+    assert_eq!(after.state().active_count(handle), Some(29));
+    assert_eq!(after.tx_id(), before.tx_id());
 }
 
 #[test]

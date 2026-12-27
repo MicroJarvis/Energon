@@ -204,6 +204,12 @@ pub fn preview_floating_cleanup_at(
             },
             Err(_) => return Err(FloaterError::InvalidValue),
         };
+        // Strict mode validates every row before publication, including rows
+        // in the protected range. A protected row is excluded from deletion,
+        // but it must not hide a non-finite value from the pre-commit check.
+        if protected_ids.contains(&row) && (invalid || opacity_invalid) {
+            return Err(FloaterError::InvalidValue);
+        }
         let is_hard = invalid || opacity_invalid || a < config.alpha_cutoff;
         alpha.push(a);
         hard_by_active.push(is_hard);
