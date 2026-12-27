@@ -35,7 +35,7 @@ pub use gaussian_floater_cleanup::{
 };
 pub use gaussian_local_tint::{
     LocalTintCommit, LocalTintConfig, LocalTintEdit, LocalTintError, LocalTintPreview,
-    commit_local_tint, commit_local_tint_at, preview_local_tint, preview_local_tint_at,
+    LocalTintStats, commit_local_tint, preview_local_tint,
 };
 pub use gaussian_ply::{
     GaussianPlyDocument, GaussianPlyExportOptions, GaussianPlyImportOptions, GaussianPlyIoError,

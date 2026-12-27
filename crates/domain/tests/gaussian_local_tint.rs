@@ -1,388 +1,505 @@
-use energon_core::transaction::{Failure, Fault, Options, Step, UnchangedReason};
-use energon_core::{
-    Column, Object, PAGE_BYTES, PAGE_LEN, selection::Domain, transaction::Metadata,
+use energon_core::transaction::{
+    Disposition, Failure, Fault, Metadata, Options, Outcome, Root, Step, UnchangedReason,
 };
+use energon_core::{Column, Handle, Object, PAGE_BYTES, PAGE_LEN, StorageError};
 use energon_domain::{
-    Field, GaussianColumns, Gaussians, LocalTintConfig, LocalTintError, Scene, SceneStore,
-    commit_local_tint, dc_from_linear_base_color, linear_base_color_from_dc, logit,
-    preview_local_tint,
-    selection::{SelectionError, SelectionIndex},
+    Field, GaussianColumns, Gaussians, LocalTintConfig, LocalTintError, LocalTintStats, Mesh,
+    MeshColumns, Scene, SceneStore, commit_local_tint, preview_local_tint,
+    selection::{Domain, FrozenSelection, SelectionError, SelectionIndex, View},
 };
 use std::sync::Arc;
 
-const N: usize = PAGE_LEN * 2 + 8;
-
-fn gaussian_columns() -> GaussianColumns {
+fn columns(n: usize) -> GaussianColumns {
     GaussianColumns {
-        centers: std::array::from_fn(|axis| {
-            Column::from_slice(
-                &(0..N)
-                    .map(|row| row as f32 + axis as f32)
-                    .collect::<Vec<_>>(),
-            )
+        centers: std::array::from_fn(|i| {
+            Column::from_slice(&(0..n).map(|r| (r + i) as f32).collect::<Vec<_>>())
         }),
-        log_scales: std::array::from_fn(|axis| Column::filled(N, -(axis as f32 + 1.0))),
-        rotations_wxyz: std::array::from_fn(|axis| {
-            Column::filled(N, if axis == 0 { 1.0 } else { 0.0 })
-        }),
-        opacity_logits: Column::from_slice(
-            &(0..N)
-                .map(|row| if row == 1 { 0.0 } else { -1.0 })
-                .collect::<Vec<_>>(),
-        ),
-        sh_dc: std::array::from_fn(|axis| {
-            Column::from_slice(
-                &(0..N)
-                    .map(|row| {
-                        let linear = match (row, axis) {
-                            (0, 0) => 0.5,
-                            (row, 0) if row == 1 || row == PAGE_LEN + 1 => 0.95,
-                            (2, 0) => 0.1,
-                            (_, 0) => 0.25,
-                            (_, 1) => 0.4,
-                            _ => 0.7,
-                        };
-                        dc_from_linear_base_color(std::array::from_fn(|channel| {
-                            if channel == axis {
-                                linear
-                            } else {
-                                0.3 + channel as f64 * 0.1
-                            }
-                        }))
-                        .unwrap()[axis] as f32
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        }),
+        log_scales: std::array::from_fn(|i| Column::filled(n, -1.0 - i as f32)),
+        rotations_wxyz: [1.0, -0.0, 0.0, 0.0].map(|v| Column::filled(n, v)),
+        sh_dc: [0.0, 0.5, 1.75].map(|v| Column::filled(n, v)),
+        opacity_logits: Column::filled(n, -1.0),
         sh_rest: (0..45)
-            .map(|component| Column::filled(N, component as f32 + 0.25))
+            .map(|i| Column::filled(n, i as f32 + 0.25))
             .collect(),
     }
 }
 
-fn fixture() -> (SceneStore, energon_core::Handle, energon_core::Handle) {
-    let gs = Gaussians::new(3, gaussian_columns()).unwrap();
-    let mut scene = Scene::default();
-    let g1 = scene.insert(Object::Gaussians(gs.clone())).unwrap();
-    let g2 = scene.insert(Object::Gaussians(gs)).unwrap();
-    let store = SceneStore::new(scene, 9, 512 * PAGE_BYTES, |id| Metadata {
-        name: id.to_owned(),
+fn store(scene: Scene, limit: usize) -> SceneStore {
+    SceneStore::new(scene, 9, limit, |id| Metadata {
+        name: id.into(),
         rev: 7,
     })
-    .unwrap();
-    (store, g1, g2)
-}
-
-fn fixture_with_opacity(value: f32) -> (SceneStore, energon_core::Handle) {
-    let mut columns = gaussian_columns();
-    columns.opacity_logits.set(0, value).unwrap();
-    let gs = Gaussians::new(3, columns).unwrap();
-    let mut scene = Scene::default();
-    let handle = scene.insert(Object::Gaussians(gs)).unwrap();
-    let store = SceneStore::new(scene, 1, 512 * PAGE_BYTES, |id| Metadata {
-        name: id.to_owned(),
-        rev: 7,
-    })
-    .unwrap();
-    (store, handle)
-}
-
-fn gaussian(
-    root: &energon_core::transaction::Root<energon_domain::Mesh, Gaussians>,
-    handle: energon_core::Handle,
-) -> &Gaussians {
-    let Object::Gaussians(gs) = root.state().objects().get(handle).unwrap() else {
-        panic!()
-    };
-    gs
-}
-
-fn selected_preview(
-    store: &SceneStore,
-    handle: energon_core::Handle,
-    rows: impl IntoIterator<Item = u32>,
-) -> energon_domain::LocalTintPreview {
-    let root = store.snapshot();
-    let gs = gaussian(&root, handle);
-    let mut index = SelectionIndex::at(&root, handle, Domain::Gaussian).unwrap();
-    let selection = index.explicit(rows).unwrap();
-    preview_local_tint(
-        &mut index,
-        gs,
-        &selection,
-        root.state().rev(),
-        LocalTintConfig::default(),
-    )
     .unwrap()
 }
 
-#[test]
-fn preview_uses_linear_red_and_actual_alpha_with_frozen_order_and_clamp_count() {
-    let (store, handle, _) = fixture();
-    let root = store.snapshot();
-    let gs = gaussian(&root, handle);
-    let mut index = SelectionIndex::at(&root, handle, Domain::Gaussian).unwrap();
-    let selection = index
-        .explicit([PAGE_LEN as u32 + 1, 0, PAGE_LEN as u32 + 1])
+fn fixture(c: GaussianColumns) -> (SceneStore, Handle) {
+    let mut scene = Scene::default();
+    let id = scene
+        .insert(Object::Gaussians(Gaussians::new(3, c).unwrap()))
         .unwrap();
-    let before_rev = root.state().rev();
-    let preview = preview_local_tint(
-        &mut index,
-        gs,
-        &selection,
-        before_rev,
-        LocalTintConfig::default(),
-    )
-    .unwrap();
+    (store(scene, usize::MAX), id)
+}
 
-    assert_eq!(
-        preview.members().collect::<Vec<_>>(),
-        [PAGE_LEN as u32 + 1, 0]
-    );
-    assert_eq!(preview.selected(), 2);
-    assert_eq!(preview.changed(), 2);
-    assert_eq!(preview.red_clamped(), 1);
-    assert_eq!(preview.edits()[0].row, PAGE_LEN as u32 + 1);
-    assert!(preview.edits()[0].red_clamped);
-    assert!(!preview.edits()[1].red_clamped);
-    let original = gs.sh_dc(0).unwrap();
-    let expected_red =
-        (linear_base_color_from_dc(original.map(f64::from)).unwrap()[0] * 1.1).min(1.0);
-    let expected_dc = dc_from_linear_base_color([expected_red, 0.4, 0.5]).unwrap()[0] as f32;
-    assert_eq!(
-        preview.edits()[1].sh_dc_red.to_bits(),
-        expected_dc.to_bits()
-    );
-    let expected_alpha_logit = logit(energon_domain::sigmoid(-1.0).unwrap() * 0.8).unwrap() as f32;
-    assert_eq!(
-        preview.edits()[1].opacity_logit.to_bits(),
-        expected_alpha_logit.to_bits()
-    );
-    assert_eq!(store.snapshot().state().rev(), before_rev);
-    assert!(Arc::ptr_eq(&root, &store.snapshot()));
+fn gs(root: &Root<Mesh, Gaussians>, id: Handle) -> &Gaussians {
+    let Object::Gaussians(g) = root.state().objects().get(id).unwrap() else {
+        panic!()
+    };
+    g
+}
+
+fn select(store: &SceneStore, id: Handle, rows: impl IntoIterator<Item = u32>) -> FrozenSelection {
+    SelectionIndex::at(&store.snapshot(), id, Domain::Gaussian)
+        .unwrap()
+        .explicit(rows)
+        .unwrap()
+}
+
+fn all_columns(c: &GaussianColumns) -> impl Iterator<Item = &Column<f32>> {
+    c.sh_dc
+        .iter()
+        .chain([&c.opacity_logits])
+        .chain(&c.centers)
+        .chain(&c.log_scales)
+        .chain(&c.rotations_wxyz)
+        .chain(&c.sh_rest)
+}
+
+fn same_bits(a: &Gaussians, b: &Gaussians) {
+    assert!(a.active().words().chunks().eq(b.active().words().chunks()));
+    assert_eq!(a.sh_degree(), b.sh_degree());
+    for (left, right) in all_columns(a.columns()).zip(all_columns(b.columns())) {
+        let bits = |x: &f32| x.to_bits();
+        assert!(
+            left.chunks()
+                .flatten()
+                .map(bits)
+                .eq(right.chunks().flatten().map(bits))
+        );
+    }
 }
 
 #[test]
-fn commit_changes_only_dc_red_and_opacity_and_preserves_sparse_pages() {
-    let (store, handle, _) = fixture();
-    let preview = selected_preview(&store, handle, [0, PAGE_LEN as u32 + 1]);
+fn frozen_sparse_preview_and_commit_isolate_exact_pages_and_restore_every_bit() {
+    assert_eq!(PAGE_BYTES, 16 * 1024);
+    let n = 2 * PAGE_LEN + 8;
+    let last = n as u32 - 1;
+    let mut c = columns(n);
+    c.sh_dc[0].set(last as usize, 1.75).unwrap();
+    c.sh_dc[1].set(0, 4.0).unwrap(); // Untargeted, even outside display gamut.
+    let mut asset = Gaussians::new(3, c).unwrap();
+    asset.delete(1).unwrap();
+    let mut scene = Scene::default();
+    let id = scene.insert(Object::Gaussians(asset)).unwrap();
+    let store = store(scene, usize::MAX);
     let before = store.snapshot();
-    let before_gs = gaussian(&before, handle);
-    let before_positions: Vec<_> = before_gs.columns().centers[0].page_ids().collect();
-    let before_rest: Vec<_> = before_gs.columns().sh_rest[44].page_ids().collect();
-    let before_green: Vec<_> = before_gs.columns().sh_dc[1].page_ids().collect();
-    let before_opacity: Vec<_> = before_gs.columns().opacity_logits.page_ids().collect();
-    let commit = commit_local_tint(&store, handle, &preview).unwrap();
-    assert_eq!(commit.changed, 2);
-    assert_eq!(commit.red_clamped, 1);
+    let usage = store.usage();
+    let index = SelectionIndex::at(&before, id, Domain::Gaussian).unwrap();
     assert!(matches!(
-        commit.outcome,
-        energon_core::transaction::Outcome::Committed { .. }
+        index.explicit([0, 1]),
+        Err(SelectionError::Storage(StorageError::InactiveRow))
     ));
+    let selection = index.explicit([last, 0, last, 0]).unwrap();
+    let preview = preview_local_tint(&store, id, &selection, LocalTintConfig::default()).unwrap();
+    assert!(preview.edits().iter().map(|e| e.row).eq([last, 0]));
+    assert_eq!(
+        preview.stats(),
+        LocalTintStats {
+            selected: 2,
+            changed: 2,
+            clamped: 1,
+            clamped_rgba: [1, 0, 0, 0]
+        }
+    );
+    assert_eq!(preview.source_scene_rev(), 9);
+    assert_eq!(store.usage(), usage);
+    assert!(Arc::ptr_eq(&before, &store.snapshot()));
+    assert_eq!((before.undo_len(), before.redo_len()), (0, 0));
 
+    let commit = commit_local_tint(&store, id, &preview).unwrap();
+    assert_eq!(commit.stats, preview.stats());
+    assert!(matches!(commit.outcome, Outcome::Committed { rev: 10, .. }));
     let after = store.snapshot();
-    let after_gs = gaussian(&after, handle);
-    assert_eq!(
-        after_gs.columns().centers[0].page_ids().collect::<Vec<_>>(),
-        before_positions
-    );
-    assert_eq!(
-        after_gs.columns().sh_rest[44]
+    assert_eq!(after.state().metadata(id).unwrap().rev, 8);
+    assert_eq!((after.undo_len(), after.redo_len()), (1, 0));
+    assert_eq!(store.usage(), (usage.0 + 4 * PAGE_BYTES, 0));
+    let (a, b) = (gs(&before, id), gs(&after, id));
+    assert!(
+        a.active()
+            .words()
             .page_ids()
-            .collect::<Vec<_>>(),
-        before_rest
+            .eq(b.active().words().page_ids())
     );
+    assert_eq!(b.active_count(), n - 1);
+    let mut shared = 0;
+    for (i, (left, right)) in all_columns(a.columns())
+        .zip(all_columns(b.columns()))
+        .enumerate()
+    {
+        let writable = i == 0 || i == 3;
+        assert_eq!(left.page_ids().len(), 3);
+        assert_eq!(right.page_ids().len(), 3);
+        for (page, (old, new)) in left.page_ids().zip(right.page_ids()).enumerate() {
+            assert_eq!(old == new, !writable || page == 1);
+            shared += usize::from(old == new);
+        }
+        for row in 0..n {
+            let changed = left.get(row).unwrap().to_bits() != right.get(row).unwrap().to_bits();
+            assert_eq!(changed, writable && (row == 0 || row == last as usize));
+        }
+    }
+    assert_eq!(shared, 59 * 3 - 4);
+    eprintln!(
+        "scalar_pages_shared={shared}/177 mask_shared=true page_bytes={PAGE_BYTES} resident_delta={}",
+        store.usage().0 - usage.0
+    );
+    for edit in preview.edits() {
+        let dc = b.sh_dc(edit.row).unwrap()[0];
+        let logit = b.opacity_logit(edit.row).unwrap();
+        assert_eq!(edit.sh_dc[0].unwrap().to_bits(), dc.to_bits());
+        assert_eq!(edit.opacity_logit.unwrap().to_bits(), logit.to_bits());
+        let red = 0.5 + f64::from(dc) / (4.0 * std::f64::consts::PI).sqrt();
+        let expected = if edit.row == last { 1.0 } else { 0.55 };
+        assert!((red - expected).abs() < 1e-7);
+        let alpha = 1.0 / (1.0 + (-f64::from(logit)).exp());
+        assert!((alpha - 0.8 / (1.0 + 1.0_f64.exp())).abs() < 1e-7);
+    }
+    store.undo(after.tx_id()).unwrap();
+    let undone = store.snapshot();
+    same_bits(a, gs(&undone, id));
+    assert_eq!((undone.undo_len(), undone.redo_len()), (0, 1));
+    store.redo(undone.tx_id()).unwrap();
+    same_bits(b, gs(&store.snapshot(), id));
+}
+
+#[test]
+fn green_and_blue_gains_count_overlapping_clips_once_per_member() {
+    let mut c = columns(2);
+    c.sh_dc[0].set(0, 1.75).unwrap();
+    c.sh_dc[1].set(1, -1.0).unwrap();
+    let (store, id) = fixture(c);
+    let config = LocalTintConfig {
+        linear_rgb_gain: [1.1, 2.0, 1.2],
+        alpha_gain: 1.0,
+    };
+    let preview = preview_local_tint(&store, id, &select(&store, id, [0, 1, 0]), config).unwrap();
     assert_eq!(
-        after_gs.columns().sh_dc[1].page_ids().collect::<Vec<_>>(),
-        before_green
+        preview.stats(),
+        LocalTintStats {
+            selected: 2,
+            changed: 2,
+            clamped: 2,
+            clamped_rgba: [1, 1, 2, 0]
+        }
     );
-    assert_ne!(
-        after_gs.columns().sh_dc[0].page_ids().collect::<Vec<_>>(),
-        before_gs.columns().sh_dc[0].page_ids().collect::<Vec<_>>()
+    assert_eq!(preview.edits()[0].clamped_rgb, [true; 3]);
+    assert_eq!(preview.edits()[1].clamped_rgb, [false, false, true]);
+    assert_eq!(
+        commit_local_tint(&store, id, &preview).unwrap().stats,
+        preview.stats()
     );
-    assert_ne!(
-        after_gs
-            .columns()
-            .opacity_logits
-            .page_ids()
-            .collect::<Vec<_>>(),
-        before_opacity
-    );
-    for row in 0..N as u32 {
-        let changed = row == 0 || row == PAGE_LEN as u32 + 1;
-        let before_dc = before_gs.sh_dc(row).unwrap();
-        let after_dc = after_gs.sh_dc(row).unwrap();
-        let before_logit = before_gs.opacity_logit(row).unwrap();
-        let after_logit = after_gs.opacity_logit(row).unwrap();
-        if !changed {
-            assert_eq!(before_dc.map(f32::to_bits), after_dc.map(f32::to_bits));
-            assert_eq!(before_logit.to_bits(), after_logit.to_bits());
+    let root = store.snapshot();
+    let g = gs(&root, id);
+    let norm = (4.0 * std::f64::consts::PI).sqrt();
+    for (row, expected) in [(0, [1.0; 3]), (1, [0.55, 1.0 - 2.0 / norm, 1.0])] {
+        for (dc, want) in g.sh_dc(row).unwrap().into_iter().zip(expected) {
+            assert!((0.5 + f64::from(dc) / norm - want).abs() < 1e-7);
         }
         assert_eq!(
-            before_gs.center(row).unwrap(),
-            after_gs.center(row).unwrap()
+            g.opacity_logit(row).unwrap().to_bits(),
+            (-1.0_f32).to_bits()
         );
+    }
+}
+
+#[test]
+fn empty_and_identity_are_unchanged_without_allocating_pages_or_history() {
+    let mut c = columns(2);
+    c.sh_dc[0].set(0, -0.0).unwrap();
+    c.opacity_logits.set(1, 1000.0).unwrap();
+    let (store, id) = fixture(c);
+    let before = store.snapshot();
+    let usage = store.usage();
+    let identity = LocalTintConfig {
+        linear_rgb_gain: [1.0; 3],
+        alpha_gain: 1.0,
+    };
+    for (rows, config) in [(vec![], LocalTintConfig::default()), (vec![0, 1], identity)] {
+        let preview =
+            preview_local_tint(&store, id, &select(&store, id, rows.clone()), config).unwrap();
         assert_eq!(
-            before_gs.log_scale(row).unwrap(),
-            after_gs.log_scale(row).unwrap()
+            preview.stats(),
+            LocalTintStats {
+                selected: rows.len(),
+                ..Default::default()
+            }
         );
+        let result = commit_local_tint(&store, id, &preview).unwrap();
+        assert_eq!(result.stats, preview.stats());
         assert_eq!(
-            before_gs.rotation_wxyz(row).unwrap(),
-            after_gs.rotation_wxyz(row).unwrap()
+            result.outcome,
+            Outcome::Unchanged(UnchangedReason::NoWrites)
         );
-        for component in 0..45 {
+        assert!(Arc::ptr_eq(&before, &store.snapshot()));
+        assert_eq!(store.usage(), usage);
+        assert_eq!(
+            (before.state().rev(), before.undo_len(), before.redo_len()),
+            (9, 0, 0)
+        );
+    }
+}
+
+#[test]
+fn invalid_gains_storage_and_late_alpha_error_never_write() {
+    let mut c = columns(2);
+    c.opacity_logits.set(1, 0.0).unwrap();
+    let (store, id) = fixture(c);
+    let before = store.snapshot();
+    let selection = select(&store, id, [0, 1]);
+    for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for i in 0..4 {
+            let mut config = LocalTintConfig::default();
+            if i == 3 {
+                config.alpha_gain = bad;
+            } else {
+                config.linear_rgb_gain[i] = bad;
+            }
             assert_eq!(
-                before_gs.sh_rest(row, component).unwrap().to_bits(),
-                after_gs.sh_rest(row, component).unwrap().to_bits()
+                preview_local_tint(&store, id, &selection, config).unwrap_err(),
+                LocalTintError::InvalidGain
             );
         }
     }
-    let head = after.tx_id();
-    store.undo(head).unwrap();
-    let undone = store.snapshot();
-    assert_eq!(
-        gaussian(&undone, handle).sh_dc(0).unwrap(),
-        before_gs.sh_dc(0).unwrap()
-    );
-    let undo_head = undone.tx_id();
-    store.redo(undo_head).unwrap();
-    assert_eq!(
-        gaussian(&store.snapshot(), handle).sh_dc(0).unwrap(),
-        after_gs.sh_dc(0).unwrap()
-    );
-}
-
-#[test]
-fn empty_selection_is_explicit_unchanged_and_does_not_advance_history() {
-    let (store, handle, _) = fixture();
-    let root = store.snapshot();
-    let mut index = SelectionIndex::at(&root, handle, Domain::Gaussian).unwrap();
-    let selection = index.explicit([]).unwrap();
-    let preview = preview_local_tint(
-        &mut index,
-        gaussian(&root, handle),
-        &selection,
-        root.state().rev(),
-        LocalTintConfig::default(),
-    )
-    .unwrap();
-    assert_eq!(preview.selected(), 0);
-    assert_eq!(preview.changed(), 0);
-    let before = store.snapshot();
-    let commit = commit_local_tint(&store, handle, &preview).unwrap();
-    assert_eq!(commit.changed, 0);
-    assert_eq!(
-        commit.outcome,
-        energon_core::transaction::Outcome::Unchanged(UnchangedReason::NoWrites)
-    );
-    assert!(Arc::ptr_eq(&before, &store.snapshot()));
-    assert_eq!(store.snapshot().history().len(), 0);
-}
-
-#[test]
-fn invalid_parameters_and_stale_inputs_leave_state_untouched() {
-    let (store, handle, other) = fixture();
-    let root = store.snapshot();
-    let mut index = SelectionIndex::at(&root, handle, Domain::Gaussian).unwrap();
-    let selection = index.explicit([0]).unwrap();
-    for config in [
-        LocalTintConfig {
-            linear_red_gain: f64::NAN,
-            alpha_gain: 0.8,
-        },
-        LocalTintConfig {
-            linear_red_gain: 1.1,
-            alpha_gain: f64::INFINITY,
-        },
-        LocalTintConfig {
-            linear_red_gain: 0.0,
-            alpha_gain: 0.8,
-        },
-    ] {
-        assert!(matches!(
-            preview_local_tint(
-                &mut index,
-                gaussian(&root, handle),
-                &selection,
-                root.state().rev(),
-                config
-            ),
-            Err(LocalTintError::InvalidGain)
-        ));
-    }
-    assert!(matches!(
-        preview_local_tint(
-            &mut index,
-            gaussian(&root, other),
-            &selection,
-            root.state().rev(),
-            LocalTintConfig::default()
-        ),
-        Err(LocalTintError::Selection(SelectionError::StaleSelection))
-    ));
-    let alpha_overflow = LocalTintConfig {
-        linear_red_gain: 1.1,
-        alpha_gain: 4.0,
+    let config = LocalTintConfig {
+        alpha_gain: 2.1,
+        ..Default::default()
     };
-    let row_one = index.explicit([1]).unwrap();
     assert!(matches!(
-        preview_local_tint(
-            &mut index,
-            gaussian(&root, handle),
-            &row_one,
-            root.state().rev(),
-            alpha_overflow
-        ),
-        Err(LocalTintError::InvalidAlpha { .. })
+        preview_local_tint(&store, id, &selection, config),
+        Err(LocalTintError::InvalidAlpha { row: 1, .. })
     ));
-    let (bad_store, bad_handle) = fixture_with_opacity(f32::INFINITY);
-    let bad_root = bad_store.snapshot();
-    let mut bad_index = SelectionIndex::at(&bad_root, bad_handle, Domain::Gaussian).unwrap();
-    let bad_selection = bad_index.explicit([0]).unwrap();
+    assert!(Arc::ptr_eq(&before, &store.snapshot()));
+    for bad in [f32::INFINITY, f32::NAN] {
+        for i in 0..4 {
+            let mut c = columns(2);
+            if i == 3 {
+                c.opacity_logits.set(1, bad).unwrap();
+            } else {
+                c.sh_dc[i].set(1, bad).unwrap();
+            }
+            let (store, id) = fixture(c);
+            let root = store.snapshot();
+            assert!(matches!(
+                preview_local_tint(
+                    &store,
+                    id,
+                    &select(&store, id, [0, 1]),
+                    LocalTintConfig::default()
+                ),
+                Err(LocalTintError::InvalidValue { row: 1, .. })
+            ));
+            assert!(Arc::ptr_eq(&root, &store.snapshot()));
+        }
+    }
+}
+
+#[test]
+fn wrong_object_domain_session_view_and_stale_scene_object_topology_fail_closed() {
+    let mut scene = Scene::default();
+    let g = Gaussians::new(3, columns(2)).unwrap();
+    let id = scene.insert(Object::Gaussians(g.clone())).unwrap();
+    let other = scene.insert(Object::Gaussians(g)).unwrap();
+    let mesh = scene
+        .insert(Object::Mesh(Mesh::new(MeshColumns::default()).unwrap()))
+        .unwrap();
+    let foreign = store(scene.clone(), usize::MAX);
+    let store = store(scene, usize::MAX);
+    let root = store.snapshot();
+    let selection = select(&store, id, [0]);
+    let config = LocalTintConfig::default();
+    let preview = preview_local_tint(&store, id, &selection, config).unwrap();
+    for (s, h, error) in [
+        (&store, other, SelectionError::StaleSelection),
+        (&foreign, id, SelectionError::StaleSelection),
+        (&store, mesh, SelectionError::InvalidDomain),
+    ] {
+        assert_eq!(
+            preview_local_tint(s, h, &selection, config).unwrap_err(),
+            LocalTintError::Selection(error)
+        );
+        assert_eq!(
+            commit_local_tint(s, h, &preview).unwrap_err(),
+            LocalTintError::Selection(error)
+        );
+    }
+    let screen = SelectionIndex::at(&root, id, Domain::Gaussian)
+        .unwrap()
+        .with_view(
+            View {
+                camera: 1,
+                view_rev: 1,
+                layer: 1,
+                depth_policy: 1,
+            },
+            &[],
+        )
+        .unwrap()
+        .explicit([0])
+        .unwrap();
+    assert_eq!(
+        preview_local_tint(&store, id, &screen, config).unwrap_err(),
+        LocalTintError::Selection(SelectionError::StaleView)
+    );
+    assert!(Arc::ptr_eq(&root, &store.snapshot()));
+    let other_preview =
+        preview_local_tint(&store, other, &select(&store, other, [1]), config).unwrap();
+    commit_local_tint(&store, other, &other_preview).unwrap();
+    let changed_scene = store.snapshot();
     assert!(matches!(
-        preview_local_tint(
-            &mut bad_index,
-            gaussian(&bad_root, bad_handle),
-            &bad_selection,
-            bad_root.state().rev(),
-            LocalTintConfig::default()
-        ),
-        Err(LocalTintError::InvalidValue {
-            field: "opacity",
+        commit_local_tint(&store, id, &preview),
+        Err(LocalTintError::Transaction(Failure {
+            fault: Fault::StaleRev,
             ..
-        })
+        }))
     ));
-    let preview = preview_local_tint(
-        &mut index,
-        gaussian(&root, handle),
-        &selection,
-        root.state().rev(),
-        LocalTintConfig::default(),
-    )
-    .unwrap();
-    let mut changed = store
+    assert!(Arc::ptr_eq(&changed_scene, &store.snapshot()));
+    let refreshed = preview_local_tint(&store, id, &selection, config).unwrap();
+    commit_local_tint(&store, id, &refreshed).unwrap();
+    let changed_object = store.snapshot();
+    assert_eq!(
+        commit_local_tint(&store, id, &refreshed).unwrap_err(),
+        LocalTintError::Selection(SelectionError::StaleSelection)
+    );
+    assert_eq!(
+        preview_local_tint(&store, id, &selection, config).unwrap_err(),
+        LocalTintError::Selection(SelectionError::StaleSelection)
+    );
+    assert!(Arc::ptr_eq(&changed_object, &store.snapshot()));
+    let pending = preview_local_tint(&store, id, &select(&store, id, [0]), config).unwrap();
+    let mut tx = store
         .begin(
             Options {
                 if_rev: None,
                 reserve_bytes: 0,
                 budget_bytes: PAGE_BYTES,
             },
-            &[Step::On(handle, 7), Step::Action],
+            &[Step::On(id, 8)],
         )
         .unwrap();
-    changed
-        .step(|editor| editor.write(Field::OpacityLogit, 0, 0.25))
+    tx.step(|editor| editor.delete_splat(0)).unwrap();
+    tx.commit().unwrap();
+    let deleted = store.snapshot();
+    assert_eq!(
+        commit_local_tint(&store, id, &pending).unwrap_err(),
+        LocalTintError::Selection(SelectionError::StaleTopology)
+    );
+    assert!(Arc::ptr_eq(&deleted, &store.snapshot()));
+}
+
+#[test]
+fn second_page_budget_failure_rolls_back_and_preserves_redo() {
+    let mut scene = Scene::default();
+    let id = scene
+        .insert(Object::Gaussians(Gaussians::new(3, columns(2)).unwrap()))
         .unwrap();
-    changed.step(|_| Ok(())).unwrap();
-    changed.commit().unwrap();
-    let before_failed_commit = store.snapshot();
-    assert!(matches!(
-        commit_local_tint(&store, handle, &preview),
-        Err(LocalTintError::Selection(SelectionError::StaleSelection))
-            | Err(LocalTintError::Transaction(Failure {
-                fault: Fault::StaleRev,
-                ..
-            }))
-    ));
-    assert!(Arc::ptr_eq(&before_failed_commit, &store.snapshot()));
+    let initial = store(scene.clone(), usize::MAX).usage().0;
+    let store = store(scene, initial + 2 * PAGE_BYTES);
+    let mut tx = store
+        .begin(
+            Options {
+                if_rev: None,
+                reserve_bytes: 0,
+                budget_bytes: PAGE_BYTES,
+            },
+            &[Step::On(id, 7)],
+        )
+        .unwrap();
+    tx.step(|editor| editor.write(Field::OpacityLogit, 1, 0.25))
+        .unwrap();
+    tx.commit().unwrap();
+    let edited = store.snapshot();
+    store.undo(edited.tx_id()).unwrap();
+    let before = store.snapshot();
+    let usage = store.usage();
+    assert_eq!(usage, (initial + PAGE_BYTES, 0));
+    assert_eq!((before.undo_len(), before.redo_len()), (0, 1));
+    let preview = preview_local_tint(
+        &store,
+        id,
+        &select(&store, id, [0]),
+        LocalTintConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(preview.stats().clamped, 0);
+    assert_eq!(
+        commit_local_tint(&store, id, &preview).unwrap_err(),
+        LocalTintError::Transaction(Failure {
+            fault: Fault::ResourceLimit,
+            step: 2,
+            object: Some(id),
+            disposition: Disposition::RolledBack
+        })
+    );
+    assert_eq!(store.usage(), usage);
+    assert!(Arc::ptr_eq(&before, &store.snapshot()));
+    store.redo(before.tx_id()).unwrap();
+    same_bits(gs(&edited, id), gs(&store.snapshot(), id));
+}
+
+#[test]
+fn clipped_but_already_saturated_is_not_a_write() {
+    let mut c = columns(1);
+    c.sh_dc[0]
+        .set(0, std::f64::consts::PI.sqrt() as f32)
+        .unwrap();
+    let (store, id) = fixture(c);
+    let before = store.snapshot();
+    let config = LocalTintConfig {
+        linear_rgb_gain: [2.0, 1.0, 1.0],
+        alpha_gain: 1.0,
+    };
+    let preview = preview_local_tint(&store, id, &select(&store, id, [0, 0]), config).unwrap();
+    let result = commit_local_tint(&store, id, &preview).unwrap();
+    assert_eq!(
+        result.stats,
+        LocalTintStats {
+            selected: 1,
+            changed: 0,
+            clamped: 1,
+            clamped_rgba: [1, 0, 0, 0]
+        }
+    );
+    assert_eq!(
+        result.outcome,
+        Outcome::Unchanged(UnchangedReason::NoWrites)
+    );
+    assert!(Arc::ptr_eq(&before, &store.snapshot()));
+}
+
+#[test]
+fn mesh_rejects_dc_transaction_field_without_writing_a_position() {
+    let mut scene = Scene::default();
+    let mesh = Mesh::new(MeshColumns {
+        positions: std::array::from_fn(|_| Column::filled(1, 0.0)),
+        ..Default::default()
+    })
+    .unwrap();
+    let id = scene.insert(Object::Mesh(mesh)).unwrap();
+    let store = store(scene, usize::MAX);
+    let before = store.snapshot();
+    let mut tx = store
+        .begin(
+            Options {
+                if_rev: Some(9),
+                reserve_bytes: 0,
+                budget_bytes: PAGE_BYTES,
+            },
+            &[Step::On(id, 7)],
+        )
+        .unwrap();
+    let error = tx
+        .step(|editor| editor.write(Field::ShDc(energon_core::Axis::X), 0, 1.0))
+        .unwrap_err();
+    assert_eq!(error.fault, Fault::InvalidField);
+    assert_eq!(tx.commit().unwrap_err(), error);
+    assert!(Arc::ptr_eq(&before, &store.snapshot()));
 }
