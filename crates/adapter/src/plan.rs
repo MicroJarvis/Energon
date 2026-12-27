@@ -154,6 +154,7 @@ impl Plan {
 pub struct Prepared {
     pub plan: Plan,
     pub reads: Vec<Read>,
+    pub output: Option<crate::request::PostCommit>,
 }
 
 pub(crate) fn id(s: &str, prefixes: &str) -> Check<()> {
@@ -292,6 +293,13 @@ fn parameter(p: Parameter, v: &Value, prior: &[Argument]) -> Check<Argument> {
             id(v.text()?, "s")?;
             A::Selection(v.text()?.into())
         }
+        RowBoundary => A::Count(u64::from(v.number()?.parse::<u32>().map_err(|_| BadArgs)?)),
+        WorldFrame => {
+            if !matches!(prior, [_, A::Asset(Kind::Gaussian)]) || v.text()? != "world" {
+                return Err(BadArgs);
+            }
+            A::Text("world".into())
+        }
         PositiveRevision => A::Revision(v.positive()?),
         Path | NonemptyName => A::Text(v.text()?.into()),
         AssetKind => A::Asset(match v.text()? {
@@ -389,6 +397,21 @@ fn decode(name: &str, values: &[Value]) -> Check<Step> {
     if command.op == registry::Op::Tint
         && let [Argument::Metres(lo), Argument::Metres(hi), ..] = &args[..]
         && lo > hi
+    {
+        return Err(BadArgs);
+    }
+    if let (
+        registry::Op::Floaters,
+        [
+            Argument::Count(start),
+            Argument::Count(end),
+            Argument::Ratio {
+                numerator,
+                denominator,
+            },
+        ],
+    ) = (command.op, args.as_slice())
+        && (start > end || u128::from(*numerator) * 20 > u128::from(*denominator))
     {
         return Err(BadArgs);
     }
@@ -535,9 +558,22 @@ impl<'a> Builder<'a> {
         if self.steps.is_empty() {
             return Err(self.error(BadArgs));
         }
+        // A G01 preview must run on the entry root in a read-only batch.
+        if let Some(i) = self
+            .steps
+            .iter()
+            .position(|s| s.command.op == registry::Op::Floaters)
+            && (i != 1 || self.steps.len() != 2)
+        {
+            return Err(Error {
+                code: BadArgs,
+                first_error_step: i + 1,
+            });
+        }
         Ok(Prepared {
             plan: Plan(self.steps),
             reads: self.state.reads,
+            output: None,
         })
     }
 
@@ -573,13 +609,15 @@ enum Batch<'a> {
     Pipe(String),
 }
 
-fn envelope(json: &str) -> Check<(String, Batch<'_>)> {
+fn envelope(json: &str) -> Check<(String, Batch<'_>, Option<Value>)> {
     let mut key = None;
     let mut batch = None;
+    let mut output = None;
     let mut r = Reader(json);
     r.object(|r, k| {
         match k.as_str() {
             "key" => key = Some(r.value(0)?.text()?.to_owned()),
+            "output" => output = Some(r.value(0)?),
             "strict" if r.value(0)? == Value::Bool(true) => (),
             "p" if r.0.starts_with('"') => batch = Some(Batch::Pipe(r.string()?)),
             "p" => batch = Some(Batch::Array(r.take_array()?)),
@@ -588,18 +626,36 @@ fn envelope(json: &str) -> Check<(String, Batch<'_>)> {
         Ok(())
     })?;
     r.end()?;
-    Ok((key.ok_or(BadArgs)?, batch.ok_or(BadArgs)?))
+    Ok((key.ok_or(BadArgs)?, batch.ok_or(BadArgs)?, output))
 }
 
 /// Validate the complete eval envelope before checking any operation.
 pub fn eval(json: &str, context: &Context) -> Result<(String, Prepared), Error> {
-    let (key, batch) = envelope(json).map_err(|code| Error {
+    compile_eval(json, Some(context))
+}
+
+pub(crate) fn compile_eval(
+    json: &str,
+    context: Option<&Context>,
+) -> Result<(String, Prepared), Error> {
+    let outer = |code| Error {
         code,
         first_error_step: 1,
-    })?;
-    let ready = match batch {
-        Batch::Array(json) => preflight(json, context)?,
-        Batch::Pipe(pipe) => preflight_pipe(&pipe, context)?,
     };
+    let (key, batch, output) = envelope(json).map_err(outer)?;
+    let output = output
+        .as_ref()
+        .map(crate::request::post_commit)
+        .transpose()
+        .map_err(outer)?;
+    let builder = Builder::start(context);
+    let mut ready = match batch {
+        Batch::Array(json) => builder.compile(json)?,
+        Batch::Pipe(pipe) => builder.pipeline(&pipe)?,
+    };
+    if let Some(child) = output {
+        child.validate_target(&ready.plan).map_err(outer)?;
+        ready.output = Some(child);
+    }
     Ok((key, ready))
 }

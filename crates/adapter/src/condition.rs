@@ -127,7 +127,7 @@ impl Reading {
 }
 
 impl Evidence {
-    fn satisfies(self, cmp: Comparison, limit: Reading) -> Result<bool, Code> {
+    pub(crate) fn satisfies(self, cmp: Comparison, limit: Reading) -> Result<bool, Code> {
         let (lo, hi) = match self {
             Self::Unchecked => return Err(Unsupported),
             Self::Sampled => return Err(Indeterminate),
