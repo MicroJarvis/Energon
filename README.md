@@ -1,5 +1,30 @@
 # Energon 设计与研发规划文档索引
 
+## D4 四入口 CLI 与 MCP
+
+`energon` 的默认启动方式读取 JSONL，每行包含 `session`、`tool` 和可选的
+`args` 对象。`energon inspect|eval|tx|output JSON` 提供单次命令调用，四个工具
+共用 adapter 的 JSON/管道计划校验。`energon-mcp` 读取 JSON-RPC 2.0 stdio，支持
+`initialize`、`tools/list` 和 `tools/call`。工具清单固定为四项，默认回执不含图像，
+只有显式 `output` 请求才返回 render 或 export 状态。
+
+最小复现方法如下。
+
+```sh
+printf '%s\n' \\
+  '{"tool":"inspect","args":{"topic":"core"}}' \\
+  '{"tool":"eval","args":{"key":"load-1","p":"load(\\"chair.ply\\",\\"mesh\\")"}}' \\
+  | cargo run --locked --offline -p energon-cli
+
+printf '%s\n' \\
+  '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \\
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect","arguments":{"topic":"core"}}}' \\
+  | cargo run --locked --offline -p energon-mcp
+```
+
+端到端覆盖位于 `crates/cli/tests/protocol.rs` 和 `crates/mcp/tests/protocol.rs`，
+包括双表达式等价、key 重放与冲突、失败零写入、会话隔离、四工具发现和默认零图。
+
 `docs/` 目录存放 **Energon**（面向 Agent 的紧凑 3D 几何引擎，聚焦已有 Mesh 与 3DGS 资产的处理、编辑、变形与渲染）的立项评审文档与研发路线图。
 
 ## 构建与自检（M0-A1）
