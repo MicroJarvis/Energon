@@ -226,6 +226,25 @@ impl Gaussians {
         Ok(removed)
     }
 
+    /// Explicit opt-in 3σ soft clipping. The default G02 behavior remains
+    /// [`Self::crop_world_box`]. This helper performs a read-only preview and
+    /// atomically applies the validated plan.
+    pub fn soft_clip_world_box(
+        &mut self,
+        params: crate::soft_clip::SoftClipParams,
+    ) -> Result<crate::soft_clip::SoftClipReport, crate::soft_clip::SoftClipError> {
+        let plan = crate::soft_clip::SoftClipPlan::preview(self, params)?;
+        plan.apply(self)
+    }
+
+    /// Build an explicit soft-clip plan without changing this asset.
+    pub fn soft_clip_preview(
+        &self,
+        params: crate::soft_clip::SoftClipParams,
+    ) -> Result<crate::soft_clip::SoftClipPlan, crate::soft_clip::SoftClipError> {
+        crate::soft_clip::SoftClipPlan::preview(self, params)
+    }
+
     pub fn active_count(&self) -> usize {
         self.active
             .words()

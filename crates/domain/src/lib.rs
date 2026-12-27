@@ -14,6 +14,7 @@ pub mod obj;
 pub mod output;
 pub mod ply;
 pub mod selection;
+pub mod soft_clip;
 
 use energon_core::{ActiveRows, Column, ObjectTable, StorageError};
 
@@ -63,6 +64,10 @@ pub use ply::{
     FrameRequirement, ObjValidationSummary, PlyAssetKind, PlyElement, PlyFormat, PlyHeader,
     PlyProperty, PlyScalarType, PlyShPolicy, PlyValidationSummary, classify_ply_header,
     parse_ply_header, validate_header_uniqueness, validate_obj_indices, validate_ply_bytes,
+};
+pub use soft_clip::{
+    SoftClipClass, SoftClipError, SoftClipExternalRelation, SoftClipHistory, SoftClipParams,
+    SoftClipPlan, SoftClipReport, SoftClipRow,
 };
 
 pub type Scene = ObjectTable<Mesh, Gaussians>;
