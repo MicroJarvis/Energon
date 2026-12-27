@@ -1,6 +1,10 @@
 # M0-D1 / D2 命令、管道与条件断言
 
-`energon-adapter` 在 CPU 端生成 [协议 §03](../../docs/03-agent-protocol-v1.md) 的只读计划。它只借用会话元数据，不持有场景、文件或执行器。整批成功才返回 `Prepared`，其中 `plan.steps()` 给出类型化指令，`reads` 按依赖出现顺序保留来源步号，重复读取也保留。调用方不得从部分输入启动写入。
+`energon-adapter` 在 CPU 端生成并执行 [协议 §03](../../docs/03-agent-protocol-v1.md) 的计划。CLI JSONL 与 MCP JSON-RPC 共用一个 `Dispatcher`，由它装配 `SceneStore`、D3 冻结选区、B4 幂等批次和 B3 历史。整批成功才发布真实列存储变更，失败保留首错步号且不发布前缀。
+
+首次 `load` 会通过 `read_mesh_ply_bytes`、`read_mesh_obj_bytes` 或 `read_gaussian_ply_bytes` 读取用户提供的合法文件，并以真实 `SceneStore::new` 建立会话。编辑使用 `SceneStore::begin_request`、`RequestBatch::step` 和 `RequestBatch::commit`，移动与透明度写入真实列，删除使用高斯活动掩码。`select` 使用 `SelectionIndex::at` 和 `SelectionIndex::preview` 生成 `FrozenSelection`，后续 `use` 与 `rebind` 重新验证 D3 绑定。
+
+`output` 的 export 入口调用 `output::publish`，由 C5 完成暂存写入、暂存文件回读、原子发布、重开回读和目标保护。render 在没有真实渲染后端时显式返回 `unsupported`，默认响应不包含图像字段。
 
 - `registry::COMMANDS` 每行是一种精确位置签名，`parameters.len()` 同时是这条签名的最小和最大参数数。按 `topic` 查能力，按 `lookup(name, arity)` 取签名，度量的目标、作用域和阈值类型另见 `METRICS`。表中包括专用于拒绝的不可逆操作及暂不支持的度量。注册表描述可识别的计划语法，不承诺已安装执行后端。
 - `plan::preflight(p, &context)` 读取裸 JSON 数组。`plan::preflight_pipe(p, &context)` 读取裸管道。两者共用 `Builder`、位置参数解析、签名、类型转换和上下文检查。条件体平铺在 when 后，`Argument::Body(n)` 给出真分支长度。数组下标加一即错误步号。条件不嵌套、不换目标。即使条件可能为假也检查体内可逆性、引用和参数。
@@ -44,3 +48,16 @@ cargo test --locked --offline --release -p energon-adapter --test pipe
 | PV7 | 版本、视角、模式及 tile，设备故障请求仍是有效输入 | 渲染器实测像素、设备丢失和实际模式 |
 | PV8 | 导出参数、固定版本与 profile 匹配 | 磁盘故障、发布及回读证据 |
 | PV9 | 四工具目录与额外工具拒绝 | 预算、图像及回执属评测层，由 A4 判定器和 H1 验收 |
+
+## D4 实进程证据
+
+`crates/cli/tests/protocol.rs` 启动真实 `energon` 子进程，写入合法 Mesh PLY 和带自描述 frame comments 的 Gaussian PLY。测试覆盖 JSON 数组与 Pipe 表达的相同批次、连续会话批次、同键重放与冲突、失败后的空场景、断言失败后的 `rolled_back`、D3 选区冻结和透明度写入、B3 undo/redo，以及 C5 的发布、暂存回读、重开回读和已有目标保护。
+
+`crates/mcp/tests/protocol.rs` 启动真实 `energon-mcp` 子进程，核对恰好四个工具和紧凑工具 schema，并执行 JSON 与 Pipe 形式的真实加载和编辑。两种进程接口都经过同一个 `Dispatcher` 和同一套 `SceneStore`、`RequestBatch`、`SelectionIndex`、`output::publish` 调用链。render 在当前仓库没有真实渲染后端时返回 `unsupported`，响应不添加图像字段。
+
+可复跑的进程测试命令如下。
+
+```sh
+CARGO_TARGET_DIR="$PWD/target-d4" cargo test --locked --offline -p energon-cli --test protocol
+CARGO_TARGET_DIR="$PWD/target-d4" cargo test --locked --offline -p energon-mcp --test protocol
+```

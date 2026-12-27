@@ -1,4 +1,9 @@
-use std::process::{Command, Stdio};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 fn run(input: &str) -> Vec<String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_energon"))
@@ -17,21 +22,153 @@ fn run(input: &str) -> Vec<String> {
         .collect()
 }
 
+fn mesh_ply() -> Vec<u8> {
+    let mut bytes = b"ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n".to_vec();
+    for value in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes.push(3);
+    for index in [0_i32, 1, 2] {
+        bytes.extend_from_slice(&index.to_le_bytes());
+    }
+    bytes
+}
+
+fn fixture_path(name: &str) -> std::path::PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("energon-d4-{name}-{nonce}.ply"));
+    fs::write(&path, mesh_ply()).unwrap();
+    path
+}
+
+fn gaussian_ply() -> Vec<u8> {
+    let comments = "comment energon.frame.v1\ncomment energon.unit m\ncomment energon.up +Y\ncomment energon.source_to_canonical 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1\ncomment energon.canonical_to_source 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1\ncomment energon.origin_shift 0 0 0\n";
+    let mut bytes = format!(
+        "ply\nformat binary_little_endian 1.0\n{comments}element vertex 2\nproperty float x\nproperty float y\nproperty float z\nproperty float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\nproperty float opacity\nproperty float scale_0\nproperty float scale_1\nproperty float scale_2\nproperty float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\nend_header\n"
+    )
+    .into_bytes();
+    for row in [
+        [
+            0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+        ],
+        [
+            1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+        ],
+    ] {
+        for value in row {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    bytes
+}
+
 #[test]
 fn json_and_pipe_share_receipts_and_fail_atomically() {
-    let lines = run(r#"{"session":"a","tool":"inspect","args":{"topic":"core"}}
-{"session":"a","tool":"eval","args":{"key":"load-1","p":[{"op":"load","args":["chair.ply","mesh"]}]}}
-{"session":"a","tool":"eval","args":{"key":"load-1","p":"load(\"chair.ply\",\"mesh\")"}}
-{"session":"a","tool":"eval","args":{"key":"load-1","p":[{"op":"on","args":["m1",1]},{"op":"move_x","args":["1mm"]},{"op":"assert","args":["vertices","==",0]}]}}
-{"session":"a","tool":"inspect","args":{"topic":"core"}}
-{"session":"b","tool":"inspect","args":{"topic":"core"}}
-"#);
+    let path = fixture_path("json");
+    let pipe = format!("load({:?},\"mesh\") | move_x(\"1mm\")", path.display());
+    let input = format!(
+        "{{\"session\":\"a\",\"tool\":\"inspect\",\"args\":{{\"topic\":\"core\"}}}}\n{{\"session\":\"a\",\"tool\":\"eval\",\"args\":{{\"key\":\"load-1\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}},{{\"op\":\"move_x\",\"args\":[\"1mm\"]}}]}}}}\n{{\"session\":\"a\",\"tool\":\"eval\",\"args\":{{\"key\":\"load-1\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}},{{\"op\":\"move_x\",\"args\":[\"1mm\"]}}]}}}}\n{{\"session\":\"a\",\"tool\":\"inspect\",\"args\":{{\"topic\":\"core\"}}}}\n{{\"session\":\"b\",\"tool\":\"inspect\",\"args\":{{\"topic\":\"core\"}}}}\n{{\"session\":\"pipe\",\"tool\":\"eval\",\"args\":{{\"key\":\"pipe-1\",\"p\":{:?}}}}}\n",
+        path.display(),
+        path.display(),
+        pipe,
+    );
+    let lines = run(&input);
+    let _ = fs::remove_file(&path);
     assert!(lines[0].contains("\"tools\":["));
-    assert!(lines[0].contains("\"rev\":0"));
+    assert!(lines[0].contains("\"objects\":[]"));
     assert!(lines[1].contains("\"scene\":\"committed\""));
     assert_eq!(lines[1], lines[2]);
-    assert!(lines[3].contains("\"ok\":false"));
-    assert!(lines[3].contains("\"changed\":0"));
-    assert!(lines[4].contains("\"rev\":1"));
-    assert!(lines[5].contains("\"rev\":0"));
+    assert!(lines[3].contains("\"rev\":1"));
+    assert!(lines[3].contains("\"count\":3"));
+    assert!(lines[4].contains("\"rev\":0"));
+    assert_eq!(lines[1], lines[5]);
+}
+
+#[test]
+fn cli_real_export_has_file_and_readback_receipt() {
+    let input = fixture_path("export");
+    let output = input.with_file_name("published.ply");
+    let _ = fs::remove_file(&output);
+    let request = format!(
+        "{{\"session\":\"export\",\"tool\":\"eval\",\"args\":{{\"key\":\"load\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}}]}}}}\n{{\"session\":\"export\",\"tool\":\"eval\",\"args\":{{\"key\":\"edit\",\"p\":[{{\"op\":\"on\",\"args\":[\"m1\",1]}},{{\"op\":\"move_x\",\"args\":[\"1mm\"]}}]}}}}\n{{\"session\":\"export\",\"tool\":\"output\",\"args\":{{\"key\":\"out\",\"kind\":\"export\",\"at\":{{\"m1\":2}},\"q\":{{\"path\":{:?},\"verify\":\"mesh-v1\"}}}}}}\n{{\"session\":\"export\",\"tool\":\"output\",\"args\":{{\"key\":\"out-duplicate\",\"kind\":\"export\",\"at\":{{\"m1\":2}},\"q\":{{\"path\":{:?},\"verify\":\"mesh-v1\"}}}}}}\n{{\"session\":\"export\",\"tool\":\"output\",\"args\":{{\"key\":\"render\",\"kind\":\"render\",\"at\":{{\"m1\":2}},\"q\":{{\"mode\":\"flat\",\"tile\":384,\"views\":[\"front\"]}}}}}}\n",
+        input.display(),
+        output.display(),
+        output.display(),
+    );
+    let lines = run(&request);
+    assert!(lines[0].contains("\"ok\":true"));
+    assert!(lines[2].contains("\"staged_readback\":\"passed\""));
+    assert!(lines[2].contains("\"readback\":\"passed\""));
+    assert!(lines[3].contains("\"code\":\"io_failed\""));
+    assert!(lines[4].contains("\"code\":\"unsupported\""));
+    assert!(!lines[4].contains("\"images\""));
+    assert!(Path::new(&output).is_file());
+    assert_ne!(fs::read(&input).unwrap(), fs::read(&output).unwrap());
+    let _ = fs::remove_file(input);
+    let _ = fs::remove_file(output);
+}
+
+#[test]
+fn failed_real_batch_discards_loaded_scene_and_key_replays_rejection() {
+    let path = fixture_path("atomic-failure");
+    let input = format!(
+        "{{\"session\":\"atomic\",\"tool\":\"eval\",\"args\":{{\"key\":\"bad\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}},{{\"op\":\"mesh.simplify\",\"args\":[1]}}]}}}}\n{{\"session\":\"atomic\",\"tool\":\"eval\",\"args\":{{\"key\":\"bad\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}},{{\"op\":\"mesh.simplify\",\"args\":[1]}}]}}}}\n{{\"session\":\"atomic\",\"tool\":\"inspect\",\"args\":{{\"topic\":\"core\"}}}}\n",
+        path.display(),
+        path.display(),
+    );
+    let lines = run(&input);
+    let _ = fs::remove_file(path);
+    assert!(lines[0].contains("\"code\":\"unsupported\""));
+    assert_eq!(lines[0], lines[1]);
+    assert!(lines[2].contains("\"objects\":[]"));
+}
+
+#[test]
+fn failed_assert_reports_rolled_back_after_real_staged_write() {
+    let path = fixture_path("rollback");
+    let input = format!(
+        "{{\"session\":\"rollback\",\"tool\":\"eval\",\"args\":{{\"key\":\"bad-assert\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}},{{\"op\":\"move_x\",\"args\":[\"1mm\"]}},{{\"op\":\"assert\",\"args\":[\"vertices\",\"==\",4]}}]}}}}\n{{\"session\":\"rollback\",\"tool\":\"inspect\",\"args\":{{\"topic\":\"core\"}}}}\n",
+        path.display(),
+    );
+    let lines = run(&input);
+    let _ = fs::remove_file(path);
+    assert!(lines[0].contains("\"scene\":\"rolled_back\""));
+    assert!(lines[0].contains("\"first_error_step\":3"));
+    assert!(lines[1].contains("\"objects\":[]"));
+}
+
+#[test]
+fn real_gaussian_selection_freeze_and_opacity_edit_use_live_rows() {
+    let path = fixture_path("gaussian");
+    fs::write(&path, gaussian_ply()).unwrap();
+    let input = format!(
+        "{{\"session\":\"gs\",\"tool\":\"eval\",\"args\":{{\"key\":\"select-edit\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"gs\"]}},{{\"op\":\"select\",\"args\":[\"splat\",\"opacity>0.5\"]}},{{\"op\":\"assert\",\"args\":[\"fraction\",\"<=\",0.5]}},{{\"op\":\"gs.opacity\",\"args\":[\"selection\",0.1]}}]}}}}\n{{\"session\":\"gs\",\"tool\":\"inspect\",\"args\":{{\"topic\":\"core\"}}}}\n",
+        path.display(),
+    );
+    let lines = run(&input);
+    let _ = fs::remove_file(path);
+    assert!(lines[0].contains("\"scene\":\"committed\""));
+    assert!(lines[0].contains("\"changed\":1"));
+    assert!(lines[1].contains("\"kind\":\"gs\""));
+    assert!(lines[1].contains("\"count\":2"));
+    assert!(lines[1].contains("\"rev\":2"));
+}
+
+#[test]
+fn real_history_undo_and_redo_advance_heads_without_fake_state() {
+    let path = fixture_path("history");
+    let input = format!(
+        "{{\"session\":\"history\",\"tool\":\"eval\",\"args\":{{\"key\":\"edit\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}},{{\"op\":\"move_x\",\"args\":[\"1mm\"]}}]}}}}\n{{\"session\":\"history\",\"tool\":\"tx\",\"args\":{{\"key\":\"undo\",\"action\":\"undo\",\"head\":\"t1\"}}}}\n{{\"session\":\"history\",\"tool\":\"inspect\",\"args\":{{\"topic\":\"core\"}}}}\n{{\"session\":\"history\",\"tool\":\"tx\",\"args\":{{\"key\":\"redo\",\"action\":\"redo\",\"head\":\"t2\"}}}}\n{{\"session\":\"history\",\"tool\":\"inspect\",\"args\":{{\"topic\":\"core\"}}}}\n",
+        path.display(),
+    );
+    let lines = run(&input);
+    let _ = fs::remove_file(path);
+    assert!(lines[0].contains("\"tx\":\"t1\""));
+    assert!(lines[1].contains("\"tx\":\"t2\""));
+    assert!(lines[2].contains("\"tx\":\"t2\""));
+    assert!(lines[3].contains("\"tx\":\"t3\""));
+    assert!(lines[4].contains("\"tx\":\"t3\""));
 }

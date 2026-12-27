@@ -15,6 +15,10 @@ pub mod selection;
 
 use energon_core::{ActiveRows, Column, ObjectTable, StorageError};
 
+pub use energon_core::idempotency::{CanonicalPlan, Interrupt, Status};
+pub use energon_core::transaction::{
+    Direction, Editor, Failure, Fault, Metadata, Options, Outcome, Root, Step, TxId,
+};
 pub use energon_core::{
     Axis, AxisConvention, CANONICAL_FORWARD, CANONICAL_HANDEDNESS, CANONICAL_UNIT, CANONICAL_UP,
     ContractError, ContractStage, FrameMetadata, Handedness, LengthUnit, Mat3, Mat4, Object,
