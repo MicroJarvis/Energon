@@ -1,15 +1,18 @@
-//! Run from the workspace root with CPython 3.11 and a new input directory:
+//! Run `verify_g03 <verified PLY directory> < g03.tsv` after generating
+//! G03-1 through G03-5 and verifying each with benchmarks/m0/verify.py.
+//! File hashes, SH3 layout and canonical world metadata must be checked
+//! externally before passing the frozen manifest fields on standard input.
 //!
-//! ```sh
-//! inputs=$(mktemp -d)
-//! for n in 1 2 3 4 5; do
-//!   python3 -B benchmarks/m0/generate.py "$inputs" --case "G03-$n" || exit 1
-//!   python3 -B benchmarks/m0/verify.py "$inputs" --case "G03-$n" || exit 1
-//! done
-//! cargo run --locked --offline --release -p energon-domain --example verify_g03 -- "$inputs"
+//! Supply one whitespace-separated record per case in order, with fields
+//! from benchmarks/m0/manifest.json (ranges are start inclusive, end exclusive):
+//!
+//! ```text
+//! name file.path file.sha256 file.bytes file.vertices glass.start glass.end
+//! linear_red_gain alpha_gain clamp.min clamp.max max_error clamped
+//! (edited.ids.start edited.ids.end edited.red edited.alpha)...
 //! ```
-//! The frozen manifest supplies the inputs, world frame, selection and scoring
-//! parameters. The scorer reads the original little-endian SH3 records directly.
+//! Join the three lines above into one record. The digest is reported for
+//! traceability. The scorer independently reads all original SH3 records.
 
 use energon_core::{
     Column, Object,
@@ -23,41 +26,12 @@ use energon_domain::{
 };
 use std::{
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     ops::Range,
     path::{Path, PathBuf},
-    process::Command,
     sync::Arc,
     time::Instant,
 };
-
-// Use the benchmark's Python standard library for JSON and SHA-256. Never
-// accept labels from the input directory or rely on JSON formatting.
-const MANIFEST: &str = r#"
-import hashlib, json, pathlib, sys
-m = json.loads(pathlib.Path(sys.argv[1]).read_text())
-p = m['A4']['G03']
-assert p['writable'] == ['f_dc_0', 'opacity'] and p['empty'] == 'unchanged'
-identity = [[int(i == j) for j in range(4)] for i in range(4)]
-for name, case in m['cases'].items():
-    if not name.startswith('G03-'):
-        continue
-    frame = m['frames'][case['frame']]
-    assert frame['unit'] == 'm' and frame['up'] == '+Y'
-    assert frame['source_to_canonical'] == frame['canonical_to_source'] == identity
-    record, = case['files']
-    path = pathlib.Path(sys.argv[2]) / record['path']
-    assert record['kind'] == 'SH3' and path.stat().st_size == record['bytes']
-    with path.open('rb') as f:
-        digest = hashlib.file_digest(f, 'sha256').hexdigest()
-    if digest != record['sha256']:
-        raise ValueError(f'{path}: SHA-256 mismatch')
-    labels = case['labels']
-    print(name, record['path'], digest, record['vertices'], *labels['glass'],
-          p['linear_red_gain'], p['alpha_gain'], *p['clamp'], p['max_error'],
-          labels['clamped'], *(x for band in labels['edited'] for x in
-                               [*band['ids'], band['red'], band['alpha']]))
-"#;
 
 struct Case {
     name: String,
@@ -73,41 +47,44 @@ struct Case {
 }
 
 fn cases(inputs: &Path) -> Vec<Case> {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks/m0/manifest.json");
-    let output = Command::new("python3")
-        .args(["-I", "-B", "-c", MANIFEST])
-        .arg(manifest)
-        .arg(inputs)
-        .output()
-        .expect("CPython 3.11");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     let mut cases = Vec::new();
-    for line in std::str::from_utf8(&output.stdout).unwrap().lines() {
+    for (index, line) in io::stdin().lock().lines().enumerate() {
+        let line = line.expect("read G03 parameters from stdin");
         let mut fields = line.split_whitespace();
         let mut next = || fields.next().expect("manifest field");
         let name = next().to_owned();
-        let path = inputs.join(next());
+        assert_eq!(name, format!("G03-{}", index + 1), "unexpected case");
+        let filename = next();
+        assert_eq!(filename, format!("{name}.ply"));
+        let path = inputs.join(filename);
         let digest = next().to_owned();
-        let rows = next().parse().unwrap();
-        let glass = next().parse().unwrap()..next().parse().unwrap();
+        assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        let bytes: u64 = next().parse().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes);
+        let rows: u32 = next().parse().unwrap();
+        let glass: Range<u32> = next().parse().unwrap()..next().parse().unwrap();
+        assert!(!glass.is_empty() && glass.end <= rows);
         let config = LocalTintConfig {
             linear_rgb_gain: [next().parse().unwrap(), 1.0, 1.0],
             alpha_gain: next().parse().unwrap(),
         };
         let clamp = [next().parse().unwrap(), next().parse().unwrap()];
-        let tolerance = next().parse().unwrap();
+        let tolerance: f64 = next().parse().unwrap();
+        assert!(tolerance > 0.0 && tolerance <= 1e-5);
+        assert_eq!(clamp, [0.0, 1.0]);
         let clamped = next().parse().unwrap();
         let mut bands = Vec::new();
+        let mut cursor = glass.start;
         while let Some(start) = fields.next() {
-            let range = start.parse().unwrap()..fields.next().unwrap().parse().unwrap();
+            let range: Range<u32> = start.parse().unwrap()..fields.next().unwrap().parse().unwrap();
+            assert_eq!(range.start, cursor, "gap or overlap in edited labels");
+            assert!(!range.is_empty() && range.end <= glass.end);
+            cursor = range.end;
             let red = fields.next().unwrap().parse().unwrap();
             let alpha = fields.next().unwrap().parse().unwrap();
             bands.push((range, red, alpha));
         }
+        assert_eq!(cursor, glass.end, "incomplete edited labels");
         cases.push(Case {
             name,
             path,
@@ -121,7 +98,7 @@ fn cases(inputs: &Path) -> Vec<Case> {
             bands,
         });
     }
-    assert!(!cases.is_empty());
+    assert_eq!(cases.len(), 5, "expected G03-1 through G03-5 on stdin");
     cases
 }
 
@@ -315,7 +292,7 @@ fn run(case: &Case) {
     assert_eq!(s.clipped_rgba, stats.clamped_rgba);
     let score_ms = millis(start);
     println!(
-        "{} sha256={} rows={} selected={} changed={} max_error_rgba={:?} expected_clamped={} actual_clamped={} expected_rgba={:?} actual_rgba={:?} outside_bits={} rest_bits={} forbidden_inside_bits={} preview_commit=match import_ms={import_ms:.3} select_ms={select_ms:.3} preview_ms={preview_ms:.3} commit_ms={commit_ms:.3} score_ms={score_ms:.3}",
+        "{} expected_ply_sha256={} rows={} selected={} changed={} max_error_rgba={:?} expected_clamped={} actual_clamped={} expected_rgba={:?} actual_rgba={:?} outside_bits={} rest_bits={} forbidden_inside_bits={} preview_commit=match import_ms={import_ms:.3} select_ms={select_ms:.3} preview_ms={preview_ms:.3} commit_ms={commit_ms:.3} score_ms={score_ms:.3}",
         case.name,
         case.digest,
         case.rows,
@@ -335,7 +312,7 @@ fn run(case: &Case) {
 fn main() {
     let inputs = std::env::args_os()
         .nth(1)
-        .expect("usage: verify_g03 <verified PLY directory>");
+        .expect("usage: verify_g03 <verified PLY directory> < g03.tsv");
     for case in cases(Path::new(&inputs)) {
         run(&case);
     }
