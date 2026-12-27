@@ -77,6 +77,22 @@ fn kind(name: &str) -> Kind {
     }
 }
 
+// Preflight and the executed branch must agree about when a write
+// consumes the current selection proof.
+pub(crate) fn consumes_selection(op: Op) -> bool {
+    matches!(
+        op,
+        Op::MoveX
+            | Op::MoveSelectionX
+            | Op::Delete
+            | Op::Rename
+            | Op::ClipBox
+            | Op::Simplify
+            | Op::Tint
+            | Op::Opacity
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub reads: Vec<Read>,
@@ -217,17 +233,7 @@ impl State {
             }
             (Op::When, [.., A::Body(len)]) => self.branch = Some((index + len, self.selection)),
             (Op::Assert, _) => (),
-            (
-                Op::MoveX
-                | Op::MoveSelectionX
-                | Op::Delete
-                | Op::Rename
-                | Op::ClipBox
-                | Op::Simplify
-                | Op::Tint
-                | Op::Opacity,
-                _,
-            ) => {
+            (op, _) if consumes_selection(op) => {
                 // Whole-surface clipping never silently widens a selection.
                 if command.op == Op::ClipBox && self.selection.is_some() {
                     return Err(if self.selection == Some(true) {

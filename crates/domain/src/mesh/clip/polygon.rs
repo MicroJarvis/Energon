@@ -17,7 +17,7 @@ fn normal(p: [Point; 3]) -> Vector {
     cross(&sub(&b, &a), &sub(&c, &a))
 }
 
-pub(super) fn oriented(source: [Point; 3], triangle: [Point; 3]) -> bool {
+fn oriented(source: [Point; 3], triangle: [Point; 3]) -> bool {
     dot(&normal(source), &normal(triangle)) > Int::Small(0)
 }
 
@@ -41,6 +41,10 @@ impl Sample {
         self.weights.iter().position(|w| *w == self.sum)
     }
 
+    pub fn contributes(&self, index: usize) -> bool {
+        !self.weights[index].zero()
+    }
+
     pub fn support(&self, ids: [u32; 3]) -> [u32; 3] {
         let mut rows = from_fn(|i| {
             if self.weights[i].zero() {
@@ -55,6 +59,23 @@ impl Sample {
 
     pub fn barycentric(&self) -> [f64; 3] {
         self.weights.each_ref().map(|n| n.ratio(&self.sum))
+    }
+
+    // Find the largest byte k with 2 * numerator >= (2k - 1) * sum.
+    // Keep the half-unit comparison exact even for sub-ulp displacements.
+    pub fn blend_byte(&self, values: [u8; 3]) -> u8 {
+        let twice = dot(
+            &self.weights,
+            &values.map(|v| Int::Small(2 * i128::from(v))),
+        );
+        let mut result = 0u8;
+        for bit in (0..8).rev() {
+            let candidate = result | (1 << bit);
+            if twice >= &Int::Small(2 * i128::from(candidate) - 1) * &self.sum {
+                result = candidate;
+            }
+        }
+        result
     }
 
     // Defer conversion until after the exact weighted sum. A tiny
@@ -168,16 +189,45 @@ pub(super) fn clip(
             }
             sample.position[axis] = if x == 0. { 0. } else { x };
         }
-        // An inward-rounded crossing can land exactly on a retained
-        // endpoint. Reuse its ID, including on other incident triangles.
-        if let Some(i) = (0..3).find(|&i| !sample.weights[i].zero() && sample.position == points[i])
-        {
-            sample.weights = basis(i);
-            sample.sum = Int::Small(1);
-        }
         out.push(sample);
     }
-    // Anchor the fan independently of cyclic corner order and winding.
+    prepare_fan(points, &mut out)?;
+    Ok(out)
+}
+
+// Rounding can identify a box corner with a shared-edge crossing, or a
+// crossing with a retained endpoint. Resolve the entire cyclic run before
+// choosing a diagonal. Only a unique nested support is safe: the endpoint
+// or edge must belong to every coincident sample on this source face.
+fn prepare_fan(points: [Point; 3], out: &mut Vec<Sample>) -> Result<(), Fault> {
+    let start = (0..out.len())
+        .find(|&i| out[i].position != out[(i + 1) % out.len()].position)
+        .ok_or(Fault::InvalidField)?;
+    out.rotate_left(start + 1);
+    for run in out.chunk_by_mut(|a, b| a.position == b.position) {
+        if run.len() == 1 {
+            continue;
+        }
+        let support = |s: &Sample| s.weights.each_ref().map(|w| !w.zero());
+        let common = std::array::from_fn::<_, 3, _>(|i| run.iter().all(|s| s.contributes(i)));
+        let mut candidates = run.iter().enumerate().filter(|(_, s)| support(s) == common);
+        let (winner, _) = candidates.next().ok_or(Fault::InvalidField)?;
+        if candidates.next().is_some() {
+            return Err(Fault::InvalidField);
+        }
+        run.swap(0, winner);
+    }
+    out.dedup_by_key(|s| s.position);
+    // A positive-area exact polygon must remain a simple, oriented fan.
+    // Dropping individual collapsed or flipped triangles could open a crack.
+    if out.len() < 3
+        || out
+            .iter()
+            .enumerate()
+            .any(|(i, s)| out[..i].iter().any(|t| t.position == s.position))
+    {
+        return Err(Fault::InvalidField);
+    }
     let start = out
         .iter()
         .enumerate()
@@ -185,5 +235,13 @@ pub(super) fn clip(
         .unwrap()
         .0;
     out.rotate_left(start);
-    Ok(out)
+    for pair in out[1..].windows(2) {
+        if !oriented(
+            points,
+            [out[0].position, pair[0].position, pair[1].position],
+        ) {
+            return Err(Fault::InvalidField);
+        }
+    }
+    Ok(())
 }

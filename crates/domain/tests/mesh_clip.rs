@@ -382,3 +382,6 @@ fn rounded_cut_reuses_an_existing_endpoint() {
     assert!(out.triangle(0).unwrap().contains(&1));
     assert_eq!(diagnose(&out).unwrap().faces, 1);
 }
+
+#[path = "mesh_clip/quantization.rs"]
+mod quantization;

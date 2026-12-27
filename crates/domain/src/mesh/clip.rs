@@ -97,9 +97,6 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
         let before = output.report.face_sources.len();
         for i in 1..poly.len().saturating_sub(1) {
             let tri = [&poly[0], &poly[i], &poly[i + 1]];
-            if !polygon::oriented(points, tri.map(|v| v.position)) {
-                continue;
-            }
             output.face(face)?;
             for sample in tri {
                 if let Some(k) = sample.original() {
@@ -247,7 +244,7 @@ impl Builder<'_> {
             let colors = ids.map(|v| self.mesh.vertex_rgb(v).unwrap().unwrap());
             let mut packed = [0; 4];
             for i in 0..3 {
-                packed[i] = s.blend(colors.map(|color| color[i] as f32))?.round() as u8;
+                packed[i] = s.blend_byte(colors.map(|color| color[i]));
             }
             rgb.extend_from_slice(&[u32::from_le_bytes(packed)]);
         }
@@ -269,11 +266,10 @@ impl Builder<'_> {
         // Key OBJ indices separately for each attribute, preserving even
         // numerically equal seams and independent UV edits.
         let mut order = [0, 1, 2];
-        let weights = s.barycentric();
-        order.sort_unstable_by_key(|&i| (weights[i] == 0., ids[i]));
+        order.sort_unstable_by_key(|&i| (!s.contributes(i), ids[i]));
         let source_ids = |uv: bool| {
             order.map(|i| {
-                if weights[i] == 0. {
+                if !s.contributes(i) {
                     return u32::MAX;
                 }
                 let (vt, vn) = self.mesh.obj_corner_indices(rows[i]).unwrap();

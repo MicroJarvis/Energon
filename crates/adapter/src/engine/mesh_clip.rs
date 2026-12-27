@@ -54,3 +54,81 @@ impl Receipts {
         body
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Dispatcher, SelectionState, parse_value};
+    use energon_domain::{
+        Metadata, Object, Scene, SceneStore, SourceTransform, read_mesh_obj_bytes,
+        selection::{Domain, SelectionIndex},
+    };
+
+    #[test]
+    fn guarded_selection_cannot_widen_to_whole_mesh() {
+        // The public predicate builder currently creates only Gaussian
+        // selections. Seed a real pinned face selection at the session boundary.
+        for empty in [false, true] {
+            let mut dispatcher = Dispatcher::default();
+            let mut scene = Scene::default();
+            let mesh = read_mesh_obj_bytes(
+                b"v -1 0 0\nv 1 0 0\nv 1 2 0\nf 1 2 3\n",
+                &SourceTransform::identity(),
+            )
+            .unwrap();
+            let handle = scene.insert(Object::Mesh(mesh)).unwrap();
+            let store = SceneStore::new(scene, 0, usize::MAX, |_| Metadata {
+                rev: 1,
+                name: "m1".into(),
+            })
+            .unwrap();
+            let root = store.snapshot();
+            let frozen = SelectionIndex::at(&root, handle, Domain::Face)
+                .unwrap()
+                .explicit((!empty).then_some(0))
+                .unwrap();
+            dispatcher.selections.insert(
+                "s1".into(),
+                SelectionState {
+                    object: "m1".into(),
+                    rev: 1,
+                    domain: Domain::Face,
+                    frozen,
+                    source_scene: root.state().rev(),
+                },
+            );
+            dispatcher.store = Some(store);
+            let before = dispatcher.dispatch("inspect", "{}");
+            let args = r#"{"key":"taken","p":[{"op":"on","args":["m1",1]},{"op":"when","args":["vertices",">",0,[{"op":"use","args":["s1"]}]]},{"op":"mesh.clip_box","args":[[0,0,0],[1,2,0]]}]}"#;
+            let failed = dispatcher.dispatch("eval", args);
+            let parsed = parse_value(&failed).unwrap();
+            let error = parsed.object().unwrap();
+            assert_eq!(error["step"], parse_value("4").unwrap());
+            assert_eq!(error["scene"].text().unwrap(), "aborted");
+            assert_eq!(
+                error["code"].text().unwrap(),
+                if empty { "empty_selection" } else { "bad_args" }
+            );
+            assert_eq!(failed, dispatcher.dispatch("eval", args));
+            assert_eq!(before, dispatcher.dispatch("inspect", "{}"));
+            assert!(dispatcher.clip_maps.is_empty());
+            let dirty = args
+                .replace("taken", "dirty")
+                .replace(r#""use""#, r#""rebind""#)
+                .replace(
+                    r#"{"op":"when""#,
+                    r#"{"op":"rename","args":["draft"]},{"op":"when""#,
+                );
+            let parsed = parse_value(&dispatcher.dispatch("eval", &dirty)).unwrap();
+            let error = parsed.object().unwrap();
+            assert_eq!(error["step"], parse_value("5").unwrap());
+            assert_eq!(error["scene"].text().unwrap(), "rolled_back");
+            assert_eq!(before, dispatcher.dispatch("inspect", "{}"));
+            assert!(dispatcher.clip_maps.is_empty());
+            let skipped = args.replace("taken", "skipped").replace('>', "<");
+            let parsed = parse_value(&dispatcher.dispatch("eval", &skipped)).unwrap();
+            let reply = parsed.object().unwrap();
+            assert_eq!(reply["tx"].text().unwrap(), "t1");
+            assert_eq!(reply["revisions"], parse_value(r#"{"m1":2}"#).unwrap());
+        }
+    }
+}

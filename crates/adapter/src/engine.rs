@@ -491,12 +491,18 @@ impl Dispatcher {
             }
             // Dynamic and guarded selections are known only on the executed
             // path. Let the draft report whether earlier writes rolled back.
-            if step.command.op == Op::Delete
-                && selection.as_ref().is_some_and(|s| s.members().is_empty())
+            if let Some(active) = &selection
+                && (step.command.op == Op::ClipBox
+                    || (step.command.op == Op::Delete && active.members().is_empty()))
             {
+                let code = if active.members().is_empty() {
+                    plan::Code::EmptySelection
+                } else {
+                    plan::Code::BadArgs
+                };
                 return error_receipt_scene(
                     Status::Rejected(batch.cancel()).scene().unwrap(),
-                    plan::Code::EmptySelection.as_str(),
+                    code.as_str(),
                     step_number,
                 );
             }
@@ -526,6 +532,8 @@ impl Dispatcher {
                     progress.changed += count;
                     if step.command.op == Op::Delete {
                         progress.deleted += count;
+                    }
+                    if crate::snapshot::consumes_selection(step.command.op) {
                         selection = None;
                     }
                 }

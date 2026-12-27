@@ -157,3 +157,29 @@ fn mesh_clip_transaction_mapping_export_and_keyed_history() {
         (c.finish(), bytes)
     });
 }
+
+#[test]
+fn unrepresentable_positive_area_rolls_back_the_entire_batch() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        fs::write(c.dir.join("in.obj"), INPUT).unwrap();
+        c.eval("open", &[("load", r#""in.obj","mesh""#.into())], "");
+        let before = c.transcript.len();
+        c.call("inspect", "{}");
+        // Exactly one f32 lies in this interval. Its two cut sides
+        // would coincide even though the exact surface has positive area.
+        let ops = [
+            ("on", r#""m1",1"#.into()),
+            ("rename", r#""draft""#.into()),
+            ("mesh.clip_box", "[0.1,0,0],[0.100000002,2,0]".into()),
+        ];
+        let child =
+            r#","output":{"key":"out","kind":"export","q":{"path":"out.obj","verify":"mesh-v1"}}"#;
+        reject(c.eval("cut", &ops, child), "bad_args", 3, "rolled_back");
+        c.call("inspect", "{}");
+        assert_eq!(c.transcript[before], *c.transcript.last().unwrap());
+        reject(c.call("inspect", MAP), "bad_args", 1, "aborted");
+        assert!(!c.dir.join("out.obj").exists());
+        c.finish()
+    });
+}
