@@ -213,6 +213,18 @@ impl<'a> SelectionIndex<'a> {
         self.binding
     }
 
+    /// Return the exact Gaussian object borrowed by this index. Domain edit
+    /// operations use pointer identity to reject a same-shaped object from a
+    /// different root or handle.
+    pub(crate) fn bound_gaussians(&self) -> Result<&Gaussians> {
+        match self.object {
+            Object::Gaussians(gaussians) if self.binding.domain == Domain::Gaussian => {
+                Ok(gaussians)
+            }
+            _ => Err(SelectionError::InvalidDomain),
+        }
+    }
+
     fn revision(&self, id: ObjectHandle) -> Result<u64> {
         if let Some(root) = self.root {
             return root

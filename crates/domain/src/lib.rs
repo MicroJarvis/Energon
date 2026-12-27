@@ -5,6 +5,7 @@
 pub mod gaussian;
 pub mod gaussian_diagnostics;
 pub mod gaussian_floater_cleanup;
+pub mod gaussian_local_tint;
 pub mod gaussian_ply;
 mod gaussians;
 mod mesh;
@@ -31,6 +32,10 @@ pub use gaussian_floater_cleanup::{
     FloaterCleanupConfig, FloaterCommit, FloaterError, FloaterPreview, FloaterRowClass,
     FloaterStatistics, commit_floating_cleanup, preview_floating_cleanup,
     preview_floating_cleanup_at,
+};
+pub use gaussian_local_tint::{
+    LocalTintCommit, LocalTintConfig, LocalTintEdit, LocalTintError, LocalTintPreview,
+    commit_local_tint, commit_local_tint_at, preview_local_tint, preview_local_tint_at,
 };
 pub use gaussian_ply::{
     GaussianPlyDocument, GaussianPlyExportOptions, GaussianPlyImportOptions, GaussianPlyIoError,
@@ -64,6 +69,8 @@ pub type SceneStore = energon_core::transaction::Store<Mesh, Gaussians>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Field {
     Position(Axis),
+    /// Zeroth-order spherical-harmonic coefficient for one RGB channel.
+    ShDc(Axis),
     OpacityLogit,
 }
 

@@ -85,7 +85,7 @@ impl Asset for Mesh {
     fn column(&self, field: Field) -> Option<&Column<f32>> {
         match field {
             Field::Position(axis) => Some(&self.columns.positions[axis as usize]),
-            Field::OpacityLogit => None,
+            Field::ShDc(_) | Field::OpacityLogit => None,
         }
     }
 

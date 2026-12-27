@@ -105,6 +105,7 @@ impl Asset for Gaussians {
     fn column(&self, field: Field) -> Option<&Column<f32>> {
         Some(match field {
             Field::Position(axis) => &self.columns.centers[axis as usize],
+            Field::ShDc(axis) => &self.columns.sh_dc[axis as usize],
             Field::OpacityLogit => &self.columns.opacity_logits,
         })
     }
@@ -112,6 +113,7 @@ impl Asset for Gaussians {
     fn apply(&mut self, field: Field, patch: PagePatch<f32>) {
         patch.apply(match field {
             Field::Position(axis) => &mut self.columns.centers[axis as usize],
+            Field::ShDc(axis) => &mut self.columns.sh_dc[axis as usize],
             Field::OpacityLogit => &mut self.columns.opacity_logits,
         });
         self.stamp.edit();
