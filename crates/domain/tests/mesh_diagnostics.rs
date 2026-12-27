@@ -23,6 +23,65 @@ fn mesh(points: &[[f32; 3]], faces: &[[u32; 3]]) -> Mesh {
 }
 
 #[test]
+fn nearly_flat_integer_tetrahedra_keep_their_sign_under_reordering() {
+    // D = B + C + (1,1,1), so det(B,C,D) = det(B,C,(1,1,1)) = 1.
+    // At n = 500_000 and 1_000_000 the former f64 dot product gave 0 and -128.
+    for n in [500_000., 1_000_000., 4_000_000.] {
+        let points = [
+            [0.; 3],
+            [n + 1., n + 2., n + 1.],
+            [n + 1., 2. * n + 1., n + 2.],
+            [2. * n + 3., 3. * n + 4., 2. * n + 4.],
+        ];
+        for first in 0..4 {
+            for rotation in 0..3 {
+                for reverse in [false, true] {
+                    let mut faces = OUT;
+                    faces.rotate_left(first);
+                    for face in &mut faces {
+                        face.rotate_left(rotation);
+                        if reverse {
+                            face.swap(0, 1);
+                        }
+                    }
+                    let r = diagnose(&mesh(&points, &faces)).unwrap();
+                    let expected = if reverse { -1. / 6. } else { 1. / 6. };
+                    assert_eq!(r.signed_volume_m3, Measured(expected), "n={n}, {faces:?}");
+                    assert_eq!(r.volume_m3, Unchecked);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn exact_cancellation_between_shells_retains_small_residuals() {
+    // Two equal, oppositely wound shells and a unit shell. The large
+    // determinant is 2^54, so adding one to it in f64 would lose the unit.
+    let mut points = Vec::new();
+    let mut faces = Vec::new();
+    for (scale, x, y, reverse) in [
+        (262_144., 0., 0., false),
+        (1., 0., -2., false),
+        (262_144., -262_145., 0., true),
+    ] {
+        let base = points.len() as u32;
+        points.extend(TETRA.map(|p| [p[0] * scale + x, p[1] * scale + y, p[2] * scale]));
+        faces.extend(OUT.map(|mut t| {
+            if reverse {
+                t.swap(1, 2);
+            }
+            t.map(|v| v + base)
+        }));
+    }
+    for _ in 0..faces.len() {
+        let r = diagnose(&mesh(&points, &faces)).unwrap();
+        assert_eq!(r.signed_volume_m3, Measured(1. / 6.));
+        faces.rotate_left(1);
+    }
+}
+
+#[test]
 fn closed_translated_tetrahedron_has_signed_integral_but_no_solid_certificate() {
     let points = TETRA.map(|p| p.map(|x| x + 8_000_000.));
     for (faces, sign) in [(OUT, 1.), (OUT.map(|[a, b, c]| [a, c, b]), -1.)] {

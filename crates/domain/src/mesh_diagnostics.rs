@@ -2,6 +2,8 @@
 //! physical rows. Deletion leaves gaps, and UV/normal seams never split edges.
 //! Topology uses vertex IDs, without welding or silently repairing the mesh.
 
+mod volume;
+
 use crate::{ContractError, Mesh};
 use std::{array, collections::HashMap};
 
@@ -116,17 +118,12 @@ pub fn diagnose(mesh: &Mesh) -> Result<MeshDiagnostics, ContractError> {
     let mut degenerate_faces = Vec::new();
     let mut duplicate_faces = Vec::new();
     let mut area = Sum::default();
-    let mut six_volume = Sum::default();
-    let mut origin = None;
     for face in mesh.faces().iter() {
         let triangle = mesh.triangle(face).expect("active mesh face");
         let [a, b, c] = triangle.map(|v| position(mesh, v));
         let normal = cross(sub(b, a), sub(c, a));
         let size = 0.5 * dot(normal, normal).sqrt();
         area.add(size);
-        // Subtract a nearby reference before integrating to avoid cancellation
-        // on translated meshes. Only closed oriented surfaces use the sum.
-        six_volume.add(dot(sub(a, *origin.get_or_insert(a)), normal));
         if size == 0. || size < threshold {
             degenerate_faces.push(face);
         }
@@ -177,7 +174,8 @@ pub fn diagnose(mesh: &Mesh) -> Result<MeshDiagnostics, ContractError> {
         degenerate_faces,
         duplicate_faces,
         area_m2: area.value,
-        signed_volume_m3: reason.map_or(Metric::Measured(six_volume.value / 6.), Metric::Undefined),
+        signed_volume_m3: reason
+            .map_or_else(|| Metric::Measured(volume::signed(mesh)), Metric::Undefined),
         volume_m3: reason.map_or(Metric::Unchecked, Metric::Undefined),
         self_intersections: Metric::Unchecked,
         wall_min_m: Metric::Unchecked,
