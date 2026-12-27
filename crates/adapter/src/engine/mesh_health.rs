@@ -61,16 +61,16 @@ pub(super) fn inspect(
     };
     let deviation = match super::mesh_deviation_evidence(mesh, baseline) {
         super::Evidence::Exact(super::Reading::Metres(value)) => {
-            format!(r#"{{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"bounded","bounds":[{value},{value}]}}"#)
+            format!(r#"{{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"bounded","bounds":[{value},{value}],"witness":"vertex_bidirectional_plus_triangle_edge_v1"}}"#)
         }
         super::Evidence::Bounded {
             lower: super::Reading::Metres(lower),
             upper: super::Reading::Metres(upper),
-        } => format!(r#"{{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"bounded","bounds":[{lower},{upper}]}}"#),
-        super::Evidence::Sampled => r#"{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"sampled","value":null}"#.into(),
-        super::Evidence::Unchecked => r#"{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"unchecked","value":null}"#.into(),
-        super::Evidence::Undefined => r#"{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"undefined","value":null}"#.into(),
-        _ => r#"{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"unchecked","value":null}"#.into(),
+        } => format!(r#"{{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"bounded","bounds":[{lower},{upper}],"witness":"vertex_bidirectional_plus_triangle_edge_v1"}}"#),
+        super::Evidence::Sampled => r#"{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"sampled","value":null,"witness":"vertex_sampling_v1"}"#.into(),
+        super::Evidence::Unchecked => r#"{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"unchecked","value":null,"witness":"none"}"#.into(),
+        super::Evidence::Undefined => r#"{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"undefined","value":null,"witness":"none"}"#.into(),
+        _ => r#"{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"unchecked","value":null,"witness":"none"}"#.into(),
     };
     json_obj(&[
         ("ok", "true"),

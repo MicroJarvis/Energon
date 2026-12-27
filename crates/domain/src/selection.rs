@@ -136,6 +136,11 @@ impl FrozenSelection {
     pub fn view(&self) -> Option<View> {
         self.screen.as_ref().map(|s| s.view)
     }
+    /// Return the pinned occluders for the adapter's read-only visibility
+    /// validation. The handles and revisions remain snapshot-bound.
+    pub fn occluders(&self) -> Option<Vec<(ObjectHandle, u64)>> {
+        self.screen.as_ref().map(|screen| screen.occluders.clone())
+    }
     /// Original query for inspection. Explicit IDs and derived sets have no dynamic predicate.
     pub fn predicate(&self) -> Option<&Predicate> {
         self.predicate.as_ref()

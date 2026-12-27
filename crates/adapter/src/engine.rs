@@ -30,7 +30,7 @@ use std::{
 use energon_domain::output::{At, FileState, Format, Readback};
 use energon_domain::selection::{
     Attribute, Comparison as SelectionComparison, Domain as SelectionDomain, FrozenSelection,
-    Predicate, SelectionIndex,
+    Predicate, SelectionIndex, View,
 };
 use energon_domain::{
     Axis, Direction, Editor, GaussianPlyDocument, GaussianPlyImportOptions, Metadata, Object,
@@ -68,6 +68,7 @@ pub struct Dispatcher {
     gaussian_docs: HashMap<String, GaussianPlyDocument>,
     mesh_baselines: HashMap<String, energon_domain::Mesh>,
     selections: BTreeMap<String, SelectionState>,
+    views: BTreeMap<u64, u64>,
     receipts: HashMap<String, Receipt>,
     clip_maps: HashMap<String, String>,
     next_selection: u64,
@@ -238,6 +239,7 @@ impl Dispatcher {
             gaussian_docs: HashMap::new(),
             mesh_baselines: HashMap::new(),
             selections: BTreeMap::new(),
+            views: BTreeMap::new(),
             receipts: HashMap::new(),
             clip_maps: HashMap::new(),
             next_selection: 1,
@@ -645,10 +647,31 @@ impl Dispatcher {
                     let body = error_receipt("stale_selection", step_number);
                     return body;
                 };
-                let Ok(indexer) = SelectionIndex::at(&root, handle, entry.domain) else {
+                let Ok(mut indexer) = SelectionIndex::at(&root, handle, entry.domain) else {
                     let body = error_receipt("stale_selection", step_number);
                     return body;
                 };
+                if let Some(view) = entry.frozen.view() {
+                    let Some(&view_rev) = self.views.get(&view.camera) else {
+                        return error_receipt("stale_view", step_number);
+                    };
+                    let Some(occluders) = entry.frozen.occluders() else {
+                        return error_receipt("stale_view", step_number);
+                    };
+                    let handles = occluders.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+                    indexer = match indexer.with_view(
+                        View {
+                            camera: view.camera,
+                            view_rev,
+                            layer: view.layer,
+                            depth_policy: view.depth_policy,
+                        },
+                        &handles,
+                    ) {
+                        Ok(indexer) => indexer,
+                        Err(_) => return error_receipt("stale_rev", step_number),
+                    };
+                }
                 if step.command.op == Op::Rebind {
                     // A rebind is a proof request. It must use the domain
                     // mapping verifier instead of silently treating an old
@@ -671,11 +694,16 @@ impl Dispatcher {
                     };
                     selection = Some(rebound.selection);
                 } else {
-                    if entry.source_scene != root.state().rev()
-                        || indexer.validate(&entry.frozen).is_err()
-                    {
-                        let body = error_receipt("stale_selection", step_number);
-                        return body;
+                    if entry.source_scene != root.state().rev() && entry.frozen.view().is_none() {
+                        return error_receipt("stale_selection", step_number);
+                    }
+                    if let Err(error) = indexer.validate(&entry.frozen) {
+                        let code = match error {
+                            energon_domain::selection::SelectionError::StaleView => "stale_view",
+                            energon_domain::selection::SelectionError::StaleRev => "stale_rev",
+                            _ => "stale_selection",
+                        };
+                        return error_receipt(code, step_number);
                     }
                     selection = Some(entry.frozen.clone());
                 }
@@ -2060,8 +2088,199 @@ fn command_names(topic: &str) -> String {
 
 #[cfg(test)]
 mod output_state_tests {
-    use super::{Hub, TOOLS_JSON, file_state_name, parse_value, readback_name, request};
-    use energon_domain::output::{FileState, Readback};
+    use super::{
+        Dispatcher, Hub, SelectionState, TOOLS_JSON, file_state_name, mcp_line, parse_value,
+        readback_name, request,
+    };
+    use energon_domain::{
+        Axis, CanonicalPlan, Field, FrameMetadata, GaussianPlyImportOptions, Metadata, Object,
+        Options, Scene, SceneStore, SourceTransform, Step,
+        output::{FileState, Readback},
+        read_gaussian_ply_bytes, read_mesh_ply_bytes,
+        selection::{Domain, SelectionIndex, View},
+    };
+    use std::{fs, path::PathBuf};
+
+    fn screen_fixture() -> Dispatcher {
+        let mut mesh_bytes = b"ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n".to_vec();
+        for value in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            mesh_bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        mesh_bytes.push(3);
+        for index in [0_i32, 1, 2] {
+            mesh_bytes.extend_from_slice(&index.to_le_bytes());
+        }
+        let mut gs_bytes = b"ply\nformat binary_little_endian 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\nproperty float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\nproperty float opacity\nproperty float scale_0\nproperty float scale_1\nproperty float scale_2\nproperty float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\nend_header\n".to_vec();
+        for value in [
+            0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -2.0, -2.0, -2.0, 1.0, 0.0, 0.0, 0.0,
+        ] {
+            gs_bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let mesh = read_mesh_ply_bytes(&mesh_bytes, &SourceTransform::identity()).unwrap();
+        let gs = read_gaussian_ply_bytes(
+            &gs_bytes,
+            &GaussianPlyImportOptions::default().with_frame(FrameMetadata::canonical_world()),
+        )
+        .unwrap()
+        .gaussians;
+        let mut scene = Scene::default();
+        let mesh_handle = scene.insert(Object::Mesh(mesh)).unwrap();
+        let gs_handle = scene.insert(Object::Gaussians(gs)).unwrap();
+        let store = SceneStore::new(scene, 0, usize::MAX, |id| Metadata {
+            name: id.into(),
+            rev: 1,
+        })
+        .unwrap();
+        let root = store.snapshot();
+        let frozen = SelectionIndex::at(&root, mesh_handle, Domain::Vertex)
+            .unwrap()
+            .with_view(
+                View {
+                    camera: 1,
+                    view_rev: 1,
+                    layer: 0,
+                    depth_policy: 0,
+                },
+                &[gs_handle],
+            )
+            .unwrap()
+            .explicit([0])
+            .unwrap();
+        let mut dispatcher = Dispatcher::new("u1");
+        dispatcher.store = Some(store);
+        dispatcher.views.insert(1, 1);
+        dispatcher.selections.insert(
+            "s1".into(),
+            SelectionState {
+                object: "m1".into(),
+                rev: 1,
+                domain: Domain::Vertex,
+                frozen,
+                source_scene: 0,
+            },
+        );
+        dispatcher
+    }
+
+    fn screen_request(pipe: bool, key: &str) -> String {
+        if pipe {
+            format!(r#"{{"key":"{key}","p":"m1@1|use(\"s1\")|move_x(\"selection\",\"1um\")"}}"#)
+        } else {
+            format!(
+                r#"{{"key":"{key}","p":[{{"op":"on","args":["m1",1]}},{{"op":"use","args":["s1"]}},{{"op":"move_x","args":["selection","1um"]}}]}}"#
+            )
+        }
+    }
+
+    #[test]
+    fn pv3_screen_selection_contract_routes() {
+        let out = std::env::var_os("ENERGON_H1_PV3_SCREEN_EVIDENCE").map(PathBuf::from);
+        if let Some(dir) = &out {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for (route, pipe, mcp) in [
+            ("cli-json", false, false),
+            ("cli-pipe", true, false),
+            ("mcp-json", false, true),
+            ("mcp-pipe", true, true),
+        ] {
+            let mut camera = screen_fixture();
+            camera.views.insert(1, 2);
+            let camera_body = if mcp {
+                let mut hub = Hub::default();
+                hub.sessions.insert("u1".into(), camera);
+                let raw = mcp_line(
+                    &mut hub,
+                    &format!(
+                        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"session":"u1","name":"eval","arguments":{}}}}}"#,
+                        screen_request(pipe, "pv3-camera")
+                    ),
+                );
+                let v = parse_value(&raw).unwrap();
+                value_json_for_test(
+                    &v.object().unwrap()["result"].object().unwrap()["structuredContent"],
+                )
+            } else {
+                camera.dispatch("eval", &screen_request(pipe, "pv3-camera"))
+            };
+            assert!(
+                camera_body.contains(r#""code":"stale_view""#)
+                    && camera_body.contains(r#""step":2"#),
+                "{route} camera {camera_body}"
+            );
+            let mut occluder = screen_fixture();
+            let store = occluder.store.as_ref().unwrap();
+            let root = store.snapshot();
+            let gs = root.state().objects().resolve("g1").unwrap();
+            let plan = CanonicalPlan {
+                tool: "eval".into(),
+                parameters: b"bump".to_vec(),
+                steps: vec![Step::On(gs, 1), Step::Action],
+                options: Options {
+                    if_rev: None,
+                    reserve_bytes: 0,
+                    budget_bytes: usize::MAX,
+                },
+            };
+            let mut batch = store.begin_request("u1", "bump", plan).unwrap();
+            batch = batch
+                .step(|editor| {
+                    let x = editor.read(Field::Position(Axis::X), 0)?;
+                    editor.write(Field::Position(Axis::X), 0, x + 1.0)
+                })
+                .unwrap();
+            let _ = batch.step(|_| Ok(())).unwrap().commit(1);
+            let occluder_body = if mcp {
+                let mut hub = Hub::default();
+                hub.sessions.insert("u1".into(), occluder);
+                let raw = mcp_line(
+                    &mut hub,
+                    &format!(
+                        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"session":"u1","name":"eval","arguments":{}}}}}"#,
+                        screen_request(pipe, "pv3-occluder")
+                    ),
+                );
+                let v = parse_value(&raw).unwrap();
+                value_json_for_test(
+                    &v.object().unwrap()["result"].object().unwrap()["structuredContent"],
+                )
+            } else {
+                occluder.dispatch("eval", &screen_request(pipe, "pv3-occluder"))
+            };
+            assert!(
+                occluder_body.contains(r#""code":"stale_rev""#)
+                    && occluder_body.contains(r#""step":2"#),
+                "{route} occluder {occluder_body}"
+            );
+            if let Some(dir) = &out {
+                fs::write(dir.join(format!("{route}-camera.json")), format!(r#"{{"route":"{route}","case":"PV3.camera","source":"controlled_test_process","response":{camera_body}}}\n"#)).unwrap();
+                fs::write(dir.join(format!("{route}-occluder.json")), format!(r#"{{"route":"{route}","case":"PV3.occluder","source":"controlled_test_process","response":{occluder_body}}}\n"#)).unwrap();
+            }
+        }
+    }
+
+    fn value_json_for_test(value: &crate::json::Value) -> String {
+        match value {
+            crate::json::Value::Object(obj) => format!(
+                "{{{}}}",
+                obj.iter()
+                    .map(|(k, v)| format!("{:?}:{}", k, value_json_for_test(v)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            crate::json::Value::Array(a) => format!(
+                "[{}]",
+                a.iter()
+                    .map(value_json_for_test)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            crate::json::Value::String(s) => format!("{:?}", s),
+            crate::json::Value::Number(n) => n.clone(),
+            crate::json::Value::Bool(b) => b.to_string(),
+            crate::json::Value::Null => "null".into(),
+        }
+    }
 
     #[test]
     fn maps_every_file_state_to_its_protocol_string() {
