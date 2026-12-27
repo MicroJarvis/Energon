@@ -87,6 +87,7 @@ pub(crate) fn consumes_selection(op: Op) -> bool {
             | Op::Delete
             | Op::Rename
             | Op::ClipBox
+            | Op::SoftClip
             | Op::Simplify
             | Op::Tint
             | Op::Opacity
@@ -235,7 +236,7 @@ impl State {
             (Op::Assert, _) => (),
             (op, _) if consumes_selection(op) => {
                 // Whole-surface clipping never silently widens a selection.
-                if command.op == Op::ClipBox && self.selection.is_some() {
+                if matches!(command.op, Op::ClipBox | Op::SoftClip) && self.selection.is_some() {
                     return Err(if self.selection == Some(true) {
                         EmptySelection
                     } else {

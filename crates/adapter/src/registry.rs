@@ -6,7 +6,13 @@ pub const MAX_STEPS: usize = 64;
 pub const RATIO_PLACES: u32 = 18;
 pub const TOOLS: [&str; 4] = ["inspect", "eval", "tx", "output"];
 pub const MESH_HEALTH: &str = "mesh.health";
-pub const CAPABILITIES: [&str; 4] = ["eval.output", "gs.floaters", MESH_HEALTH, "mesh.clip_box"];
+pub const CAPABILITIES: [&str; 5] = [
+    "eval.output",
+    "gs.floaters",
+    "gs.soft_clip",
+    MESH_HEALTH,
+    "mesh.clip_box",
+];
 
 /// Read-only inspection topics do not add operations to the edit grammar.
 pub fn inspect_topic(name: &str) -> bool {
@@ -154,6 +160,7 @@ commands! {
     MoveX, "move_x", Object, Mesh, "deform", true, [Distance];
     MoveSelectionX, "move_x", Selection, Mesh, "deform", true, [SelectionLiteral, Distance];
     ClipBox, "mesh.clip_box", Object, Mesh, "mesh.clip_box", true, [Point, Point];
+    SoftClip, "gs.soft_clip", Object, Gaussian, "gs", true, [Point, Point, NonnegativeGain, NonnegativeGain];
     Simplify, "mesh.simplify", Object, Mesh, "mesh.simplify", true, [PositiveU32];
     Opacity, "gs.opacity", Object, Gaussian, "gs", true, [EditScope, NormalizedOpacity];
     Tint, "tint", Object, Gaussian, "gs", true, [Distance, Distance, NonnegativeGain, NonnegativeGain];

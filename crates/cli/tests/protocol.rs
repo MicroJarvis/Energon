@@ -244,6 +244,26 @@ fn real_gaussian_selection_freeze_and_opacity_edit_use_live_rows() {
 }
 
 #[test]
+fn real_soft_clip_is_scene_transactional_and_reversible() {
+    let path = fixture_path("soft-clip");
+    fs::write(&path, gaussian_ply()).unwrap();
+    let input = format!(
+        "{{\"session\":\"soft\",\"tool\":\"eval\",\"args\":{{\"key\":\"clip\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"gs\",\"world\"]}},{{\"op\":\"gs.soft_clip\",\"args\":[[-1,-1,-1],[1,1,1],3,0.000001]}}]}}}}\n{{\"session\":\"soft\",\"tool\":\"inspect\",\"args\":{{\"topic\":\"core\"}}}}\n{{\"session\":\"soft\",\"tool\":\"tx\",\"args\":{{\"key\":\"undo\",\"action\":\"undo\",\"head\":\"t1\"}}}}\n{{\"session\":\"soft\",\"tool\":\"inspect\",\"args\":{{\"topic\":\"core\"}}}}\n{{\"session\":\"soft\",\"tool\":\"tx\",\"args\":{{\"key\":\"redo\",\"action\":\"redo\",\"head\":\"t2\"}}}}\n{{\"session\":\"soft\",\"tool\":\"inspect\",\"args\":{{\"topic\":\"core\"}}}}\n",
+        path.display(),
+    );
+    let lines = run(&input);
+    let _ = fs::remove_file(&path);
+    assert!(lines[0].contains("\"scene\":\"committed\""));
+    assert!(lines[0].contains("\"changed\":2"));
+    assert!(lines[1].contains("\"rev\":1"));
+    assert!(lines[1].contains("\"count\":2"));
+    assert!(lines[2].contains("\"tx\":\"t2\""));
+    assert!(lines[3].contains("\"rev\":2"));
+    assert!(lines[4].contains("\"tx\":\"t3\""));
+    assert!(lines[5].contains("\"rev\":3"));
+}
+
+#[test]
 fn real_history_undo_and_redo_advance_heads_without_fake_state() {
     let path = fixture_path("history");
     let input = format!(

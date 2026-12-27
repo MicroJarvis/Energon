@@ -224,6 +224,23 @@ fn default_f5_crop_keeps_shape_while_explicit_mode_changes_only_cross_boundary()
 }
 
 #[test]
+fn no_change_soft_clip_does_not_create_history_or_refresh_stamp() {
+    let mut source = constant_rows(1);
+    let plan = source.soft_clip_preview(params()).unwrap();
+    assert_eq!(plan.report().changed, 0);
+    assert_eq!(plan.report().removed, 0);
+    let original = source.clone();
+    let (mut history, report) = SoftClipHistory::commit(&mut source, &plan).unwrap();
+    assert_eq!(report.changed, 0);
+    assert_eq!(report.removed, 0);
+    assert_eq!(source.active_count(), 1);
+    assert_snapshot(&source, &original);
+    assert_eq!(history.undo(&mut source), Err(SoftClipError::StaleHistory));
+    assert_eq!(plan.apply(&mut source).unwrap(), report);
+    assert_snapshot(&source, &original);
+}
+
+#[test]
 fn invalid_preview_is_atomic_and_rejects_invalid_data_before_commit() {
     let mut source = fixture();
     source.set_rotation_wxyz(1, [0.0; 4]).unwrap();

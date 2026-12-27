@@ -235,11 +235,12 @@ impl SoftClipHistory {
         let before = target.clone();
         let report = plan.apply(target)?;
         let after = target.clone();
+        let committed = report.changed != 0 || report.removed != 0;
         Ok((
             Self {
                 before,
                 after,
-                committed: true,
+                committed,
             },
             report,
         ))

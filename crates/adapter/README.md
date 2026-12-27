@@ -154,3 +154,13 @@ cargo test --locked --offline --workspace --release --doc
 - 合点前按原边的两个物理顶点 ID 记录精确裁后区间。若两侧均保留正长度区间，两端量化后须仍是两个不同且跨面一致的点。只有一侧保留的边界允许安全合点。提交前检查新增顶点和裁切或移除面所涉及的保留顶点，包括它们未改动的邻面。若共享内边坍缩、相邻面扇断开或边界分叉，整批返回 `bad_args`，不推进历史、不发布映射或文件。
 - 成功回执中 `clips` 逐步列出步号、局部裁切和完全移除的原面数、新增和移除的顶点数以及结果面数和顶点数。一次裁切的 `changed` 是前四项计数之和。使用原 eval 键查询同会话的完整映射。各步相对于该步输入，物理 ID 均从 0 开始。`face_sources[结果面]` 给出原面，重复项表示拆分。`removed_faces`、`removed_vertices` 记录消失成员，保留顶点 ID 不变。`new_vertices` 给出新 ID、来源三角形的三个顶点和对应重心权重（f64 近似值）。拓扑改变后原选区失效。映射与回执一样可在撤销重做后按原键回读。
 - 同批的 `move_x`、连续裁切和面数、顶点数断言读取私有工作版本。提交只推进一次版本，后续断言失败丢弃整个草稿。发布到新文件时按 C5 规则用 `mesh-v1` 校验源格式。测试使用上节的语料与四入口环境，单独运行可用 `cargo test --locked --offline -p energon-domain --test mesh_clip -- --include-ignored --test-threads=1`。
+
+## G02 显式 soft clip
+
+`gs.soft_clip` 通过同一 SceneStore 事务接入 CLI JSON、CLI pipe、MCP JSON 和 MCP pipe。它接收世界空间闭盒、`sigma` 和绝对容限，参数形式为 `min_xyz,max_xyz,sigma,tolerance`。输入必须先以 `load(path,"gs","world")` 解析，默认的 `crop_world_box` 中心成员语义保持不变。
+
+```jsonl
+{"tool":"eval","args":{"key":"clip","p":[{"op":"load","args":["room.ply","gs","world"]},{"op":"gs.soft_clip","args":[[-1,-1,-1],[1,1,1],3,0.000001]}]}}
+```
+
+预览在入口快照上验证有限中心、尺度、旋转和最终支持域。提交只写入发生变化的 log-scale 页面和 active mask 页面，外部中心被删除，跨界内部中心收缩，未触边行和所有非尺度属性保持不变。零变化返回 `unchanged`，不会增加场景版本、对象版本或历史头。失败会丢弃同批暂存，重复 key 仍按整请求指纹回放。

@@ -427,6 +427,21 @@ fn decode(name: &str, values: &[Value]) -> Check<Step> {
     {
         return Err(BadArgs);
     }
+    if command.op == registry::Op::SoftClip
+        && let [
+            Argument::Point(_),
+            Argument::Point(_),
+            Argument::Scalar(sigma),
+            Argument::Scalar(tolerance),
+        ] = args.as_slice()
+        && (!sigma.is_finite()
+            || *sigma <= 0.0
+            || *sigma > 1.0e6
+            || !tolerance.is_finite()
+            || *tolerance > 1.0)
+    {
+        return Err(BadArgs);
+    }
     Ok(Step { command, args })
 }
 

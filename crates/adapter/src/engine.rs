@@ -264,7 +264,7 @@ impl Dispatcher {
             "core" => self.core_json(),
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
             "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1 or gs-v1"}},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
-            "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
+            "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
             "errors" => r#"{"ok":true,"topic":"errors","codes":["bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","undefined_metric","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","roundtrip_mismatch","history_conflict"]}"#.into(),
             _ => format!("{{\"ok\":true,\"topic\":{:?},\"commands\":{}}}", topic, command_names(topic)),
         }
@@ -492,7 +492,7 @@ impl Dispatcher {
             // Dynamic and guarded selections are known only on the executed
             // path. Let the draft report whether earlier writes rolled back.
             if let Some(active) = &selection
-                && (step.command.op == Op::ClipBox
+                && (matches!(step.command.op, Op::ClipBox | Op::SoftClip)
                     || (step.command.op == Op::Delete && active.members().is_empty()))
             {
                 let code = if active.members().is_empty() {
@@ -506,8 +506,45 @@ impl Dispatcher {
                     step_number,
                 );
             }
+            let soft_clip_plan = if step.command.op == Op::SoftClip {
+                match soft_clip_plan(&root, handle, step) {
+                    Ok(plan) => Some(plan),
+                    Err(code) => {
+                        return error_receipt_scene(
+                            Status::Rejected(batch.cancel()).scene().unwrap(),
+                            code,
+                            step_number,
+                        );
+                    }
+                }
+            } else {
+                None
+            };
             let result = batch.step(|editor| {
-                if let [A::Point(lo), A::Point(hi)] = step.args.as_slice() {
+                if let Some(plan) = &soft_clip_plan {
+                    for row in plan.rows() {
+                        if row.removed {
+                            editor.delete_splat(row.id)?;
+                        }
+                    }
+                    for row in plan.rows() {
+                        if row.changed {
+                            for (axis, value) in row.after_log_scale.into_iter().enumerate() {
+                                let axis = match axis {
+                                    0 => Axis::X,
+                                    1 => Axis::Y,
+                                    _ => Axis::Z,
+                                };
+                                editor.write(
+                                    energon_domain::Field::LogScale(axis),
+                                    row.id,
+                                    value,
+                                )?;
+                            }
+                        }
+                    }
+                    Ok(())
+                } else if let [A::Point(lo), A::Point(hi)] = step.args.as_slice() {
                     let report = editor
                         .edit_mesh(|mesh| energon_domain::mesh_clip::clip_box(mesh, *lo, *hi))?;
                     progress.changed += report.changed() as u64;
@@ -522,7 +559,11 @@ impl Dispatcher {
             match result {
                 Ok(next) => {
                     batch = next;
-                    let count = if let (Op::MoveX, Some((n, _))) =
+                    let count = if let Some(plan) = &soft_clip_plan {
+                        let report = plan.report();
+                        progress.deleted += report.removed as u64;
+                        (report.changed + report.removed) as u64
+                    } else if let (Op::MoveX, Some((n, _))) =
                         (step.command.op, progress.mesh_counts)
                     {
                         n
@@ -1024,9 +1065,54 @@ fn execute_real_step(
             }
             Ok(())
         }
-        Op::ClipBox | Op::Simplify | Op::Tint | Op::PublishFile => {
+        Op::ClipBox | Op::SoftClip | Op::Simplify | Op::Tint | Op::PublishFile => {
             Err(energon_domain::Fault::InvalidField)
         }
+    }
+}
+
+fn soft_clip_plan(
+    root: &SceneRoot,
+    handle: energon_domain::selection::ObjectHandle,
+    step: &plan::Step,
+) -> Result<energon_domain::SoftClipPlan, &'static str> {
+    let [
+        A::Point(min),
+        A::Point(max),
+        A::Scalar(sigma),
+        A::Scalar(tolerance),
+    ] = step.args.as_slice()
+    else {
+        return Err("bad_args");
+    };
+    let Object::Gaussians(source) = root.state().objects().get(handle).map_err(|_| "bad_args")?
+    else {
+        return Err("bad_args");
+    };
+    energon_domain::SoftClipPlan::preview(
+        source,
+        energon_domain::SoftClipParams {
+            min: *min,
+            max: *max,
+            sigma: *sigma,
+            tolerance: *tolerance,
+        },
+    )
+    .map_err(soft_clip_error_code)
+}
+
+fn soft_clip_error_code(error: energon_domain::SoftClipError) -> &'static str {
+    match error {
+        energon_domain::SoftClipError::EmptyInput => "empty_selection",
+        energon_domain::SoftClipError::InvalidGaussian { .. }
+        | energon_domain::SoftClipError::Storage(_) => "assert_failed",
+        energon_domain::SoftClipError::StalePlan | energon_domain::SoftClipError::StaleHistory => {
+            "stale_rev"
+        }
+        energon_domain::SoftClipError::InvalidBox
+        | energon_domain::SoftClipError::InvalidSigma
+        | energon_domain::SoftClipError::InvalidTolerance
+        | energon_domain::SoftClipError::MissingWorldFrame => "bad_args",
     }
 }
 

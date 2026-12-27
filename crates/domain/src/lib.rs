@@ -79,6 +79,8 @@ pub type SceneStore = energon_core::transaction::Store<Mesh, Gaussians>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Field {
     Position(Axis),
+    /// Log standard deviation for one Gaussian axis.
+    LogScale(Axis),
     /// Zeroth-order spherical-harmonic coefficient for one RGB channel.
     ShDc(Axis),
     OpacityLogit,
