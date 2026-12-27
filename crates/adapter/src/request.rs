@@ -2,7 +2,7 @@
 //! authorize a history change nor perform rendering or file access.
 use crate::json::{Object, Reader, Result as Check, Value, closed, field};
 use crate::plan::{Code::*, Error, Prepared, compile_eval, id};
-use crate::registry::{Kind, topic};
+use crate::registry::{Kind, MESH_HEALTH, inspect_topic};
 use crate::snapshot::Context;
 use std::{collections::BTreeMap, path::Path};
 
@@ -133,18 +133,30 @@ fn other(tool: &str, args: &str, context: Option<&Context>) -> Check<Request> {
     if tool == "inspect" {
         closed(obj, &["topic", "id", "q"])?;
         let name = optional(obj, "topic")?;
-        if let Some(t) = &name
-            && topic(t).next().is_none()
-            && !matches!(t.as_str(), "render" | "errors" | "receipt")
-        {
+        if name.as_deref().is_some_and(|t| !inspect_topic(t)) {
             return Err(Unsupported);
         }
+        let target = optional(obj, "id")?;
         if let Some(q) = obj.get("q") {
             closed(q.object()?, &[])?;
         }
+        if name.as_deref() == Some(MESH_HEALTH)
+            && let Some(mesh) = &target
+        {
+            id(mesh, "m")?;
+            if let Some(ctx) = context {
+                let object = ctx.objects.get(mesh).ok_or(StaleRev)?;
+                if object.kind != Kind::Mesh {
+                    return Err(BadArgs);
+                }
+                if !object.units_known {
+                    return Err(UnitUnknown);
+                }
+            }
+        }
         return Ok(Request::Inspect {
             topic: name,
-            id: optional(obj, "id")?,
+            id: target,
         });
     }
     let key = field(obj, "key")?.text()?.to_owned();

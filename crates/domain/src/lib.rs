@@ -9,6 +9,7 @@ pub mod gaussian_local_tint;
 pub mod gaussian_ply;
 mod gaussians;
 mod mesh;
+pub mod mesh_diagnostics;
 pub mod obj;
 #[cfg(unix)]
 pub mod output;

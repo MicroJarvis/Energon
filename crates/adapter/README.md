@@ -91,3 +91,38 @@ CLI JSONL 与 MCP tools/call 逐行应答，保持同一进程与 session。下�
 cargo build --locked --offline --release -p energon-cli -p energon-mcp
 ENERGON_D5_BIN_DIR="$PWD/target/release" cargo test --locked --offline --release -p energon-cli -p energon-mcp --test post_commit
 ```
+
+## F1 · Mesh 快速体检
+
+`inspect` 的 `core.capabilities` 列出 `mesh.health`。省略 id 可查询用法，指定 Mesh ID 时读取同一快照并返回 `src` 和 `scene_rev`。体检不改场景、历史、选区或源文件。CLI 与 MCP 共享入口，下面两行可交给同一 CLI 进程。D4 的 Mesh 加载使用恒等变换，示例输入须已在规范米制坐标系。
+
+```jsonl
+{"tool":"eval","args":{"key":"load","p":[{"op":"load","args":["M03-1.obj","mesh"]}]}}
+{"tool":"inspect","args":{"topic":"mesh.health","id":"m1"}}
+```
+
+领域接口为 `energon_domain::mesh_diagnostics::diagnose(&mesh)`。统计只读活跃行。位置非有限时返回带分量和物理行号的 `ContractError::NonFiniteValue`。输入索引与属性长度仍由 C2/C3 和 Mesh 构造器验证。
+
+- `faces` 和 `area_m2` 按输入逐面统计，保留重复面。面积与有向体积用 f64 补偿求和。零面积或面积小于活跃顶点包围盒对角线平方的 10⁻¹² 倍视为退化。
+- `degenerate_face_ids` 是零基物理面行号。按三个顶点 ID 的无序组合识别重复，`duplicate_face_pairs` 每项为 [首个活跃原面, 后续重复面]。删除留下的行号间隙保留。UV、法线和组不影响拓扑，不焊接同位置的不同顶点。
+- 半边按无向端点排序。索引在面内重复时，该面只参与几何与缺陷统计。其余面保留实际邻接次数。单面边为边界，超过两个面共享的边为非流形边。非流形顶点包括这类边的端点和面扇不连通的顶点。边界各顶点度数均为 2 时按连通分量计环，出现分支时 `boundary_loops` 返回 `undefined`。
+- `quality=measured` 带数值，`undefined` 带原因，`unchecked` 表示未检查。后两者均无 `value`。仅非空、闭合、绕序一致且无退化、重复或非流形缺陷时返回 `signed_volume_m3` 的有向积分，反转绕序会变号。自交与壁厚分别留给 R4 和 R5，因此即使有积分，实体 `volume_m3` 仍为 `unchecked`。开放曲面的两项体积均为 `undefined`。对开放输入断言 `volume_loss` 或以它作条件会报 `undefined_metric`，实体证据未检查时报 `unsupported`。
+
+在仓库根目录复跑。快速测试可单跑 `cargo test --locked --offline -p energon-domain --test mesh_diagnostics`。完整 release 回归需要硬件 Metal 或 Vulkan、Python 3.11+ 和生成语料。五个 M03 管身各有 200,000 面、2,000 条边界边和 2 个环，五个 X02 网格各有 100,000 面、2,200 条边界边和 6 个环。测试还按各变体尺寸独立计算面积。
+
+```sh
+set -eu
+mkdir -p target
+export ENERGON_M0_CORPUS_DIR=$(mktemp -d "$PWD/target/f1.XXXXXX")
+python3 -B benchmarks/m0/generate.py "$ENERGON_M0_CORPUS_DIR"
+python3 -B benchmarks/m0/verify.py "$ENERGON_M0_CORPUS_DIR"
+python3 -B tools/license_audit.py workspace > target/f1-licenses.json
+cargo fmt --check
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo build --locked --offline -p energon-cli -p energon-mcp
+ENERGON_D5_BIN_DIR="$PWD/target/debug" cargo test --locked --offline --workspace --all-targets --no-fail-fast
+cargo test --locked --offline --workspace --doc
+cargo build --locked --offline --release -p energon-cli -p energon-mcp
+ENERGON_D5_BIN_DIR="$PWD/target/release" cargo test --locked --offline --workspace --all-targets --release --no-fail-fast -- --include-ignored --test-threads=1
+cargo test --locked --offline --workspace --release --doc
+```
