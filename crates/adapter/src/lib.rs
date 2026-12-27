@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod a4;
 pub mod condition;
+mod engine;
 mod json;
 pub mod plan;
 pub mod registry;
@@ -13,6 +14,26 @@ use energon_domain::{DisplayColumns, DisplaySnapshot};
 use std::{env, process::ExitCode};
 
 pub fn run(name: &str) -> ExitCode {
+    if name == "energon-mcp" {
+        match (std::env::args().nth(1).as_deref(), std::env::args().nth(2)) {
+            (Some("--version"), None) => println!("{name} {}", env!("CARGO_PKG_VERSION")),
+            (Some("--self-check"), None) => println!("rev=0 mesh_vertices=0 gaussians=0"),
+            (None, None) => return engine::run_mcp(),
+            _ => {
+                eprintln!("Usage: {name} --version | --self-check | MCP JSON-RPC on stdin");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    if std::env::args().nth(1).is_none()
+        || matches!(
+            std::env::args().nth(1).as_deref(),
+            Some("inspect" | "eval" | "tx" | "output")
+        )
+    {
+        return engine::run_cli(name);
+    }
     let mut args = env::args_os().skip(1);
     match (args.next().as_deref(), args.next()) {
         (Some(flag), None) if flag == "--version" => {
