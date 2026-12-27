@@ -173,6 +173,67 @@ fn near_degeneracy_scales_with_live_diagonal_and_extreme_positions_stay_finite()
 }
 
 #[test]
+fn f32_area_is_cyclically_invariant_and_threshold_sides_are_exact() {
+    let points = [
+        [1., 1., 0.],
+        [0., 0., 0.],
+        [0., 4.125e-12, 0.],
+        [1., 0., 0.25],
+    ];
+    let mut first_area = None;
+    for row in [[0, 1, 2], [1, 2, 0], [2, 0, 1]] {
+        let r = diagnose(&mesh(&points, &[row, [0, 3, 1], [1, 3, 2], [2, 3, 0]])).unwrap();
+        assert_eq!(r.degenerate_faces, [0]);
+        assert_eq!(r.signed_volume_m3, Undefined(Degenerate));
+        assert_eq!(r.volume_m3, Undefined(Degenerate));
+        if let Some(area) = first_area {
+            assert_eq!(r.area_m2, area);
+        } else {
+            first_area = Some(r.area_m2);
+        }
+    }
+
+    let points = [[1., 1., 0.], [0., 0., 0.], [0., 4.5e-12, 0.], [1., 0., 0.5]];
+    let mut positive = None;
+    for row in [[0, 1, 2], [1, 2, 0], [2, 0, 1]] {
+        let r = diagnose(&mesh(&points, &[row, [0, 3, 1], [1, 3, 2], [2, 3, 0]])).unwrap();
+        assert!(r.degenerate_faces.is_empty());
+        assert_eq!(r.signed_volume_m3, Measured(3.7500001657161014e-13));
+        if let Some(area) = positive {
+            assert_eq!(r.area_m2, area);
+        } else {
+            positive = Some(r.area_m2);
+        }
+    }
+    let reversed = diagnose(&mesh(
+        &points,
+        &[[0, 2, 1], [1, 3, 0], [2, 3, 1], [0, 3, 2]],
+    ))
+    .unwrap();
+    assert_eq!(reversed.signed_volume_m3, Measured(-3.7500001657161014e-13));
+    assert_eq!(reversed.area_m2, positive.unwrap());
+}
+
+#[test]
+fn f32_area_keeps_tiny_and_large_single_face_values() {
+    let large = mesh(
+        &[
+            [2_f32.powi(28), 2_f32.powi(28), 0.],
+            [0., 0., 0.],
+            [0., 2_f32.powi(-27), 0.],
+        ],
+        &[[0, 1, 2]],
+    );
+    assert_eq!(diagnose(&large).unwrap().area_m2, 1.);
+
+    let tiny = mesh(
+        &[[1., 1., 0.], [0., 0., 0.], [0., 2_f32.powi(-60), 0.]],
+        &[[0, 1, 2]],
+    );
+    assert_eq!(diagnose(&tiny).unwrap().area_m2, 2_f64.powi(-61));
+}
+
+#[test]
 fn duplicate_pairs_ignore_winding_and_start_at_first_live_face_even_after_ply_import() {
     let m = mesh(
         &TETRA,

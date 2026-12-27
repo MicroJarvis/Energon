@@ -157,3 +157,44 @@ fn mesh_health_ply_defects_have_exact_witnesses() {
         c.finish()
     });
 }
+
+#[test]
+fn volume_loss_guards_use_exact_degeneracy_in_all_four_routes() {
+    fn tetrahedron(y: f32, z: f32) -> Vec<u8> {
+        let mut bytes = b"ply\nformat binary_little_endian 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nelement face 4\nproperty list uchar int vertex_indices\nend_header\n".to_vec();
+        for point in [[1., 1., 0.], [0., 0., 0.], [0., y, 0.], [1., 0., z]] {
+            for component in point {
+                bytes.extend(component.to_le_bytes());
+            }
+        }
+        for face in [[0_i32, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]] {
+            bytes.push(3);
+            for vertex in face {
+                bytes.extend(vertex.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    compare_routes(|bin, pipe| {
+        for (y, z, code) in [
+            (4.125e-12_f32, 0.25_f32, "undefined_metric"),
+            (4.5e-12_f32, 0.5_f32, "unsupported"),
+        ] {
+            let mut c = Client::new(bin, pipe);
+            fs::write(c.dir.join("in.ply"), tetrahedron(y, z)).unwrap();
+            c.eval("load", &[("load", r#""in.ply","mesh""#.into())], "");
+            let on = ("on", r#""m1",1"#.into());
+            let assert = ("assert", r#""volume_loss","<=",0.2"#.into());
+            let asserted = c.eval("assert", &[on.clone(), assert], "");
+            reject(asserted, code, 2, "aborted");
+            let when = (
+                "when",
+                r#""volume_loss","<=",0.2,[{"op":"move_x","args":[1]}]"#.into(),
+            );
+            let conditional = c.eval("when", &[on, when], "");
+            reject(conditional, code, 2, "aborted");
+            c.finish();
+        }
+    });
+}

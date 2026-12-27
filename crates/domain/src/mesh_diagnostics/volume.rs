@@ -4,6 +4,357 @@
 
 use crate::Mesh;
 
+const AREA_BASE_EXPONENT: i32 = -600;
+const AREA_LIMBS: usize = 80;
+const LIMB_MASK: i128 = 0xffff;
+
+#[derive(Clone, Copy, Default)]
+struct AreaPart {
+    mantissa: i128,
+    exponent: i32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DifferenceTerm {
+    sign: i128,
+    value: AreaPart,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ProductTerm {
+    sign: i128,
+    left: AreaPart,
+    right: AreaPart,
+}
+
+/// Exact non-negative squared area or squared bounding-box-diagonal value.
+/// The integer bins use a fixed binary point so values spanning the full f32
+/// range remain exact without a dependency on a big-integer crate.
+#[derive(Clone, Copy)]
+pub(super) struct ExactAreaSquared {
+    bins: [i128; AREA_LIMBS],
+}
+
+fn area_part(x: f32) -> AreaPart {
+    debug_assert!(x.is_finite());
+    let bits = x.to_bits();
+    let exponent = (bits >> 23) & 255;
+    let fraction = bits & 0x7f_ffff;
+    let hidden = u32::from(exponent != 0) << 23;
+    let shift = exponent.saturating_sub(1) as i32;
+    let magnitude = i128::from(fraction | hidden);
+    AreaPart {
+        mantissa: if x.is_sign_negative() {
+            -magnitude
+        } else {
+            magnitude
+        },
+        exponent: shift - 149,
+    }
+}
+
+fn difference_terms(hi: f32, lo: f32) -> [DifferenceTerm; 2] {
+    [
+        DifferenceTerm {
+            sign: 1,
+            value: area_part(hi),
+        },
+        DifferenceTerm {
+            sign: -1,
+            value: area_part(lo),
+        },
+    ]
+}
+
+fn cross_terms(
+    first: [DifferenceTerm; 2],
+    second: [DifferenceTerm; 2],
+    third: [DifferenceTerm; 2],
+    fourth: [DifferenceTerm; 2],
+) -> [ProductTerm; 8] {
+    let mut terms = [ProductTerm::default(); 8];
+    let mut index = 0;
+    for left in first {
+        for right in second {
+            terms[index] = ProductTerm {
+                sign: left.sign * right.sign,
+                left: left.value,
+                right: right.value,
+            };
+            index += 1;
+        }
+    }
+    for left in third {
+        for right in fourth {
+            terms[index] = ProductTerm {
+                sign: -left.sign * right.sign,
+                left: left.value,
+                right: right.value,
+            };
+            index += 1;
+        }
+    }
+    terms
+}
+
+fn add_four_factor_product(bins: &mut [i128; AREA_LIMBS], sign: i128, factors: [AreaPart; 4]) {
+    let exponent = factors.iter().map(|part| part.exponent).sum::<i32>();
+    let product = factors.iter().map(|part| part.mantissa).product::<i128>();
+    if product == 0 {
+        return;
+    }
+    let offset = usize::try_from(exponent - AREA_BASE_EXPONENT)
+        .expect("area exponent is within the fixed exact range");
+    let limb = offset / 16;
+    let shift = offset % 16;
+    debug_assert!(limb < AREA_LIMBS);
+    bins[limb] += sign * (product << shift);
+}
+
+fn normalize_area(bins: &mut [i128; AREA_LIMBS]) {
+    for index in 0..AREA_LIMBS - 1 {
+        bins[index + 1] += bins[index] >> 16;
+        bins[index] &= LIMB_MASK;
+    }
+}
+
+fn absolute_area_digits(mut bins: [i128; AREA_LIMBS]) -> ([u64; AREA_LIMBS], bool) {
+    normalize_area(&mut bins);
+    let negative = bins[AREA_LIMBS - 1] < 0;
+    if negative {
+        for bin in &mut bins {
+            *bin = -*bin;
+        }
+        normalize_area(&mut bins);
+    }
+    let mut digits = [0_u64; AREA_LIMBS];
+    for (digit, bin) in digits.iter_mut().zip(bins) {
+        *digit = bin as u64;
+    }
+    (digits, negative)
+}
+
+fn any_below(digits: &[u64; AREA_LIMBS], exclusive: usize) -> bool {
+    let whole = exclusive / 16;
+    if digits[..whole].iter().any(|digit| *digit != 0) {
+        return true;
+    }
+    let remainder = exclusive % 16;
+    remainder != 0 && whole < AREA_LIMBS && digits[whole] & ((1_u64 << remainder) - 1) != 0
+}
+
+fn bit(digits: &[u64; AREA_LIMBS], index: usize) -> bool {
+    index / 16 < AREA_LIMBS && digits[index / 16] & (1_u64 << (index % 16)) != 0
+}
+
+fn multiply_small(mut digits: [u64; AREA_LIMBS], factor: u128) -> [u64; AREA_LIMBS] {
+    let mut carry = 0_u128;
+    for digit in &mut digits {
+        let value = u128::from(*digit) * factor + carry;
+        *digit = (value & 0xffff) as u64;
+        carry = value >> 16;
+    }
+    debug_assert_eq!(carry, 0);
+    digits
+}
+
+fn compare_digits(left: &[u64; AREA_LIMBS], right: &[u64; AREA_LIMBS]) -> std::cmp::Ordering {
+    for (a, b) in left.iter().zip(right).rev() {
+        match a.cmp(b) {
+            std::cmp::Ordering::Equal => continue,
+            ordering => return ordering,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn digits_to_f64(digits: &[u64; AREA_LIMBS]) -> f64 {
+    let Some(high_limb) = digits.iter().rposition(|digit| *digit != 0) else {
+        return 0.;
+    };
+    let high = high_limb * 16 + (63 - digits[high_limb].leading_zeros() as usize);
+    if high <= 52 {
+        let mut value = 0_u64;
+        for index in (0..=high).rev() {
+            value = (value << 1) | u64::from(bit(digits, index));
+        }
+        return value as f64 * 2_f64.powi(AREA_BASE_EXPONENT);
+    }
+    let mut shift = high - 52;
+    let mut significand = 0_u64;
+    for index in (shift..=high).rev() {
+        significand = (significand << 1) | u64::from(bit(digits, index));
+    }
+    let round_bit = bit(digits, shift - 1);
+    if round_bit && (any_below(digits, shift - 1) || significand & 1 != 0) {
+        significand += 1;
+        if significand == 1_u64 << 53 {
+            significand >>= 1;
+            shift += 1;
+        }
+    }
+    significand as f64 * 2_f64.powi(AREA_BASE_EXPONENT + shift as i32)
+}
+
+impl ExactAreaSquared {
+    pub(super) fn is_zero(self) -> bool {
+        let (digits, _) = absolute_area_digits(self.bins);
+        digits.iter().all(|digit| *digit == 0)
+    }
+
+    pub(super) fn area_m2(self) -> f64 {
+        let (digits, _) = absolute_area_digits(self.bins);
+        0.5 * digits_to_f64(&digits).sqrt()
+    }
+
+    pub(super) fn below_threshold(self, diagonal_fourth: Self) -> bool {
+        let (area, _) = absolute_area_digits(self.bins);
+        let (diagonal, _) = absolute_area_digits(diagonal_fourth.bins);
+        let area = multiply_small(area, 1_000_000_000_000_000_000_000_000_u128);
+        let diagonal = multiply_small(diagonal, 4);
+        compare_digits(&area, &diagonal) == std::cmp::Ordering::Less
+    }
+}
+
+pub(super) fn face_area_squared(mesh: &Mesh, triangle: [u32; 3]) -> ExactAreaSquared {
+    let [a, b, c] = triangle.map(|vertex| {
+        mesh.position(vertex)
+            .expect("active mesh vertex")
+            .map(area_part)
+    });
+    let u = [
+        [
+            DifferenceTerm {
+                sign: 1,
+                value: b[0],
+            },
+            DifferenceTerm {
+                sign: -1,
+                value: a[0],
+            },
+        ],
+        [
+            DifferenceTerm {
+                sign: 1,
+                value: b[1],
+            },
+            DifferenceTerm {
+                sign: -1,
+                value: a[1],
+            },
+        ],
+        [
+            DifferenceTerm {
+                sign: 1,
+                value: b[2],
+            },
+            DifferenceTerm {
+                sign: -1,
+                value: a[2],
+            },
+        ],
+    ];
+    let v = [
+        [
+            DifferenceTerm {
+                sign: 1,
+                value: c[0],
+            },
+            DifferenceTerm {
+                sign: -1,
+                value: a[0],
+            },
+        ],
+        [
+            DifferenceTerm {
+                sign: 1,
+                value: c[1],
+            },
+            DifferenceTerm {
+                sign: -1,
+                value: a[1],
+            },
+        ],
+        [
+            DifferenceTerm {
+                sign: 1,
+                value: c[2],
+            },
+            DifferenceTerm {
+                sign: -1,
+                value: a[2],
+            },
+        ],
+    ];
+    let components = [
+        cross_terms(u[1], v[2], u[2], v[1]),
+        cross_terms(u[2], v[0], u[0], v[2]),
+        cross_terms(u[0], v[1], u[1], v[0]),
+    ];
+    let mut bins = [0_i128; AREA_LIMBS];
+    for component in components {
+        for left in component {
+            for right in component {
+                add_four_factor_product(
+                    &mut bins,
+                    left.sign * right.sign,
+                    [left.left, left.right, right.left, right.right],
+                );
+            }
+        }
+    }
+    ExactAreaSquared { bins }
+}
+
+pub(super) fn bounding_diagonal_fourth(
+    mesh: &Mesh,
+) -> Result<ExactAreaSquared, crate::ContractError> {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for vertex in mesh.vertices().iter() {
+        let point = mesh.position(vertex).expect("active mesh vertex");
+        for axis in 0..3 {
+            if !point[axis].is_finite() {
+                return Err(crate::ContractError::NonFiniteValue {
+                    field: ["x", "y", "z"][axis],
+                    index: Some(vertex as usize),
+                });
+            }
+            lo[axis] = lo[axis].min(point[axis]);
+            hi[axis] = hi[axis].max(point[axis]);
+        }
+    }
+    if lo[0].is_infinite() {
+        return Ok(ExactAreaSquared {
+            bins: [0_i128; AREA_LIMBS],
+        });
+    }
+    let differences = [
+        difference_terms(hi[0], lo[0]),
+        difference_terms(hi[1], lo[1]),
+        difference_terms(hi[2], lo[2]),
+    ];
+    let mut bins = [0_i128; AREA_LIMBS];
+    for first in differences {
+        for second in differences {
+            for a in first {
+                for b in first {
+                    for c in second {
+                        for d in second {
+                            add_four_factor_product(
+                                &mut bins,
+                                a.sign * b.sign * c.sign * d.sign,
+                                [a.value, b.value, c.value, d.value],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(ExactAreaSquared { bins })
+}
+
 // A finite f32 equals mantissa * 2^(shift - 149), including subnormals.
 #[derive(Clone, Copy)]
 struct Part {
@@ -102,6 +453,18 @@ fn finish(mut bins: [i128; BINS]) -> f64 {
 mod tests {
     use super::*;
 
+    fn integer(value: u128) -> ExactAreaSquared {
+        let mut bins = [0_i128; AREA_LIMBS];
+        let mut value = value;
+        let mut index = 0;
+        while value != 0 {
+            bins[index] = (value & 0xffff) as i128;
+            value >>= 16;
+            index += 1;
+        }
+        ExactAreaSquared { bins }
+    }
+
     #[test]
     fn rounding_respects_ties_division_remainders_and_low_bins() {
         // 2^53 + 1 is exactly between adjacent f64 values. A single unit
@@ -118,5 +481,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn threshold_comparison_is_strict_at_decimal_equality() {
+        let diagonal_fourth = integer(1_000_000_000_000_000_000_000_000);
+        assert!(integer(3).below_threshold(diagonal_fourth));
+        assert!(!integer(4).below_threshold(diagonal_fourth));
+        assert!(!integer(5).below_threshold(diagonal_fourth));
     }
 }

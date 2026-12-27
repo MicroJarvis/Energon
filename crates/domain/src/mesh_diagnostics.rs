@@ -5,7 +5,7 @@
 mod volume;
 
 use crate::{ContractError, Mesh};
-use std::{array, collections::HashMap};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
@@ -63,55 +63,11 @@ impl Sum {
     }
 }
 
-type Point = [f64; 3];
-
-fn sub(a: Point, b: Point) -> Point {
-    array::from_fn(|i| a[i] - b[i])
-}
-
-fn dot(a: Point, b: Point) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross([x, y, z]: Point, [u, v, w]: Point) -> Point {
-    [y * w - z * v, z * u - x * w, x * v - y * u]
-}
-
-fn position(mesh: &Mesh, vertex: u32) -> Point {
-    // Mesh::new validates indices and delete_vertex retires all incident faces.
-    mesh.position(vertex)
-        .expect("active mesh vertex")
-        .map(f64::from)
-}
-
-fn area_threshold(mesh: &Mesh) -> Result<f64, ContractError> {
-    let mut lo = [f64::INFINITY; 3];
-    let mut hi = [f64::NEG_INFINITY; 3];
-    for vertex in mesh.vertices().iter() {
-        let p = position(mesh, vertex);
-        for i in 0..3 {
-            if !p[i].is_finite() {
-                return Err(ContractError::NonFiniteValue {
-                    field: ["x", "y", "z"][i],
-                    index: Some(vertex as usize),
-                });
-            }
-            lo[i] = lo[i].min(p[i]);
-            hi[i] = hi[i].max(p[i]);
-        }
-    }
-    if lo[0].is_infinite() {
-        return Ok(0.);
-    }
-    let d = sub(hi, lo);
-    Ok(1e-12 * dot(d, d))
-}
-
 /// Scan live rows and sort three half-edges per triangle. O(V + F log F)
 /// time and O(V + F) scratch. Zero area and area < 1e-12 * diag² are
 /// degenerate (docs/04 §1.1). The diagonal uses all live vertices.
 pub fn diagnose(mesh: &Mesh) -> Result<MeshDiagnostics, ContractError> {
-    let threshold = area_threshold(mesh)?;
+    let diagonal_fourth = volume::bounding_diagonal_fourth(mesh)?;
     let faces = mesh.faces().iter().count();
     let mut first = HashMap::with_capacity(faces);
     let mut edges = Vec::with_capacity(3 * faces);
@@ -120,11 +76,10 @@ pub fn diagnose(mesh: &Mesh) -> Result<MeshDiagnostics, ContractError> {
     let mut area = Sum::default();
     for face in mesh.faces().iter() {
         let triangle = mesh.triangle(face).expect("active mesh face");
-        let [a, b, c] = triangle.map(|v| position(mesh, v));
-        let normal = cross(sub(b, a), sub(c, a));
-        let size = 0.5 * dot(normal, normal).sqrt();
+        let area_squared = volume::face_area_squared(mesh, triangle);
+        let size = area_squared.area_m2();
         area.add(size);
-        if size == 0. || size < threshold {
+        if area_squared.is_zero() || area_squared.below_threshold(diagonal_fourth) {
             degenerate_faces.push(face);
         }
 
