@@ -51,8 +51,8 @@ pub use ply::{
     parse_ply_header, validate_header_uniqueness, validate_obj_indices, validate_ply_bytes,
 };
 pub use soft_clip::{
-    SoftClipClass, SoftClipError, SoftClipHistory, SoftClipParams, SoftClipPlan, SoftClipReport,
-    SoftClipRow,
+    SoftClipClass, SoftClipError, SoftClipExternalRelation, SoftClipHistory, SoftClipParams,
+    SoftClipPlan, SoftClipReport, SoftClipRow,
 };
 
 pub type Scene = ObjectTable<Mesh, Gaussians>;

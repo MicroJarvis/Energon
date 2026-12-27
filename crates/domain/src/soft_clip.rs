@@ -29,6 +29,15 @@ pub enum SoftClipClass {
     External,
 }
 
+/// Geometric relation of an externally centered support ellipsoid to the box.
+/// The row is hard-removed in both cases, but the distinction is retained in
+/// the preview for diagnostics and for avoiding an AABB false positive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoftClipExternalRelation {
+    Intersects,
+    Disjoint,
+}
+
 /// Parameters for an explicit soft-clip operation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SoftClipParams {
@@ -76,6 +85,7 @@ impl SoftClipParams {
 pub struct SoftClipRow {
     pub id: u32,
     pub class: SoftClipClass,
+    pub external_relation: Option<SoftClipExternalRelation>,
     pub center: [f64; 3],
     pub before_log_scale: [f32; 3],
     pub after_log_scale: [f32; 3],
@@ -90,6 +100,7 @@ pub struct SoftClipRow {
     pub max_half_axis_before: f64,
     pub max_half_axis_after: f64,
     pub changed: bool,
+    pub removed: bool,
 }
 
 /// Aggregate preview and commit measurements.
@@ -101,6 +112,10 @@ pub struct SoftClipReport {
     pub cross_boundary: usize,
     pub external: usize,
     pub changed: usize,
+    pub removed: usize,
+    pub active_after: usize,
+    pub external_intersects: usize,
+    pub external_disjoint: usize,
     pub tolerance: f64,
     pub max_shape_change: f64,
     pub max_support_change: f64,
@@ -112,6 +127,14 @@ impl SoftClipReport {
     pub fn changed_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.rows.iter().filter(|r| r.changed).map(|r| r.id)
     }
+
+    pub fn modified_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.changed_ids()
+    }
+
+    pub fn removed_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.rows.iter().filter(|r| r.removed).map(|r| r.id)
+    }
 }
 
 /// A validated, read-only plan bound to the source Gaussian contents.
@@ -120,6 +143,7 @@ pub struct SoftClipPlan {
     params: SoftClipParams,
     rows: Vec<SoftClipRow>,
     fingerprint: u64,
+    revisions: (u64, u64),
 }
 
 impl SoftClipPlan {
@@ -139,6 +163,7 @@ impl SoftClipPlan {
             params,
             rows,
             fingerprint,
+            revisions: source.stamp.revisions(),
         })
     }
 
@@ -158,10 +183,15 @@ impl SoftClipPlan {
     /// assignment. The staged clone is committed in one assignment, which
     /// provides complete rollback on validation or storage failure.
     pub fn apply(&self, target: &mut Gaussians) -> Result<SoftClipReport, SoftClipError> {
-        if fingerprint(target)? != self.fingerprint {
+        if target.stamp.revisions() != self.revisions || fingerprint(target)? != self.fingerprint {
             return Err(SoftClipError::StalePlan);
         }
         let mut staged = target.clone();
+        for row in &self.rows {
+            if row.removed {
+                staged.delete(row.id)?;
+            }
+        }
         for row in &self.rows {
             if row.changed {
                 staged.set_log_scale(row.id, row.after_log_scale)?;
@@ -169,7 +199,7 @@ impl SoftClipPlan {
         }
         validate_final(&staged, self)?;
         let report = self.report();
-        if report.changed != 0 {
+        if report.changed != 0 || report.removed != 0 {
             *target = staged;
         }
         Ok(report)
@@ -204,19 +234,23 @@ impl SoftClipHistory {
     }
 
     pub fn undo(&mut self, target: &mut Gaussians) -> Result<(), SoftClipError> {
-        if !self.committed || fingerprint(target)? != fingerprint(&self.after)? {
+        if !self.committed || !same_state(target, &self.after) {
             return Err(SoftClipError::StaleHistory);
         }
         *target = self.before.clone();
+        target.stamp = crate::selection::Stamp::new();
+        self.before.stamp = target.stamp;
         self.committed = false;
         Ok(())
     }
 
     pub fn redo(&mut self, target: &mut Gaussians) -> Result<(), SoftClipError> {
-        if self.committed || fingerprint(target)? != fingerprint(&self.before)? {
+        if self.committed || !same_state(target, &self.before) {
             return Err(SoftClipError::StaleHistory);
         }
         *target = self.after.clone();
+        target.stamp = crate::selection::Stamp::new();
+        self.after.stamp = target.stamp;
         self.committed = true;
         Ok(())
     }
@@ -265,12 +299,17 @@ fn classify_row(
         .zip(params.min)
         .zip(params.max)
         .all(|((p, lo), hi)| *p >= lo && *p <= hi);
-    let class = if !inside {
-        SoftClipClass::External
+    let (class, external_relation) = if !inside {
+        let relation = if ellipsoid_intersects_box(center, cov, params, id)? {
+            SoftClipExternalRelation::Intersects
+        } else {
+            SoftClipExternalRelation::Disjoint
+        };
+        (SoftClipClass::External, Some(relation))
     } else if max_face_overflow(center, cov, params) > 0.0 {
-        SoftClipClass::CrossBoundary
+        (SoftClipClass::CrossBoundary, None)
     } else {
-        SoftClipClass::Unchanged
+        (SoftClipClass::Unchanged, None)
     };
     let factor = if class == SoftClipClass::CrossBoundary {
         contraction_factor(center, cov, params)
@@ -287,12 +326,14 @@ fn classify_row(
     let support_after = support_radius(after_covariance, params.sigma);
     let max_half_axis_after = after_linear.iter().copied().fold(0.0, f64::max) * params.sigma;
     let changed = after != logs;
+    let removed = class == SoftClipClass::External;
     let opacity_logit = source.opacity_logit(id)?;
     let sh_dc = source.sh_dc(id)?;
     let preserved_attributes_fingerprint = preserved_attributes_fingerprint(source, id)?;
     Ok(SoftClipRow {
         id,
         class,
+        external_relation,
         center,
         before_log_scale: logs,
         after_log_scale: after,
@@ -305,6 +346,7 @@ fn classify_row(
         max_half_axis_before: max_half_axis,
         max_half_axis_after,
         changed,
+        removed,
     })
 }
 
@@ -326,6 +368,180 @@ fn covariance(q: QuaternionWxyz, scale: [f64; 3]) -> Mat3 {
     let r = q.to_rotation_matrix();
     let rs = r.mul_mat(&Mat3::from_diagonal(scale));
     rs.mul_mat(&rs.transpose())
+}
+
+fn ellipsoid_intersects_box(
+    center: [f64; 3],
+    covariance: Mat3,
+    params: SoftClipParams,
+    row: u32,
+) -> Result<bool, SoftClipError> {
+    let bounds = std::array::from_fn(|axis| {
+        (
+            params.min[axis] - center[axis] - params.tolerance,
+            params.max[axis] - center[axis] + params.tolerance,
+        )
+    });
+    for (axis, &coordinate) in center.iter().enumerate() {
+        let radius = variance(covariance, unit(axis)).sqrt() * params.sigma;
+        if coordinate < params.min[axis]
+            && params.min[axis] - coordinate > radius + params.tolerance
+            || coordinate > params.max[axis]
+                && coordinate - params.max[axis] > radius + params.tolerance
+        {
+            return Ok(false);
+        }
+    }
+    let diagonal =
+        (0..3).all(|row| (0..3).all(|col| row == col || covariance.at(row, col).abs() <= 1.0e-14));
+    if diagonal {
+        let minimum = (0..3)
+            .map(|axis| {
+                let distance = if center[axis] < params.min[axis] {
+                    bounds[axis].0
+                } else if center[axis] > params.max[axis] {
+                    bounds[axis].1
+                } else {
+                    0.0
+                };
+                distance * distance / covariance.at(axis, axis)
+            })
+            .sum::<f64>();
+        return Ok(minimum <= params.sigma * params.sigma * (1.0 + 1.0e-12));
+    }
+    let inverse = covariance
+        .try_inverse()
+        .map_err(|_| SoftClipError::InvalidGaussian { row })?;
+    let minimum = box_quadratic_minimum(inverse, bounds);
+    Ok(minimum <= params.sigma * params.sigma * (1.0 + 1.0e-12))
+}
+
+fn box_quadratic_minimum(matrix: Mat3, bounds: [(f64, f64); 3]) -> f64 {
+    let mut best = f64::INFINITY;
+    for code in 0..27 {
+        let mut status = [0usize; 3];
+        let mut value = code;
+        for state in &mut status {
+            *state = value % 3;
+            value /= 3;
+        }
+        let mut free = [0usize; 3];
+        let mut free_count = 0;
+        for (axis, state) in status.iter().enumerate() {
+            if *state == 1 {
+                free[free_count] = axis;
+                free_count += 1;
+            }
+        }
+        let mut point = [0.0; 3];
+        for axis in 0..3 {
+            point[axis] = if status[axis] == 0 {
+                bounds[axis].0
+            } else if status[axis] == 2 {
+                bounds[axis].1
+            } else {
+                0.0
+            };
+        }
+        if free_count != 0 {
+            let mut lhs = [[0.0; 3]; 3];
+            let mut rhs = [0.0; 3];
+            for r in 0..free_count {
+                let axis = free[r];
+                for c in 0..free_count {
+                    let other = free[c];
+                    lhs[r][c] = matrix.at(axis, other);
+                }
+                rhs[r] = -((0..3)
+                    .filter(|fixed| status[*fixed] != 1)
+                    .map(|fixed| matrix.at(axis, fixed) * point[fixed])
+                    .sum::<f64>());
+            }
+            let Some(solution) = solve_small(&lhs, &rhs, free.len()) else {
+                continue;
+            };
+            for index in 0..free_count {
+                let axis = free[index];
+                point[axis] = solution[index];
+            }
+        }
+        let scale = matrix.max_abs().max(1.0);
+        let epsilon = 1.0e-9 * scale;
+        if free[..free_count].iter().any(|&axis| {
+            point[axis] < bounds[axis].0 - epsilon || point[axis] > bounds[axis].1 + epsilon
+        }) {
+            continue;
+        }
+        let gradient = matrix.mul_vec3(point);
+        if (0..3).any(|axis| match status[axis] {
+            0 => gradient[axis] < -epsilon,
+            2 => gradient[axis] > epsilon,
+            _ => gradient[axis].abs() > epsilon,
+        }) {
+            continue;
+        }
+        let value = point
+            .iter()
+            .enumerate()
+            .map(|(axis, &v)| v * gradient[axis])
+            .sum::<f64>();
+        best = best.min(value);
+    }
+    if best.is_finite() {
+        best
+    } else {
+        let mut corner_best = f64::INFINITY;
+        for mask in 0..8 {
+            let point = std::array::from_fn(|axis| {
+                if mask & (1 << axis) == 0 {
+                    bounds[axis].0
+                } else {
+                    bounds[axis].1
+                }
+            });
+            let gradient = matrix.mul_vec3(point);
+            corner_best = corner_best.min(
+                point
+                    .iter()
+                    .enumerate()
+                    .map(|(axis, &value)| value * gradient[axis])
+                    .sum::<f64>(),
+            );
+        }
+        corner_best
+    }
+}
+
+fn solve_small(lhs: &[[f64; 3]; 3], rhs: &[f64; 3], n: usize) -> Option<[f64; 3]> {
+    let mut a = *lhs;
+    let mut b = *rhs;
+    for pivot in 0..n {
+        let row = (pivot..n).max_by(|&left, &right| {
+            a[left][pivot]
+                .abs()
+                .partial_cmp(&a[right][pivot].abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+        if a[row][pivot].abs() <= 1.0e-18 || !a[row][pivot].is_finite() {
+            return None;
+        }
+        a.swap(pivot, row);
+        b.swap(pivot, row);
+        let pivot_values = a[pivot];
+        for next in (pivot + 1)..n {
+            let factor = a[next][pivot] / pivot_values[pivot];
+            for (offset, value) in a[next][pivot..n].iter_mut().enumerate() {
+                *value -= factor * pivot_values[pivot + offset];
+            }
+            b[next] -= factor * b[pivot];
+        }
+    }
+    let mut x = [0.0; 3];
+    for row in (0..n).rev() {
+        let tail = ((row + 1)..n).map(|col| a[row][col] * x[col]).sum::<f64>();
+        x[row] = (b[row] - tail) / a[row][row];
+    }
+    x[..n].iter().all(|v| v.is_finite()).then_some(x)
 }
 
 fn support_radius(covariance: Mat3, sigma: f64) -> f64 {
@@ -434,6 +650,10 @@ fn report(rows: &[SoftClipRow], tolerance: f64) -> SoftClipReport {
         cross_boundary: 0,
         external: 0,
         changed: 0,
+        removed: 0,
+        active_after: rows.len(),
+        external_intersects: 0,
+        external_disjoint: 0,
         tolerance,
         max_shape_change: 0.0,
         max_support_change: 0.0,
@@ -447,6 +667,15 @@ fn report(rows: &[SoftClipRow], tolerance: f64) -> SoftClipReport {
             SoftClipClass::External => out.external += 1,
         }
         out.changed += usize::from(row.changed);
+        out.removed += usize::from(row.removed);
+        if row.removed {
+            out.active_after -= 1;
+            match row.external_relation {
+                Some(SoftClipExternalRelation::Intersects) => out.external_intersects += 1,
+                Some(SoftClipExternalRelation::Disjoint) => out.external_disjoint += 1,
+                None => {}
+            }
+        }
         out.max_shape_change = out
             .max_shape_change
             .max(row.max_half_axis_before - row.max_half_axis_after);
@@ -461,6 +690,12 @@ fn report(rows: &[SoftClipRow], tolerance: f64) -> SoftClipReport {
 
 fn validate_final(target: &Gaussians, plan: &SoftClipPlan) -> Result<(), SoftClipError> {
     for row in &plan.rows {
+        if row.removed {
+            if target.active().is_active(row.id)? {
+                return Err(SoftClipError::InvalidGaussian { row: row.id });
+            }
+            continue;
+        }
         if !row.changed {
             continue;
         }
@@ -491,6 +726,11 @@ fn validate_final(target: &Gaussians, plan: &SoftClipPlan) -> Result<(), SoftCli
     Ok(())
 }
 
+fn same_state(left: &Gaussians, right: &Gaussians) -> bool {
+    left.stamp.revisions() == right.stamp.revisions()
+        && fingerprint(left).ok() == fingerprint(right).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -503,7 +743,7 @@ mod tests {
                 centers: std::array::from_fn(|axis| {
                     Column::from_slice(&centers.iter().map(|p| p[axis]).collect::<Vec<_>>())
                 }),
-                log_scales: std::array::from_fn(|_| Column::filled(centers.len(), logs[0])),
+                log_scales: std::array::from_fn(|axis| Column::filled(centers.len(), logs[axis])),
                 rotations_wxyz: std::array::from_fn(|axis| Column::filled(centers.len(), q[axis])),
                 opacity_logits: Column::filled(centers.len(), -1.0),
                 sh_dc: std::array::from_fn(|_| Column::filled(centers.len(), 0.0)),
@@ -521,7 +761,16 @@ mod tests {
             [0.9238795, 0., 0., 0.3826834],
         );
         let original = source.rotation_wxyz(0).unwrap();
-        let plan = SoftClipPlan::preview(&source, SoftClipParams::new([-1.; 3], [1.; 3])).unwrap();
+        let plan = SoftClipPlan::preview(
+            &source,
+            SoftClipParams {
+                min: [-1.; 3],
+                max: [1.; 3],
+                sigma: 3.0,
+                tolerance: 1.0e-6,
+            },
+        )
+        .unwrap();
         assert_eq!(plan.rows()[0].class, SoftClipClass::CrossBoundary);
         assert!(plan.rows()[0].changed);
         let report = plan.apply(&mut source).unwrap();
@@ -531,16 +780,30 @@ mod tests {
     }
 
     #[test]
-    fn external_and_untouched_rows_are_bitwise_unchanged() {
-        let mut source = gaussian(&[[-2., 0., 0.], [0., 0., 0.]], [-4.; 3], [1., 0., 0., 0.]);
-        let before = source.clone();
+    fn external_rows_are_removed_and_aabb_false_positive_is_disjoint() {
+        let mut source = gaussian(
+            &[[1.2, 0., 0.], [1.5, 1.5, 0.]],
+            [-1.609_438; 3],
+            [1., 0., 0., 0.],
+        );
         let plan = SoftClipPlan::preview(&source, SoftClipParams::new([-1.; 3], [1.; 3])).unwrap();
-        assert_eq!(plan.report().external, 1);
-        assert_eq!(plan.report().unchanged, 1);
-        plan.apply(&mut source).unwrap();
-        assert_eq!(source.log_scale(0), before.log_scale(0));
-        assert_eq!(source.log_scale(1), before.log_scale(1));
-        assert_eq!(source.rotation_wxyz(0), before.rotation_wxyz(0));
+        let preview = plan.report();
+        assert_eq!(preview.external, 2);
+        assert_eq!(preview.external_intersects, 1);
+        assert_eq!(preview.external_disjoint, 1);
+        assert_eq!(preview.removed_ids().collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(
+            preview.rows[0].external_relation,
+            Some(SoftClipExternalRelation::Intersects)
+        );
+        assert_eq!(
+            preview.rows[1].external_relation,
+            Some(SoftClipExternalRelation::Disjoint)
+        );
+        let committed = plan.apply(&mut source).unwrap();
+        assert_eq!(preview, committed);
+        assert_eq!(source.active_count(), 0);
+        assert_eq!(source.active().words().get(0), Ok(0));
     }
 
     #[test]
@@ -617,6 +880,46 @@ mod tests {
         ] {
             assert!(SoftClipPlan::preview(&source, params).is_err());
             assert_eq!(source.log_scale(0).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn tangent_face_is_unchanged_and_anisotropic_axes_are_distinct() {
+        let source = gaussian(
+            &[[0.6666667, 0., 0.]],
+            [-2.1972246, -3.0, -5.0],
+            [1., 0., 0., 0.],
+        );
+        let plan = SoftClipPlan::preview(
+            &source,
+            SoftClipParams {
+                min: [-1.; 3],
+                max: [1.; 3],
+                sigma: 3.0,
+                tolerance: 1.0e-4,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.rows()[0].class, SoftClipClass::Unchanged);
+        assert_eq!(plan.rows()[0].before_log_scale, [-2.1972246, -3.0, -5.0]);
+        assert_eq!(
+            plan.rows()[0].after_log_scale,
+            plan.rows()[0].before_log_scale
+        );
+    }
+
+    #[test]
+    fn invalid_quaternion_and_nonfinite_log_scale_fail_without_writes() {
+        for (logs, rotation) in [
+            ([-2.0; 3], [0.0, 0.0, 0.0, 0.0]),
+            ([f32::NAN, -2.0, -2.0], [1.0, 0.0, 0.0, 0.0]),
+            ([f32::INFINITY, -2.0, -2.0], [1.0, 0.0, 0.0, 0.0]),
+        ] {
+            let source = gaussian(&[[0., 0., 0.]], logs, rotation);
+            assert!(matches!(
+                SoftClipPlan::preview(&source, SoftClipParams::new([-1.; 3], [1.; 3])),
+                Err(SoftClipError::InvalidGaussian { row: 0 })
+            ));
         }
     }
 }

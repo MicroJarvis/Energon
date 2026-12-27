@@ -55,6 +55,10 @@ impl Stamp {
     pub(crate) fn topology_changed(&mut self) {
         *self = Self::new();
     }
+
+    pub(crate) const fn revisions(self) -> (u64, u64) {
+        (self.data, self.topology)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
