@@ -124,6 +124,7 @@ fn corners(
     mesh: &Mesh,
     mode: MeshMode,
     camera: &CameraUniform,
+    view: Option<&energon_domain::Mat4>,
     budget: u64,
     max_buffer: u64,
 ) -> Result<Vec<Corner>, Failure> {
@@ -145,11 +146,23 @@ fn corners(
             .map_err(|_| invalid("invalid indices"))?;
         let mut points = [[0.; 3]; 3];
         let mut normals = [[0.; 3]; 3];
+        let mut positions = [[0.; 3]; 3];
         for (i, id) in ids.into_iter().enumerate() {
             let p = mesh.position(id).map_err(|_| invalid("inactive vertex"))?;
             if !p.iter().all(|x| x.is_finite()) {
                 return Err(invalid("non-finite position"));
             }
+            // Preserve G2 world normals. In mixed frames perform the view
+            // transform exactly as G3 does, including origin cancellation.
+            points[i] = p;
+            let p = view.map_or(p, |v| {
+                crate::camera::view_center(
+                    v,
+                    p.map(f64::from),
+                    mesh.source_transform().origin_shift(),
+                )
+                .map(|x| x as f32)
+            });
             let bound = |[x, y, z, t]: [f32; 4]| {
                 t.abs() + (x * p[0]).abs() + (y * p[1]).abs() + (z * p[2]).abs()
             };
@@ -160,7 +173,7 @@ fn corners(
             {
                 return Err(invalid("clip coordinates exceed f32 range"));
             }
-            points[i] = p;
+            positions[i] = p;
             if mode == MeshMode::Shaded {
                 normals[i] = mesh
                     .vertex_normal(id)
@@ -181,7 +194,7 @@ fn corners(
             MeshMode::Flat => normals = [n.map(|v| (v / length) as f32); 3],
             MeshMode::Wire | MeshMode::Shaded => {}
         }
-        for ([x, y, z], [nx, ny, nz]) in points.into_iter().zip(normals) {
+        for ([x, y, z], [nx, ny, nz]) in positions.into_iter().zip(normals) {
             out.push([x, y, z, nx, ny, nz]);
         }
     }
@@ -274,7 +287,7 @@ impl Headless {
         let scene = snapshot
             .read_at(request.revision)
             .ok_or(Failure::StaleRev)?;
-        self.mesh_scene(scene, request)
+        self.mesh_scene(scene, request, false)
     }
 
     pub fn render_mesh_root(
@@ -285,10 +298,15 @@ impl Headless {
         if root.state().rev() != request.revision {
             return Err(Failure::StaleRev);
         }
-        self.mesh_scene(root.state().objects(), request)
+        self.mesh_scene(root.state().objects(), request, false)
     }
 
-    fn mesh_scene(&self, scene: &Scene, request: MeshRequest<'_>) -> Result<MeshFrame, Failure> {
+    pub(crate) fn mesh_scene(
+        &self,
+        scene: &Scene,
+        request: MeshRequest<'_>,
+        camera_relative: bool,
+    ) -> Result<MeshFrame, Failure> {
         self.check()?;
         let Ok(Object::Mesh(mesh)) = scene.get(request.object) else {
             return Err(Failure::InvalidMesh(format!(
@@ -297,11 +315,16 @@ impl Headless {
             )));
         };
         let camera = request.camera;
-        let parameters = camera.uniform(mesh.source_transform().origin_shift())?;
+        let parameters = if camera_relative {
+            camera.projection_uniform()?
+        } else {
+            camera.uniform(mesh.source_transform().origin_shift())?
+        };
         let data = corners(
             mesh,
             request.mode,
             &parameters,
+            camera_relative.then_some(&camera.world_to_view),
             request.upload_budget,
             self.device.limits().max_buffer_size,
         )?;
@@ -437,15 +460,15 @@ mod tests {
     #[test]
     fn reject_invalid_active_geometry_and_missing_or_undefined_shading() {
         let parameters = test_camera().uniform([0.; 3]).unwrap();
-        let prepare = |mesh: &Mesh, mode| corners(mesh, mode, &parameters, 136, 72);
+        let prepare = |mesh: &Mesh, mode| corners(mesh, mode, &parameters, None, 136, 72);
         let mut mesh = Mesh::new(triangle()).unwrap();
         assert!(prepare(&mesh, Flat).is_ok());
         assert_eq!(
-            corners(&mesh, Flat, &parameters, 135, 72),
+            corners(&mesh, Flat, &parameters, None, 135, 72),
             Err(Failure::ResourceLimit)
         );
         assert_eq!(
-            corners(&mesh, Flat, &parameters, 136, 71),
+            corners(&mesh, Flat, &parameters, None, 136, 71),
             Err(Failure::ResourceLimit)
         );
         assert!(matches!(

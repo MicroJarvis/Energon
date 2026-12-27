@@ -1,6 +1,7 @@
 //! Headless GPU probe, mesh and Gaussian diagnostics.
 //! Every frame borrows exactly one CPU snapshot and owns its GPU resources.
 mod camera;
+pub mod four_view;
 pub mod gaussian;
 mod mesh;
 mod target;

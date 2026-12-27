@@ -107,12 +107,35 @@ fn add_term(sum: Sum, term: vec4f) -> Sum {
     return Sum(max(rounded, sum.high), step - absorbed);
 }
 
-@compute @workgroup_size(16, 16)
-fn blend(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: vec3u) {
+// Match G2's signed-distance mapping, including its reserved clear code.
+fn ndc_depth(d: f32) -> f32 {
+    let p = camera.planes;
+    let w = select(1.0, d, p.w != 0.0);
+    let near_z = (d - p.x) * p.z / w;
+    if near_z <= 0.5 { return near_z; }
+    let delta = p.y - d;
+    let gap = select(delta * p.z, (delta / p.y) * (p.x * p.z), p.w != 0.0);
+    return min(1.0 - gap / w, bitcast<f32>(0x3f7fffffu));
+}
+
+fn accumulate(id: vec3u, tile: vec3u, mixed: bool) {
     let size = vec2u(camera.viewport.xy);
     if any(id.xy >= size) { return; }
     let xy = vec2f(id.xy) + 0.5;
     let block = tile.y * ((size.x + 15u) / 16u) + tile.x;
+    let index = id.y * size.x + id.x;
+    var background = vec3f(camera.viewport.w);
+    var surface = 1.0;
+    if mixed {
+        // The second dispatch starts with G2 sRGB8 + Depth32Float in each
+        // invocation's own slot. Convert only covered pixels back to linear.
+        surface = pixels[index].expected_m;
+        if surface < 1.0 {
+            let c = unpack4x8unorm(pixels[index].rgba).rgb;
+            background = select(pow((c + 0.055) / 1.055, vec3f(2.4)),
+                                c / 12.92, c <= vec3f(0.04045));
+        }
+    }
     var weighted: Sum; // (RGB, distance from first contributor)
     var opacity: Sum; // x only
     var transmittance = 1.0;
@@ -122,6 +145,10 @@ fn blend(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: 
     for (var k = tiles[block]; k < tiles[block + 1u]; k++) {
         let e = ellipses[tiles[k]];
         let stopped = transmittance < 1.0 / 255.0;
+        // Mesh wins equal depths. Test each sorted splat, never its mean.
+        if mixed && (stopped || (surface < 1.0 && ndc_depth(e.center_depth_alpha.z) >= surface)) {
+            break;
+        }
         // A3 uses the *unoccluded* union of selected contributions.
         if stopped {
             if camera.viewport.z == 0.0 || mask != 0u { break; }
@@ -133,7 +160,10 @@ fn blend(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: 
         let r2 = dot(uv, uv);
         if r2 > 9.0 { continue; }
         let alpha = e.center_depth_alpha.w * exp(-0.5 * r2);
-        if e.inverse_selected.w != 0.0 && alpha >= 0.5 { mask = 1u; }
+        if e.inverse_selected.w != 0.0 && alpha >= 0.5 && mask == 0u {
+            // One-based dense row of the nearest visible selected hit.
+            mask = select(1u, tiles[k] + 1u, mixed);
+        }
         if stopped { continue; }
         let contribution = transmittance * alpha;
         if contribution > 0.0 {
@@ -149,6 +179,16 @@ fn blend(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: 
     let weight = opacity.high.x + opacity.carry.x;
     var mean = 0.0;
     if weight > 0.0 { mean = clamp(first + result.w / weight, first, last); }
-    let color = srgb(result.xyz + transmittance * vec3f(camera.viewport.w));
-    pixels[id.y * size.x + id.x] = Pixel(pack4x8unorm(vec4f(color, 1)), mean, mask);
+    let color = srgb(result.xyz + transmittance * background);
+    pixels[index] = Pixel(pack4x8unorm(vec4f(color, 1)), mean, mask);
+}
+
+@compute @workgroup_size(16, 16)
+fn blend(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: vec3u) {
+    accumulate(id, tile, false);
+}
+
+@compute @workgroup_size(16, 16)
+fn composite(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: vec3u) {
+    accumulate(id, tile, true);
 }

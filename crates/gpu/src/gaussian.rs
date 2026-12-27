@@ -5,11 +5,13 @@ mod compute;
 mod tests;
 mod tiles;
 
-use crate::{Camera, Failure, Headless, Readback, camera::CameraUniform};
+use crate::{
+    Camera, Failure, Headless, Readback,
+    camera::{CameraUniform, view_center},
+};
 use energon_core::{selection::Members, transaction::Root};
 use energon_domain::{
-    Gaussians, Mat3, Mat4, Mesh, Object, QuaternionWxyz, Scene, SceneSnapshot,
-    linear_base_color_from_dc,
+    Gaussians, Mat3, Mesh, Object, QuaternionWxyz, Scene, SceneSnapshot, linear_base_color_from_dc,
     selection::{Binding, Domain, FrozenSelection, SelectionError, SelectionIndex},
     sigmoid,
 };
@@ -125,6 +127,12 @@ pub struct GaussianFrame {
     pub selection_mask: Option<Vec<u8>>,
 }
 
+pub(crate) struct Composite {
+    pub rgba: Vec<u8>,
+    /// One-based active-row indices. Zero means no visible selection.
+    pub hits: Vec<u32>,
+}
+
 impl Headless {
     pub fn render_gaussians(
         &mut self,
@@ -134,7 +142,7 @@ impl Headless {
         let scene = snapshot
             .read_at(request.revision)
             .ok_or(Failure::StaleRev)?;
-        self.gaussian_scene(scene, None, request)
+        self.gaussian_scene(scene, None, request, None).map(|v| v.0)
     }
 
     pub fn render_gaussians_root(
@@ -145,7 +153,34 @@ impl Headless {
         if root.state().rev() != request.revision {
             return Err(Failure::StaleRev);
         }
-        self.gaussian_scene(root.state().objects(), Some(root), request)
+        self.gaussian_scene(root.state().objects(), Some(root), request, None)
+            .map(|v| v.0)
+    }
+
+    pub(crate) fn layered(
+        &self,
+        root: &Root<Mesh, Gaussians>,
+        mut request: GaussianRequest<'_>,
+        mesh: &crate::MeshFrame,
+    ) -> Result<(GaussianFrame, Composite), Failure> {
+        if root.state().rev() != request.revision || mesh.revision != request.revision {
+            return Err(Failure::StaleRev);
+        }
+        if mesh.camera != request.camera {
+            return Err(Failure::InvalidCamera("layers must share a camera"));
+        }
+        // Reserve the G2 color/depth transfer before counting tile references.
+        request.upload_budget = request
+            .upload_budget
+            .checked_sub(12 * mesh.pixels.depth.len() as u64)
+            .ok_or(Failure::ResourceLimit)?;
+        let (layer, mixed) = self.gaussian_scene(
+            root.state().objects(),
+            Some(root),
+            request,
+            Some(&mesh.pixels),
+        )?;
+        Ok((layer, mixed.ok_or(Failure::Readback)?))
     }
 
     fn gaussian_scene(
@@ -153,7 +188,8 @@ impl Headless {
         scene: &Scene,
         root: Option<&Root<Mesh, Gaussians>>,
         request: GaussianRequest<'_>,
-    ) -> Result<GaussianFrame, Failure> {
+        mesh: Option<&Readback>,
+    ) -> Result<(GaussianFrame, Option<Composite>), Failure> {
         let start = Instant::now();
         self.check()?;
         let id = scene
@@ -175,39 +211,38 @@ impl Headless {
         let members = request.validate(&index)?;
         // The input rows are already camera-relative. Only the projection
         // belongs in the f32 uniform, never the world translation or anchor.
-        let uniform = Camera {
-            world_to_view: Mat4::IDENTITY,
-            ..request.camera
-        }
-        .uniform([0.; 3])?;
+        let uniform = request.camera.projection_uniform()?;
         let count = g.active_count();
         if count == 0 {
             return Err(Failure::InvalidGaussian("no active rows".into()));
         }
         let plan = compute::Plan::new(request, count, &self.device.limits())?;
         let rows = prepare(g, count, request.camera, &uniform, members, request.heatmap)?;
-        let result = plan.run(self, request, uniform, rows)?;
+        let result = plan.run(self, request, uniform, rows, mesh)?;
         self.check()?;
-        Ok(GaussianFrame {
-            revision: request.revision,
-            binding: index.binding(),
-            origin_m,
-            camera: request.camera,
-            mode: request.mode,
-            heatmap: request.heatmap,
-            source_sh_degree: g.sh_degree(),
-            rendered_sh_degree: (request.mode == GaussianMode::Color).then_some(0),
-            exposure_ev: 0.,
-            backend: self.backend,
-            active_rows: count as u32,
-            projected_rows: result.projected,
-            tile_references: result.references,
-            upload_bytes: result.upload_bytes,
-            elapsed: start.elapsed(),
-            pixels: result.pixels,
-            expected_depth_m: result.expected,
-            selection_mask: result.mask,
-        })
+        Ok((
+            GaussianFrame {
+                revision: request.revision,
+                binding: index.binding(),
+                origin_m,
+                camera: request.camera,
+                mode: request.mode,
+                heatmap: request.heatmap,
+                source_sh_degree: g.sh_degree(),
+                rendered_sh_degree: (request.mode == GaussianMode::Color).then_some(0),
+                exposure_ev: 0.,
+                backend: self.backend,
+                active_rows: count as u32,
+                projected_rows: result.projected,
+                tile_references: result.references,
+                upload_bytes: result.upload_bytes,
+                elapsed: start.elapsed(),
+                pixels: result.pixels,
+                expected_depth_m: result.expected,
+                selection_mask: result.mask,
+            },
+            result.composite,
+        ))
     }
 }
 
@@ -248,26 +283,6 @@ fn reserve<T>(n: usize) -> Result<Vec<T>, Failure> {
 }
 
 type Splat = [[f32; 4]; 4];
-
-// F5 returns a source-derived world component or an edited local component
-// plus its offset, independently per axis. Transform the large terms together
-// so the camera translation cancels before adding small local edits.
-fn view_center(view: &Mat4, point: [f64; 3], shift: [f64; 3]) -> [f64; 3] {
-    if shift == [0.; 3] {
-        return view.mul_point3(point);
-    }
-    let mut base = point;
-    let mut local = [0.; 3];
-    for i in 0..3 {
-        if shift[i] != 0. {
-            base[i] = shift[i];
-            local[i] = point[i];
-        }
-    }
-    let base = view.mul_point3(base);
-    let delta = view.mul_vec3(local);
-    std::array::from_fn(|i| base[i] + delta[i])
-}
 
 // Rows of the screen Jacobian before the final viewport and 1/w factors.
 // In perspective, d = -z, so the numerator for x is dx + (x/d) dz.

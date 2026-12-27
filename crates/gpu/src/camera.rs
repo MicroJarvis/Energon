@@ -24,7 +24,36 @@ pub struct Camera {
 /// distance, then (near, far, clip Z slope, perspective flag).
 pub(crate) type CameraUniform = [[f32; 4]; 4];
 
+// F5 returns a source-derived world component or an edited local component
+// plus its offset, independently per axis. Transform the large terms together
+// so the camera translation cancels before adding small local edits.
+pub(crate) fn view_center(view: &Mat4, point: [f64; 3], shift: [f64; 3]) -> [f64; 3] {
+    if shift == [0.; 3] {
+        return view.mul_point3(point);
+    }
+    let mut base = point;
+    let mut local = [0.; 3];
+    for i in 0..3 {
+        if shift[i] != 0. {
+            base[i] = shift[i];
+            local[i] = point[i];
+        }
+    }
+    let base = view.mul_point3(base);
+    let delta = view.mul_vec3(local);
+    std::array::from_fn(|i| base[i] + delta[i])
+}
+
 impl Camera {
+    /// Both G4 layers upload the same camera-space positions and projection.
+    pub(crate) fn projection_uniform(self) -> Result<CameraUniform, Failure> {
+        Self {
+            world_to_view: Mat4::IDENTITY,
+            ..self
+        }
+        .uniform([0.; 3])
+    }
+
     /// Validate the camera and derive the projection for the effective f32 planes.
     pub fn view_to_clip(self) -> Result<Mat4, Failure> {
         use Failure::InvalidCamera;

@@ -1,5 +1,5 @@
-//! Device limits and the two submissions. No texture or hardware blending:
-//! color, expected depth and selection all come back under the same fence.
+//! Project and blend, then optionally reuse those same sorted ellipses
+//! for the G4 mesh-aware pass. Each readback has its own fence.
 use super::{
     GaussianMode, GaussianRequest, Splat, reserve,
     tiles::{self, Bounds, SIDE},
@@ -13,6 +13,7 @@ type Pixel = [u32; 3];
 pub(crate) struct Pipelines {
     project: ComputePipeline,
     blend: ComputePipeline,
+    composite: ComputePipeline,
 }
 
 impl Pipelines {
@@ -31,6 +32,7 @@ impl Pipelines {
         Self {
             project: pipeline("project"),
             blend: pipeline("blend"),
+            composite: pipeline("composite"),
         }
     }
 }
@@ -43,6 +45,7 @@ pub(super) struct Plan {
 }
 
 pub(super) struct ResultFrame {
+    pub composite: Option<super::Composite>,
     pub pixels: Readback,
     pub expected: Vec<f32>,
     pub mask: Option<Vec<u8>>,
@@ -101,6 +104,7 @@ impl Plan {
         request: GaussianRequest<'_>,
         camera: CameraUniform,
         rows: Vec<Splat>,
+        mesh: Option<&Readback>,
     ) -> Result<ResultFrame, Failure> {
         let pipelines = gpu
             .gaussian_pipelines
@@ -137,7 +141,7 @@ impl Plan {
         let indices = gpu.upload(tiles.words.len(), std::iter::once(tiles.words.as_slice()))?;
         drop(tiles.words);
         let output = storage(gpu, self.pixel_bytes)?;
-        dispatch(
+        let mut result = dispatch(
             gpu,
             &pipelines.blend,
             [(0, &uniform), (2, &ellipses), (4, &indices), (5, &output)],
@@ -146,6 +150,7 @@ impl Plan {
             |bytes| {
                 let (pixels, expected, mask) = unpack(request.camera, selection, cast(bytes)?)?;
                 Ok(ResultFrame {
+                    composite: None,
                     pixels,
                     expected,
                     mask,
@@ -154,7 +159,40 @@ impl Plan {
                     upload_bytes: self.base_upload + 4 * u64::from(tiles.references),
                 })
             },
-        )
+        )?;
+        drop(output);
+        if let Some(mesh) = mesh {
+            let mut surface = reserve(mesh.depth.len())?;
+            for (&rgba, &z) in mesh.rgba.as_chunks::<4>().0.iter().zip(&mesh.depth) {
+                surface.push([u32::from_le_bytes(rgba), z.to_bits(), 0]);
+            }
+            let mixed = gpu.upload_buffer(
+                surface.len(),
+                std::iter::once(surface.as_slice()),
+                BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            )?;
+            result.composite = Some(dispatch(
+                gpu,
+                &pipelines.composite,
+                [(0, &uniform), (2, &ellipses), (4, &indices), (5, &mixed)],
+                self.grid,
+                &mixed,
+                |bytes| {
+                    let mut rgba = reserve(surface.len() * 4)?;
+                    let mut hits = reserve(surface.len())?;
+                    for &[color, _, hit] in cast::<Pixel>(bytes)? {
+                        if color >> 24 != 255 || hit as usize > count {
+                            return Err(Failure::Readback);
+                        }
+                        rgba.extend(color.to_le_bytes());
+                        hits.push(hit);
+                    }
+                    Ok(super::Composite { rgba, hits })
+                },
+            )?);
+            result.upload_bytes += self.pixel_bytes;
+        }
+        Ok(result)
     }
 }
 
