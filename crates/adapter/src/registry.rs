@@ -5,6 +5,13 @@ pub const MAX_STEPS: usize = 64;
 /// Decimal places after removing trailing zeroes, for ratios in [0, 1].
 pub const RATIO_PLACES: u32 = 18;
 pub const TOOLS: [&str; 4] = ["inspect", "eval", "tx", "output"];
+pub const MESH_HEALTH: &str = "mesh.health";
+pub const CAPABILITIES: [&str; 3] = ["eval.output", "gs.floaters", MESH_HEALTH];
+
+/// Read-only inspection topics do not add operations to the edit grammar.
+pub fn inspect_topic(name: &str) -> bool {
+    matches!(name, "render" | "errors" | "receipt" | MESH_HEALTH) || topic(name).next().is_some()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {

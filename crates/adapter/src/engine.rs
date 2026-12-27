@@ -1,6 +1,8 @@
 //! Shared process adapters for the four-entry protocol.
 //! The transport is deliberately small and dependency-free. Both the CLI JSONL
 //! loop and the MCP JSON-RPC loop call the same Dispatcher.
+mod mesh_health;
+
 use crate::{
     condition::{Evidence, Reading},
     json::{Reader, Result as Check, Value},
@@ -229,21 +231,8 @@ impl Dispatcher {
                 |r| r.body.clone(),
             );
         }
-        if let Some(topic) = topic
-            && !matches!(
-                topic,
-                "core"
-                    | "select"
-                    | "mesh.simplify"
-                    | "gs"
-                    | "deform"
-                    | "metrics"
-                    | "render"
-                    | "export"
-                    | "errors"
-            )
-        {
-            return error_receipt("unsupported", 1);
+        if topic == Some(registry::MESH_HEALTH) {
+            return mesh_health::inspect(self.store.as_ref(), id);
         }
         if let (Some("select"), Some(id)) = (topic, id) {
             let Some(state) = self.selections.get(id) else {
@@ -263,7 +252,7 @@ impl Dispatcher {
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
             "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1 or gs-v1"}},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
-            "errors" => r#"{"ok":true,"topic":"errors","codes":["bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","resource_limit","key_conflict","session_expired","io_failed","roundtrip_mismatch","history_conflict"]}"#.into(),
+            "errors" => r#"{"ok":true,"topic":"errors","codes":["bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","undefined_metric","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","roundtrip_mismatch","history_conflict"]}"#.into(),
             _ => format!("{{\"ok\":true,\"topic\":{:?},\"commands\":{}}}", topic, command_names(topic)),
         }
     }
@@ -271,7 +260,8 @@ impl Dispatcher {
     fn core_json(&self) -> String {
         let Some(store) = &self.store else {
             return format!(
-                "{{\"ok\":true,\"topic\":\"core\",\"protocol\":{{\"major\":1,\"minor\":1}},\"capabilities\":[\"eval.output\",\"gs.floaters\"],\"registry\":\"{}\",\"session\":{},\"rev\":0,\"objects\":[],\"tools\":{}}}",
+                "{{\"ok\":true,\"topic\":\"core\",\"protocol\":{{\"major\":1,\"minor\":1}},\"capabilities\":{:?},\"registry\":\"{}\",\"session\":{},\"rev\":0,\"objects\":[],\"tools\":{}}}",
+                registry::CAPABILITIES,
                 registry::VERSION,
                 quote(&self.session),
                 tools_array()
@@ -303,7 +293,8 @@ impl Dispatcher {
             .map(|tx| format!("{tx:?}", tx = tx.to_string()))
             .unwrap_or_else(|| "null".into());
         format!(
-            "{{\"ok\":true,\"topic\":\"core\",\"protocol\":{{\"major\":1,\"minor\":1}},\"capabilities\":[\"eval.output\",\"gs.floaters\"],\"registry\":\"{}\",\"session\":{},\"rev\":{},\"tx\":{},\"objects\":[{}],\"tools\":{}}}",
+            "{{\"ok\":true,\"topic\":\"core\",\"protocol\":{{\"major\":1,\"minor\":1}},\"capabilities\":{:?},\"registry\":\"{}\",\"session\":{},\"rev\":{},\"tx\":{},\"objects\":[{}],\"tools\":{}}}",
+            registry::CAPABILITIES,
             registry::VERSION,
             quote(&self.session),
             root.state().rev(),
@@ -399,9 +390,10 @@ impl Dispatcher {
                 continue;
             }
             let handle = current.expect("preflight requires an active target");
-            if let [A::Metric(metric), A::Compare(cmp), limit, A::Body(body)] = step.args.as_slice()
-            {
-                match satisfies(
+            // Evaluate both guards here so typed metric errors survive the
+            // transaction boundary (Editor faults cannot express undefined).
+            if let [A::Metric(metric), A::Compare(cmp), limit, tail @ ..] = step.args.as_slice() {
+                let result = satisfies(
                     &root,
                     handle,
                     metric.name,
@@ -409,16 +401,22 @@ impl Dispatcher {
                     progress,
                     *cmp,
                     limit,
-                ) {
-                    Ok(false) => skip = *body,
-                    Ok(true) => (),
-                    Err(e) => {
-                        return error_receipt_scene(
-                            Status::Rejected(batch.cancel()).scene().unwrap(),
-                            e.as_str(),
-                            step_number,
-                        );
+                );
+                let error = match (result, tail) {
+                    (Ok(false), [A::Body(body)]) => {
+                        skip = *body;
+                        None
                     }
+                    (Ok(false), _) => Some(plan::Code::AssertFailed),
+                    (Ok(true), _) => None,
+                    (Err(code), _) => Some(code),
+                };
+                if let Some(code) = error {
+                    return error_receipt_scene(
+                        Status::Rejected(batch.cancel()).scene().unwrap(),
+                        code.as_str(),
+                        step_number,
+                    );
                 }
             }
             if matches!(step.command.op, Op::Select | Op::Floaters) {
@@ -488,9 +486,8 @@ impl Dispatcher {
                     step_number,
                 );
             }
-            let result = batch.step(|editor| {
-                execute_real_step(editor, step, handle, selection.as_ref(), &root, progress)
-            });
+            let result = batch
+                .step(|editor| execute_real_step(editor, step, handle, selection.as_ref(), &root));
             match result {
                 Ok(next) => {
                     batch = next;
@@ -890,7 +887,6 @@ fn execute_real_step(
     handle: energon_domain::selection::ObjectHandle,
     selection: Option<&FrozenSelection>,
     root: &SceneRoot,
-    progress: Progress,
 ) -> Result<(), energon_domain::Fault> {
     match step.command.op {
         Op::On
@@ -900,6 +896,7 @@ fn execute_real_step(
         | Op::Select
         | Op::Use
         | Op::Rebind
+        | Op::Assert
         | Op::When => Ok(()),
         Op::Rename => {
             let [A::Text(name)] = step.args.as_slice() else {
@@ -991,16 +988,6 @@ fn execute_real_step(
             }
             Ok(())
         }
-        Op::Assert => {
-            let [A::Metric(metric), A::Compare(cmp), limit] = step.args.as_slice() else {
-                return Err(energon_domain::Fault::InvalidPlan);
-            };
-            match satisfies(root, handle, metric.name, selection, progress, *cmp, limit) {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(energon_domain::Fault::AssertFailed),
-                Err(_) => Err(energon_domain::Fault::InvalidField),
-            }
-        }
         Op::Simplify | Op::Tint | Op::PublishFile => Err(energon_domain::Fault::InvalidField),
     }
 }
@@ -1023,6 +1010,15 @@ fn satisfies(
         ("vertices", Object::Mesh(_)) => Reading::Count(count),
         ("splats", Object::Gaussians(_)) => Reading::Count(count - progress.deleted),
         ("faces", Object::Mesh(mesh)) => Reading::Count(mesh.faces().iter().count() as u64),
+        ("volume_loss", Object::Mesh(mesh)) => {
+            // V0 must be a valid solid even if the draft has since changed.
+            // The signed integral alone cannot establish that condition.
+            use energon_domain::mesh_diagnostics::{Metric, diagnose};
+            return Err(match diagnose(mesh).map_err(|_| BadArgs)?.volume_m3 {
+                Metric::Undefined(_) => plan::Code::UndefinedMetric,
+                Metric::Unchecked | Metric::Measured(_) => Unsupported,
+            });
+        }
         ("changed", _) => Reading::Count(progress.changed),
         ("deleted_fraction", Object::Gaussians(_)) => Reading::Ratio {
             numerator: progress.deleted,

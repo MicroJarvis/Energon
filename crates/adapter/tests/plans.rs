@@ -711,6 +711,26 @@ fn closed_tx_output_and_inspect_requests() {
 }
 
 #[test]
+fn mesh_health_requires_a_live_mesh_in_known_units() {
+    let mut ctx = scene();
+    let args = r#"{"topic":"mesh.health","id":"m1"}"#;
+    request::preflight("inspect", args, &ctx).unwrap();
+    for (target, code) in [("m2", StaleRev), ("g1", BadArgs), ("m1@4", BadArgs)] {
+        assert_eq!(
+            request::preflight("inspect", &args.replace("m1", target), &ctx)
+                .unwrap_err()
+                .code,
+            code
+        );
+    }
+    ctx.objects.get_mut("m1").unwrap().units_known = false;
+    assert_eq!(
+        request::preflight("inspect", args, &ctx).unwrap_err().code,
+        UnitUnknown
+    );
+}
+
+#[test]
 fn guarded_empty_selection_and_fresh_selection_are_runtime_checks() {
     let mut ctx = scene();
     ctx.selections.get_mut("s1").unwrap().empty = true;
