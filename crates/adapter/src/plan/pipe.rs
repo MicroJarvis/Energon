@@ -13,7 +13,7 @@ pub fn preflight_pipe(pipe: &str, context: &Context) -> Result<Prepared, Error> 
 }
 
 impl Builder<'_> {
-    fn pipeline(mut self, pipe: &str) -> Result<Prepared, Error> {
+    pub(super) fn pipeline(mut self, pipe: &str) -> Result<Prepared, Error> {
         let mut r = Reader(pipe);
         loop {
             let more = self.pipe_step(&mut r).map_err(|code| self.error(code))?;

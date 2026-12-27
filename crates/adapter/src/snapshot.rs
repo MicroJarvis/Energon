@@ -164,7 +164,7 @@ impl State {
                     self.name = Some(name.clone());
                     self.record(index, Dependency::Object, name, *rev);
                 }
-                [A::Text(_), A::Asset(kind)] => {
+                [A::Text(_), A::Asset(kind), ..] => {
                     // A fresh load has no entry ID. The importer verifies its
                     // source unit before any physical operation can execute.
                     self.name = None;
@@ -205,7 +205,7 @@ impl State {
             return Err(BadArgs);
         }
         match (command.op, &op.args[..]) {
-            (Op::Select, _) => self.selection = Some(false),
+            (Op::Select | Op::Floaters, _) => self.selection = Some(false),
             (Op::Use | Op::Rebind, [A::Selection(handle)]) => {
                 if self.name.is_none() {
                     return Err(StaleSelection);

@@ -1,6 +1,6 @@
 //! M0 planning capabilities. A signature is positional and exact.
 //! The registry describes accepted plans, not installed execution backends.
-pub const VERSION: &str = "1.0";
+pub const VERSION: &str = "1.1";
 pub const MAX_STEPS: usize = 64;
 /// Decimal places after removing trailing zeroes, for ratios in [0, 1].
 pub const RATIO_PLACES: u32 = 18;
@@ -60,6 +60,8 @@ pub enum Parameter {
     PositiveRevision,
     Path,
     AssetKind,
+    WorldFrame,
+    RowBoundary,
     Domain,
     Predicate,
     SelectionId,
@@ -134,6 +136,8 @@ macro_rules! commands {
 commands! {
     On, "on", Scene, Mixed, "core", true, [ObjectId, PositiveRevision];
     Load, "load", Scene, Mixed, "core", true, [Path, AssetKind];
+    LoadWorld, "load", Scene, Gaussian, "gs", true, [Path, AssetKind, WorldFrame];
+    Floaters, "gs.floaters", Object, Gaussian, "gs", true, [RowBoundary, RowBoundary, NormalizedOpacity];
     Rename, "rename", Object, Mixed, "core", true, [NonemptyName];
     Select, "select", Object, Mixed, "select", true, [Domain, Predicate];
     Use, "use", Object, Mixed, "select", true, [SelectionId];

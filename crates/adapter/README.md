@@ -2,7 +2,7 @@
 
 `energon-adapter` 在 CPU 端生成并执行 [协议 §03](../../docs/03-agent-protocol-v1.md) 的计划。CLI JSONL 与 MCP JSON-RPC 共用一个 `Dispatcher`，由它装配 `SceneStore`、D3 冻结选区、B4 幂等批次和 B3 历史。整批成功才发布真实列存储变更，失败保留首错步号且不发布前缀。
 
-首次 `load` 会通过 `read_mesh_ply_bytes`、`read_mesh_obj_bytes` 或 `read_gaussian_ply_bytes` 读取用户提供的合法文件，并以真实 `SceneStore::new` 建立会话。编辑使用 `SceneStore::begin_request`、`RequestBatch::step` 和 `RequestBatch::commit`，移动与透明度写入真实列，删除使用高斯活动掩码。`select` 使用 `SelectionIndex::at` 和 `SelectionIndex::preview` 生成 `FrozenSelection`，后续 `use` 与 `rebind` 重新验证 D3 绑定。
+首次 `load` 会通过 `read_mesh_ply_bytes`、`read_mesh_obj_bytes` 或 `read_gaussian_ply_path` 读取用户提供的合法文件，并以真实 `SceneStore::new` 建立会话。编辑使用 `SceneStore::begin_request`、`RequestBatch::step` 和 `RequestBatch::commit`，移动与透明度写入真实列，删除使用高斯活动掩码。`select` 使用 `SelectionIndex::at` 和 `SelectionIndex::preview` 生成 `FrozenSelection`，后续 `use` 与 `rebind` 重新验证 D3 绑定。
 
 `output` 的 export 入口调用 `output::publish`，由 C5 完成暂存写入、暂存文件回读、原子发布、重开回读和目标保护。render 在没有真实渲染后端时显式返回 `unsupported`，默认响应不包含图像字段。
 
@@ -60,4 +60,34 @@ cargo test --locked --offline --release -p energon-adapter --test pipe
 ```sh
 CARGO_TARGET_DIR="$PWD/target-d4" cargo test --locked --offline -p energon-cli --test protocol
 CARGO_TARGET_DIR="$PWD/target-d4" cargo test --locked --offline -p energon-mcp --test protocol
+```
+
+## D5 提交后导出与 G01 两轮交付
+
+协议与注册表 1.1 在 `inspect({"topic":"core"})` 声明 `eval.output` 和 `gs.floaters`。按需查 `gs`、`export` 和 `errors`。MCP `tools/list` 的紧凑 result 为 1,458 ASCII 字节，仍只有 inspect、eval、tx、output。此数不含客户端包装，实际分词成本留给 H1。默认零图，嵌套 render 在编辑前拒绝。
+
+CLI JSONL 与 MCP tools/call 逐行应答，保持同一进程与 session。下面是从空会话开始的两次 eval 的 arguments。第一行适用于 A3 G01-5，需先用 `python3 -B benchmarks/m0/generate.py OUT --case G01-5` 准备输入，在该可信目录中执行。生成输入不调用引擎。正式调用以第一轮返回的 src、sel 和 active 构造下一轮，例中为 g1@1、s1 和 1000000。
+
+```jsonl
+{"key":"preview","p":"load(\"G01-5.ply\",\"gs\",\"world\") | gs.floaters(940000,950000,0.05)"}
+{"key":"edit","p":"g1@1 | use(\"s1\") | assert(\"fraction\",\"<=\",0.05) | delete() | assert(\"deleted_fraction\",\"<=\",0.05)","output":{"key":"file","kind":"export","q":{"path":"clean.ply","verify":"gs-v1"}}}
+```
+
+- 第 1 轮仅建立会话资产、预览和冻结，无编辑、版本推进或历史。普通 `load(path,"gs")` 从自描述 PLY 读取坐标系。只有调用方已确认 A3 world 等规范米制、+Y 向上、恒等变换时，才可传第三参 `"world"` 显式指定源坐标系。已有对象用 `g1@rev` 代替 load。
+- `gs.floaters(start,end,max_ratio)` 只允许作为上述两步预览的末步。前两参为零基保护行号半开区间，必须在范围内且全部活跃。等端点表示无保护。候选由 F4 的 `preview_floating_cleanup_at` 按默认配置计算，实际 α 阈值 0.005。删除率上限为 [0,0.05] 精确十进制，分母为入口活跃数。回执给出选区、来源、候选数、分母、保护数和显示比例。有序成员保留在 D3，可另查 `inspect({"topic":"select","id":"s1"})`。
+- 第 2 轮检查场景、对象和原选区绑定，精确比较比例，B4 批次只删除冻结的有序活跃行。任何成员已失活都会拒绝，禁止重新筛选。编辑提交后由 C5 暂存、同步、回读、无覆盖发布并重开核对。父回执含 tx、场景 rev、对象 revisions、changed 和子键及三项独立状态。按需查询不计入上述两轮，交付无需先查询。
+
+可选 `output` 仅接受独立非空 key、kind=export 及 q 的 path 和 verify（mesh-v1 或 gs-v1）。当前仅支持 D4 单对象。禁止在子请求提供 at 或 scene_rev。封闭结构、配置与键冲突在编辑前检查，文件系统操作只发生在 committed 后。失败、预览、净无变化都不执行子请求，也不占用子键。子请求的 scene_rev 和 at 来自同一笔提交。父键绑定规范计划和完整输出参数。会话内各工具共享键空间，重放先查原回执，异参或新父复用已执行的子键报 key_conflict。进程退出不保留键。
+
+若 clean.ply 已存在，父回执 ok=false、scene=committed，保留新版本与历史。output 内独立记录 code、first_error_step、recovery、键、固定版本和各阶段状态。`inspect({"topic":"receipt","id":"edit"})` 与 `inspect({"topic":"receipt","id":"file"})` 分别查询父、子。核实目标后只用新键调用一次独立 output，以下示例沿用子回执中的两个版本。旧版仅提供 at 的 output 仍可用。单独输出不改场景与事务头。过期版本拒绝导出。
+
+```json
+{"key":"retry","kind":"export","scene_rev":1,"at":{"g1":2},"q":{"path":"another.ply","verify":"gs-v1"}}
+```
+
+在仓库根目录复跑四路对照。共同测试使用 40 行 SH3，启动独立目录的真实子进程，先收预览再提交，交付后检查有序成员与逐行属性，核对已有文件、独立重试、失败回滚、陈旧版本、重放冲突和历史。设置目录后同一测试直接比较 CLI JSON、CLI Pipe、MCP JSON、MCP Pipe 的完整结构化回执与文件字节。省略该变量时各 crate 只运行自身两路。
+
+```sh
+cargo build --locked --offline --release -p energon-cli -p energon-mcp
+ENERGON_D5_BIN_DIR="$PWD/target/release" cargo test --locked --offline --release -p energon-cli -p energon-mcp --test post_commit
 ```

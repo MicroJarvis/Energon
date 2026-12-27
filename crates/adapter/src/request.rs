@@ -1,10 +1,10 @@
 //! Closed non-eval argument shapes used by A4. These checks neither
 //! authorize a history change nor perform rendering or file access.
 use crate::json::{Object, Reader, Result as Check, Value, closed, field};
-use crate::plan::{Code::*, Error, Prepared, eval, id};
+use crate::plan::{Code::*, Error, Prepared, compile_eval, id};
 use crate::registry::{Kind, topic};
 use crate::snapshot::Context;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 #[derive(Debug, PartialEq)]
 pub enum View {
@@ -25,6 +25,57 @@ pub enum Output {
     },
 }
 
+/// The single changed object is implicit. Clients cannot pin an input
+/// revision here or select an unrelated export target.
+#[derive(Debug, PartialEq)]
+pub struct PostCommit {
+    pub key: String,
+    pub path: String,
+    pub verify: String,
+}
+
+impl PostCommit {
+    pub(crate) fn validate_target(&self, plan: &crate::plan::Plan) -> Check<()> {
+        use crate::plan::Argument as A;
+        let kind = match plan.steps()[0].args.as_slice() {
+            [A::Text(_), A::Asset(kind), ..] => *kind,
+            [A::Object(name), _] if name.starts_with('m') => Kind::Mesh,
+            [A::Object(_), _] => Kind::Gaussian,
+            _ => return Err(BadArgs),
+        };
+        profile(&self.verify, &[kind])
+    }
+}
+
+fn profile(verify: &str, kinds: &[Kind]) -> Check<()> {
+    match (verify, kinds) {
+        ("mesh-v1", [Kind::Mesh]) | ("gs-v1", [Kind::Gaussian]) => Ok(()),
+        _ => Err(BadArgs),
+    }
+}
+
+fn export(q: &Object) -> Check<(String, String)> {
+    closed(q, &["path", "verify"])?;
+    let path = field(q, "path")?.text()?;
+    if Path::new(path).file_name().is_none() || path.ends_with('/') || path.ends_with("/.") {
+        return Err(BadArgs);
+    }
+    Ok((path.into(), field(q, "verify")?.text()?.into()))
+}
+
+pub(crate) fn post_commit(value: &Value) -> Check<PostCommit> {
+    let obj = value.object()?;
+    closed(obj, &["key", "kind", "q"])?;
+    let key = field(obj, "key")?.text()?.to_owned();
+    match field(obj, "kind")?.text()? {
+        "export" => (),
+        "render" => return Err(Unsupported),
+        _ => return Err(BadArgs),
+    }
+    let (path, verify) = export(field(obj, "q")?.object()?)?;
+    Ok(PostCommit { key, path, verify })
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Request {
     Inspect {
@@ -43,13 +94,20 @@ pub enum Request {
     Output {
         key: String,
         at: BTreeMap<String, u64>,
+        scene_rev: Option<u64>,
         query: Output,
     },
 }
 
 pub fn preflight(tool: &str, args: &str, context: &Context) -> Result<Request, Error> {
+    compile(tool, args, Some(context))
+}
+
+/// Without live metadata only structural checks run, so receipt lookup
+/// can precede validation of stale pins and selection handles.
+pub(crate) fn compile(tool: &str, args: &str, context: Option<&Context>) -> Result<Request, Error> {
     if tool == "eval" {
-        let (key, batch) = eval(args, context)?;
+        let (key, batch) = compile_eval(args, context)?;
         return Ok(Request::Eval { key, batch });
     }
     other(tool, args, context).map_err(|code| Error {
@@ -64,12 +122,12 @@ fn optional(obj: &Object, name: &str) -> Check<Option<String>> {
         .transpose()
 }
 
-fn other(tool: &str, args: &str, context: &Context) -> Check<Request> {
+fn other(tool: &str, args: &str, context: Option<&Context>) -> Check<Request> {
     let mut reader = Reader(args);
     let value = reader.value(0)?;
     reader.end()?;
     let obj = value.object()?;
-    if context.expired {
+    if context.is_some_and(|c| c.expired) {
         return Err(SessionExpired);
     }
     if tool == "inspect" {
@@ -107,14 +165,25 @@ fn other(tool: &str, args: &str, context: &Context) -> Check<Request> {
             })
         }
         "output" => {
-            closed(obj, &["key", "kind", "at", "q"])?;
+            closed(obj, &["key", "kind", "at", "q", "scene_rev"])?;
+            let scene_rev = obj
+                .get("scene_rev")
+                .map(|v| v.number()?.parse::<u64>().map_err(|_| BadArgs))
+                .transpose()?;
             let mut at = BTreeMap::new();
             let mut kinds = vec![];
             for (name, v) in field(obj, "at")?.object()? {
                 let rev = v.positive()?;
-                let object = context.pinned(name, rev)?;
+                id(name, "mg")?;
+                if let Some(c) = context {
+                    c.pinned(name, rev)?;
+                }
                 at.insert(name.clone(), rev);
-                kinds.push(object.kind);
+                kinds.push(if name.starts_with('m') {
+                    Kind::Mesh
+                } else {
+                    Kind::Gaussian
+                });
             }
             if at.is_empty() {
                 return Err(BadArgs);
@@ -123,29 +192,24 @@ fn other(tool: &str, args: &str, context: &Context) -> Check<Request> {
             let query = match field(obj, "kind")?.text()? {
                 "render" => render(q, &kinds, context)?,
                 "export" => {
-                    closed(q, &["path", "verify"])?;
-                    let path = field(q, "path")?.text()?;
-                    let verify = field(q, "verify")?.text()?;
-                    if !matches!(
-                        (verify, &kinds[..]),
-                        ("mesh-v1", [Kind::Mesh]) | ("gs-v1", [Kind::Gaussian])
-                    ) {
-                        return Err(BadArgs);
-                    }
-                    Output::Export {
-                        path: path.into(),
-                        verify: verify.into(),
-                    }
+                    let (path, verify) = export(q)?;
+                    profile(&verify, &kinds)?;
+                    Output::Export { path, verify }
                 }
                 _ => return Err(BadArgs),
             };
-            Ok(Request::Output { key, at, query })
+            Ok(Request::Output {
+                key,
+                at,
+                scene_rev,
+                query,
+            })
         }
         _ => Err(Unsupported),
     }
 }
 
-fn render(q: &Object, kinds: &[Kind], context: &Context) -> Check<Output> {
+fn render(q: &Object, kinds: &[Kind], context: Option<&Context>) -> Check<Output> {
     closed(q, &["mode", "tile", "views"])?;
     let mode = field(q, "mode")?.text()?;
     let required = match mode {
@@ -184,7 +248,7 @@ fn render(q: &Object, kinds: &[Kind], context: &Context) -> Check<Output> {
                 let name = field(camera, "id")?.text()?;
                 id(name, "c")?;
                 let rev = field(camera, "view_rev")?.positive()?;
-                if context.views.get(name) != Some(&rev) {
+                if context.is_some_and(|c| c.views.get(name) != Some(&rev)) {
                     return Err(StaleView);
                 }
                 View::Camera {

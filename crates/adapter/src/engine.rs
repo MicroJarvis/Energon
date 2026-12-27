@@ -2,8 +2,9 @@
 //! The transport is deliberately small and dependency-free. Both the CLI JSONL
 //! loop and the MCP JSON-RPC loop call the same Dispatcher.
 use crate::{
+    condition::{Evidence, Reading},
     json::{Reader, Result as Check, Value},
-    plan::{self, Argument as A, Comparison, Plan},
+    plan::{self, Argument as A, Comparison, Prepared},
     registry::{self, Kind, Op},
     request::{self, Output, Request},
     snapshot::{Context, Object as SnapshotObject},
@@ -11,8 +12,8 @@ use crate::{
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
+    io::{self, BufRead, Write},
+    path::Path,
     process::ExitCode,
 };
 
@@ -26,7 +27,7 @@ use energon_domain::{
     Scene, SceneStore, SourceTransform, Status, Step,
 };
 
-const TOOLS_JSON: &str = r#"{"tools":[{"name":"inspect","description":"Read scene, versioned facts, receipt or spec. Start with topic=core.","inputSchema":{"type":"object","properties":{"topic":{"type":"string"},"id":{"type":"string"},"q":{"type":"object"}},"required":[],"additionalProperties":false}},{"name":"eval","description":"Strict atomic edits on loaded mesh/splats or load. p: pipe or op list. key deduplicates.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"p":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":64}]},"strict":{"const":true}},"required":["key","p"],"additionalProperties":false}},{"name":"tx","description":"Undo or redo the named history head only.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"action":{"enum":["undo","redo"]},"head":{"type":"string","minLength":1}},"required":["key","action","head"],"additionalProperties":false}},{"name":"output","description":"Render or export a pinned snapshot. No scene edits.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"enum":["render","export"]},"at":{"type":"object"},"q":{"type":"object"}},"required":["key","kind","at","q"],"additionalProperties":false}}]}"#;
+const TOOLS_JSON: &str = r#"{"tools":[{"name":"inspect","description":"Start at topic=core.","inputSchema":{"type":"object","properties":{"topic":{"type":"string"},"id":{"type":"string"},"q":{"type":"object"}},"additionalProperties":false}},{"name":"eval","description":"Atomic ops or pipe.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"p":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":64}]},"strict":{"const":true},"output":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"const":"export"},"q":{"type":"object","properties":{"path":{"type":"string","minLength":1},"verify":{"enum":["mesh-v1","gs-v1"]}},"required":["path","verify"],"additionalProperties":false}},"required":["key","kind","q"],"additionalProperties":false}},"required":["key","p"],"additionalProperties":false}},{"name":"tx","description":"Undo/redo head.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"action":{"enum":["undo","redo"]},"head":{"type":"string","minLength":1}},"required":["key","action","head"],"additionalProperties":false}},{"name":"output","description":"Pinned export.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"enum":["render","export"]},"at":{"type":"object"},"q":{"type":"object"},"scene_rev":{"type":"integer","minimum":0}},"required":["key","kind","at","q"],"additionalProperties":false}}]}"#;
 
 #[derive(Clone)]
 struct SelectionState {
@@ -34,6 +35,7 @@ struct SelectionState {
     rev: u64,
     domain: SelectionDomain,
     frozen: FrozenSelection,
+    source_scene: u64,
 }
 #[derive(Clone, Debug)]
 struct Receipt {
@@ -67,7 +69,7 @@ impl Hub {
         self.sessions
             .entry(session.to_owned())
             .or_insert_with(|| Dispatcher::new(session))
-            .dispatch(session, tool, args)
+            .dispatch(tool, args)
     }
 }
 
@@ -130,22 +132,92 @@ impl Dispatcher {
         }
         c
     }
-    pub fn dispatch(&mut self, session: &str, tool: &str, args: &str) -> String {
-        if session != self.session {
-            self.session = session.to_owned();
-        }
-        match request::preflight(tool, args, &self.context()) {
-            Ok(req) => self.execute(tool, args, req),
-            Err(e) => error_receipt(e.code.as_str(), e.first_error_step),
+    fn dispatch(&mut self, tool: &str, args: &str) -> String {
+        match request::compile(tool, args, None) {
+            Ok(req) => self.execute(req),
+            Err(error) => {
+                let body = error_receipt(error.code.as_str(), error.first_error_step);
+                // A malformed plan has no canonical IR. Bind the rejected
+                // envelope (including its tool) only if its key is valid.
+                if matches!(tool, "eval" | "output" | "tx")
+                    && let Ok(Value::Object(obj)) = parse_value(args)
+                    && let Some(key) = obj.get("key").and_then(|v| v.text().ok())
+                {
+                    let fingerprint = format!("invalid:{tool}:{obj:?}");
+                    if let Some(old) = self.replay(key, &fingerprint) {
+                        return old;
+                    }
+                    self.remember(key.into(), fingerprint, body.clone());
+                }
+                body
+            }
         }
     }
-    fn execute(&mut self, _tool: &str, args: &str, req: Request) -> String {
-        match req {
-            Request::Inspect { topic, id } => self.inspect(topic.as_deref(), id.as_deref()),
-            Request::Eval { key, batch } => self.eval(args, key, batch.plan),
-            Request::Tx { key, redo, head } => self.tx(key, redo, &head),
-            Request::Output { key, at, query } => self.output(args, key, at, query),
+
+    fn replay(&self, key: &str, fingerprint: &str) -> Option<String> {
+        self.receipts.get(key).map(|old| {
+            if old.fingerprint == fingerprint {
+                old.body.clone()
+            } else {
+                error_key_conflict()
+            }
+        })
+    }
+
+    // One session key space, including failed attempts and child exports.
+    // This dispatcher exclusively owns the store throughout the call.
+    fn execute(&mut self, req: Request) -> String {
+        let key = match &req {
+            Request::Inspect { topic, id } => return self.inspect(topic.as_deref(), id.as_deref()),
+            Request::Eval { key, .. } | Request::Tx { key, .. } | Request::Output { key, .. } => {
+                key.clone()
+            }
+        };
+        let fingerprint = format!("{}:{req:?}", registry::VERSION);
+        if let Some(old) = self.replay(&key, &fingerprint) {
+            return old;
         }
+        let body =
+            match req {
+                Request::Inspect { .. } => unreachable!(),
+                Request::Eval { batch, .. } => {
+                    if batch.output.as_ref().is_some_and(|child| {
+                        child.key == key || self.receipts.contains_key(&child.key)
+                    }) {
+                        error_key_conflict()
+                    } else if let Err(e) = batch.plan.check(&self.context()) {
+                        error_receipt(e.code.as_str(), e.first_error_step)
+                    } else {
+                        self.eval(&key, &fingerprint, batch)
+                    }
+                }
+                Request::Tx { redo, head, .. } => self.tx(&key, redo, &head),
+                Request::Output {
+                    at,
+                    scene_rev,
+                    query,
+                    ..
+                } => match query {
+                    Output::Render { views, .. } => {
+                        let context = self.context();
+                        if at.iter().any(|(id, rev)| context.pinned(id, *rev).is_err()) {
+                            error_receipt("stale_rev", 1)
+                        } else if views
+                            .iter()
+                            .any(|v| matches!(v, request::View::Camera { .. }))
+                        {
+                            error_receipt("stale_view", 1)
+                        } else {
+                            error_receipt("unsupported", 1)
+                        }
+                    }
+                    Output::Export { path, verify } => {
+                        self.publish(&key, scene_rev, at, &path, &verify)
+                    }
+                },
+            };
+        self.remember(key, fingerprint, body.clone());
+        body
     }
     fn inspect(&self, topic: Option<&str>, id: Option<&str>) -> String {
         if let Some("receipt") = topic {
@@ -173,11 +245,25 @@ impl Dispatcher {
         {
             return error_receipt("unsupported", 1);
         }
+        if let (Some("select"), Some(id)) = (topic, id) {
+            let Some(state) = self.selections.get(id) else {
+                return error_receipt("stale_selection", 1);
+            };
+            let members = state.frozen.members().iter().collect::<Vec<_>>();
+            return format!(
+                r#"{{"ok":true,"sel":{},"src":"{}@{}","members":{members:?}}}"#,
+                quote(id),
+                state.object,
+                state.rev
+            );
+        }
         let topic = topic.unwrap_or("core");
         match topic {
             "core" => self.core_json(),
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
-            "errors" => r#"{"ok":true,"topic":"errors","codes":["bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","resource_limit","key_conflict","session_expired"]}"#.into(),
+            "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1 or gs-v1"}},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
+            "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
+            "errors" => r#"{"ok":true,"topic":"errors","codes":["bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","resource_limit","key_conflict","session_expired","io_failed","roundtrip_mismatch","history_conflict"]}"#.into(),
             _ => format!("{{\"ok\":true,\"topic\":{:?},\"commands\":{}}}", topic, command_names(topic)),
         }
     }
@@ -185,9 +271,9 @@ impl Dispatcher {
     fn core_json(&self) -> String {
         let Some(store) = &self.store else {
             return format!(
-                "{{\"ok\":true,\"topic\":\"core\",\"protocol\":{{\"major\":1,\"minor\":0}},\"registry\":\"{}\",\"session\":{:?},\"rev\":0,\"objects\":[],\"tools\":{}}}",
+                "{{\"ok\":true,\"topic\":\"core\",\"protocol\":{{\"major\":1,\"minor\":1}},\"capabilities\":[\"eval.output\",\"gs.floaters\"],\"registry\":\"{}\",\"session\":{},\"rev\":0,\"objects\":[],\"tools\":{}}}",
                 registry::VERSION,
-                self.session,
+                quote(&self.session),
                 tools_array()
             );
         };
@@ -217,108 +303,72 @@ impl Dispatcher {
             .map(|tx| format!("{tx:?}", tx = tx.to_string()))
             .unwrap_or_else(|| "null".into());
         format!(
-            "{{\"ok\":true,\"topic\":\"core\",\"protocol\":{{\"major\":1,\"minor\":0}},\"registry\":\"{}\",\"session\":{:?},\"rev\":{},\"tx\":{},\"objects\":[{}],\"tools\":{}}}",
+            "{{\"ok\":true,\"topic\":\"core\",\"protocol\":{{\"major\":1,\"minor\":1}},\"capabilities\":[\"eval.output\",\"gs.floaters\"],\"registry\":\"{}\",\"session\":{},\"rev\":{},\"tx\":{},\"objects\":[{}],\"tools\":{}}}",
             registry::VERSION,
-            self.session,
+            quote(&self.session),
             root.state().rev(),
             tx,
             objects,
             tools_array()
         )
     }
-    fn eval(&mut self, args: &str, key: String, plan: Plan) -> String {
-        self.eval_real(args, key, plan)
-    }
-
-    fn eval_real(&mut self, _args: &str, key: String, plan: Plan) -> String {
-        let fingerprint = format!("{plan:?}");
-        if let Some(old) = self.receipts.get(&key) {
-            return if old.fingerprint == fingerprint {
-                old.body.clone()
-            } else {
-                error_key_conflict()
-            };
-        }
-
-        let mut loaded = None;
-        if self.store.is_none() {
-            let Some(first) = plan.steps().first() else {
-                let body = error_receipt("bad_args", 1);
-                return body;
-            };
-            let (path, kind) = match first.args.as_slice() {
-                [A::Text(path), A::Asset(kind)] if first.command.op == Op::Load => {
-                    (path.clone(), *kind)
+    fn eval(&mut self, key: &str, fingerprint: &str, prepared: Prepared) -> String {
+        let Prepared { plan, output, .. } = prepared;
+        for (i, step) in plan.steps().iter().enumerate() {
+            match step.command.op {
+                Op::Simplify | Op::Tint => return error_receipt("unsupported", i + 1),
+                Op::Load | Op::LoadWorld if i != 0 || self.store.is_some() => {
+                    return error_receipt("unsupported", i + 1);
                 }
-                _ => {
-                    let body = error_receipt("bad_args", 1);
-                    return body;
-                }
+                _ => (),
+            }
+        }
+        let loaded = if self.store.is_none() {
+            let first = &plan.steps()[0];
+            let [A::Text(path), A::Asset(kind), ..] = first.args.as_slice() else {
+                return error_receipt("bad_args", 1);
             };
-            loaded = Some(match self.load_asset(&path, kind) {
-                Ok(loaded) => loaded,
-                Err(code) => {
-                    let body = error_receipt(code, 1);
-                    return body;
-                }
-            });
-        } else if plan.steps().iter().any(|step| step.command.op == Op::Load) {
-            return error_receipt("unsupported", first_step(plan.steps(), Op::Load));
-        }
-        if plan
-            .steps()
-            .iter()
-            .any(|step| matches!(step.command.op, Op::Simplify | Op::Tint))
-        {
-            let body = error_receipt("unsupported", first_unsupported_step(plan.steps()));
-            return body;
-        }
+            match self.load_asset(path, *kind, first.command.op == Op::LoadWorld) {
+                Ok(loaded) => Some(loaded),
+                Err(code) => return error_receipt(code, 1),
+            }
+        } else {
+            None
+        };
         let store = self
             .store
             .as_ref()
             .or_else(|| loaded.as_ref().map(|loaded| &loaded.store))
             .expect("loaded store");
         let root = store.snapshot();
-        let effective = plan
-            .steps()
-            .iter()
-            .enumerate()
-            .map(|(index, step)| match step.args.as_slice() {
-                [A::Object(name), A::Revision(rev)] if step.command.op == Op::On => root
-                    .state()
-                    .objects()
-                    .resolve(name.as_str())
-                    .map(|handle| Step::On(handle, *rev))
-                    .map_err(|_| ("stale_rev", index + 1)),
-                [A::Text(_), A::Asset(_)] if step.command.op == Op::Load => root
-                    .state()
-                    .objects()
-                    .iter()
-                    .next()
-                    .and_then(|(id, _)| root.state().objects().resolve(id).ok())
-                    .map(|handle| Step::On(handle, 1))
-                    .ok_or(("bad_args", index + 1)),
-                _ => Ok(Step::Action),
-            })
-            .collect::<Result<Vec<_>, _>>();
-        let effective = match effective {
-            Ok(effective) => effective,
-            Err((code, step)) => {
-                let body = error_receipt(code, step);
-                return body;
-            }
-        };
+        // Resolve each target once against the entry root. Both the
+        // transaction and the step executor must use the same handles.
+        let mut effective = Vec::with_capacity(plan.steps().len());
+        for (i, step) in plan.steps().iter().enumerate() {
+            let (name, rev) = match step.args.as_slice() {
+                [A::Object(name), A::Revision(rev)] => (name, *rev),
+                [A::Text(_), A::Asset(_), ..] => (&loaded.as_ref().expect("fresh load").object, 1),
+                _ => {
+                    effective.push(Step::Action);
+                    continue;
+                }
+            };
+            let Ok(handle) = root.state().objects().resolve(name.as_str()) else {
+                return error_receipt("stale_rev", i + 1);
+            };
+            effective.push(Step::On(handle, rev));
+        }
         let canonical = energon_domain::CanonicalPlan {
             tool: "eval".into(),
             parameters: fingerprint.as_bytes().to_vec(),
-            steps: effective,
+            steps: effective.clone(),
             options: energon_domain::Options {
-                if_rev: None,
+                if_rev: Some(root.state().rev()),
                 reserve_bytes: 0,
                 budget_bytes: usize::MAX,
             },
         };
-        let mut batch = match store.begin_request(&self.session, &key, canonical) {
+        let mut batch = match store.begin_request(&self.session, key, canonical) {
             Ok(batch) => batch,
             Err(status) => {
                 let body = self.status_body(status, 1);
@@ -326,97 +376,86 @@ impl Dispatcher {
             }
         };
         let mut current = None;
-        let mut selection = None;
+        let mut selection: Option<FrozenSelection> = None;
+        let mut preview = None;
         let mut pending = Vec::new();
         let mut skip = 0usize;
-        let mut changed = 0u64;
-        for (index, step) in plan.steps().iter().enumerate() {
+        let mut progress = Progress::default();
+        for (index, (step, target)) in plan.steps().iter().zip(effective).enumerate() {
             let step_number = index + 1;
-            if step.command.op == Op::Load {
-                let Some((id, handle)) =
-                    root.state().objects().iter().next().and_then(|(id, _)| {
-                        root.state().objects().resolve(id).ok().map(|h| (id, h))
-                    })
-                else {
-                    let body = error_receipt("bad_args", step_number);
-                    return body;
-                };
-                current = Some((id.to_owned(), handle));
+            if matches!(target, Step::On(..)) || skip > 0 {
+                if let Step::On(handle, _) = target {
+                    current = Some(handle);
+                    selection = None;
+                } else {
+                    skip -= 1;
+                }
                 batch = match batch.step(|_| Ok(())) {
                     Ok(next) => next,
                     Err(failure) => {
-                        let step = failure.step;
-                        let body = self.status_body(Status::Rejected(failure), step);
-                        return body;
+                        return self.status_body(Status::Rejected(failure), step_number);
                     }
                 };
                 continue;
             }
-            if step.command.op == Op::On {
-                let [A::Object(name), A::Revision(_)] = step.args.as_slice() else {
-                    let body = error_receipt("bad_args", step_number);
-                    return body;
-                };
-                let Ok(handle) = root.state().objects().resolve(name.as_str()) else {
-                    let body = error_receipt("stale_rev", step_number);
-                    return body;
-                };
-                current = Some((name.clone(), handle));
-                batch = match batch.step(|_| Ok(())) {
-                    Ok(next) => next,
-                    Err(failure) => {
-                        let step = failure.step;
-                        let body = self.status_body(Status::Rejected(failure), step);
-                        return body;
-                    }
-                };
-                continue;
-            }
-            if skip > 0 {
-                skip -= 1;
-                batch = match batch.step(|_| Ok(())) {
-                    Ok(next) => next,
-                    Err(failure) => {
-                        let step = failure.step;
-                        let body = self.status_body(Status::Rejected(failure), step);
-                        return body;
-                    }
-                };
-                continue;
-            }
-            let Some((object_name, handle)) = current.as_ref() else {
-                let body = error_receipt("bad_args", step_number);
-                return body;
-            };
-            if step.command.op == Op::When
-                && let [A::Metric(metric), A::Compare(cmp), limit, A::Body(body)] =
-                    step.args.as_slice()
+            let handle = current.expect("preflight requires an active target");
+            if let [A::Metric(metric), A::Compare(cmp), limit, A::Body(body)] = step.args.as_slice()
             {
-                let actual = metric_value_real(
+                match satisfies(
                     &root,
-                    *handle,
+                    handle,
                     metric.name,
-                    selection.as_ref().map(|(_, frozen)| frozen),
-                    changed,
-                );
-                if actual
-                    .zip(argument_number(limit))
-                    .is_some_and(|(actual, expected)| !compare(actual, *cmp, expected))
-                {
-                    skip = *body;
+                    selection.as_ref(),
+                    progress,
+                    *cmp,
+                    limit,
+                ) {
+                    Ok(false) => skip = *body,
+                    Ok(true) => (),
+                    Err(e) => {
+                        return error_receipt_scene(
+                            Status::Rejected(batch.cancel()).scene().unwrap(),
+                            e.as_str(),
+                            step_number,
+                        );
+                    }
                 }
             }
-            if step.command.op == Op::Select {
-                let frozen = match make_selection(&root, *handle, step) {
-                    Ok(frozen) => frozen,
+            if matches!(step.command.op, Op::Select | Op::Floaters) {
+                let result = if step.command.op == Op::Floaters {
+                    floaters(&root, handle, step)
+                } else {
+                    make_selection(&root, handle, step).map(|f| (f, 0))
+                };
+                let (frozen, protected) = match result {
+                    Ok(result) => result,
                     Err(code) => {
-                        let body = error_receipt(code, step_number);
-                        return body;
+                        return error_receipt_scene(
+                            Status::Rejected(batch.cancel()).scene().unwrap(),
+                            code,
+                            step_number,
+                        );
                     }
                 };
+                let object_name = root
+                    .state()
+                    .objects()
+                    .short_id(handle)
+                    .expect("resolved target");
                 let id = format!("s{}", self.next_selection + pending.len() as u64);
-                selection = Some((id.clone(), frozen.clone()));
-                pending.push((id, (*object_name).clone(), frozen));
+                let n = frozen.members().len();
+                let active = root.state().active_count(handle).unwrap_or(0);
+                let fraction = if active == 0 {
+                    "null".into()
+                } else {
+                    (n as f64 / active as f64).to_string()
+                };
+                preview = Some(format!(
+                    r#"{{"ok":true,"scene":"unchanged","changed":0,"sel":"{id}","src":"{object_name}@{}","n":{n},"active":{active},"protected":{protected},"fraction":{fraction}}}"#,
+                    frozen.binding().rev
+                ));
+                selection = Some(frozen.clone());
+                pending.push((id, object_name.to_owned(), frozen));
             } else if matches!(step.command.op, Op::Use | Op::Rebind) {
                 let [A::Selection(id)] = step.args.as_slice() else {
                     let body = error_receipt("bad_args", step_number);
@@ -426,35 +465,30 @@ impl Dispatcher {
                     let body = error_receipt("stale_selection", step_number);
                     return body;
                 };
-                let Ok(indexer) = SelectionIndex::at(&root, *handle, entry.domain) else {
+                let Ok(indexer) = SelectionIndex::at(&root, handle, entry.domain) else {
                     let body = error_receipt("stale_selection", step_number);
                     return body;
                 };
-                if indexer.validate(&entry.frozen).is_err() {
+                if entry.source_scene != root.state().rev()
+                    || indexer.validate(&entry.frozen).is_err()
+                {
                     let body = error_receipt("stale_selection", step_number);
                     return body;
                 }
-                selection = Some((id.clone(), entry.frozen.clone()));
+                selection = Some(entry.frozen.clone());
             }
             let result = batch.step(|editor| {
-                execute_real_step(
-                    editor,
-                    step,
-                    *handle,
-                    selection.as_ref().map(|(_, frozen)| frozen),
-                    &root,
-                    changed,
-                )
+                execute_real_step(editor, step, handle, selection.as_ref(), &root, progress)
             });
             match result {
                 Ok(next) => {
                     batch = next;
-                    changed += changed_count(
-                        step,
-                        selection.as_ref().map(|(_, frozen)| frozen),
-                        &root,
-                        *handle,
-                    );
+                    let count = changed_count(step, selection.as_ref(), &root, handle);
+                    progress.changed += count;
+                    if step.command.op == Op::Delete {
+                        progress.deleted += count;
+                        selection = None;
+                    }
                 }
                 Err(failure) => {
                     let step = failure.step;
@@ -463,50 +497,81 @@ impl Dispatcher {
                 }
             }
         }
-        let status = batch.commit(changed);
-        let committed = matches!(
-            status,
-            Status::Committed(_) | Status::TimedOutAfterCommit(_)
-        );
-        let accepted = matches!(
-            status,
-            Status::Committed(_) | Status::TimedOutAfterCommit(_) | Status::Unchanged(_)
-        );
-        drop(root);
-        let _ = store;
-        if accepted && self.store.is_none() {
-            let loaded = loaded.expect("fresh load");
+        let status = batch.commit(progress.changed);
+        if status.committed().is_none() && !matches!(status, Status::Unchanged(_)) {
+            return self.status_body(status, 1);
+        }
+        if let Some(loaded) = loaded {
             self.store = Some(loaded.store);
             if let Some(document) = loaded.gaussian_doc {
                 self.gaussian_docs.insert(loaded.object, document);
             }
         }
-        let body = self.status_body(status, 1);
-        self.remember(key, fingerprint, body.clone());
-        if committed {
-            for (id, object, frozen) in pending {
-                self.selections.insert(
-                    id,
-                    SelectionState {
-                        object,
-                        rev: frozen.binding().rev,
-                        domain: frozen.binding().domain,
-                        frozen,
-                    },
-                );
-                self.next_selection += 1;
-            }
+        for (id, object, frozen) in pending {
+            self.selections.insert(
+                id,
+                SelectionState {
+                    object,
+                    rev: frozen.binding().rev,
+                    domain: frozen.binding().domain,
+                    frozen,
+                    source_scene: root.state().rev(),
+                },
+            );
+            self.next_selection += 1;
         }
-        body
+        let Some(commit) = status.committed() else {
+            if let Some(preview) = preview {
+                return preview;
+            }
+            if output.is_some()
+                && let Status::Unchanged(reason) = status
+            {
+                return format!(
+                    r#"{{"ok":true,"scene":"unchanged","changed":0,"why":"{reason:?}"}}"#
+                );
+            }
+            return self.status_body(status, 1);
+        };
+        let Some(child) = output else {
+            return self.status_body(status, 1);
+        };
+
+        // D4 admits one loaded asset. Use the original handle-to-name
+        // mapping, but ONLY the revisions issued by this B4 commit.
+        let at = commit
+            .revisions
+            .iter()
+            .map(|(handle, rev)| {
+                (
+                    root.state()
+                        .objects()
+                        .short_id(*handle)
+                        .expect("committed handle")
+                        .to_owned(),
+                    *rev,
+                )
+            })
+            .collect();
+        let result = self.execute(Request::Output {
+            key: child.key,
+            scene_rev: Some(commit.rev),
+            at,
+            query: Output::Export {
+                path: child.path,
+                verify: child.verify,
+            },
+        });
+        combine(self.status_body(status, 1), result)
     }
 
-    fn load_asset(&self, path: &str, kind: Kind) -> Result<Loaded, &'static str> {
+    fn load_asset(&self, path: &str, kind: Kind, world: bool) -> Result<Loaded, &'static str> {
         let path = Path::new(path);
-        let bytes = fs::read(path).map_err(|_| "io_failed")?;
         let mut scene = Scene::default();
         let mut gaussian_doc = None;
         let handle = match kind {
             Kind::Mesh => {
+                let bytes = fs::read(path).map_err(|_| "io_failed")?;
                 let mesh = if path.extension().and_then(|ext| ext.to_str()) == Some("obj") {
                     energon_domain::read_mesh_obj_bytes(&bytes, &SourceTransform::identity())
                         .map_err(|_| "bad_args")?
@@ -519,11 +584,16 @@ impl Dispatcher {
                     .map_err(|_| "resource_limit")?
             }
             Kind::Gaussian => {
-                let document = energon_domain::read_gaussian_ply_bytes(
-                    &bytes,
-                    &GaussianPlyImportOptions::default(),
-                )
-                .map_err(|_| "bad_args")?;
+                let mut options = GaussianPlyImportOptions::default();
+                if world {
+                    options = options.with_frame(energon_domain::FrameMetadata::canonical_world());
+                }
+                let document = energon_domain::read_gaussian_ply_path(path, &options).map_err(
+                    |e| match e {
+                        energon_domain::GaussianPlyIoError::Contract(_) => "bad_args",
+                        energon_domain::GaussianPlyIoError::Io(_) => "io_failed",
+                    },
+                )?;
                 let handle = scene
                     .insert(Object::Gaussians(document.gaussians.clone()))
                     .map_err(|_| "resource_limit")?;
@@ -544,7 +614,7 @@ impl Dispatcher {
         })
     }
 
-    fn tx(&mut self, key: String, redo: bool, head: &str) -> String {
+    fn tx(&self, key: &str, redo: bool, head: &str) -> String {
         let Some(store) = &self.store else {
             return error_receipt("history_conflict", 1);
         };
@@ -556,36 +626,18 @@ impl Dispatcher {
         } else {
             Direction::Undo
         };
-        let status = store.tx_request(&self.session, &key, direction, head_id);
-        let body = self.status_body(status, 1);
-        self.remember(key, format!("tx:{redo}:{head}"), body.clone());
-        body
+        let status = store.tx_request(&self.session, key, direction, head_id);
+        self.status_body(status, 1)
     }
 
-    fn output(
-        &mut self,
-        _args: &str,
-        key: String,
+    fn publish(
+        &self,
+        key: &str,
+        scene_rev: Option<u64>,
         at: BTreeMap<String, u64>,
-        query: Output,
+        path: &str,
+        verify: &str,
     ) -> String {
-        let fingerprint = format!("output:{at:?}:{query:?}");
-        if let Some(old) = self.receipts.get(&key) {
-            return if old.fingerprint == fingerprint {
-                old.body.clone()
-            } else {
-                error_key_conflict()
-            };
-        }
-        let body = match query {
-            Output::Render { .. } => error_receipt("unsupported", 1),
-            Output::Export { path, verify } => self.publish(at, &path, &verify),
-        };
-        self.remember(key, fingerprint, body.clone());
-        body
-    }
-
-    fn publish(&self, at: BTreeMap<String, u64>, path: &str, verify: &str) -> String {
         let Some(store) = &self.store else {
             return error_receipt("stale_rev", 1);
         };
@@ -597,11 +649,17 @@ impl Dispatcher {
         let Ok(handle) = root.state().objects().resolve(id.as_str()) else {
             return error_receipt("stale_rev", 1);
         };
-        if root.state().metadata(handle).map(|m| m.rev) != Some(rev) {
+        if scene_rev.is_some_and(|pin| root.state().rev() != pin)
+            || root.state().metadata(handle).map(|m| m.rev) != Some(rev)
+        {
             return error_receipt("stale_rev", 1);
         }
-        let path = PathBuf::from(path);
-        let directory = path.parent().unwrap_or_else(|| Path::new("."));
+        let escaped_path = quote(path);
+        let path = Path::new(path);
+        let directory = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let Some(name) = path.file_name() else {
             return error_receipt("bad_args", 1);
         };
@@ -638,25 +696,28 @@ impl Dispatcher {
             && receipt.staged_readback == Readback::Passed
             && receipt.readback == Readback::Passed
             && code.is_none();
+        let states =
+            format!(r#""file":"{file}","staged_readback":"{staged}","readback":"{readback}""#);
+        let path = escaped_path;
+        let pin = scene_rev
+            .map(|rev| format!(r#","key":{},"scene_rev":{rev}"#, quote(key)))
+            .unwrap_or_default();
         if !accepted {
+            let code = code.unwrap_or("io_failed");
+            let (detail, recovery) = if scene_rev.is_some() {
+                (
+                    format!(r#"{pin},"at":{{"{id}":{rev}}},"path":{path},"verify":"{verify}""#),
+                    "inspect target and receipt, retry only output with a fresh key and the same scene_rev and at",
+                )
+            } else {
+                (String::new(), recovery(code))
+            };
             return format!(
-                "{{\"ok\":false,\"scene\":\"unchanged\",\"code\":{:?},\"first_error_step\":1,\"step\":1,\"changed\":0,\"file\":{:?},\"staged_readback\":{:?},\"readback\":{:?},\"recovery\":{:?}}}",
-                code.unwrap_or("io_failed"),
-                file,
-                staged,
-                readback,
-                recovery(code.unwrap_or("io_failed"))
+                r#"{{"ok":false,"scene":"unchanged","code":"{code}","first_error_step":1,"step":1,"changed":0,{states},"recovery":"{recovery}"{detail}}}"#
             );
         }
         format!(
-            "{{\"ok\":true,\"scene\":\"unchanged\",\"changed\":0,\"at\":{{{:?}: {}}},\"file\":{:?},\"staged_readback\":{:?},\"readback\":{:?},\"path\":{:?},\"verify\":{:?}}}",
-            id,
-            rev,
-            file,
-            staged,
-            readback,
-            path.display(),
-            verify
+            r#"{{"ok":true,"scene":"unchanged","changed":0,"at":{{"{id}": {rev}}},{states},"path":{path},"verify":"{verify}"{pin}}}"#
         )
     }
 
@@ -702,22 +763,78 @@ impl Dispatcher {
     }
 }
 
-fn first_unsupported_step(steps: &[plan::Step]) -> usize {
-    steps
-        .iter()
-        .position(|step| matches!(step.command.op, Op::Simplify | Op::Tint))
-        .map_or(1, |index| index + 1)
+/// Keep the child in the receipt directory in full. On success only
+/// append the independent states and lookup key to the parent delta.
+fn combine(parent: String, child: String) -> String {
+    let Value::Object(mut edit) = parse_value(&parent).expect("scene receipt") else {
+        unreachable!()
+    };
+    let Value::Object(mut output) = parse_value(&child).expect("output receipt") else {
+        unreachable!()
+    };
+    if output.get("ok") == Some(&Value::Bool(true)) {
+        output.retain(|k, _| matches!(k.as_str(), "key" | "file" | "staged_readback" | "readback"));
+    } else {
+        edit.insert("ok".into(), Value::Bool(false));
+    }
+    edit.insert("output".into(), Value::Object(output));
+    value_json(&Value::Object(edit))
 }
 
-fn first_step(steps: &[plan::Step], op: Op) -> usize {
-    steps
-        .iter()
-        .position(|step| step.command.op == op)
-        .map_or(1, |index| index + 1)
+fn floaters(
+    root: &SceneRoot,
+    handle: energon_domain::selection::ObjectHandle,
+    step: &plan::Step,
+) -> Result<(FrozenSelection, usize), &'static str> {
+    use energon_domain::{FloaterCleanupConfig, FloaterError, preview_floating_cleanup_at};
+    let [A::Count(start), A::Count(end), limit @ A::Ratio { .. }] = step.args.as_slice() else {
+        return Err("bad_args");
+    };
+    let Ok(Object::Gaussians(gs)) = root.state().objects().get(handle) else {
+        return Err("bad_args");
+    };
+    if *end > gs.columns().opacity_logits.len() as u64 {
+        return Err("bad_args");
+    }
+    let mut index =
+        SelectionIndex::at(root, handle, SelectionDomain::Gaussian).map_err(|_| "bad_args")?;
+    let protected = index
+        .explicit(*start as u32..*end as u32)
+        .map_err(|_| "bad_args")?;
+    let preview = preview_floating_cleanup_at(
+        &mut index,
+        gs,
+        Some(&protected),
+        root.state().rev(),
+        FloaterCleanupConfig::default(),
+    )
+    .map_err(|e| match e {
+        FloaterError::DeleteLimitExceeded { .. } => "assert_failed",
+        _ => "bad_args",
+    })?;
+    // F4 enforces the absolute 5% cap. Apply any tighter user limit
+    // exactly, without rounding that decimal through f64.
+    if !satisfies(
+        root,
+        handle,
+        "fraction",
+        Some(preview.selection()),
+        Progress::default(),
+        Comparison::Le,
+        limit,
+    )
+    .map_err(|e| e.as_str())?
+    {
+        return Err("assert_failed");
+    }
+    Ok((
+        preview.selection().clone(),
+        preview.statistics().protected_rows,
+    ))
 }
 
 fn make_selection(
-    root: &std::sync::Arc<energon_domain::Root<energon_domain::Mesh, energon_domain::Gaussians>>,
+    root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
     step: &plan::Step,
 ) -> Result<FrozenSelection, &'static str> {
@@ -748,16 +865,31 @@ fn make_selection(
         .map_err(|_| "bad_args")
 }
 
+// D4 has one loaded object. A deletion counts only after every frozen
+// member was confirmed active and removed from the private draft.
+#[derive(Default, Clone, Copy)]
+struct Progress {
+    changed: u64,
+    deleted: u64,
+}
+
 fn execute_real_step(
     editor: &mut Editor<'_, '_, energon_domain::Mesh, energon_domain::Gaussians>,
     step: &plan::Step,
     handle: energon_domain::selection::ObjectHandle,
     selection: Option<&FrozenSelection>,
-    root: &std::sync::Arc<energon_domain::Root<energon_domain::Mesh, energon_domain::Gaussians>>,
-    changed: u64,
+    root: &SceneRoot,
+    progress: Progress,
 ) -> Result<(), energon_domain::Fault> {
     match step.command.op {
-        Op::On | Op::Load | Op::Select | Op::Use | Op::Rebind | Op::When => Ok(()),
+        Op::On
+        | Op::Load
+        | Op::LoadWorld
+        | Op::Floaters
+        | Op::Select
+        | Op::Use
+        | Op::Rebind
+        | Op::When => Ok(()),
         Op::Rename => {
             let [A::Text(name)] = step.args.as_slice() else {
                 return Err(energon_domain::Fault::InvalidPlan);
@@ -808,14 +940,13 @@ fn execute_real_step(
             let Some(selection) = selection else {
                 return Err(energon_domain::Fault::InvalidPlan);
             };
-            let mut deleted = 0;
-            for row in selection.members().iter() {
-                if editor.delete_splat(row)? {
-                    deleted += 1;
-                }
-            }
-            if deleted == 0 {
+            if selection.members().is_empty() {
                 return Err(energon_domain::Fault::AssertFailed);
+            }
+            for row in selection.members().iter() {
+                if !editor.active(row)? || !editor.delete_splat(row)? {
+                    return Err(energon_domain::Fault::AssertFailed);
+                }
             }
             Ok(())
         }
@@ -856,45 +987,63 @@ fn execute_real_step(
             let [A::Metric(metric), A::Compare(cmp), limit] = step.args.as_slice() else {
                 return Err(energon_domain::Fault::InvalidPlan);
             };
-            let actual = metric_value_real(root, handle, metric.name, selection, changed);
-            if actual
-                .zip(argument_number(limit))
-                .is_some_and(|(a, b)| !compare(a, *cmp, b))
-            {
-                Err(energon_domain::Fault::AssertFailed)
-            } else if actual.is_none() {
-                Err(energon_domain::Fault::InvalidField)
-            } else {
-                Ok(())
+            match satisfies(root, handle, metric.name, selection, progress, *cmp, limit) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(energon_domain::Fault::AssertFailed),
+                Err(_) => Err(energon_domain::Fault::InvalidField),
             }
         }
         Op::Simplify | Op::Tint | Op::PublishFile => Err(energon_domain::Fault::InvalidField),
     }
 }
 
-fn metric_value_real(
-    root: &std::sync::Arc<energon_domain::Root<energon_domain::Mesh, energon_domain::Gaussians>>,
+type SceneRoot = energon_domain::Root<energon_domain::Mesh, energon_domain::Gaussians>;
+
+fn satisfies(
+    root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
     name: &str,
     selection: Option<&FrozenSelection>,
-    changed: u64,
-) -> Option<f64> {
-    let object = root.state().objects().get(handle).ok()?;
-    let count = root.state().active_count(handle)? as f64;
-    let selected = selection.map(|s| s.members().len() as f64);
-    match (name, object) {
-        ("vertices", Object::Mesh(_)) | ("splats", Object::Gaussians(_)) => Some(count),
-        ("faces", Object::Mesh(mesh)) => Some(mesh.faces().iter().count() as f64),
-        ("changed", _) => Some(changed as f64),
-        ("fraction", _) => selected.map(|n| n / count.max(1.0)),
-        _ => None,
-    }
+    progress: Progress,
+    cmp: Comparison,
+    limit: &A,
+) -> Check<bool> {
+    use plan::Code::{BadArgs, Unsupported};
+    let object = root.state().objects().get(handle).map_err(|_| BadArgs)?;
+    let count = root.state().active_count(handle).ok_or(BadArgs)? as u64;
+    let actual = match (name, object) {
+        ("vertices", Object::Mesh(_)) => Reading::Count(count),
+        ("splats", Object::Gaussians(_)) => Reading::Count(count - progress.deleted),
+        ("faces", Object::Mesh(mesh)) => Reading::Count(mesh.faces().iter().count() as u64),
+        ("changed", _) => Reading::Count(progress.changed),
+        ("deleted_fraction", Object::Gaussians(_)) => Reading::Ratio {
+            numerator: progress.deleted,
+            denominator: count,
+        },
+        ("fraction", _) => Reading::Ratio {
+            numerator: selection.ok_or(BadArgs)?.members().len() as u64,
+            denominator: count,
+        },
+        _ => return Err(Unsupported),
+    };
+    let expected = match *limit {
+        A::Count(n) => Reading::Count(n),
+        A::Ratio {
+            numerator,
+            denominator,
+        } => Reading::Ratio {
+            numerator,
+            denominator,
+        },
+        _ => return Err(BadArgs),
+    };
+    Evidence::Exact(actual).satisfies(cmp, expected)
 }
 
 fn changed_count(
     step: &plan::Step,
     selection: Option<&FrozenSelection>,
-    root: &std::sync::Arc<energon_domain::Root<energon_domain::Mesh, energon_domain::Gaussians>>,
+    root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
 ) -> u64 {
     match step.command.op {
@@ -955,50 +1104,54 @@ pub fn run_cli(name: &str) -> ExitCode {
     }
 }
 fn cli_jsonl() -> ExitCode {
-    let mut input = String::new();
-    if io::stdin().read_to_string(&mut input).is_err() {
-        return ExitCode::FAILURE;
-    }
-    let mut d = Hub::default();
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    for line in input.lines().filter(|line| !line.trim().is_empty()) {
-        let Ok(v) = parse_value(line) else {
-            let _ = writeln!(out, "{}", error_receipt("bad_args", 1));
-            continue;
-        };
-        let Ok(obj) = v.object() else {
-            let _ = writeln!(out, "{}", error_receipt("bad_args", 1));
-            continue;
-        };
-        let session = obj
-            .get("session")
-            .and_then(|v| v.text().ok())
-            .unwrap_or("u1");
-        let tool = obj.get("tool").and_then(|v| v.text().ok()).unwrap_or("");
-        let args = obj
-            .get("args")
-            .map(value_json)
-            .unwrap_or_else(|| value_json(&v));
-        let _ = writeln!(out, "{}", d.dispatch(session, tool, &args));
-    }
-    ExitCode::SUCCESS
+    serve(cli_line)
 }
+
 pub fn run_mcp() -> ExitCode {
-    let mut input = String::new();
-    if io::stdin().read_to_string(&mut input).is_err() {
-        return ExitCode::FAILURE;
-    }
-    let mut d = Hub::default();
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-    for line in input.lines().filter(|line| !line.trim().is_empty()) {
-        let reply = mcp_line(&mut d, line);
-        if !reply.is_empty() {
-            let _ = writeln!(out, "{reply}");
+    serve(mcp_line)
+}
+
+// A client must be able to read a preview and send its handle back
+// over the same live connection, before EOF.
+fn serve(reply: fn(&mut Hub, &str) -> String) -> ExitCode {
+    let mut hub = Hub::default();
+    let mut out = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let Ok(line) = line else {
+            return ExitCode::FAILURE;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response = reply(&mut hub, &line);
+        if !response.is_empty()
+            && writeln!(out, "{response}")
+                .and_then(|_| out.flush())
+                .is_err()
+        {
+            return ExitCode::FAILURE;
         }
     }
     ExitCode::SUCCESS
+}
+
+fn cli_line(d: &mut Hub, line: &str) -> String {
+    let Ok(v) = parse_value(line) else {
+        return error_receipt("bad_args", 1);
+    };
+    let Ok(obj) = v.object() else {
+        return error_receipt("bad_args", 1);
+    };
+    let session = obj
+        .get("session")
+        .and_then(|v| v.text().ok())
+        .unwrap_or("u1");
+    let tool = obj.get("tool").and_then(|v| v.text().ok()).unwrap_or("");
+    let args = obj
+        .get("args")
+        .map(value_json)
+        .unwrap_or_else(|| value_json(&v));
+    d.dispatch(session, tool, &args)
 }
 fn mcp_line(d: &mut Hub, line: &str) -> String {
     let Ok(v) = parse_value(line) else {
@@ -1040,10 +1193,13 @@ fn mcp_line(d: &mut Hub, line: &str) -> String {
                 .map(value_json)
                 .unwrap_or_else(|| "{}".into());
             let body = d.dispatch(session, name, &args);
-            let is_error = body.contains("\"ok\":false");
+            let is_error = matches!(parse_value(&body), Ok(Value::Object(ref o)) if o.get("ok") == Some(&Value::Bool(false)));
             format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"isError\":{},\"structuredContent\":{},\"content\":[{{\"type\":\"text\",\"text\":{:?}}}]}}}}",
-                id, is_error, body, body
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"isError\":{},\"structuredContent\":{},\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}}}",
+                id,
+                is_error,
+                body,
+                quote(&body)
             )
         }
         _ => rpc_error(&id, -32601, "Method not found"),
@@ -1061,6 +1217,20 @@ fn parse_value(input: &str) -> Check<Value> {
     r.end()?;
     Ok(value)
 }
+fn quote(s: &str) -> String {
+    use std::fmt::Write;
+    let mut result = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => result.push_str("\\\""),
+            '\\' => result.push_str("\\\\"),
+            '\0'..='\x1f' => write!(result, "\\u{:04x}", c as u32).unwrap(),
+            _ => result.push(c),
+        }
+    }
+    result.push('"');
+    result
+}
 fn value_json(v: &Value) -> String {
     match v {
         Value::Object(o) => {
@@ -1069,7 +1239,7 @@ fn value_json(v: &Value) -> String {
                 if i > 0 {
                     s.push(',');
                 }
-                s.push_str(&format!("{:?}:{}", k, value_json(v)));
+                s.push_str(&format!("{}:{}", quote(k), value_json(v)));
             }
             s.push('}');
             s
@@ -1078,7 +1248,7 @@ fn value_json(v: &Value) -> String {
             "[{}]",
             a.iter().map(value_json).collect::<Vec<_>>().join(",")
         ),
-        Value::String(s) => format!("{:?}", s),
+        Value::String(s) => quote(s),
         Value::Number(s) => s.clone(),
         Value::Bool(b) => b.to_string(),
         Value::Null => "null".into(),
@@ -1141,27 +1311,6 @@ fn readback_name(state: Readback) -> &'static str {
 fn tools_array() -> &'static str {
     &TOOLS_JSON[9..TOOLS_JSON.len() - 1]
 }
-fn argument_number(value: &A) -> Option<f64> {
-    match value {
-        A::Count(n) => Some(*n as f64),
-        A::Metres(n) | A::Scalar(n) => Some(*n),
-        A::Ratio {
-            numerator,
-            denominator,
-        } => Some(*numerator as f64 / *denominator as f64),
-        _ => None,
-    }
-}
-fn compare(actual: f64, cmp: Comparison, expected: f64) -> bool {
-    match cmp {
-        Comparison::Eq => actual == expected,
-        Comparison::Ne => actual != expected,
-        Comparison::Lt => actual < expected,
-        Comparison::Le => actual <= expected,
-        Comparison::Gt => actual > expected,
-        Comparison::Ge => actual >= expected,
-    }
-}
 fn command_names(topic: &str) -> String {
     format!(
         "[{}]",
@@ -1174,7 +1323,7 @@ fn command_names(topic: &str) -> String {
 
 #[cfg(test)]
 mod output_state_tests {
-    use super::{file_state_name, readback_name};
+    use super::{Hub, TOOLS_JSON, file_state_name, parse_value, readback_name, request};
     use energon_domain::output::{FileState, Readback};
 
     #[test]
@@ -1188,5 +1337,97 @@ mod output_state_tests {
         assert_eq!(readback_name(Readback::NotRequested), "not_requested");
         assert_eq!(readback_name(Readback::Passed), "passed");
         assert_eq!(readback_name(Readback::Failed), "failed");
+    }
+
+    #[test]
+    fn schema_and_discovery_agree_on_the_closed_extension() {
+        assert!(TOOLS_JSON.is_ascii() && TOOLS_JSON.len() <= 1500);
+        let list = parse_value(TOOLS_JSON).unwrap();
+        let tools = list.object().unwrap()["tools"].array().unwrap();
+        let mut hub = Hub::default();
+        let core = parse_value(&hub.dispatch("s", "inspect", "{}")).unwrap();
+        let core = core.object().unwrap();
+        assert_eq!(core["tools"].array().unwrap(), tools);
+        assert_eq!(core["registry"].text().unwrap(), "1.1");
+        assert_eq!(
+            core["protocol"],
+            parse_value(r#"{"major":1,"minor":1}"#).unwrap()
+        );
+        let schema = tools[1].object().unwrap()["inputSchema"].object().unwrap();
+        assert_eq!(schema["required"], parse_value(r#"["key","p"]"#).unwrap());
+        let properties = schema["properties"].object().unwrap();
+        let child = properties["output"].object().unwrap();
+        assert_eq!(
+            child["required"],
+            parse_value(r#"["key","kind","q"]"#).unwrap()
+        );
+        assert_eq!(child["additionalProperties"], parse_value("false").unwrap());
+        let q = child["properties"].object().unwrap()["q"].object().unwrap();
+        assert_eq!(q["required"], parse_value(r#"["path","verify"]"#).unwrap());
+        assert_eq!(q["additionalProperties"], parse_value("false").unwrap());
+        for topic in ["gs", "export", "errors"] {
+            let result = hub.dispatch("s", "inspect", &format!(r#"{{"topic":"{topic}"}}"#));
+            assert_eq!(
+                parse_value(&result).unwrap().object().unwrap()["topic"]
+                    .text()
+                    .unwrap(),
+                topic
+            );
+        }
+    }
+
+    #[test]
+    fn child_is_part_of_the_plan_and_has_no_input_pin() {
+        let args = r#"{"key":"p","p":"m1@2|move_x(1)","output":{"key":"c","kind":"export","q":{"path":"new.ply","verify":"mesh-v1"}}}"#;
+        let json = args.replace(
+            r#""m1@2|move_x(1)""#,
+            r#"[{"op":"on","args":["m1",2]},{"op":"move_x","args":["100cm"]}]"#,
+        );
+        let parsed = request::compile("eval", args, None).unwrap();
+        assert_eq!(parsed, request::compile("eval", &json, None).unwrap());
+        for invalid in [
+            args.replace(r#""c""#, r#""""#),
+            args.replace(r#""c""#, "42"),
+            args.replace(r#""c""#, r#""c","at":{"m1":2}"#),
+            args.replace(r#""c""#, r#""c","scene_rev":1"#),
+            args.replace(r#""c""#, r#""c","key":"duplicate""#),
+            args.replace("new.ply", "dir/"),
+            args.replace("mesh-v1", "gs-v1"),
+            args.replace(
+                r#""path":"new.ply""#,
+                r#""overwrite":true,"path":"new.ply""#,
+            ),
+            args.replace(r#""path":"new.ply""#, r#""path":"x","path":"y""#),
+            args.replace(r#""path":"new.ply""#, r#""path":false"#),
+        ] {
+            let err = request::compile("eval", &invalid, None).unwrap_err();
+            assert_eq!(
+                (err.code.as_str(), err.first_error_step),
+                ("bad_args", 1),
+                "{invalid}"
+            );
+        }
+        assert_eq!(
+            request::compile("eval", &args.replace("export", "render"), None)
+                .unwrap_err()
+                .code
+                .as_str(),
+            "unsupported"
+        );
+    }
+
+    #[test]
+    fn preview_cannot_hide_an_edit_or_guess_a_frame() {
+        for p in [
+            r#"load("f","mesh","world")"#,
+            r#"load("f","gs","unknown")"#,
+            "g1@1|gs.floaters(1,2,0.05)|delete()",
+            "g1@1|rename(\"first\")|gs.floaters(1,2,0.05)",
+            "g1@1|gs.floaters(-1,2,0.05)",
+            "g1@1|gs.floaters(0,2,0.051)",
+            "g1@1|gs.floaters(0,2.5,0.05)",
+        ] {
+            assert!(crate::plan::parse_pipe(p).is_err(), "{p}");
+        }
     }
 }
