@@ -32,8 +32,8 @@ struct Node {
 
 pub(super) struct Sample {
     pub position: Point,
-    weights: Vector,
-    sum: Int,
+    pub(super) weights: Vector,
+    pub(super) sum: Int,
 }
 
 impl Sample {
@@ -95,6 +95,8 @@ impl Sample {
 }
 
 pub(super) fn clip(
+    ids: [u32; 3],
+    intervals: &mut super::topology::Intervals,
     points: [Point; 3],
     bounds: [[f64; 3]; 2],
     shift: [f64; 3],
@@ -191,6 +193,7 @@ pub(super) fn clip(
         }
         out.push(sample);
     }
+    intervals.record(ids, &out)?;
     prepare_fan(points, &mut out)?;
     Ok(out)
 }

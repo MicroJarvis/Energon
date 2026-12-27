@@ -183,3 +183,77 @@ fn unrepresentable_positive_area_rolls_back_the_entire_batch() {
         c.finish()
     });
 }
+
+#[test]
+fn pinched_shared_edge_aborts_without_publication_or_history() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        fs::write(
+            c.dir.join("in.obj"),
+            "v 1 0 0\nv 2 0 0\nv 0 1 0\nv 0 -1 0\nf 1 2 3\nf 2 1 4\n",
+        )
+        .unwrap();
+        c.eval("open", &[("load", r#""in.obj","mesh""#.into())], "");
+        let before = c.transcript.len();
+        c.call("inspect", "{}");
+        c.call("inspect", HEALTH);
+        let child =
+            r#","output":{"key":"save","kind":"export","q":{"path":"out.obj","verify":"mesh-v1"}}"#;
+        let on = ("on", r#""m1",1"#.into());
+        for dirty in [false, true] {
+            let mut ops = vec![on.clone()];
+            if dirty {
+                ops.push(("rename", r#""draft""#.into()));
+            }
+            ops.push(("mesh.clip_box", "[0,-1,0],[1.000000001,1,0]".into()));
+            let key = if dirty { "dirty" } else { "cut" };
+            let first = c.transcript.len();
+            reject(
+                c.eval(key, &ops, child),
+                "bad_args",
+                ops.len(),
+                if dirty { "rolled_back" } else { "aborted" },
+            );
+            c.eval(key, &ops, child);
+            c.receipt(key);
+            assert_eq!(c.transcript[first], c.transcript[first + 1]);
+            assert_eq!(c.transcript[first], c.transcript[first + 2]);
+            reject(
+                c.call(
+                    "inspect",
+                    &format!(r#"{{"topic":"mesh.clip_box","id":"{key}"}}"#),
+                ),
+                "bad_args",
+                1,
+                "aborted",
+            );
+            assert_eq!(c.receipt("save").object().unwrap()["receipt"], Value::Null);
+            c.call("inspect", "{}");
+            c.call("inspect", HEALTH);
+            assert_eq!(
+                c.transcript[before..before + 2],
+                c.transcript[c.transcript.len() - 2..]
+            );
+            c.files(&["in.obj"]);
+        }
+        let ops = [
+            on,
+            ("mesh.clip_box", "[0,-1,0],[1.0000001192092896,1,0]".into()),
+        ];
+        let r = c.eval("ulp", &ops, child).object().unwrap();
+        assert_eq!(r["tx"].text().unwrap(), "t1");
+        assert_eq!(r["revisions"], parse(r#"{"m1":2}"#));
+        assert_eq!(
+            r["output"].object().unwrap()["readback"].text().unwrap(),
+            "passed"
+        );
+        let h = c.call("inspect", HEALTH).object().unwrap();
+        assert_eq!(
+            h["boundary_loops"],
+            parse(r#"{"quality":"measured","value":1}"#)
+        );
+        assert_eq!(h["non_manifold_vertices"], parse("0"));
+        c.files(&["in.obj", "out.obj"]);
+        c.finish()
+    });
+}

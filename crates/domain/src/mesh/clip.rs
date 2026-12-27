@@ -2,6 +2,7 @@
 //! Original vertex rows survive in place, new ones append, and face rows
 //! are rebuilt in source order so OBJ declaration scopes remain ordered.
 mod polygon;
+mod topology;
 
 use super::{Mesh, MeshColumns, MeshSource, frame};
 use crate::{Fault, selection::closed_box};
@@ -83,6 +84,8 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
         uv_ids: HashMap::new(),
         normal_ids: HashMap::new(),
     };
+    let mut intervals = topology::Intervals::default();
+    let mut affected = vec![false; keep.len()];
     for face in mesh.faces().iter() {
         let ids = mesh.triangle(face)?;
         if ids.iter().all(|&i| keep[i as usize]) {
@@ -93,7 +96,10 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
             continue;
         }
         let points = ids.map(|v| mesh.position(v).unwrap());
-        let poly = polygon::clip(points, [lo, hi], shift)?;
+        for id in ids {
+            affected[id as usize] = true;
+        }
+        let poly = polygon::clip(ids, &mut intervals, points, [lo, hi], shift)?;
         let before = output.report.face_sources.len();
         for i in 1..poly.len().saturating_sub(1) {
             let tri = [&poly[0], &poly[i], &poly[i + 1]];
@@ -116,6 +122,7 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
     if output.report.face_sources.is_empty() {
         return Err(Fault::EmptySelection);
     }
+    drop(intervals);
     let mut result = Mesh::new(output.columns).map_err(|_| Fault::ResourceLimit)?;
     result.source = Arc::new(output.source);
     for (i, active) in keep.into_iter().enumerate() {
@@ -123,6 +130,7 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
             result.vertices.delete(i as u32)?;
         }
     }
+    topology::check_links(&result, &affected)?;
     output.report.vertices += output.report.new_vertices.len();
     Ok((Some(result), output.report))
 }

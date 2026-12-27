@@ -185,3 +185,125 @@ fn ply_rgb_rounds_exact_half_and_both_sub_ulp_neighbors() {
         }
     }
 }
+
+const PINCH: [[f32; 3]; 4] = [[1., 0., 0.], [2., 0., 0.], [0., 1., 0.], [0., -1., 0.]];
+const PATCH: [[u32; 3]; 2] = [[0, 1, 2], [1, 0, 3]];
+
+#[test]
+fn shared_interval_cannot_collapse_even_when_the_link_stays_connected() {
+    // The two extra faces connect the surviving triangles around vertex
+    // zero the other way. A link-only test would accept the lost spoke.
+    let mut points = PINCH.to_vec();
+    points.push([0., 0., 0.]);
+    let mut faces = PATCH.to_vec();
+    faces.extend([[0, 2, 4], [0, 4, 3]]);
+    let mesh = Mesh::new(columns(&points, &faces)).unwrap();
+    let lo = [0., -1., 0.];
+    assert!(matches!(
+        clip_box(&mesh, lo, [1.000000001, 1., 0.]),
+        Err(Fault::InvalidField)
+    ));
+    let out = clip_box(&mesh, lo, [1., 1., 0.]).unwrap().0.unwrap();
+    assert_eq!(diagnose(&out).unwrap().boundary_loops, Measured(1));
+}
+
+#[test]
+fn check_the_whole_affected_link_including_unchanged_faces() {
+    // At x=1 the exact shared interval has zero length. The two separate
+    // fans still cannot be published as a single manifold vertex.
+    let mesh = Mesh::new(columns(&PINCH, &PATCH)).unwrap();
+    assert!(matches!(
+        clip_box(&mesh, [0., -1., 0.], [1., 1., 0.]),
+        Err(Fault::InvalidField)
+    ));
+
+    // Removing the middle two faces disconnects two *uncut* neighbors.
+    let points = [
+        [0., 0., 0.],
+        [-1., 1., 0.],
+        [0., 1., 0.],
+        [1., 0., 0.],
+        [0., -1., 0.],
+        [-1., -1., 0.],
+    ];
+    let faces = [[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 5]];
+    let mesh = Mesh::new(columns(&points, &faces)).unwrap();
+    assert_eq!(diagnose(&mesh).unwrap().boundary_loops, Measured(1));
+    assert!(matches!(
+        clip_box(&mesh, [-1., -1., 0.], [0., 1., 0.]),
+        Err(Fault::InvalidField)
+    ));
+
+    // Only one face survives here: the collapsed interval is a boundary
+    // and merging into the retained endpoint is safe. A cut along the
+    // shared edge itself must also keep the coplanar side intact.
+    let mesh = Mesh::new(columns(&PINCH, &PATCH)).unwrap();
+    for x in [1.000000001, 2.] {
+        let (out, report) = clip_box(&mesh, [0.; 3], [x, 1., 0.]).unwrap();
+        let h = diagnose(&out.unwrap()).unwrap();
+        assert_eq!(report.face_sources, [0]);
+        assert_eq!(
+            (h.faces, h.boundary_edges, h.boundary_loops),
+            (1, 3, Measured(1))
+        );
+    }
+}
+
+#[test]
+fn pinch_and_one_ulp_control_across_axes_orders_and_winding() {
+    for axes in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let permute = |p: [f64; 3]| axes.map(|i| p[i]);
+        let lo = permute([0., -1., 0.]);
+        for order in 0..18 {
+            let mut faces = PATCH;
+            if order >= 9 {
+                faces.iter_mut().for_each(|f| f.reverse());
+            }
+            faces[0].rotate_left(order % 3);
+            faces[1].rotate_left(order / 3 % 3);
+            for (x, bound) in [(1_f32, 1.000000001), (0.7_f32, 0.7)] {
+                let mut points = PINCH;
+                points[0][0] = x;
+                let mesh = Mesh::new(columns(&points.map(|p| axes.map(|i| p[i])), &faces)).unwrap();
+                assert!(matches!(
+                    clip_box(&mesh, lo, permute([bound, 1., 0.])),
+                    Err(Fault::InvalidField)
+                ));
+                let hi = permute([x.next_up().into(), 1., 0.]);
+                let (out, r) = clip_box(&mesh, lo, hi).unwrap();
+                let out = out.unwrap();
+                assert_eq!(r.face_sources, [0, 0, 1, 1]);
+                assert_eq!(r.removed_vertices, [1]);
+                assert_eq!((r.vertices, r.new_vertices.len()), (6, 3));
+                let endpoint = permute([x.next_up().into(), 0., 0.]).map(|v| v as f32);
+                let shared = r
+                    .new_vertices
+                    .iter()
+                    .find(|v| out.position(v.id).unwrap() == endpoint)
+                    .unwrap();
+                let mut parents = Vec::new();
+                for (f, &parent) in r.face_sources.iter().enumerate() {
+                    let tri = out.triangle(f as u32).unwrap();
+                    if tri.contains(&0) && tri.contains(&shared.id) {
+                        parents.push(parent);
+                    }
+                }
+                assert_eq!(parents, [0, 1]);
+                let h = diagnose(&out).unwrap();
+                assert_eq!(
+                    (h.faces, h.boundary_edges, h.boundary_loops),
+                    (4, 6, Measured(1))
+                );
+                assert_eq!((h.non_manifold_edges, h.inconsistent_winding_edges), (0, 0));
+                assert!(h.non_manifold_vertices.is_empty() && h.degenerate_faces.is_empty());
+            }
+        }
+    }
+}
