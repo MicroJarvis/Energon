@@ -24,7 +24,7 @@ use crate::{ActiveRows, Column, Handle, Object, ObjectTable, PAGE_BYTES, PageId,
 use edit::Changes;
 pub use edit::Editor;
 use history::History;
-pub use history::{Direction, HistoryError, HistoryReceipt, Root, TxId};
+pub use history::{Direction, HistoryError, HistoryReceipt, HistoryStats, Recovery, Root, TxId};
 use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
@@ -199,22 +199,34 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
         objects: ObjectTable<M, G>,
         rev: u64,
         limit: usize,
+        metadata: impl FnMut(&str) -> Metadata,
+        spill_dir: Option<PathBuf>,
+    ) -> Result<Self, Fault> {
+        Self::new_with_spill_quota(objects, rev, limit, metadata, spill_dir, crate::SPILL_QUOTA)
+    }
+
+    /// A smaller session budget is allowed. Partial final blocks cannot be used.
+    pub fn new_with_spill_quota(
+        objects: ObjectTable<M, G>,
+        rev: u64,
+        limit: usize,
         mut metadata: impl FnMut(&str) -> Metadata,
         spill_dir: Option<PathBuf>,
+        quota: usize,
     ) -> Result<Self, Fault> {
         let mut versions = Versions::default();
         for (id, _) in objects.iter() {
             let info = metadata(id);
             versions.set(objects.resolve(id)?, info.rev, info.name.into());
         }
-        let mut spill = spill::Spill::new(spill_dir, limit);
+        let mut spill = spill::Spill::new(spill_dir, limit, quota)?;
         let state = Arc::new(State {
             rev,
             objects: Arc::new(objects),
             versions,
             hidden: Arc::default(),
         });
-        spill.switch(&state, 0)?;
+        spill.switch(&state, 0, None, |_| Ok(()))?;
         let root = Arc::new(Root::new(state)?);
         Ok(Self {
             requests: Registry::default(),
@@ -269,6 +281,13 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
         let queue = self.lock().spill.queue();
         queue.drain()
     }
+    /// Release external snapshots and asset clones first. Wait for writes,
+    /// then join the worker and drop roots/history before checking unlinks.
+    pub fn close(self) -> Result<(), StorageError> {
+        let queue = self.lock().spill.queue();
+        queue.drain_after(|| drop(self))
+    }
+
     pub fn retry_spills(&self) {
         self.lock().spill.retry();
     }
@@ -509,19 +528,20 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
             .changes
             .apply(&mut state, &revisions)
             .map_err(rollback)?;
-        let publication = if let Some((ticket, changed)) = request {
-            match ticket.prepare(tx_id, &revisions, changed) {
-                Ok(publication) => Some(publication),
-                Err(failure) => {
-                    drop(live);
-                    return Err(failure);
-                }
-            }
-        } else {
-            None
-        };
         let reserved = live.reserved - draft.lease.bytes;
-        live.spill.switch(&state, reserved).map_err(rollback)?;
+        let mut cancellation = None;
+        let publication = live
+            .spill
+            .switch(&state, reserved, None, |_| {
+                request
+                    .map(|(t, changed)| t.prepare(tx_id, &revisions, changed, None))
+                    .transpose()
+                    .map_err(|failure| {
+                        cancellation = Some(failure);
+                        failure.fault
+                    })
+            })
+            .map_err(|fault| cancellation.unwrap_or_else(|| rollback(fault)))?;
         live.reserved = reserved;
         draft.lease.bytes = 0;
         let retired = live.publish(

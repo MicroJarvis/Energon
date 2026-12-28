@@ -15,6 +15,8 @@ pub use error::{ContractError, ContractStage};
 
 mod active;
 mod column;
+mod quota;
+pub use quota::{DiskUsage, SPILL_QUOTA};
 mod table;
 
 pub use active::ActiveRows;
@@ -30,6 +32,8 @@ pub enum StorageError {
     IdExhausted,
     /// A cold page could not be created or read back from its session file.
     ColdIo,
+    /// Session block quota exhausted or configured above the hard ceiling.
+    ColdQuota,
     /// A cold page failed its length or checksum validation.
     ColdCorrupt,
 }
@@ -52,6 +56,7 @@ impl<T> Snapshot<T> {
 impl StorageError {
     pub const fn code(self) -> &'static str {
         match self {
+            Self::ColdQuota => "cold_quota",
             Self::ColdIo => "cold_io",
             Self::ColdCorrupt => "cold_corrupt",
             _ => "bad_args",

@@ -44,7 +44,7 @@ fn metadata(id: &str) -> Metadata {
         rev: 1,
     }
 }
-fn fixture(n: usize) -> (Session, Handle, PathBuf) {
+fn data_fixture(n: usize) -> (ObjectTable<Data, Data>, Handle, PathBuf) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "l3-{}-{}",
@@ -58,6 +58,11 @@ fn fixture(n: usize) -> (Session, Handle, PathBuf) {
     };
     let mut objects = ObjectTable::default();
     let id = objects.insert(Object::Gaussians(data)).unwrap();
+    (objects, id, dir)
+}
+
+fn fixture(n: usize) -> (Session, Handle, PathBuf) {
+    let (objects, id, dir) = data_fixture(n);
     let store =
         Session::new_with_spill_dir(objects, 1, usize::MAX, metadata, Some(dir.clone())).unwrap();
     (store, id, dir)
@@ -128,7 +133,7 @@ fn pause(
                 .lock()
                 .unwrap()
                 .recv_timeout(TIMEOUT)
-                .map_err(|_| StorageError::ColdIo)?;
+                .map_err(std::io::Error::other)?;
         }
         Ok(())
     }));
@@ -201,6 +206,8 @@ fn async_exact_watermark_wait_admit_and_reject() {
         lease.cancel();
         s.flush_spills().unwrap();
         verify(&s, id, WATER - 1);
+        assert!(!file.exists());
+        let file = file.with_extension("cold");
         let stats = s.spill_stats();
         assert_eq!(stats.writes, 1);
         assert_eq!(stats.peak_with_reservations, HISTORY_SPILL_LIMIT);
@@ -260,7 +267,7 @@ fn async_failures_retain_retry_and_reactivation_cancels_eviction() {
         let q = s.lock().spill.queue();
         q.book.lock().unwrap().hook = Some(Arc::new(move |path, written| {
             if error == StorageError::ColdIo && !written {
-                return Err(error);
+                return Err(std::io::Error::other("injected I/O failure"));
             }
             if written {
                 fs::write(path, vec![0; PAGE_BYTES]).unwrap();
@@ -384,3 +391,6 @@ fn async_pending_cow_undo_cancel_and_fork() {
         s.spill_stats()
     );
 }
+
+#[path = "l4.rs"]
+mod l4;

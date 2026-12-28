@@ -5,7 +5,9 @@ use super::{
     Asset, Fault, HISTORY_SPILL_LIMIT, HISTORY_SPILL_TRIGGER, Object, PAGE_BYTES, State,
     StorageError,
 };
+use super::{Handle, Recovery};
 use crate::column::{ColdPage, WeakPage};
+use crate::quota::{Lease, Quota};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -18,6 +20,7 @@ use std::{
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SpillStats {
+    pub disk: crate::DiskUsage,
     pub active_bytes: usize,
     /// Unique resident payload outside the visible scene, including pinned readers.
     pub retained_bytes: usize,
@@ -30,10 +33,12 @@ pub struct SpillStats {
     pub peak_with_reservations: usize,
     pub waits: usize,
     pub error: Option<StorageError>,
+    /// Tracked separately so a cached write failure cannot mask a failed unlink.
+    pub cleanup_error: Option<StorageError>,
 }
 
 #[cfg(test)]
-type Hook = Arc<dyn Fn(&std::path::Path, bool) -> Result<(), StorageError> + Send + Sync>;
+type Hook = Arc<dyn Fn(&std::path::Path, bool) -> std::io::Result<()> + Send + Sync>;
 
 #[derive(Default)]
 struct Book {
@@ -41,11 +46,18 @@ struct Book {
     active: HashSet<usize>,
     hidden: HashSet<usize>,
     pending: HashSet<usize>,
-    jobs: VecDeque<usize>,
+    jobs: VecDeque<(usize, Lease)>,
+    // Reactivation invalidates an in-flight result even if the page is
+    // hidden again before the old I/O finishes.
+    obsolete: HashSet<usize>,
     stats: SpillStats,
     closing: bool,
     #[cfg(test)]
     hook: Option<Hook>,
+    #[cfg(test)]
+    after_read: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    #[cfg(test)]
+    after_exchange: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     #[cfg(test)]
     waiting: Option<std::sync::mpsc::Sender<()>>,
 }
@@ -76,8 +88,8 @@ impl Book {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Queue {
+    quota: Arc<Quota>,
     total: Arc<AtomicUsize>,
     book: Mutex<Book>,
     changed: Condvar,
@@ -91,13 +103,22 @@ pub(super) struct Spill {
 }
 
 impl Spill {
-    pub fn new(directory: Option<PathBuf>, limit: usize) -> Self {
-        Self {
-            queue: Arc::default(),
+    pub fn new(
+        directory: Option<PathBuf>,
+        limit: usize,
+        quota: usize,
+    ) -> Result<Self, StorageError> {
+        Ok(Self {
+            queue: Arc::new(Queue {
+                quota: Quota::new(quota)?,
+                total: Arc::default(),
+                book: Mutex::default(),
+                changed: Condvar::new(),
+            }),
             worker: None,
             directory: directory.unwrap_or_else(std::env::temp_dir),
             limit,
-        }
+        })
     }
     pub fn resident(&self) -> usize {
         self.queue.total.load(Ordering::Acquire)
@@ -105,7 +126,11 @@ impl Spill {
 
     pub fn stats(&self) -> SpillStats {
         let b = self.queue.book.lock().unwrap();
+        let cleanup_error = self.queue.quota.cleanup_error();
         SpillStats {
+            error: b.stats.error.or(cleanup_error),
+            cleanup_error,
+            disk: self.queue.quota.usage(),
             active_bytes: b.active.len() * PAGE_BYTES,
             retained_bytes: b.retained(self.resident()),
             hidden_bytes: b
@@ -126,8 +151,10 @@ impl Spill {
     pub fn retry(&mut self) {
         let q = self.queue.clone();
         let mut b = q.book.lock().unwrap();
-        b.stats.error = None;
-        self.schedule(&mut b);
+        if q.quota.cleanup().is_ok() {
+            b.stats.error = None;
+            self.schedule(&mut b);
+        }
     }
 
     pub fn admit(&mut self, reserved: usize) -> Result<Option<Arc<Queue>>, Fault> {
@@ -147,17 +174,24 @@ impl Spill {
 
     // Build the two disjoint sets from the current scene only. Historical
     // pages are already registered, with last-owner refunds even after a fork.
-    pub fn switch<M: Asset, G: Asset>(
+    pub fn switch<M: Asset, G: Asset, T>(
         &mut self,
         state: &State<M, G>,
         reserved: usize,
-    ) -> Result<(), Fault> {
+        history: Option<(&[Handle], &mut Recovery)>,
+        prepare: impl FnOnce(Recovery) -> Result<T, Fault>,
+    ) -> Result<T, Fault> {
         let mut active = HashSet::new();
         let mut hidden = HashSet::new();
+        let mut verify = HashSet::new();
         for (name, obj) in state.objects().iter() {
             let id = state.objects().resolve(name)?;
             let set = if state.hidden.contains(&id) {
-                &mut hidden
+                if history.as_ref().is_some_and(|(ids, _)| ids.contains(&id)) {
+                    &mut verify
+                } else {
+                    &mut hidden
+                }
             } else {
                 &mut active
             };
@@ -166,6 +200,8 @@ impl Spill {
                 Object::Gaussians(g) => g.collect_pages(set),
             }
         }
+        verify.retain(|p| !active.contains(p));
+        hidden.extend(&verify);
         hidden.retain(|p| !active.contains(p));
         let q = self.queue.clone();
         let mut b = q.book.lock().unwrap();
@@ -175,6 +211,10 @@ impl Spill {
             .filter(|p| !b.pages.contains_key(&p.key()))
             .map(|p| (p.key(), p.weak()))
             .collect();
+        let active_keys: HashSet<_> = active.iter().map(|p| p.key()).collect();
+        let publication;
+        let mut planned = Vec::new();
+        let mut leases = Vec::new();
         loop {
             // A pending job may have finished while waiting. Recompute both
             // the incoming cold set and the pre-publication allocation peak.
@@ -198,23 +238,107 @@ impl Spill {
                 b = q.changed.wait(b).unwrap();
                 continue;
             }
-            // No page is installed until the *whole* cold read set validates.
-            let installs = cold
-                .iter()
-                .map(|page| page.clone().stage(&self.queue.total))
-                .collect::<Result<Vec<_>, _>>()?;
-            for (i, (_, weak)) in new.iter().enumerate() {
-                // Cold files belong to their originating session. Never
-                // silently promote one against another session's allowance.
-                if !weak.upgrade().unwrap().register(&self.queue.total) {
-                    for (_, previous) in &new[..i] {
-                        previous.upgrade().unwrap().unregister(&self.queue.total);
-                    }
-                    return Err(Fault::ResourceLimit);
+            // Pending jobs already hold actual reservations. Every other
+            // eligible victim needs a lease before we can change residency.
+            let retained = (total + growth).saturating_sub(active.len() * PAGE_BYTES);
+            if retained >= HISTORY_SPILL_TRIGGER {
+                let needed = deficit(retained).saturating_sub(b.pending.len());
+                if let Some(error) = b.stats.error
+                    && (history.is_none() || needed > 0)
+                {
+                    return Err(error.into());
+                }
+                if needed != 0 {
+                    self.ensure_worker()?;
+                    let old = b.pages.iter().filter_map(|(&key, page)| {
+                        (!active_keys.contains(&key)
+                            && !b.pending.contains(&key)
+                            && page.upgrade().is_some_and(|p| p.eligible()))
+                        .then_some(key)
+                    });
+                    let fresh = new
+                        .iter()
+                        .map(|(k, _)| *k)
+                        .filter(|k| !active_keys.contains(k));
+                    planned.extend(old.chain(fresh).take(needed));
                 }
             }
-            for install in installs {
-                install();
+            // Under the book lock the worker cannot change residency between
+            // classification, verification and the final cancellation fence.
+            let mut unused = Recovery::default();
+            let report = history.map_or(&mut unused, |(_, report)| report);
+            for id in verify {
+                let page = id.weak().upgrade().ok_or(StorageError::ColdIo)?;
+                if !page.hot() {
+                    report.attempted += 1;
+                    page.verify()?;
+                    report.verified += 1;
+                }
+            }
+            let mut installs = Vec::with_capacity(cold.len());
+            for page in &cold {
+                report.attempted += 1;
+                installs.push(page.stage()?);
+                report.verified += 1;
+                #[cfg(test)]
+                if let Some(hook) = &b.after_read {
+                    hook(report.verified);
+                }
+            }
+            // A failed read must not change even the disk high-water mark.
+            // Once the whole batch verifies, reserve free blocks first.
+            for _ in &planned {
+                match q.quota.reserve(PAGE_BYTES) {
+                    Ok(lease) => leases.push(lease),
+                    Err(StorageError::ColdQuota) => break,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let short = planned.len() - leases.len();
+            let mut credits: Vec<_> = installs
+                .iter_mut()
+                .filter_map(|page| page.exclusive())
+                .take(short)
+                .collect();
+            if credits.len() != short {
+                return Err(StorageError::ColdQuota.into());
+            }
+            publication = prepare(*report)?;
+            let mut previous_names = Vec::with_capacity(short);
+            let mut registered = 0;
+            let admission = (|| {
+                for (_, weak) in &new {
+                    if !weak.upgrade().is_some_and(|p| p.register(&q.total)) {
+                        return Err(Fault::ResourceLimit);
+                    }
+                    registered += 1;
+                }
+                for cold in &mut credits {
+                    previous_names.push(cold.prepare_exchange()?);
+                    #[cfg(test)]
+                    if let Some(hook) = &b.after_exchange {
+                        hook(previous_names.len());
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = admission {
+                // If permissions or FD pressure also prevent restoring an
+                // old name, the slot still owns a complete .cold file at
+                // its new name. No credit or open descriptor has escaped.
+                for (cold, old) in credits.iter_mut().zip(previous_names) {
+                    let _ = cold.relocate(old);
+                }
+                for (_, previous) in &new[..registered] {
+                    if let Some(p) = previous.upgrade() {
+                        p.unregister(&q.total);
+                    }
+                }
+                return Err(error);
+            }
+            leases.extend(credits.into_iter().map(ColdPage::transfer));
+            for page in installs {
+                page.install(&q.total);
             }
             b.stats.restores += cold.len();
             if !b.pages.is_empty() {
@@ -233,10 +357,33 @@ impl Spill {
                 .retain(|key, p| book.pending.contains(key) || p.strong_count() > 0);
         }
         b.pages.extend(new);
-        b.active = active.iter().map(|p| p.key()).collect();
+        let book = &mut *b;
+        book.obsolete
+            .extend(book.pending.intersection(&active_keys));
+        b.active = active_keys;
+        if !planned.is_empty() {
+            for (key, lease) in planned.into_iter().zip(leases) {
+                b.pending.insert(key);
+                b.jobs.push_back((key, lease));
+            }
+            q.changed.notify_all();
+        }
         b.hidden = hidden.iter().map(|p| p.key()).collect();
         b.observe(self.resident(), reserved);
-        self.schedule(&mut b);
+        Ok(publication)
+    }
+
+    fn ensure_worker(&mut self) -> Result<(), StorageError> {
+        if self.worker.is_none() {
+            let q = self.queue.clone();
+            let dir = self.directory.clone();
+            self.worker = Some(
+                thread::Builder::new()
+                    .name("energon-spill".into())
+                    .spawn(move || q.run(dir))
+                    .map_err(|_| StorageError::ColdIo)?,
+            );
+        }
         Ok(())
     }
 
@@ -245,28 +392,21 @@ impl Spill {
         if retained < HISTORY_SPILL_TRIGGER || b.stats.error.is_some() {
             return;
         }
-        let needed = (retained - HISTORY_SPILL_TRIGGER) / PAGE_BYTES + 1;
+        let needed = deficit(retained);
         if b.pending.len() >= needed {
             return;
         }
-        if self.worker.is_none() {
-            let q = self.queue.clone();
-            let dir = self.directory.clone();
-            match thread::Builder::new()
-                .name("energon-spill".into())
-                .spawn(move || q.run(dir))
-            {
-                Ok(worker) => self.worker = Some(worker),
-                Err(_) => {
-                    b.stats.error = Some(StorageError::ColdIo);
-                    return;
-                }
-            }
+        if let Err(error) = self.ensure_worker() {
+            b.stats.error = Some(error);
+            return;
         }
-
         self.queue.enqueue(b, needed);
         self.queue.changed.notify_all();
     }
+}
+
+fn deficit(retained: usize) -> usize {
+    (retained - HISTORY_SPILL_TRIGGER) / PAGE_BYTES + 1
 }
 
 impl Queue {
@@ -276,8 +416,15 @@ impl Queue {
                 continue;
             }
             if page.upgrade().is_some_and(|p| p.eligible()) {
+                let lease = match self.quota.reserve(PAGE_BYTES) {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        b.stats.error = Some(error);
+                        break;
+                    }
+                };
                 b.pending.insert(key);
-                b.jobs.push_back(key);
+                b.jobs.push_back((key, lease));
                 if b.pending.len() >= needed {
                     break;
                 }
@@ -286,11 +433,20 @@ impl Queue {
     }
 
     pub fn drain(&self) -> Result<(), StorageError> {
+        self.drain_after(|| {})
+    }
+
+    pub fn drain_after(&self, release: impl FnOnce()) -> Result<(), StorageError> {
         let b = self
             .changed
             .wait_while(self.book.lock().unwrap(), |b| !b.pending.is_empty())
             .unwrap();
-        b.stats.error.map_or(Ok(()), Err)
+        let writes = b.stats.error.map_or(Ok(()), Err);
+        drop(b);
+        // Closing a Store joins the worker (which needs the book lock)
+        // and may add new failed unlinks while releasing roots and history.
+        release();
+        self.quota.cleanup().and(writes)
     }
 
     fn run(&self, directory: PathBuf) {
@@ -304,9 +460,11 @@ impl Queue {
             if b.closing {
                 return;
             }
-            let key = b.jobs.pop_front().unwrap();
+            let Some((key, lease)) = b.jobs.pop_front() else {
+                continue;
+            };
             let page = b.pages.get(&key).cloned();
-            let active = b.active.contains(&key);
+            let active = b.active.contains(&key) || b.obsolete.contains(&key);
             #[cfg(test)]
             let hook = b.hook.clone().unwrap_or_else(|| Arc::new(|_, _| Ok(())));
             drop(b);
@@ -320,6 +478,7 @@ impl Queue {
                     ColdPage::write(
                         &directory,
                         &bytes,
+                        lease,
                         #[cfg(test)]
                         &*hook,
                     )
@@ -328,9 +487,10 @@ impl Queue {
 
             let mut b = self.book.lock().unwrap();
             b.pending.remove(&key);
-            if !b.active.contains(&key)
+            if !b.obsolete.remove(&key)
+                && !b.active.contains(&key)
                 && !b.closing
-                && let Some(p) = page.and_then(|p| p.upgrade())
+                && let Some(p) = page.and_then(|p| p.upgrade()).filter(|p| p.eligible())
             {
                 match result {
                     Ok(Some(cold)) => {
@@ -342,6 +502,7 @@ impl Queue {
                         b.stats.error = Some(error);
                         b.jobs.clear();
                         b.pending.clear();
+                        b.obsolete.clear();
                     }
                     _ => {}
                 }
@@ -353,7 +514,7 @@ impl Queue {
             if !b.closing && b.stats.error.is_none() {
                 let retained = b.retained(self.total.load(Ordering::Acquire));
                 if retained >= HISTORY_SPILL_TRIGGER {
-                    let needed = (retained - HISTORY_SPILL_TRIGGER) / PAGE_BYTES + 1;
+                    let needed = deficit(retained);
                     if b.pending.len() < needed {
                         self.enqueue(&mut b, needed);
                     }

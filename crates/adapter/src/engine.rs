@@ -153,6 +153,10 @@ struct ControlRegistry {
 impl ControlRegistry {
     fn register(&self, session: &str, key: &str) -> Arc<AtomicBool> {
         let token = Arc::new(AtomicBool::new(false));
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self
             .pending
             .lock()
@@ -161,10 +165,7 @@ impl ControlRegistry {
         {
             token.store(true, Ordering::Release);
         }
-        self.active
-            .lock()
-            .unwrap()
-            .insert((session.to_owned(), key.to_owned()), token.clone());
+        active.insert((session.to_owned(), key.to_owned()), token.clone());
         token
     }
 
@@ -235,6 +236,26 @@ impl Hub {
             started: HashMap::new(),
             session_ttl,
         }
+    }
+
+    fn close(self) -> ExitCode {
+        let mut status = ExitCode::SUCCESS;
+        for mut dispatcher in self.sessions.into_values() {
+            let store = dispatcher.store.take();
+            // Baseline assets and documents may still share cold allocations.
+            drop(dispatcher);
+            if let Some(store) = store
+                && let Err(error) = store.close()
+            {
+                status = ExitCode::FAILURE;
+                let _ = writeln!(
+                    io::stderr(),
+                    "{}: session spill shutdown failed",
+                    error.code()
+                );
+            }
+        }
+        status
     }
 
     pub fn dispatch(&mut self, session: &str, tool: &str, args: &str) -> String {
@@ -479,12 +500,62 @@ impl Dispatcher {
         let topic = topic.unwrap_or("core");
         match topic {
             "core" => self.core_json(),
+            "history" => self.history_json(),
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
             "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1, gs-spz-v1 or obj-bundle-v1"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
-            "errors" => r#"{"ok":true,"topic":"errors","codes":["bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","roundtrip_mismatch","history_conflict"]}"#.into(),
+            "errors" => r#"{"ok":true,"topic":"errors","codes":["bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","cold_quota","cancelled","roundtrip_mismatch","history_conflict"]}"#.into(),
             _ => format!("{{\"ok\":true,\"topic\":{:?},\"commands\":{}}}", topic, command_names(topic)),
         }
+    }
+
+    fn history_json(&self) -> String {
+        let Some(store) = &self.store else {
+            return r#"{"ok":true,"topic":"history","loaded":false}"#.into();
+        };
+        let root = store.snapshot();
+        let stats = store.spill_stats();
+        let h = store.history_stats();
+        let disk = stats.disk;
+        let tx = root
+            .tx_id()
+            .map_or_else(|| "null".into(), |t| quote(&t.to_string()));
+        let error = stats
+            .error
+            .map_or_else(|| "null".into(), |e| quote(e.code()));
+        let guidance = stats
+            .error
+            .map_or_else(|| "null".into(), |e| quote(recovery(e.code())));
+        format!(
+            concat!(
+                r#"{{"ok":true,"topic":"history","loaded":true,"rev":{},"tx":{},"undo":{},"redo":{},"#,
+                r#""hot_undo":{},"hot_redo":{},"cold_undo":{},"cold_redo":{},"failed":{},"cold_failed":{},"#,
+                r#""pending_pages":{},"writes":{},"restores":{},"error":{},"recovery":{},"cleanup_error":{},"#,
+                r#""disk":{{"limit":{},"reserved":{},"live":{},"peak":{}}}}}"#
+            ),
+            root.state().rev(),
+            tx,
+            root.undo_len(),
+            root.redo_len(),
+            h.hot_undo,
+            h.hot_redo,
+            h.cold_undo,
+            h.cold_redo,
+            h.failed,
+            h.cold_failed,
+            stats.pending_pages,
+            stats.writes,
+            stats.restores,
+            error,
+            guidance,
+            stats
+                .cleanup_error
+                .map_or_else(|| "null".into(), |e| quote(e.code())),
+            disk.limit,
+            disk.reserved,
+            disk.live,
+            disk.peak,
+        )
     }
 
     fn core_json(&self) -> String {
@@ -565,6 +636,14 @@ impl Dispatcher {
             .or_else(|| loaded.as_ref().map(|loaded| &loaded.store))
             .expect("loaded store");
         let root = store.snapshot();
+        // A fresh edit retries a previously failed background write. Keep
+        // the original error visible to inspect and to all key replays.
+        if store.spill_stats().error.is_some() {
+            store.retry_spills();
+            if let Err(error) = store.flush_spills() {
+                return error_receipt(error.code(), 1);
+            }
+        }
         // Resolve each target once against the entry root. Both the
         // transaction and the step executor must use the same handles.
         let mut effective = Vec::with_capacity(plan.steps().len());
@@ -1005,7 +1084,7 @@ impl Dispatcher {
             let _ = store.interrupt(&self.session, key, energon_domain::Interrupt::Cancel);
             return self.status_body(Status::Rejected(batch.cancel()), plan.steps().len());
         }
-        let status = batch.commit(progress.changed);
+        let status = batch.commit_with_cancel(progress.changed, token);
         if status.committed().is_none() && !matches!(status, Status::Unchanged(_)) {
             return self.status_body(status, 1);
         }
@@ -1275,8 +1354,29 @@ impl Dispatcher {
         } else {
             Direction::Undo
         };
-        let status = store.tx_request(&self.session, key, direction, head_id);
-        self.status_body(status, 1)
+        let token = self.controls.register(&self.session, key);
+        let _active = ActiveRequest {
+            controls: Arc::clone(&self.controls),
+            session: self.session.clone(),
+            key: key.to_owned(),
+        };
+        let status =
+            store.tx_request_with_cancel(&self.session, key, direction, head_id, Some(token));
+        // The dispatcher owns this session exclusively, and replays return
+        // the original serialized receipt before entering tx.
+        let report = status
+            .committed()
+            .and_then(|c| c.recovery)
+            .unwrap_or_else(|| store.history_stats().last);
+        let mut body = self.status_body(status, 1);
+        body.pop();
+        body.push_str(&format!(
+            r#","source":"{}","cold_pages":{},"verified_pages":{}}}"#,
+            report.source(),
+            report.attempted,
+            report.verified
+        ));
+        body
     }
 
     fn publish(
@@ -2457,11 +2557,14 @@ pub fn run_cli(name: &str) -> ExitCode {
             let input = rest.unwrap_or_else(|| "{}".into());
             let mut d = Hub::default();
             println!("{}", d.dispatch("u1", command, &input));
-            ExitCode::SUCCESS
+            d.close()
         }
         (None, None) => cli_jsonl(),
         _ => {
-            eprintln!("Usage: {name} --version | --self-check | [inspect|eval|tx|output] JSON");
+            let _ = writeln!(
+                io::stderr(),
+                "Usage: {name} --version | --self-check | [inspect|eval|tx|output] JSON"
+            );
             ExitCode::FAILURE
         }
     }
@@ -2505,7 +2608,7 @@ fn serve(reply: fn(&mut Hub, &str) -> String, mcp: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    ExitCode::SUCCESS
+    hub.close()
 }
 
 /// Transport controls are deliberately outside the four-tool registry. CLI
@@ -2742,6 +2845,16 @@ fn recovery(code: &str) -> &'static str {
         "assert_failed" => "inspect witness and revise the assertion",
         "key_conflict" => "inspect the original receipt and choose a new key",
         "resource_limit" => "reduce the plan or available budget",
+        "cold_quota" => {
+            "inspect history and free session quota explicitly before retrying with a new key"
+        }
+        "cold_corrupt" => {
+            "restore the verified cold block from a trusted copy before retrying with a new key"
+        }
+        "cold_io" => {
+            "restore the missing block or free disk space and check access before retrying with a new key"
+        }
+        "cancelled" => "inspect the original receipt and head before retrying with a new key",
         "empty_selection" => "inspect the selection and choose a non-empty target",
         "history_conflict" => "inspect the current history head and retry with a new key",
         "io_failed" | "roundtrip_mismatch" => "inspect the output path and retry with a new key",

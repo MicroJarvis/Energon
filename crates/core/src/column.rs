@@ -8,7 +8,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -131,11 +131,16 @@ impl<T: Scalar> Allocation<T> {
 pub(crate) struct ColdPage {
     path: PathBuf,
     checksum: u64,
+    lease: crate::quota::Lease,
+    alias: Option<PathBuf>,
 }
 
 impl Drop for ColdPage {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if !self.path.as_os_str().is_empty() {
+            self.lease
+                .remove(std::mem::take(&mut self.path), self.alias.take());
+        }
     }
 }
 
@@ -146,40 +151,83 @@ fn checksum(bytes: &[u8]) -> u64 {
 }
 
 impl ColdPage {
-    // The file is private until installed into a Slot. Exclusive creation
-    // avoids both truncating a stranger's file and rename-overwrite races.
+    // Same-volume, exclusive publication. A hard link aliases the verified
+    // inode without copying or replacing an existing destination.
     pub(crate) fn write(
         directory: &Path,
         bytes: &[u8],
-        #[cfg(test)] hook: &dyn Fn(&Path, bool) -> Result<(), StorageError>,
+        mut lease: crate::quota::Lease,
+        #[cfg(test)] hook: &dyn Fn(&Path, bool) -> std::io::Result<()>,
     ) -> Result<Self, StorageError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(directory).map_err(|_| StorageError::ColdIo)?;
+        if bytes.len() != PAGE_BYTES {
+            return Err(StorageError::ColdCorrupt);
+        }
+        let io = |_| StorageError::ColdIo;
+        // The queued lease owns any exchanged block. Never create a
+        // staging file until its previous payload is gone.
+        lease.retire_backing()?;
+        fs::create_dir_all(directory).map_err(io)?;
         let (path, mut file) = loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = directory.join(format!("energon-{}-{id}.cold", std::process::id()));
+            let path = directory.join(format!("energon-{}-{id}.part", std::process::id()));
+            if path.with_extension("cold").try_exists().map_err(io)? {
+                continue;
+            }
             match File::create_new(&path) {
                 Ok(file) => break (path, file),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return Err(StorageError::ColdIo),
+                Err(e) => return Err(io(e)),
             }
         };
-        let cold = Self {
+        let mut cold = Self {
             path,
             checksum: checksum(bytes),
+            lease,
+            alias: None,
         };
+        let (first, rest) = bytes.split_at(PAGE_BYTES / 2);
+        file.write_all(first).map_err(io)?;
         #[cfg(test)]
-        hook(&cold.path, false)?;
-        file.write_all(bytes)
+        hook(&cold.path, false).map_err(io)?;
+        file.write_all(rest)
             .and_then(|()| file.sync_all())
-            .map_err(|_| StorageError::ColdIo)?;
+            .map_err(io)?;
         drop(file);
         #[cfg(test)]
-        hook(&cold.path, true)?;
+        hook(&cold.path, true).map_err(io)?;
         if cold.bytes()? != bytes {
             return Err(StorageError::ColdCorrupt);
         }
+        let published = cold.path.with_extension("cold");
+        fs::hard_link(&cold.path, &published).map_err(io)?;
+        if let Err(error) = fs::remove_file(&cold.path) {
+            cold.alias = Some(published);
+            return Err(io(error));
+        }
+        cold.path = published;
         Ok(cold)
+    }
+
+    // Keep a valid, named cold file throughout preparation. A same-directory
+    // rename atomically vacates the old name without pinning an open inode.
+    // The slot lock and Arc::get_mut exclude both readers and detached COW.
+    pub(crate) fn relocate(&mut self, to: PathBuf) -> Result<PathBuf, StorageError> {
+        let next = self.lease.relocate(&self.path, to)?;
+        Ok(std::mem::replace(&mut self.path, next))
+    }
+
+    pub(crate) fn prepare_exchange(&mut self) -> Result<PathBuf, StorageError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = self
+            .path
+            .with_file_name(format!("energon-{}-exchange-{id}.cold", std::process::id()));
+        self.relocate(path)
+    }
+
+    pub(crate) fn transfer(&mut self) -> crate::quota::Lease {
+        self.lease.transfer(std::mem::take(&mut self.path))
     }
 
     fn bytes(&self) -> Result<Vec<u8>, StorageError> {
@@ -204,7 +252,33 @@ impl ColdPage {
 }
 
 pub(crate) type WeakPage = Weak<dyn Frame>;
-pub(crate) type Install = Box<dyn FnOnce()>;
+// Staging keeps the slot locked until either abort or install. Both
+// snapshot reads and detached COW allocations clone the Arc under this
+// same lock. A previously cloned Arc also prevents exclusive access.
+pub(crate) trait Staged {
+    fn exclusive(&mut self) -> Option<&mut ColdPage>;
+    fn install(self: Box<Self>, counter: &Arc<AtomicUsize>);
+}
+
+struct Restore<'a, T> {
+    slot: MutexGuard<'a, Slot<T>>,
+    page: Box<Page<T>>,
+}
+
+impl<T> Staged for Restore<'_, T> {
+    fn exclusive(&mut self) -> Option<&mut ColdPage> {
+        match &mut self.slot.data {
+            PageData::Cold(cold) => Arc::get_mut(cold),
+            PageData::Hot(_) => None,
+        }
+    }
+
+    fn install(mut self: Box<Self>, counter: &Arc<AtomicUsize>) {
+        self.slot.data = PageData::Hot(self.page);
+        counter.fetch_add(PAGE_BYTES, Ordering::Relaxed);
+        self.slot.charge.0.push(Arc::downgrade(counter));
+    }
+}
 
 pub(crate) trait Frame: Send + Sync {
     fn hot(&self) -> bool;
@@ -212,7 +286,7 @@ pub(crate) trait Frame: Send + Sync {
     fn encode(&self) -> Option<Vec<u8>>;
     fn evict(&self, cold: ColdPage) -> bool;
     fn verify(&self) -> Result<(), StorageError>;
-    fn stage(self: Arc<Self>, counter: &Arc<AtomicUsize>) -> Result<Install, StorageError>;
+    fn stage(&self) -> Result<Box<dyn Staged + '_>, StorageError>;
     fn register(&self, counter: &Arc<AtomicUsize>) -> bool;
     fn unregister(&self, counter: &Arc<AtomicUsize>);
 }
@@ -237,13 +311,14 @@ impl<T: Scalar> Frame for Allocation<T> {
         }
         Some(bytes)
     }
-    fn evict(&self, cold: ColdPage) -> bool {
+    fn evict(&self, mut cold: ColdPage) -> bool {
         let mut slot = self.0.lock().unwrap();
         // A different session may have registered this page during I/O.
         slot.charge.0.retain(|w| w.strong_count() != 0);
         if slot.charge.0.len() != 1 || !matches!(slot.data, PageData::Hot(_)) {
             return false;
         }
+        cold.lease.publish();
         slot.data = PageData::Cold(Arc::new(cold));
         slot.charge = Charge::default();
         true
@@ -254,21 +329,13 @@ impl<T: Scalar> Frame for Allocation<T> {
         }
         Ok(())
     }
-    fn stage(self: Arc<Self>, counter: &Arc<AtomicUsize>) -> Result<Install, StorageError> {
-        let page = {
-            let slot = self.0.lock().unwrap();
-            let PageData::Cold(cold) = &slot.data else {
-                unreachable!()
-            };
-            cold.decode::<T>()?
+    fn stage(&self) -> Result<Box<dyn Staged + '_>, StorageError> {
+        let slot = self.0.lock().map_err(|_| StorageError::ColdIo)?;
+        let PageData::Cold(cold) = &slot.data else {
+            return Err(StorageError::ColdIo);
         };
-        let counter = counter.clone();
-        Ok(Box::new(move || {
-            let mut slot = self.0.lock().unwrap();
-            slot.data = PageData::Hot(page);
-            counter.fetch_add(PAGE_BYTES, Ordering::Relaxed);
-            slot.charge.0.push(Arc::downgrade(&counter));
-        }))
+        let page = cold.decode::<T>()?;
+        Ok(Box::new(Restore { slot, page }))
     }
     fn register(&self, counter: &Arc<AtomicUsize>) -> bool {
         let mut slot = self.0.lock().unwrap();
