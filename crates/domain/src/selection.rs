@@ -134,6 +134,19 @@ impl FrozenSelection {
         (self.binding.data, self.binding.topology_rev) == mesh.stamp.revisions()
     }
 
+    /// Return both terms of a fraction from the same mesh version.
+    pub fn mesh_counts(&self, mesh: &Mesh) -> Result<(usize, usize)> {
+        if !self.matches_mesh(mesh) {
+            return Err(SelectionError::StaleSelection);
+        }
+        let rows = match self.binding.domain {
+            Domain::Vertex => mesh.vertices(),
+            Domain::Face => mesh.faces(),
+            _ => return Err(SelectionError::InvalidDomain),
+        };
+        Ok((self.members.len(), rows.count()?))
+    }
+
     pub fn binding(&self) -> Binding {
         self.binding
     }
@@ -181,7 +194,15 @@ pub struct SelectionIndex<'a> {
 
 impl<'a> SelectionIndex<'a> {
     pub fn new(scene: &'a Scene, id: ObjectHandle, domain: Domain) -> Result<Self> {
-        let object = scene.get(id)?;
+        Self::from_object(scene, id, domain, scene.get(id)?)
+    }
+
+    fn from_object(
+        scene: &'a Scene,
+        id: ObjectHandle,
+        domain: Domain,
+        object: &'a Object<Mesh, Gaussians>,
+    ) -> Result<Self> {
         let (stamp, rows, count) = match (object, domain) {
             (Object::Mesh(m), Domain::Vertex | Domain::Component) => {
                 (m.stamp, m.vertices(), m.columns().positions[0].len())
@@ -220,6 +241,39 @@ impl<'a> SelectionIndex<'a> {
         index.root = Some(root);
         index.binding.rev = index.revision(id)?;
         Ok(index)
+    }
+
+    pub fn preview_mesh_draft(
+        &self,
+        mesh: &Mesh,
+        predicate: &Predicate,
+    ) -> Result<FrozenSelection> {
+        self.with_mesh_draft(mesh, |draft| draft.preview(predicate))
+    }
+
+    /// Preview, validate or rebind against the exact working copy. Preserve
+    /// the published read dependencies, including any view and occluders,
+    /// but derive rows, data and topology tickets from the draft.
+    pub fn with_mesh_draft<T>(
+        &self,
+        mesh: &Mesh,
+        query: impl FnOnce(&mut SelectionIndex<'_>) -> Result<T>,
+    ) -> Result<T> {
+        if !matches!(self.object, Object::Mesh(_)) {
+            return Err(SelectionError::InvalidPredicate);
+        }
+        let object = Object::Mesh(mesh.clone());
+        let mut index = SelectionIndex::from_object(
+            self.scene,
+            self.binding.object,
+            self.binding.domain,
+            &object,
+        )?;
+        index.binding.session = self.binding.session;
+        index.binding.rev = self.binding.rev;
+        index.root = self.root;
+        index.screen.clone_from(&self.screen);
+        query(&mut index)
     }
 
     pub fn binding(&self) -> Binding {
@@ -292,6 +346,19 @@ impl<'a> SelectionIndex<'a> {
         Ok(())
     }
 
+    // A matching topology ticket proves stable IDs. Also check each
+    // selected mesh row before using that proof on a working version.
+    fn check_mesh_members(&self, s: &FrozenSelection) -> Result<()> {
+        if matches!(self.object, Object::Mesh(_)) {
+            for row in s.members.iter() {
+                if row >= self.limit || !self.rows.is_active(row)? {
+                    return Err(SelectionError::AmbiguousMapping);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate<'s>(&self, s: &'s FrozenSelection) -> Result<&'s Members> {
         self.check_scope(s)?;
         if s.binding.topology_rev != self.binding.topology_rev {
@@ -300,6 +367,7 @@ impl<'a> SelectionIndex<'a> {
         if s.binding != self.binding {
             return Err(SelectionError::StaleSelection);
         }
+        self.check_mesh_members(s)?;
         Ok(&s.members)
     }
 

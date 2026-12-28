@@ -5,6 +5,7 @@ mod mesh_clip;
 mod mesh_health;
 mod mesh_repair;
 mod mesh_samples;
+mod mesh_simplify;
 
 use crate::{
     condition::{Evidence, Reading},
@@ -33,7 +34,7 @@ use energon_domain::obj::{ObjBundle, read_obj_bundle};
 use energon_domain::output::{At, FileState, Format, Readback};
 use energon_domain::selection::{
     Attribute, Comparison as SelectionComparison, Domain as SelectionDomain, FrozenSelection,
-    Predicate, SelectionIndex, View,
+    Predicate, SelectionError, SelectionIndex, View,
 };
 use energon_domain::{
     Axis, Direction, Editor, GaussianPlyDocument, GaussianPlyImportOptions, LocalTintConfig,
@@ -131,6 +132,7 @@ pub struct Dispatcher {
     clip_maps: HashMap<String, String>,
     remesh_reports: HashMap<String, String>,
     repair_maps: HashMap<String, String>,
+    simplify_maps: HashMap<String, String>,
     next_selection: u64,
     controls: Arc<ControlRegistry>,
     budget_bytes: usize,
@@ -326,6 +328,7 @@ impl Dispatcher {
             clip_maps: HashMap::new(),
             remesh_reports: HashMap::new(),
             repair_maps: HashMap::new(),
+            simplify_maps: HashMap::new(),
             next_selection: 1,
             controls,
             budget_bytes,
@@ -503,6 +506,16 @@ impl Dispatcher {
                     .unwrap_or_else(|| error_receipt("bad_args", 1)),
             };
         }
+        if topic == Some("mesh.simplify") {
+            return match id {
+                None => mesh_simplify::HELP.into(),
+                Some(key) => self
+                    .simplify_maps
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| error_receipt("bad_args", 1)),
+            };
+        }
         if topic == Some(registry::MESH_HEALTH) {
             return mesh_health::inspect(
                 self.store.as_ref(),
@@ -529,7 +542,7 @@ impl Dispatcher {
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
             "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1, gs-spz-v1 or obj-bundle-v1"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
-            "errors" => r#"{"ok":true,"topic":"errors","codes":["bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","cold_quota","cancelled","roundtrip_mismatch","history_conflict"]}"#.into(),
+            "errors" => r#"{"ok":true,"topic":"errors","codes":["target_conflict","bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","cold_quota","cancelled","roundtrip_mismatch","history_conflict"]}"#.into(),
             _ => format!("{{\"ok\":true,\"topic\":{:?},\"commands\":{}}}", topic, command_names(topic)),
         }
     }
@@ -639,7 +652,6 @@ impl Dispatcher {
         let mut saw_operation = false;
         for (i, step) in plan.steps().iter().enumerate() {
             match step.command.op {
-                Op::Simplify => return error_receipt("unsupported", i + 1),
                 Op::Load | Op::LoadWorld if saw_operation || self.store.is_some() => {
                     return error_receipt("unsupported", i + 1);
                 }
@@ -720,6 +732,9 @@ impl Dispatcher {
         let mut clips = mesh_clip::Receipts::default();
         let mut remeshes = Vec::new();
         let mut repairs = mesh_repair::Receipts::default();
+        let mut simplifications = mesh_simplify::Receipts::default();
+        let mut conflict = false;
+        let mut drafts = HashMap::<_, energon_domain::Mesh>::new();
         let mut clamped = None;
         for (index, (step, target)) in plan.steps().iter().zip(effective).enumerate() {
             let step_number = index + 1;
@@ -730,6 +745,21 @@ impl Dispatcher {
             if matches!(target, Step::On(..)) || skip > 0 {
                 if let Step::On(handle, _) = target {
                     current = Some(handle);
+                    progress.mesh_counts = match drafts.get(&handle) {
+                        Some(mesh) => match (mesh.vertices().count(), mesh.faces().count()) {
+                            (Ok(v), Ok(f)) => Some((v as u64, f as u64)),
+                            (Err(e), _) | (_, Err(e)) => {
+                                return error_receipt_scene(
+                                    Status::Rejected(batch.cancel())
+                                        .scene()
+                                        .unwrap_or("aborted"),
+                                    e.code(),
+                                    step_number,
+                                );
+                            }
+                        },
+                        None => None,
+                    };
                     selection = None;
                 } else {
                     skip -= 1;
@@ -769,9 +799,9 @@ impl Dispatcher {
                             handle,
                             metric.name,
                             selection.as_ref(),
+                            drafts.get(&handle),
                             progress,
-                            *cmp,
-                            limit,
+                            (*cmp, limit),
                         ),
                     };
                     Ok(())
@@ -810,6 +840,7 @@ impl Dispatcher {
                         | Op::Repair
                         | Op::Orient
                         | Op::Remesh
+                        | Op::Simplify
                         | Op::Delete
                 )
             {
@@ -822,7 +853,7 @@ impl Dispatcher {
                 let result = if step.command.op == Op::Floaters {
                     floaters(&root, handle, step)
                 } else {
-                    make_selection(&root, handle, step).map(|f| (f, 0))
+                    make_selection(&root, handle, step, drafts.get(&handle)).map(|f| (f, 0))
                 };
                 let (frozen, protected) = match result {
                     Ok(result) => result,
@@ -840,17 +871,19 @@ impl Dispatcher {
                     .short_id(handle)
                     .expect("resolved target");
                 let id = format!("s{}", self.next_selection + pending.len() as u64);
-                let n = frozen.members().len();
-                let active = match selection_count(&root, handle, &frozen) {
-                    Ok(n) => n,
-                    Err(code) => {
-                        return error_receipt_scene(
-                            Status::Rejected(batch.cancel()).scene().unwrap(),
-                            code,
-                            step_number,
-                        );
-                    }
-                };
+                let (n, active) =
+                    match selection_counts(&root, handle, drafts.get(&handle), &frozen) {
+                        Ok(counts) => counts,
+                        Err(code) => {
+                            return error_receipt_scene(
+                                Status::Rejected(batch.cancel())
+                                    .scene()
+                                    .unwrap_or("aborted"),
+                                code.as_str(),
+                                step_number,
+                            );
+                        }
+                    };
                 let fraction = if active == 0 {
                     "null".into()
                 } else {
@@ -896,42 +929,49 @@ impl Dispatcher {
                         Err(_) => return error_receipt("stale_rev", step_number),
                     };
                 }
-                if step.command.op == Op::Rebind {
-                    // A rebind is a proof request. It must use the domain
-                    // mapping verifier instead of silently treating an old
-                    // physical row list as current. This preserves the
-                    // distinction between a stale `use` and an ambiguous
-                    // topology mapping.
-                    let rebound = indexer.rebind(&entry.frozen).map_err(|error| match error {
-                        energon_domain::selection::SelectionError::Storage(e) => e.code(),
-                        energon_domain::selection::SelectionError::AmbiguousMapping => {
-                            "ambiguous_mapping"
+                let rebind = step.command.op == Op::Rebind;
+                let resolve = |index: &mut SelectionIndex<'_>| {
+                    if rebind {
+                        // A changed topology needs an explicit bijection. A
+                        // collapse map cannot prove one, even if the survivor
+                        // still has the same physical row.
+                        index.rebind(&entry.frozen).map(|r| r.selection)
+                    } else {
+                        if entry.source_scene != root.state().rev() && entry.frozen.view().is_none()
+                        {
+                            return Err(SelectionError::StaleSelection);
                         }
-                        energon_domain::selection::SelectionError::StaleView => "stale_view",
-                        energon_domain::selection::SelectionError::StaleTopology
-                        | energon_domain::selection::SelectionError::StaleSelection
-                        | energon_domain::selection::SelectionError::StaleRev => "stale_selection",
-                        _ => "bad_args",
-                    });
-                    let rebound = match rebound {
-                        Ok(rebound) => rebound,
-                        Err(code) => return error_receipt(code, step_number),
-                    };
-                    selection = Some(rebound.selection);
-                } else {
-                    if entry.source_scene != root.state().rev() && entry.frozen.view().is_none() {
-                        return error_receipt("stale_selection", step_number);
+                        index.validate(&entry.frozen)?;
+                        Ok(entry.frozen.clone())
                     }
-                    if let Err(error) = indexer.validate(&entry.frozen) {
+                };
+                let result = match drafts.get(&handle) {
+                    Some(mesh) => indexer.with_mesh_draft(mesh, resolve),
+                    None => resolve(&mut indexer),
+                };
+                selection = match result {
+                    Ok(frozen) => Some(frozen),
+                    Err(error) => {
                         let code = match error {
-                            energon_domain::selection::SelectionError::StaleView => "stale_view",
-                            energon_domain::selection::SelectionError::StaleRev => "stale_rev",
-                            _ => "stale_selection",
+                            SelectionError::Storage(e) => e.code(),
+                            SelectionError::AmbiguousMapping if rebind => "ambiguous_mapping",
+                            SelectionError::StaleView => "stale_view",
+                            SelectionError::StaleRev if !rebind => "stale_rev",
+                            SelectionError::StaleTopology
+                            | SelectionError::StaleSelection
+                            | SelectionError::StaleRev
+                            | SelectionError::AmbiguousMapping => "stale_selection",
+                            _ => "bad_args",
                         };
-                        return error_receipt(code, step_number);
+                        return error_receipt_scene(
+                            Status::Rejected(batch.cancel())
+                                .scene()
+                                .unwrap_or("aborted"),
+                            code,
+                            step_number,
+                        );
                     }
-                    selection = Some(entry.frozen.clone());
-                }
+                };
             }
             // Dynamic and guarded selections are known only on the executed
             // path. Let the draft report whether earlier writes rolled back.
@@ -939,7 +979,9 @@ impl Dispatcher {
                 && (matches!(
                     step.command.op,
                     Op::ClipBox | Op::CropWorldBox | Op::SoftClip | Op::Repair
-                ) || (step.command.op == Op::Delete && active.members().is_empty()))
+                ) || (step.command.op == Op::MoveSelectionX
+                    && active.binding().domain != SelectionDomain::Vertex)
+                    || (step.command.op == Op::Delete && active.members().is_empty()))
             {
                 let code = if active.members().is_empty() {
                     plan::Code::EmptySelection
@@ -1088,6 +1130,7 @@ impl Dispatcher {
                         };
                         let report = editor.edit_mesh(|mesh| orient_mesh(mesh, scope))?;
                         progress.changed += report.flipped_faces.len() as u64;
+                        drafts.insert(handle, editor.mesh()?);
                         repairs.push_orientation(step_number, report);
                         Ok(())
                     } else if step.command.op == Op::Remesh {
@@ -1098,17 +1141,47 @@ impl Dispatcher {
                             .as_ref()
                             .ok_or(energon_domain::Fault::EmptySelection)?;
                         let report = editor.edit_mesh(|mesh| {
-                            energon_domain::mesh_remesh::remesh_selection(mesh, frozen, *length)
+                            energon_domain::mesh_remesh::remesh_selection(
+                                drafts.get(&handle).unwrap_or(mesh),
+                                frozen,
+                                *length,
+                            )
                         })?;
                         let draft = editor.mesh()?;
                         progress.mesh_counts = Some((
                             draft.vertices().count()? as u64,
                             draft.faces().count()? as u64,
                         ));
+                        drafts.insert(handle, draft);
                         progress.changed += report.changed() as u64;
                         progress.remeshed |= report.changed() > 0;
                         remeshes.push(remesh_summary(step_number, report));
                         preview = None;
+                        Ok(())
+                    } else if let (Op::Simplify, [A::Count(target)]) =
+                        (step.command.op, step.args.as_slice())
+                    {
+                        let report = editor.edit_mesh(|mesh| {
+                            // Applying scalar patches again creates a fresh data ticket.
+                            // Use the exact materialization that select inspected.
+                            energon_domain::mesh_simplify::simplify(
+                                drafts.get(&handle).unwrap_or(mesh),
+                                *target as u32,
+                                selection.as_ref(),
+                            )
+                        })?;
+                        conflict = report.conflict();
+                        progress.changed += report.changed() as u64;
+                        simplifications.push(step_number, report);
+                        if conflict {
+                            return Err(energon_domain::Fault::AssertFailed);
+                        }
+                        let draft = editor.mesh()?;
+                        progress.mesh_counts = Some((
+                            draft.vertices().count()? as u64,
+                            draft.faces().count()? as u64,
+                        ));
+                        drafts.insert(handle, draft);
                         Ok(())
                     } else if step.command.op == Op::Repair {
                         let report = editor.edit_mesh(|mesh| {
@@ -1123,6 +1196,7 @@ impl Dispatcher {
                             draft.faces().count()? as u64,
                         ));
                         progress.changed += report.changed_count() as u64;
+                        drafts.insert(handle, draft);
                         repairs.push(step_number, report);
                         Ok(())
                     } else if let [A::Point(lo), A::Point(hi)] = step.args.as_slice() {
@@ -1132,10 +1206,15 @@ impl Dispatcher {
                         progress.changed += report.changed() as u64;
                         progress.mesh_counts =
                             Some((report.vertices as u64, report.face_sources.len() as u64));
+                        drafts.insert(handle, editor.mesh()?);
                         clips.push(step_number, report);
                         Ok(())
                     } else {
-                        execute_real_step(editor, step, handle, selection.as_ref(), &root)
+                        execute_real_step(editor, step, handle, selection.as_ref(), &root)?;
+                        if matches!(step.command.op, Op::MoveX | Op::MoveSelectionX) {
+                            drafts.insert(handle, editor.mesh()?);
+                        }
+                        Ok(())
                     }
                 })
             };
@@ -1178,6 +1257,17 @@ impl Dispatcher {
                 }
                 Err(failure) => {
                     let step = failure.step;
+                    if conflict && failure.fault == energon_domain::Fault::AssertFailed {
+                        if let Some(diag) = simplifications.diagnostic(false) {
+                            self.simplify_maps.insert(key.into(), diag);
+                        }
+                        let scene = Status::Rejected(failure).scene().unwrap_or("aborted");
+                        return simplifications.attach(error_receipt_scene(
+                            scene,
+                            "target_conflict",
+                            step,
+                        ));
+                    }
                     let body = self.status_body(Status::Rejected(failure), step);
                     return body;
                 }
@@ -1226,21 +1316,25 @@ impl Dispatcher {
         if let Some(map) = repairs.mapping() {
             self.repair_maps.insert(key.into(), map);
         }
+        if let Some(diag) = simplifications.diagnostic(true) {
+            self.simplify_maps.insert(key.into(), diag);
+        }
+        let attach = |body| simplifications.attach(repairs.attach(clips.attach(body)));
         let Some(commit) = status.committed() else {
             if let Some(preview) = preview {
-                return repairs.attach(preview);
+                return attach(preview);
             }
             if output.is_some()
                 && let Status::Unchanged(reason) = status
             {
-                return repairs.attach(clips.attach(format!(
+                return attach(format!(
                     r#"{{"ok":true,"scene":"unchanged","changed":0,"why":"{reason:?}"}}"#
-                )));
+                ));
             }
-            return repairs.attach(clips.attach(self.status_body(status, 1)));
+            return attach(self.status_body(status, 1));
         };
         let Some(child) = output else {
-            let mut body = repairs.attach(clips.attach(self.status_body(status, 1)));
+            let mut body = attach(self.status_body(status, 1));
             if let Some(count) = clamped {
                 body.insert_str(body.len() - 1, &format!(r#","clamped_red":{count}"#));
             }
@@ -1272,7 +1366,7 @@ impl Dispatcher {
                 verify: child.verify,
             },
         });
-        repairs.attach(clips.attach(combine(self.status_body(status, 1), result)))
+        attach(combine(self.status_body(status, 1), result))
     }
 
     fn load_asset(
@@ -2143,9 +2237,9 @@ fn floaters(
         handle,
         "fraction",
         Some(preview.selection()),
+        None,
         Progress::default(),
-        Comparison::Le,
-        limit,
+        (Comparison::Le, limit),
     )
     .map_err(|e| e.as_str())?
     {
@@ -2161,6 +2255,7 @@ fn make_selection(
     root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
     step: &plan::Step,
+    draft: Option<&energon_domain::Mesh>,
 ) -> Result<FrozenSelection, &'static str> {
     let [A::Domain(domain), A::Predicate { field, cmp, value }] = step.args.as_slice() else {
         return Err("bad_args");
@@ -2171,8 +2266,9 @@ fn make_selection(
         registry::Domain::Splat => SelectionDomain::Gaussian,
         registry::Domain::Edge => return Err("unsupported"),
     };
-    let mut index = SelectionIndex::at(root, handle, domain).map_err(|_| "bad_args")?;
+    let mut index = SelectionIndex::at(root, handle, domain).map_err(selection_error_code)?;
     let attribute = match (field.as_str(), domain) {
+        ("row", SelectionDomain::Face) => Attribute::Row,
         ("opacity", SelectionDomain::Gaussian) => Attribute::Opacity,
         ("x", SelectionDomain::Vertex | SelectionDomain::Component | SelectionDomain::Face) => {
             Attribute::Position(Axis::X)
@@ -2193,9 +2289,12 @@ fn make_selection(
         Comparison::Gt => SelectionComparison::Gt,
         Comparison::Ge => SelectionComparison::Ge,
     };
-    index
-        .preview(&Predicate::Compare(attribute, cmp, *value))
-        .map_err(selection_error_code)
+    let predicate = Predicate::Compare(attribute, cmp, *value);
+    match draft {
+        Some(mesh) => index.preview_mesh_draft(mesh, &predicate),
+        None => index.preview(&predicate),
+    }
+    .map_err(selection_error_code)
 }
 
 // D4 has one loaded object. A deletion counts only after every frozen
@@ -2483,9 +2582,9 @@ fn satisfies(
     handle: energon_domain::selection::ObjectHandle,
     name: &str,
     selection: Option<&FrozenSelection>,
+    draft: Option<&energon_domain::Mesh>,
     progress: Progress,
-    cmp: Comparison,
-    limit: &A,
+    (cmp, limit): (Comparison, &A),
 ) -> Check<bool> {
     use plan::Code::{BadArgs, Unsupported};
     let object = root.state().objects().get(handle).map_err(|_| BadArgs)?;
@@ -2537,35 +2636,44 @@ fn satisfies(
             numerator: progress.deleted,
             denominator: count,
         },
-        ("fraction", Object::Mesh(mesh))
-            if selection.is_some_and(|s| s.binding().domain == SelectionDomain::Face) =>
-        {
+        ("fraction", _) => {
+            let (n, active) = selection_counts(root, handle, draft, selection.ok_or(BadArgs)?)?;
             Reading::Ratio {
-                numerator: selection.ok_or(BadArgs)?.members().len() as u64,
-                denominator: mesh.faces().count().map_err(plan::Code::Storage)? as u64,
+                numerator: n as u64,
+                denominator: active as u64,
             }
         }
-        ("fraction", _) => Reading::Ratio {
-            numerator: selection.ok_or(BadArgs)?.members().len() as u64,
-            denominator: count,
-        },
         _ => return Err(Unsupported),
     };
     Evidence::Exact(actual).satisfies(cmp, expected)
 }
 
-fn selection_count(
+fn selection_counts(
     root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
+    draft: Option<&energon_domain::Mesh>,
     selection: &FrozenSelection,
-) -> Result<usize, &'static str> {
-    if selection.binding().domain == SelectionDomain::Face {
-        let Object::Mesh(mesh) = root.state().objects().get(handle).map_err(|e| e.code())? else {
-            return Err("bad_args");
-        };
-        return mesh.faces().count().map_err(|e| e.code());
+) -> Check<(usize, usize)> {
+    use plan::Code::{BadArgs, StaleSelection, Storage};
+    if selection.binding().object != handle {
+        return Err(StaleSelection);
     }
-    live_count(root, handle)
+    match root.state().objects().get(handle).map_err(Storage)? {
+        Object::Mesh(mesh) => selection
+            .mesh_counts(draft.unwrap_or(mesh))
+            .map_err(|e| match e {
+                SelectionError::Storage(e) => Storage(e),
+                SelectionError::StaleSelection => StaleSelection,
+                _ => BadArgs,
+            }),
+        Object::Gaussians(_) => Ok((
+            selection.members().len(),
+            root.state()
+                .active_count(handle)
+                .map_err(Storage)?
+                .ok_or(BadArgs)?,
+        )),
+    }
 }
 
 fn live_count(
@@ -2932,6 +3040,9 @@ fn recovery(code: &str) -> &'static str {
         "undefined_metric" => {
             "inspect coverage and repair invalid geometry before retrying with a new key"
         }
+        "target_conflict" => {
+            "inspect mesh.simplify with the eval key and choose a reachable target"
+        }
         "assert_failed" => "inspect witness and revise the assertion",
         "key_conflict" => "inspect the original receipt and choose a new key",
         "resource_limit" => "reduce the plan or available budget",
@@ -3195,7 +3306,7 @@ mod output_state_tests {
         let core = parse_value(&hub.dispatch("s", "inspect", "{}")).unwrap();
         let core = core.object().unwrap();
         assert_eq!(core["tools"].array().unwrap(), tools);
-        assert_eq!(core["registry"].text().unwrap(), "1.1");
+        assert_eq!(core["registry"].text(), Ok("1.2"));
         assert_eq!(
             core["protocol"],
             parse_value(r#"{"major":1,"minor":1}"#).unwrap()

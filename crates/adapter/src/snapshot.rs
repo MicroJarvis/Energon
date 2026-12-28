@@ -215,7 +215,9 @@ impl State {
                     scope = metric.scope;
                 }
                 A::Metres(_) | A::Point(_) if !target.units_known => return Err(UnitUnknown),
-                A::Predicate { field, .. } if field != "opacity" && !target.units_known => {
+                A::Predicate { field, .. }
+                    if field != "opacity" && field != "row" && !target.units_known =>
+                {
                     return Err(UnitUnknown);
                 }
                 A::Scope(s) => scope = *s,

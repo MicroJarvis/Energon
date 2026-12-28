@@ -3,6 +3,7 @@ pub mod clip;
 pub(crate) mod frame;
 pub mod remesh;
 pub mod repair;
+pub mod simplify;
 mod weld;
 
 pub use attributes::{Material, MaterialLibrary, MeshNode, MeshNodes, NO_MATERIAL, TextureRef};
@@ -66,10 +67,10 @@ pub struct Mesh {
     pub(crate) normals_edited: bool,
 }
 
-impl Asset for Mesh {
-    type Field = Field;
-
-    fn collect_pages<'a>(&'a self, pages: &mut HashSet<PageId<'a>>) {
+impl Mesh {
+    // Stable source/column/page order for verification. The transaction
+    // layer uses the same enumeration with a set for unique page billing.
+    fn extend_pages<'a>(&'a self, pages: &mut impl Extend<PageId<'a>>) {
         if let Some(obj) = &self.source.obj {
             obj.collect_pages(pages);
         }
@@ -99,6 +100,14 @@ impl Asset for Mesh {
         {
             pages.extend(col.page_ids());
         }
+    }
+}
+
+impl Asset for Mesh {
+    type Field = Field;
+
+    fn collect_pages<'a>(&'a self, pages: &mut HashSet<PageId<'a>>) {
+        self.extend_pages(pages);
     }
 
     fn active_rows(&self) -> &ActiveRows {

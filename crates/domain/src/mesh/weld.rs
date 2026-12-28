@@ -134,7 +134,7 @@ impl Mesh {
         Ok(WeldIndex { mesh: self, fans })
     }
 
-    fn seam_bits(&self, face: u32) -> Result<u32, StorageError> {
+    pub(super) fn seam_bits(&self, face: u32) -> Result<u32, StorageError> {
         Ok(self
             .marked
             .as_ref()

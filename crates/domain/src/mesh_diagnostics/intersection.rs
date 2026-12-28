@@ -1,5 +1,5 @@
 //! Closed triangles over the stored binary32 coordinates. No welding, offsets
-//! or rounded intersection points. Only non-degenerate faces enter this tree.
+//! or rounded intersection points. The edit tree can also index locked, indeterminate obstacles.
 use super::volume::orient_exact;
 
 type Point = [f32; 3];
@@ -30,12 +30,23 @@ pub(crate) struct Face {
     points: Triangle,
     bounds: Bounds,
     plane: Projection,
+    obstacle: bool,
 }
 
 impl Face {
     pub(crate) fn new(row: u32, ids: [u32; 3], points: Triangle) -> Option<Self> {
         let [a, b, c] = points;
         let plane = PLANES.into_iter().find(|plane| plane.side(a, b, c) != 0)?;
+        Some(Self::bounded(row, ids, points, Some(plane)))
+    }
+
+    // Degenerate input has no reliable plane. Keep its entire box as a
+    // conservative obstacle, allowing edits on disjoint parts of a mesh.
+    pub(crate) fn obstacle(row: u32, ids: [u32; 3], points: Triangle) -> Self {
+        Self::bounded(row, ids, points, None)
+    }
+
+    fn bounded(row: u32, ids: [u32; 3], points: Triangle, plane: Option<Projection>) -> Self {
         let mut bounds = Bounds {
             lo: points[0],
             hi: points[0],
@@ -43,13 +54,14 @@ impl Face {
         for p in &points[1..] {
             bounds.include(Bounds { lo: *p, hi: *p });
         }
-        Some(Self {
+        Self {
             row,
             ids,
             points,
             bounds,
-            plane,
-        })
+            plane: plane.unwrap_or(PLANES[0]),
+            obstacle: plane.is_none(),
+        }
     }
 }
 
@@ -259,6 +271,26 @@ fn filtered(det: f64, magnitude: f64) -> Option<i8> {
     }
 }
 
+// Exact zero filter for coplanar patches. Every finite binary32 coordinate
+// is an integer multiple of a power of two. Taking the smallest such
+// exponent per axis makes the determinant an integer multiple of their
+// product. If the entire error interval fits strictly between ±one unit,
+// the exact determinant is zero. Other cases still use integer bins.
+fn quantum(x: f32) -> i32 {
+    let bits = x.abs().to_bits();
+    if bits == 0 {
+        return 128;
+    }
+    let e = bits >> 23;
+    let significand = (bits & 0x7f_ffff) | (u32::from(e != 0) << 23);
+    e.max(1) as i32 - 150 + significand.trailing_zeros() as i32
+}
+
+fn certified_zero(det: f64, magnitude: f64, exponent: i32) -> bool {
+    let unit = f64::from_bits(((1023 + exponent) as u64) << 52);
+    det.abs() + 32. * f64::EPSILON * magnitude < unit
+}
+
 pub(crate) fn orient([a, b, c]: Triangle, d: Point) -> i8 {
     if (0..3).any(|i| a[i] == d[i] && b[i] == d[i] && c[i] == d[i]) {
         return 0;
@@ -274,7 +306,21 @@ pub(crate) fn orient([a, b, c]: Triangle, d: Point) -> i8 {
         det += x[i] * (left - right);
         magnitude += x[i].abs() * (left.abs() + right.abs());
     }
-    filtered(det, magnitude).unwrap_or_else(|| orient_exact([a, b, c, d]))
+    filtered(det, magnitude).unwrap_or_else(|| {
+        let exponent = (0..3)
+            .map(|i| {
+                quantum(a[i])
+                    .min(quantum(b[i]))
+                    .min(quantum(c[i]))
+                    .min(quantum(d[i]))
+            })
+            .sum();
+        if certified_zero(det, magnitude, exponent) {
+            0
+        } else {
+            orient_exact([a, b, c, d])
+        }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -287,10 +333,19 @@ impl Projection {
         let left = diff(a, i) * diff(b, j);
         let right = diff(a, j) * diff(b, i);
         filtered(left - right, left.abs() + right.abs()).unwrap_or_else(|| {
+            let scale = |k: usize| quantum(a[k]).min(quantum(b[k])).min(quantum(c[k]));
+            if certified_zero(left - right, left.abs() + right.abs(), scale(i) + scale(j)) {
+                return 0;
+            }
             let lift = |p: Point| [p[i], p[j], 1.];
             orient_exact([lift(a), lift(b), lift(c), [0.; 3]])
         })
     }
+}
+
+pub(crate) fn uv_orientation([a, b, c]: [[f32; 2]; 3]) -> i8 {
+    let lift = |[x, y]: [f32; 2]| [x, y, 0.];
+    Projection(0, 1).side(lift(a), lift(b), lift(c))
 }
 
 const PLANES: [Projection; 3] = [Projection(0, 1), Projection(1, 2), Projection(2, 0)];
@@ -399,3 +454,115 @@ pub(crate) fn intersects(a: &Face, b: &Face) -> bool {
 }
 
 pub mod sampling;
+
+// Mutable view of the same closed-triangle predicate used by diagnostics.
+// A replacement keeps its physical leaf. Bounds only expand, so stale boxes
+// can cost extra visits but can never hide an intersection.
+pub(crate) struct EditTree {
+    nodes: Vec<Node>,
+    parents: Vec<usize>,
+    slots: Vec<(usize, usize)>,
+    faces: Vec<Face>,
+}
+
+impl EditTree {
+    pub(crate) fn new(mut faces: Vec<Face>, rows: usize) -> Self {
+        let mut nodes = Vec::with_capacity(faces.len());
+        if !faces.is_empty() {
+            build(&mut nodes, &mut faces, 0);
+        }
+        let mut parents = vec![usize::MAX; nodes.len()];
+        let mut slots = vec![(0, 0); rows];
+        for (i, node) in nodes.iter().enumerate() {
+            if node.skip == i + 1 {
+                for j in node.start..node.end {
+                    slots[faces[j].row as usize] = (j, i);
+                }
+            } else {
+                parents[i + 1] = i;
+                parents[nodes[i + 1].skip] = i;
+            }
+        }
+        Self {
+            nodes,
+            parents,
+            slots,
+            faces,
+        }
+    }
+
+    // Both entire old stars disappear together. Check all new pairs and
+    // the complement, including faces adjacent at only a vertex.
+    pub(crate) fn collides(&self, patch: &[Face], [a, b]: [u32; 2]) -> bool {
+        for (i, f) in patch.iter().enumerate() {
+            if patch[..i]
+                .iter()
+                .any(|g| f.bounds.overlaps(g.bounds) && intersects(f, g))
+            {
+                return true;
+            }
+            let mut j = 0;
+            while j < self.nodes.len() {
+                let node = &self.nodes[j];
+                j += 1;
+                if !node.bounds.overlaps(f.bounds) {
+                    j = node.skip;
+                } else if j == node.skip {
+                    for g in &self.faces[node.start..node.end] {
+                        if g.row != u32::MAX
+                            && f.bounds.overlaps(g.bounds)
+                            && !g.ids.contains(&a)
+                            && !g.ids.contains(&b)
+                            && (g.obstacle || intersects(f, g))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn replace(&mut self, removed: [u32; 2], patch: Vec<Face>) {
+        for f in removed {
+            self.faces[self.slots[f as usize].0].row = u32::MAX;
+        }
+        for f in patch {
+            let (slot, mut i) = self.slots[f.row as usize];
+            while i != usize::MAX {
+                let b = &mut self.nodes[i].bounds;
+                let old = *b;
+                b.include(f.bounds);
+                if b.lo == old.lo && b.hi == old.hi {
+                    break;
+                }
+                i = self.parents[i];
+            }
+            self.faces[slot] = f;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_filter_agrees_with_exact_bins_on_and_off_the_plane() {
+        for exponent in [-149, -130, -70, -1, 0, 31, 80, 119] {
+            let u = 2f64.powi(exponent) as f32;
+            let a = [0., -0., 0.];
+            let b = [3. * u, 2. * u, 7. * u];
+            let c = [13. * u, 4. * u, 21. * u];
+            let d = [16. * u, 6. * u, 28. * u];
+            for h in [d[2].next_down(), d[2], d[2].next_up(), f32::MAX] {
+                let p = [d[0], d[1], h];
+                assert_eq!(orient([a, b, c], p), orient_exact([a, b, c, p]));
+                let uv = [[u, u], [14. * u, 14. * u], [28. * u, h]];
+                let [i, j, k] = uv.map(|[x, y]| [x, y, 1.]);
+                assert_eq!(uv_orientation(uv), orient_exact([i, j, k, [0.; 3]]));
+            }
+        }
+    }
+}

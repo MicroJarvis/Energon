@@ -33,6 +33,7 @@ impl SelectionIndex<'_> {
         if s.screen.is_some() && s.binding != self.binding {
             return Err(StaleSelection);
         }
+        self.check_mesh_members(s)?;
         Ok(self.rebound(s, s.members.clone()))
     }
 

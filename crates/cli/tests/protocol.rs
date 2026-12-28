@@ -201,8 +201,14 @@ fn cli_json_and_pipe_export_failure_preserves_independent_states() {
 }
 
 #[test]
-fn failed_real_batch_discards_loaded_scene_and_key_replays_rejection() {
-    let path = fixture_path("atomic-failure");
+fn failed_real_batch_discards_loaded_scene_and_key_replays_rejection() -> std::io::Result<()> {
+    // Both triangles touch the locked boundary. A one-face input would
+    // already meet the target and intentionally succeed without history.
+    let path = std::env::temp_dir().join(format!("energon-atomic-{}.obj", std::process::id()));
+    fs::write(
+        &path,
+        b"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3\nf 1 3 4\n",
+    )?;
     let input = format!(
         "{{\"session\":\"atomic\",\"tool\":\"eval\",\"args\":{{\"key\":\"bad\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}},{{\"op\":\"mesh.simplify\",\"args\":[1]}}]}}}}\n{{\"session\":\"atomic\",\"tool\":\"eval\",\"args\":{{\"key\":\"bad\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}},{{\"op\":\"mesh.simplify\",\"args\":[1]}}]}}}}\n{{\"session\":\"atomic\",\"tool\":\"inspect\",\"args\":{{\"topic\":\"core\"}}}}\n",
         path.display(),
@@ -210,9 +216,11 @@ fn failed_real_batch_discards_loaded_scene_and_key_replays_rejection() {
     );
     let lines = run(&input);
     let _ = fs::remove_file(path);
-    assert!(lines[0].contains("\"code\":\"unsupported\""));
+    assert!(lines[0].contains("\"code\":\"target_conflict\""));
+    assert!(lines[0].contains(r#""reachable_faces":2"#));
     assert_eq!(lines[0], lines[1]);
     assert!(lines[2].contains("\"objects\":[]"));
+    Ok(())
 }
 
 #[test]
