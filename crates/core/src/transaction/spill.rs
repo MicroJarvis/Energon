@@ -57,6 +57,8 @@ struct Book {
     #[cfg(test)]
     after_read: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     #[cfg(test)]
+    after_exchange: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    #[cfg(test)]
     waiting: Option<std::sync::mpsc::Sender<()>>,
 }
 
@@ -302,6 +304,7 @@ impl Spill {
                 return Err(StorageError::ColdQuota.into());
             }
             publication = prepare(*report)?;
+            let mut previous_names = Vec::with_capacity(short);
             let mut registered = 0;
             let admission = (|| {
                 for (_, weak) in &new {
@@ -311,11 +314,21 @@ impl Spill {
                     registered += 1;
                 }
                 for cold in &mut credits {
-                    cold.detach()?;
+                    previous_names.push(cold.prepare_exchange()?);
+                    #[cfg(test)]
+                    if let Some(hook) = &b.after_exchange {
+                        hook(previous_names.len());
+                    }
                 }
                 Ok(())
             })();
             if let Err(error) = admission {
+                // If permissions or FD pressure also prevent restoring an
+                // old name, the slot still owns a complete .cold file at
+                // its new name. No credit or open descriptor has escaped.
+                for (cold, old) in credits.iter_mut().zip(previous_names) {
+                    let _ = cold.relocate(old);
+                }
                 for (_, previous) in &new[..registered] {
                     if let Some(p) = previous.upgrade() {
                         p.unregister(&q.total);

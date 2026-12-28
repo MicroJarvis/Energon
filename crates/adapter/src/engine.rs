@@ -245,8 +245,12 @@ impl Hub {
             if let Some(store) = store
                 && let Err(error) = store.close()
             {
-                eprintln!("{}: session spill shutdown failed", error.code());
                 status = ExitCode::FAILURE;
+                let _ = writeln!(
+                    io::stderr(),
+                    "{}: session spill shutdown failed",
+                    error.code()
+                );
             }
         }
         status
@@ -2524,7 +2528,10 @@ pub fn run_cli(name: &str) -> ExitCode {
         }
         (None, None) => cli_jsonl(),
         _ => {
-            eprintln!("Usage: {name} --version | --self-check | [inspect|eval|tx|output] JSON");
+            let _ = writeln!(
+                io::stderr(),
+                "Usage: {name} --version | --self-check | [inspect|eval|tx|output] JSON"
+            );
             ExitCode::FAILURE
         }
     }

@@ -5,7 +5,7 @@ use crate::StorageError;
 use std::{
     fs::{self, File},
     hash::{Hash, Hasher},
-    io::{Read, Seek, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, Weak,
@@ -133,14 +133,11 @@ pub(crate) struct ColdPage {
     checksum: u64,
     lease: crate::quota::Lease,
     alias: Option<PathBuf>,
-    // An earlier unlink in a multi-page exchange may succeed before a
-    // later one fails. Its open inode remains cold, readable and charged.
-    detached: Option<Mutex<File>>,
 }
 
 impl Drop for ColdPage {
     fn drop(&mut self) {
-        if self.detached.take().is_none() {
+        if !self.path.as_os_str().is_empty() {
             self.lease
                 .remove(std::mem::take(&mut self.path), self.alias.take());
         }
@@ -159,7 +156,7 @@ impl ColdPage {
     pub(crate) fn write(
         directory: &Path,
         bytes: &[u8],
-        lease: crate::quota::Lease,
+        mut lease: crate::quota::Lease,
         #[cfg(test)] hook: &dyn Fn(&Path, bool) -> std::io::Result<()>,
     ) -> Result<Self, StorageError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -167,6 +164,9 @@ impl ColdPage {
             return Err(StorageError::ColdCorrupt);
         }
         let io = |_| StorageError::ColdIo;
+        // The queued lease owns any exchanged block. Never create a
+        // staging file until its previous payload is gone.
+        lease.retire_backing()?;
         fs::create_dir_all(directory).map_err(io)?;
         let (path, mut file) = loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -185,7 +185,6 @@ impl ColdPage {
             checksum: checksum(bytes),
             lease,
             alias: None,
-            detached: None,
         };
         let (first, rest) = bytes.split_at(PAGE_BYTES / 2);
         file.write_all(first).map_err(io)?;
@@ -210,32 +209,32 @@ impl ColdPage {
         Ok(cold)
     }
 
-    // Called only under a locked, exclusively owned cold slot. Until
-    // every unlink succeeds, no lease changes hands and no page goes hot.
-    pub(crate) fn detach(&mut self) -> Result<(), StorageError> {
-        if self.detached.is_none() {
-            let file = File::open(&self.path).map_err(|_| StorageError::ColdIo)?;
-            fs::remove_file(&self.path).map_err(|_| StorageError::ColdIo)?;
-            self.detached = Some(Mutex::new(file));
-        }
-        Ok(())
+    // Keep a valid, named cold file throughout preparation. A same-directory
+    // rename atomically vacates the old name without pinning an open inode.
+    // The slot lock and Arc::get_mut exclude both readers and detached COW.
+    pub(crate) fn relocate(&mut self, to: PathBuf) -> Result<PathBuf, StorageError> {
+        let next = self.lease.relocate(&self.path, to)?;
+        Ok(std::mem::replace(&mut self.path, next))
+    }
+
+    pub(crate) fn prepare_exchange(&mut self) -> Result<PathBuf, StorageError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = self
+            .path
+            .with_file_name(format!("energon-{}-exchange-{id}.cold", std::process::id()));
+        self.relocate(path)
     }
 
     pub(crate) fn transfer(&mut self) -> crate::quota::Lease {
-        self.lease.transfer()
+        self.lease.transfer(std::mem::take(&mut self.path))
     }
 
     fn bytes(&self) -> Result<Vec<u8>, StorageError> {
         let mut bytes = Vec::with_capacity(PAGE_BYTES + 1);
-        let limit = PAGE_BYTES as u64 + 1;
-        if let Some(file) = &self.detached {
-            let mut file = file.lock().map_err(|_| StorageError::ColdIo)?;
-            file.rewind()
-                .and_then(|()| (&mut *file).take(limit).read_to_end(&mut bytes))
-        } else {
-            File::open(&self.path).and_then(|f| f.take(limit).read_to_end(&mut bytes))
-        }
-        .map_err(|_| StorageError::ColdIo)?;
+        File::open(&self.path)
+            .and_then(|f| f.take(PAGE_BYTES as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|_| StorageError::ColdIo)?;
         if bytes.len() != PAGE_BYTES || checksum(&bytes) != self.checksum {
             return Err(StorageError::ColdCorrupt);
         }

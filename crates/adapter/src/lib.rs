@@ -11,7 +11,11 @@ pub mod request;
 pub mod snapshot;
 
 use energon_domain::{DisplayColumns, DisplaySnapshot};
-use std::{env, process::ExitCode};
+use std::{
+    env,
+    io::{self, Write},
+    process::ExitCode,
+};
 
 pub fn run(name: &str) -> ExitCode {
     if name == "energon-mcp" {
@@ -20,7 +24,10 @@ pub fn run(name: &str) -> ExitCode {
             (Some("--self-check"), None) => println!("rev=0 mesh_vertices=0 gaussians=0"),
             (None, None) => return engine::run_mcp(),
             _ => {
-                eprintln!("Usage: {name} --version | --self-check | MCP JSON-RPC on stdin");
+                let _ = writeln!(
+                    io::stderr(),
+                    "Usage: {name} --version | --self-check | MCP JSON-RPC on stdin"
+                );
                 return ExitCode::FAILURE;
             }
         }
@@ -48,7 +55,7 @@ pub fn run(name: &str) -> ExitCode {
             println!("rev=0 mesh_vertices={mesh} gaussians={gs}");
         }
         _ => {
-            eprintln!("Usage: {name} --version | --self-check");
+            let _ = writeln!(io::stderr(), "Usage: {name} --version | --self-check");
             return ExitCode::FAILURE;
         }
     }

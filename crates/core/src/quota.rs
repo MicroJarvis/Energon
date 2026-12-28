@@ -92,6 +92,7 @@ impl Quota {
             quota: self.clone(),
             bytes,
             live: false,
+            backing: None,
         })
     }
 }
@@ -118,6 +119,9 @@ pub(crate) struct Lease {
     quota: Arc<Quota>,
     bytes: usize,
     live: bool,
+    // A transferred block remains charged by this job until removal. A
+    // skipped job or a cleared queue must retire it just like a writer.
+    backing: Option<PathBuf>,
 }
 
 impl Lease {
@@ -147,7 +151,7 @@ impl Lease {
 
     // Move a live block directly into a new reservation. No interval
     // exists in which another writer could acquire the same bytes.
-    pub fn transfer(&mut self) -> Self {
+    pub fn transfer(&mut self, backing: PathBuf) -> Self {
         let mut d = self.quota.lock();
         d.live -= self.bytes;
         d.reserved += self.bytes;
@@ -155,7 +159,29 @@ impl Lease {
             quota: self.quota.clone(),
             bytes: std::mem::take(&mut self.bytes),
             live: false,
+            backing: Some(backing),
         }
+    }
+
+    // Reserve the destination name exclusively. Only an empty file we
+    // created can be replaced. Failed cleanup of that zero-byte placeholder
+    // uses the same retry list as a failed staging-file unlink.
+    pub fn relocate(&self, from: &std::path::Path, to: PathBuf) -> Result<PathBuf, StorageError> {
+        let mut placeholder = self.quota.reserve(0)?;
+        drop(fs::File::create_new(&to).map_err(|_| StorageError::ColdIo)?);
+        if fs::rename(from, &to).is_err() {
+            placeholder.remove(to, None);
+            return Err(StorageError::ColdIo);
+        }
+        Ok(to)
+    }
+
+    pub fn retire_backing(&mut self) -> Result<(), StorageError> {
+        if let Some(path) = &self.backing {
+            fs::remove_file(path).map_err(|_| StorageError::ColdIo)?;
+            self.backing = None;
+        }
+        Ok(())
     }
 
     pub fn publish(&mut self) {
@@ -168,6 +194,9 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        if let Some(path) = self.backing.take() {
+            self.remove(path, None);
+        }
         let mut d = self.quota.lock();
         if self.live {
             d.live -= self.bytes;

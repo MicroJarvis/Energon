@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,9 +26,9 @@ def run(binary, mode):
                 counter += 1
                 if mcp:
                     msg = dict(jsonrpc="2.0", id=counter, method="tools/call",
-                               params=dict(session="s", name=tool, arguments=args))
+                               params=dict(session=session, name=tool, arguments=args))
                 else:
-                    msg = dict(session="s", tool=tool, args=args)
+                    msg = dict(session=session, tool=tool, args=args)
                 print(json.dumps(msg), file=proc.stdin, flush=True)
                 reply = json.loads(proc.stdout.readline())
                 if mcp:
@@ -45,13 +46,31 @@ def run(binary, mode):
                         return state
                 raise TimeoutError("waiting for spill")
 
-            call("eval", key="load", p='load("in.obj","mesh")')
-            for rev in range(1, 9217):
-                call("eval", key=f"e{rev}", p=f"m1@{rev}|move_x(1)")
-            state = settled()
-            assert state["disk"]["live"] == 16384 and state["error"] is None
+            multi = mode == "broken_multi"
+            paths = set()
+            for session in (["s", "other"] if multi else ["s"]):
+                call("eval", key="load", p='load("in.obj","mesh")')
+                for rev in range(1, 9217):
+                    call("eval", key=f"e{rev}", p=f"m1@{rev}|move_x(1)")
+                state = settled()
+                assert state["disk"]["live"] == 16384 and state["error"] is None
+                added = set(cold.glob("*.cold")) - paths
+                assert len(added) == 1
+                paths.update(added)
+                if session == "s":
+                    blocked, = added
+            immutable = multi and hasattr(os, "chflags")
             try:
-                if mode != "normal":
+                if multi:
+                    # Only the first session loses unlink access. Both
+                    # sessions share TMPDIR and must reach shutdown.
+                    if immutable:
+                        os.chflags(blocked, stat.UF_IMMUTABLE)
+                    else:
+                        blocked.rename(directory / "saved")
+                        blocked.mkdir()
+                    proc.stderr.close()
+                elif mode != "normal":
                     cold.chmod(0o500)
                 if mode == "repaired":
                     call("eval", key="trigger", p="m1@9217|move_x(1)")
@@ -64,18 +83,27 @@ def run(binary, mode):
                 proc.stdin.close()
                 code = proc.wait(timeout=60)
                 tail = proc.stdout.read()
-                diagnostic = proc.stderr.read()
+                diagnostic = None if multi else proc.stderr.read()
+                if multi:
+                    assert set(cold.iterdir()) == {blocked}
                 remaining = [(p.suffix, p.stat().st_size) for p in cold.iterdir()]
             finally:
+                if immutable:
+                    os.chflags(blocked, 0)
                 cold.chmod(0o700)
             assert not tail, tail
-            if mode == "blocked":
-                assert code > 0 and "cold_io" in diagnostic, (code, diagnostic)
+            if multi:
+                assert code == 1, code
+                if immutable:
+                    assert remaining == [(".cold", 16384)], remaining
+            elif mode == "blocked":
+                assert code == 1 and "cold_io" in diagnostic, (code, diagnostic)
                 assert remaining == [(".cold", 16384)], remaining
             else:
                 assert code == 0 and not diagnostic and not remaining, (code, diagnostic, remaining)
             print(json.dumps(dict(binary=binary.name, mode=mode, before=state, exit=code,
-                                  stderr=diagnostic, stdout_tail=tail, remaining=remaining)),
+                                  stderr=diagnostic, stdout_tail=tail, sessions=len(paths),
+                                  cleared=len(paths - set(cold.iterdir())), remaining=remaining)),
                   flush=True)
 
 
@@ -83,5 +111,5 @@ if __name__ == "__main__":
     if not __debug__ or len(sys.argv) != 2:
         sys.exit("python3 -B tools/test_cold_eof.py BIN_DIR")
     for name in ["energon", "energon-mcp"]:
-        for case in ["normal", "repaired", "blocked"]:
+        for case in ["normal", "repaired", "blocked", "broken_multi"]:
             run(Path(sys.argv[1]).resolve() / name, case)
