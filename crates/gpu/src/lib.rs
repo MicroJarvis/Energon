@@ -26,6 +26,7 @@ const WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
+    Storage(energon_core::StorageError),
     InvalidMode(String),
     ModeMismatch {
         requested: MeshMode,
@@ -55,12 +56,14 @@ impl Failure {
             Self::InvalidGaussian(_) => "invalid_gaussian",
             Self::InvalidHeatmap => "invalid_heatmap",
             Self::Selection(e) => match e {
+                energon_domain::selection::SelectionError::Storage(e) => e.code(),
                 energon_domain::selection::SelectionError::StaleView => "stale_view",
                 energon_domain::selection::SelectionError::StaleRev => "stale_rev",
                 energon_domain::selection::SelectionError::StaleSelection
                 | energon_domain::selection::SelectionError::StaleTopology => "stale_selection",
                 _ => "invalid_selection",
             },
+            Self::Storage(e) => e.code(),
             Self::StaleRev => "stale_rev",
             Self::ResourceLimit => "resource_limit",
             Self::ModeMismatch { .. }
@@ -208,18 +211,27 @@ impl Headless {
         self.fault.get().map_or(Ok(()), |e| Err(e.clone()))
     }
 
-    fn upload<'a, T: bytemuck::Pod>(
+    fn upload<T: bytemuck::Pod>(
         &self,
         len: usize,
-        chunks: impl Iterator<Item = &'a [T]>,
+        chunks: impl Iterator<Item = impl AsRef<[T]>>,
     ) -> Result<Buffer, Failure> {
         self.upload_buffer(len, chunks, BufferUsages::STORAGE)
     }
 
-    fn upload_buffer<'a, T: bytemuck::Pod>(
+    fn upload_buffer<T: bytemuck::Pod>(
         &self,
         len: usize,
-        chunks: impl Iterator<Item = &'a [T]>,
+        chunks: impl Iterator<Item = impl AsRef<[T]>>,
+        usage: BufferUsages,
+    ) -> Result<Buffer, Failure> {
+        self.upload_checked(len, chunks.map(Ok), usage)
+    }
+
+    fn upload_checked<T: bytemuck::Pod>(
+        &self,
+        len: usize,
+        chunks: impl Iterator<Item = Result<impl AsRef<[T]>, energon_core::StorageError>>,
         usage: BufferUsages,
     ) -> Result<Buffer, Failure> {
         let buffer = self.device.create_buffer(&BufferDescriptor {
@@ -236,7 +248,8 @@ impl Headless {
                 .map_err(|_| Failure::ResourceLimit)?;
             let mut offset = 0;
             for chunk in chunks {
-                let bytes = bytemuck::cast_slice(chunk);
+                let chunk = chunk?;
+                let bytes = bytemuck::cast_slice(chunk.as_ref());
                 view.slice(offset..offset + bytes.len())
                     .copy_from_slice(bytes);
                 offset += bytes.len();
@@ -289,10 +302,10 @@ impl Headless {
         for p in columns(scene) {
             let [x, y, z] = p.xyz;
             let buffers = [
-                self.upload(x.len(), x.chunks())?,
-                self.upload(y.len(), y.chunks())?,
-                self.upload(z.len(), z.chunks())?,
-                self.upload(p.mask.len(), p.mask.chunks())?,
+                self.upload_checked(x.len(), x.chunks(), BufferUsages::STORAGE)?,
+                self.upload_checked(y.len(), y.chunks(), BufferUsages::STORAGE)?,
+                self.upload_checked(z.len(), z.chunks(), BufferUsages::STORAGE)?,
+                self.upload_checked(p.mask.len(), p.mask.chunks(), BufferUsages::STORAGE)?,
             ];
             let entries = [0, 1, 2, 3].map(|binding| BindGroupEntry {
                 binding,
@@ -419,6 +432,12 @@ fn check_wait(
         Err(_) => Err(fault
             .get_or_init(|| Failure::Driver("fatal error waiting for GPU submission".into()))
             .clone()),
+    }
+}
+
+impl From<energon_core::StorageError> for Failure {
+    fn from(error: energon_core::StorageError) -> Self {
+        Self::Storage(error)
     }
 }
 

@@ -48,6 +48,7 @@ pub enum ObjProblem {
 
 #[derive(Debug)]
 pub enum MeshObjError {
+    Storage(energon_core::StorageError),
     Input {
         line: usize,
         problem: ObjProblem,
@@ -71,6 +72,7 @@ impl fmt::Display for MeshObjError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Input { line, problem } => write!(f, "OBJ line {line}: {problem:?}"),
+            Self::Storage(e) => write!(f, "storage: {e:?}"),
             Self::Io(e) => e.fmt(f),
             Self::Export { field, row, detail } => write!(f, "OBJ {field} row {row}: {detail}"),
             Self::Unsupported(detail) => write!(f, "unsupported OBJ: {detail}"),
@@ -172,18 +174,20 @@ impl<const N: usize> Exact<N> {
     fn len(&self) -> usize {
         self.axes[0][0].len()
     }
-    fn push(&mut self, values: [f64; N]) {
+    fn push(&mut self, values: [f64; N]) -> std::result::Result<(), StorageError> {
         for ([lo, hi], v) in self.axes.iter_mut().zip(values) {
             let bits = v.to_bits();
-            lo.extend_from_slice(&[bits as u32]);
-            hi.extend_from_slice(&[(bits >> 32) as u32]);
+            lo.extend_from_slice(&[bits as u32])?;
+            hi.extend_from_slice(&[(bits >> 32) as u32])?;
         }
+        Ok(())
     }
-    fn get(&self, row: usize) -> [f64; N] {
-        self.axes.each_ref().map(|[lo, hi]| {
-            let word = |col: &Column<u32>| u64::from(col.get(row).expect("validated OBJ index"));
-            f64::from_bits(word(lo) | (word(hi) << 32))
-        })
+    fn get(&self, row: usize) -> std::result::Result<[f64; N], StorageError> {
+        let mut values = [0.; N];
+        for (value, [lo, hi]) in values.iter_mut().zip(&self.axes) {
+            *value = f64::from_bits(u64::from(lo.get(row)?) | (u64::from(hi.get(row)?) << 32));
+        }
+        Ok(values)
     }
 }
 
@@ -237,16 +241,20 @@ impl Source {
         }
     }
 
-    pub(crate) fn append_position(&mut self, point: [f64; 3]) {
-        self.positions.push(point);
+    pub(crate) fn append_position(
+        &mut self,
+        point: [f64; 3],
+    ) -> std::result::Result<(), StorageError> {
+        self.positions.push(point)?;
         if let Some(bits) = &mut self.inexact {
-            bits.extend_from_slice(&[0]);
+            bits.extend_from_slice(&[0])?;
         }
+        Ok(())
     }
 
     pub(crate) fn append_uv(&mut self, value: [f32; 2]) -> std::result::Result<u32, crate::Fault> {
         let id = crate::row_count(self.uv.len() + 1).map_err(|_| crate::Fault::ResourceLimit)? - 1;
-        self.uv.push(value.map(f64::from));
+        self.uv.push(value.map(f64::from))?;
         Ok(id)
     }
 
@@ -256,15 +264,25 @@ impl Source {
     ) -> std::result::Result<u32, crate::Fault> {
         let id =
             crate::row_count(self.normals.len() + 1).map_err(|_| crate::Fault::ResourceLimit)? - 1;
-        self.normals.push(value);
+        self.normals.push(value)?;
         Ok(id)
     }
 
-    pub(crate) fn append_corner(&mut self, refs: (Option<u32>, Option<u32>)) {
+    pub(crate) fn append_corner(
+        &mut self,
+        refs: (Option<u32>, Option<u32>),
+    ) -> std::result::Result<(), StorageError> {
         for (col, id) in [(&mut self.vt, refs.0), (&mut self.vn, refs.1)] {
             if let Some(col) = col {
-                col.extend_from_slice(&[id.expect("OBJ layout")]);
+                col.extend_from_slice(&[id.expect("OBJ layout")])?;
             }
         }
+        Ok(())
+    }
+}
+
+impl From<energon_core::StorageError> for MeshObjError {
+    fn from(error: energon_core::StorageError) -> Self {
+        Self::Storage(error)
     }
 }

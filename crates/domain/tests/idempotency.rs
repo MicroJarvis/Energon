@@ -111,7 +111,7 @@ fn pv2_boundary_retry_and_changed_threshold_do_not_delete_twice() {
         },
     )
     .unwrap();
-    let total = splats.active().iter().count();
+    let total = splats.active().iter().unwrap().count();
     let selection = 950_000..1_000_000;
     let g = scene.insert(Object::Gaussians(splats)).unwrap();
     let store = SceneStore::new(scene, 9, usize::MAX, |name| Metadata {
@@ -168,7 +168,7 @@ fn pv2_boundary_retry_and_changed_threshold_do_not_delete_twice() {
     let Object::Gaussians(gs) = root.state().objects().get(g).unwrap() else {
         panic!()
     };
-    assert_eq!(gs.active().iter().count(), 950_000);
+    assert_eq!(gs.active().iter().unwrap().count(), 950_000);
     assert_eq!(root.state().rev(), 10);
     assert_eq!(root.state().metadata(g).unwrap().rev, 8);
     assert_eq!(root.history().len(), 1);

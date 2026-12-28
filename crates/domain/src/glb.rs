@@ -67,7 +67,12 @@ pub use write::{write_mesh_glb_bytes, write_mesh_glb_writer};
 fn u32le(b: &[u8], at: usize) -> Result<u32> {
     b.get(at..at + 4)
         .ok_or(GlbIoError::Malformed("truncated u32"))
-        .map(|x| u32::from_le_bytes(x.try_into().unwrap()))
+        .and_then(|x| {
+            let bytes = x
+                .try_into()
+                .map_err(|_| GlbIoError::Malformed("invalid u32"))?;
+            Ok(u32::from_le_bytes(bytes))
+        })
 }
 fn checked_range(offset: usize, len: usize, total: usize) -> Result<std::ops::Range<usize>> {
     let end = offset
@@ -157,10 +162,11 @@ pub fn read_mesh_glb_reader(mut r: impl Read) -> Result<Mesh> {
     read_mesh_glb_bytes(&b)
 }
 
-fn append<const N: usize>(columns: &mut [Column<f32>; N], values: [f32; N]) {
+fn append<const N: usize>(columns: &mut [Column<f32>; N], values: [f32; N]) -> Result<()> {
     for (col, x) in columns.iter_mut().zip(values) {
-        col.extend_from_slice(&[x])
+        col.extend_from_slice(&[x])?;
     }
+    Ok(())
 }
 
 pub fn read_mesh_glb_bytes(bytes: &[u8]) -> Result<Mesh> {
@@ -274,8 +280,11 @@ pub fn read_mesh_glb_bytes(bytes: &[u8]) -> Result<Mesh> {
                 let point = relative(&source, raw);
                 let stored = project(point, source.anchor_local);
                 precision.observe(point, source.anchor_local, stored);
-                append(&mut cols.positions, stored);
-                append(source.positions.as_mut().unwrap(), xyz);
+                append(&mut cols.positions, stored)?;
+                let Some(positions) = source.positions.as_mut() else {
+                    return Err(Malformed("missing source positions"));
+                };
+                append(positions, xyz)?;
             }
             bases.insert(pos_id, base as u32);
             base as u32
@@ -295,12 +304,12 @@ pub fn read_mesh_glb_bytes(bytes: &[u8]) -> Result<Mesh> {
                 if i as usize >= pos.count {
                     return Err(Malformed("index out of range"));
                 }
-                cols.corner_vertices.extend_from_slice(&[base + i]);
+                cols.corner_vertices.extend_from_slice(&[base + i])?;
                 if let Some(a) = uv {
                     if cols.uv_sets.is_empty() {
                         cols.uv_sets.push(Default::default())
                     }
-                    append(&mut cols.uv_sets[0], a.row(i as usize)?);
+                    append(&mut cols.uv_sets[0], a.row(i as usize)?)?;
                 }
                 if let Some(a) = normal {
                     let n = a.row::<3>(i as usize)?.map(f64::from);
@@ -313,7 +322,7 @@ pub fn read_mesh_glb_bytes(bytes: &[u8]) -> Result<Mesh> {
                     append(
                         cols.corner_normals.get_or_insert_default(),
                         world.map(|x| x as f32),
-                    );
+                    )?;
                 }
             }
             ids.push(mat.map_or(NO_MATERIAL, |i| i as u32))

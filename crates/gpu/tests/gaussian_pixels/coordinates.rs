@@ -127,7 +127,7 @@ fn adjacent_depth_and_true_ties_survive_manual_and_auto_anchors() {
 
             let p = [tx, 0., -f64::from(blue)];
             doc.crop_world_box(p, p).unwrap();
-            assert_eq!(doc.active_count(), if blue < 2. { 1 } else { 2 });
+            assert_eq!(doc.active_count().unwrap(), if blue < 2. { 1 } else { 2 });
             let cropped = gpu.render_gaussians(&snapshot(doc.gaussians), req).unwrap();
             assert_eq!(cropped.expected_depth_m[32 * 65 + 32], blue);
         }

@@ -16,6 +16,12 @@ use std::{
 
 type Parsed<T> = std::result::Result<T, Problem>;
 
+impl From<energon_core::StorageError> for Problem {
+    fn from(error: energon_core::StorageError) -> Self {
+        Self::Contract(error.into())
+    }
+}
+
 fn numbers<const N: usize>(
     args: &str,
     fields: [&'static str; N],
@@ -41,10 +47,14 @@ struct Corner {
     normal: Option<u32>,
 }
 
-fn append<const N: usize>(columns: &mut [Column<f32>; N], values: [f32; N]) {
+fn append<const N: usize>(
+    columns: &mut [Column<f32>; N],
+    values: [f32; N],
+) -> std::result::Result<(), energon_core::StorageError> {
     for (col, value) in columns.iter_mut().zip(values) {
-        col.extend_from_slice(&[value]);
+        col.extend_from_slice(&[value])?;
     }
+    Ok(())
 }
 
 struct VertexInfo {
@@ -142,28 +152,30 @@ impl Reader {
         }
         for i in tx.transform_triangle_winding([0, 1, 2]) {
             let c = tri[i as usize];
-            self.columns.corner_vertices.extend_from_slice(&[c.vertex]);
+            self.columns
+                .corner_vertices
+                .extend_from_slice(&[c.vertex])?;
             if let (Some(id), Some(ids)) = (c.uv, &mut self.source.vt) {
-                ids.extend_from_slice(&[id]);
+                ids.extend_from_slice(&[id])?;
                 append(
                     &mut self.columns.uv_sets[0],
-                    self.source.uv.get(id as usize).map(|v| v as f32),
-                );
+                    self.source.uv.get(id as usize)?.map(|v| v as f32),
+                )?;
             }
             if let (Some(id), Some(ids), Some(normals)) = (
                 c.normal,
                 &mut self.source.vn,
                 &mut self.columns.corner_normals,
             ) {
-                ids.extend_from_slice(&[id]);
-                append(normals, self.world_normals[id as usize]);
+                ids.extend_from_slice(&[id])?;
+                append(normals, self.world_normals[id as usize])?;
             }
         }
         let names = (self.source.names.len() - 1) as u32;
         self.columns
             .face_groups
             .get_or_insert_default()
-            .extend_from_slice(&[names]);
+            .extend_from_slice(&[names])?;
         Ok(())
     }
 
@@ -188,7 +200,7 @@ impl Reader {
             "v" => {
                 let row = check_count(self.source.positions.len())?;
                 let (xyz, errors) = numbers(args, ["x", "y", "z"], row)?;
-                self.source.positions.push(xyz);
+                self.source.positions.push(xyz)?;
                 let mask = errors
                     .iter()
                     .enumerate()
@@ -197,7 +209,7 @@ impl Reader {
                     self.source
                         .inexact
                         .get_or_insert_with(|| Column::filled(row, 0))
-                        .extend_from_slice(&[mask]);
+                        .extend_from_slice(&[mask])?;
                 }
                 self.vertices.push(VertexInfo {
                     line,
@@ -212,14 +224,14 @@ impl Reader {
                 if du.hypot(dv) > 1e-6 {
                     return Err(Problem::Precision("vt"));
                 }
-                self.source.uv.push(uv);
+                self.source.uv.push(uv)?;
             }
             "vn" => {
                 let row = check_count(self.source.normals.len())?;
                 let (n, _) = numbers(args, ["nx", "ny", "nz"], row)?;
                 let unit = tx.source_to_world_normal(n).map_err(Problem::Contract)?;
                 self.world_normals.push(unit.map(|x| x as f32));
-                self.source.normals.push(n);
+                self.source.normals.push(n)?;
             }
             "f" => self.face(args, tx)?,
             "g" | "o" | "s" => {
@@ -258,7 +270,7 @@ impl Reader {
     }
 
     fn project_positions(&mut self, frame: &mut MeshSource, auto_shift: bool) -> Result<()> {
-        let first = self.source.positions.get(0);
+        let first = self.source.positions.get(0)?;
         frame.anchor_source = first;
         let at = |row: usize, problem| MeshObjError::Input {
             line: self.vertices[row].line,
@@ -277,7 +289,7 @@ impl Reader {
         let mut worst = 0;
         self.columns.positions = Default::default();
         for row in 0..self.source.positions.len() {
-            let source = self.source.positions.get(row);
+            let source = self.source.positions.get(row)?;
             let point = relative(frame, source);
             // Keep translation and shift in the same compensated sum as
             // the coordinates. Adding back a rounded distant anchor can
@@ -294,7 +306,7 @@ impl Reader {
             ) {
                 worst = row;
             }
-            append(&mut self.columns.positions, stored);
+            append(&mut self.columns.positions, stored)?;
         }
         frame.diagonal_m = precision
             .checked_diagonal()
@@ -309,21 +321,19 @@ impl Reader {
         let corners = &self.columns.corner_vertices;
         for start in (0..corners.len()).step_by(3) {
             let mut indices = [0; 3];
-            corners
-                .read(start, &mut indices)
-                .expect("complete triangle");
+            corners.read(start, &mut indices)?;
             if geometry::repeated_index(indices) {
                 continue;
             }
             let rows = indices.map(|id| id as usize);
             let [a, b, c] = rows;
-            let stored = rows.map(|row| {
-                self.columns
-                    .positions
-                    .each_ref()
-                    .map(|col| f64::from(col.get(row).expect("validated index")))
-            });
-            let source = rows.map(|row| self.source.positions.get(row));
+            let [x, y, z] = &self.columns.positions;
+            let stored = crate::try_three(rows, |row| {
+                Ok::<_, energon_core::StorageError>(
+                    [x.get(row)?, y.get(row)?, z.get(row)?].map(f64::from),
+                )
+            })?;
+            let source = crate::try_three(rows, |row| self.source.positions.get(row))?;
             let errors = rows.map(|row| self.vertices[row].source_error);
             let original = geometry::nondegenerate(source, errors);
             if original.is_none() || geometry::nondegenerate(stored, [[0.; 3]; 3]) != original {

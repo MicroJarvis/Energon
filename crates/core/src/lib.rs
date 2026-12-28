@@ -28,6 +28,10 @@ pub enum StorageError {
     InvalidShortId,
     StaleHandle,
     IdExhausted,
+    /// A cold page could not be created or read back from its session file.
+    ColdIo,
+    /// A cold page failed its length or checksum validation.
+    ColdCorrupt,
 }
 
 pub struct Snapshot<T> {
@@ -42,6 +46,16 @@ impl<T> Snapshot<T> {
 
     pub fn read_at(&self, revision: u64) -> Option<&T> {
         (self.revision == revision).then_some(&self.data)
+    }
+}
+
+impl StorageError {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::ColdIo => "cold_io",
+            Self::ColdCorrupt => "cold_corrupt",
+            _ => "bad_args",
+        }
     }
 }
 

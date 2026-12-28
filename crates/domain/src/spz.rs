@@ -22,6 +22,7 @@ pub const SPZ_MAX_POINTS: u64 = 100_000_000;
 #[derive(Debug)]
 pub enum SpzError {
     Contract(ContractError),
+    Storage(energon_core::StorageError),
     Io(io::Error),
     UnsupportedVersion { version: u32 },
     InvalidMagic,
@@ -33,6 +34,7 @@ impl fmt::Display for SpzError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Contract(e) => write!(f, "SPZ attribute contract: {e}"),
+            Self::Storage(e) => write!(f, "SPZ storage error: {e:?}"),
             Self::Io(e) => write!(f, "SPZ I/O error: {e}"),
             Self::UnsupportedVersion { version } => write!(f, "unsupported SPZ version {version}"),
             Self::InvalidMagic => write!(f, "invalid SPZ magic"),
@@ -45,6 +47,11 @@ impl std::error::Error for SpzError {}
 impl From<ContractError> for SpzError {
     fn from(e: ContractError) -> Self {
         Self::Contract(e)
+    }
+}
+impl From<energon_core::StorageError> for SpzError {
+    fn from(e: energon_core::StorageError) -> Self {
+        Self::Storage(e)
     }
 }
 impl From<io::Error> for SpzError {
@@ -210,12 +217,12 @@ fn encode_payload(g: &Gaussians) -> Result<(SpzHeader, Vec<u8>), SpzError> {
         }
         .into());
     }
-    let active_count = g.active_count();
+    let active_count = g.active_count()?;
     let degree = g.sh_degree();
     let layout = Layout::new(active_count, degree)?;
     let rest = sh_rest_per_channel(degree);
     let mut positions = Vec::with_capacity(active_count);
-    for row in g.active().iter() {
+    for row in g.active().iter()? {
         let (p, shift) = g
             .world_parts(row)
             .map_err(|_| malformed("invalid Gaussian row"))?;
@@ -230,7 +237,7 @@ fn encode_payload(g: &Gaussians) -> Result<(SpzHeader, Vec<u8>), SpzError> {
     out[13] = fractional_bits;
     let scale = (1_u64 << fractional_bits) as f64;
     let bad_row = |_| malformed("invalid Gaussian row");
-    for (i, (row, p)) in g.active().iter().zip(positions).enumerate() {
+    for (i, (row, p)) in g.active().iter()?.zip(positions).enumerate() {
         for (axis, v) in p.into_iter().enumerate() {
             let fixed = (v * scale).round() as i32;
             let at = LEGACY_HEADER_BYTES + i * 9 + axis * 3;
@@ -419,6 +426,7 @@ pub(crate) fn decode_spz(bytes: &[u8]) -> Result<(SpzHeader, Gaussians), SpzErro
         LayoutError::LengthMismatch
         | LayoutError::InvalidTriangle
         | LayoutError::InvalidVertexColor => malformed("invalid decoded column layout"),
+        LayoutError::Storage(error) => SpzError::Storage(error),
     })?;
     Ok((header, g))
 }
@@ -788,12 +796,17 @@ mod tests {
             );
             let bytes = write_spz_bytes(&g).unwrap();
             let decoded = read_spz_bytes(&bytes).unwrap();
-            assert_eq!(decoded.active_count(), 2);
+            assert_eq!(decoded.active_count(), Ok(2));
             assert_eq!(decoded.sh_degree(), degree);
             let mut max_position_error = 0.0_f64;
             let mut max_scale_error = 0.0_f64;
             let mut max_rotation_error = 0.0_f64;
-            for (a, b) in g.active().iter().zip(decoded.active().iter()) {
+            for (a, b) in g
+                .active()
+                .iter()
+                .unwrap()
+                .zip(decoded.active().iter().unwrap())
+            {
                 let (pa, sa) = g.world_parts(a).unwrap();
                 let (pb, sb) = decoded.world_parts(b).unwrap();
                 for axis in 0..3 {
@@ -819,7 +832,7 @@ mod tests {
         }
         let empty = sample(3, &[]);
         let bytes = write_spz_bytes(&empty).unwrap();
-        assert_eq!(read_spz_bytes(&bytes).unwrap().active_count(), 0);
+        assert_eq!(read_spz_bytes(&bytes).unwrap().active_count(), Ok(0));
     }
 
     #[test]
@@ -887,7 +900,7 @@ mod tests {
         ];
         assert_eq!((bytes[10] >> 1) & 3, 2);
         let g = read_spz_bytes(&bytes).unwrap();
-        assert_eq!(g.active_count(), 256);
+        assert_eq!(g.active_count(), Ok(256));
         assert_eq!(g.center(0).unwrap(), [1., 2., 3.]);
         assert_eq!(g.center(127).unwrap(), [-1., 0., 2.]);
         assert_eq!(g.log_scale(1).unwrap(), [-8., -6., -5.]);

@@ -47,11 +47,17 @@ impl<'a> Manifest<'a> {
             .map_err(|_| Cause::StaleRev)?;
         let (bytes, expected) = match (object, format) {
             (Object::Mesh(m), Format::MeshPly) => (
-                write_mesh_ply_bytes(m).map_err(unsupported)?,
+                write_mesh_ply_bytes(m).map_err(|e| match e {
+                    crate::MeshPlyError::Storage(error) => Cause::Storage(error),
+                    other => unsupported(other),
+                })?,
                 Expected::MeshPly(m),
             ),
             (Object::Mesh(m), Format::MeshObj) => (
-                write_mesh_obj_bytes(m).map_err(unsupported)?,
+                write_mesh_obj_bytes(m).map_err(|e| match e {
+                    crate::MeshObjError::Storage(error) => Cause::Storage(error),
+                    other => unsupported(other),
+                })?,
                 Expected::MeshObj(m),
             ),
             (Object::Mesh(m), Format::MeshGlb) => (
@@ -72,8 +78,13 @@ impl<'a> Manifest<'a> {
                 }
                 let mut doc = source.clone();
                 doc.gaussians = g.clone();
-                let bytes = write_gaussian_ply_document_bytes(&doc, &Default::default())
-                    .map_err(unsupported)?;
+                let bytes =
+                    write_gaussian_ply_document_bytes(&doc, &Default::default()).map_err(|e| {
+                        match e {
+                            crate::ContractError::Storage(error) => Cause::Storage(error),
+                            other => unsupported(other),
+                        }
+                    })?;
                 // C4 can read additional scalar properties that the column
                 // store does not retain. Refuse to silently drop any of them.
                 let output = parse_ply_header(&bytes).map_err(unsupported)?;
@@ -148,10 +159,10 @@ impl<'a> Manifest<'a> {
             }
             Expected::GaussianSpz(g) => {
                 let (header, live) = decode_spz(actual).map_err(|_| Mismatch("SPZ"))?;
-                if live.sh_degree() != g.sh_degree() || live.active_count() != g.active_count() {
+                if live.sh_degree() != g.sh_degree() || live.active_count()? != g.active_count()? {
                     return Err(Mismatch("SPZ layout"));
                 }
-                for (old, new) in g.active().iter().zip(live.active().iter()) {
+                for (old, new) in g.active().iter()?.zip(live.active().iter()?) {
                     let (a, sa) = g.world_parts(old).map_err(|_| Mismatch("SPZ center"))?;
                     let (b, sb) = live.world_parts(new).map_err(|_| Mismatch("SPZ center"))?;
                     for axis in 0..3 {
@@ -185,8 +196,8 @@ pub(super) fn check_mesh(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
     use Cause::Mismatch;
     let a = src.columns();
     let b = live.columns();
-    if src.vertices().iter().count() != b.positions[0].len()
-        || src.faces().iter().count() * 3 != b.corner_vertices.len()
+    if src.vertices().count()? != b.positions[0].len()
+        || src.faces().count()? * 3 != b.corner_vertices.len()
         || a.vertex_rgb.is_some() != b.vertex_rgb.is_some()
         || a.vertex_normals.is_some() != b.vertex_normals.is_some()
         || a.uv_sets.len() != b.uv_sets.len()
@@ -200,12 +211,12 @@ pub(super) fn check_mesh(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
     } else {
         live.source.diagonal_m
     };
-    for (old, new) in src.vertices().iter().zip(live.vertices().iter()) {
+    for (old, new) in src.vertices().iter()?.zip(live.vertices().iter()?) {
         remap[old as usize] = new;
         let delta = affine_difference(
             Mat3::IDENTITY,
-            src.position(old).unwrap().map(f64::from),
-            live.position(new).unwrap().map(f64::from),
+            src.position(old)?.map(f64::from),
+            live.position(new)?.map(f64::from),
             src.source_transform().origin_shift(),
             live.source_transform().origin_shift(),
         );
@@ -213,13 +224,10 @@ pub(super) fn check_mesh(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
         if !distance.is_finite() || distance > 1e-6 * diagonal {
             return Err(Mismatch("position"));
         }
-        if src.vertex_rgb(old) != live.vertex_rgb(new) {
+        if src.vertex_rgb(old)? != live.vertex_rgb(new)? {
             return Err(Mismatch("RGB"));
         }
-        if !normal_matches(
-            src.vertex_normal(old).unwrap(),
-            live.vertex_normal(new).unwrap(),
-        ) {
+        if !normal_matches(src.vertex_normal(old)?, live.vertex_normal(new)?) {
             return Err(Mismatch("vertex normal"));
         }
     }
@@ -229,21 +237,21 @@ pub(super) fn check_mesh(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
     let mut reverse = HashMap::new();
     let mut normal_forward = HashMap::new();
     let mut normal_reverse = HashMap::new();
-    for (old, new) in src.faces().iter().zip(live.faces().iter()) {
-        if src.triangle(old).unwrap().map(|v| remap[v as usize]) != live.triangle(new).unwrap() {
+    for (old, new) in src.faces().iter()?.zip(live.faces().iter()?) {
+        if src.triangle(old)?.map(|v| remap[v as usize]) != live.triangle(new)? {
             return Err(Mismatch("triangle"));
         }
-        if src.source.obj.is_some() && src.obj_names(old) != live.obj_names(new) {
+        if src.source.obj.is_some() && src.obj_names(old)? != live.obj_names(new)? {
             return Err(Mismatch("OBJ names"));
         }
         for i in 0..3 {
             let (p, q) = (old * 3 + i, new * 3 + i);
-            let normal = src.corner_normal(p).unwrap();
-            if !normal_matches(normal, live.corner_normal(q).unwrap()) {
+            let normal = src.corner_normal(p)?;
+            if !normal_matches(normal, live.corner_normal(q)?) {
                 return Err(Mismatch("corner normal"));
             }
-            let (uv, n) = src.obj_corner_indices(p).unwrap();
-            let (new_uv, new_n) = live.obj_corner_indices(q).unwrap();
+            let (uv, n) = src.obj_corner_indices(p)?;
+            let (new_uv, new_n) = live.obj_corner_indices(q)?;
             if src.source.obj.is_some() && !src.normals_edited {
                 if n != new_n {
                     return Err(Mismatch("normal seam"));
@@ -260,8 +268,8 @@ pub(super) fn check_mesh(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
                 }
             }
             if !a.uv_sets.is_empty() {
-                let xy = src.corner_uv(0, p).unwrap();
-                let other = live.corner_uv(0, q).unwrap();
+                let xy = src.corner_uv(0, p)?;
+                let other = live.corner_uv(0, q)?;
                 let key = (uv.unwrap_or(p), crate::obj::value_key(xy));
                 let index = new_uv.ok_or(Mismatch("UV index"))?;
                 if xy
@@ -281,7 +289,7 @@ pub(super) fn check_mesh(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
 
 fn check_mesh_glb(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
     use Cause::Mismatch;
-    if src.faces().iter().count() != live.faces().iter().count()
+    if src.faces().count()? != live.faces().count()?
         || src.columns().uv_sets.len() != live.columns().uv_sets.len()
         || (src.columns().corner_normals.is_some() || src.columns().vertex_normals.is_some())
             != live.columns().corner_normals.is_some()
@@ -289,8 +297,8 @@ fn check_mesh_glb(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
         return Err(Mismatch("GLB layout"));
     }
     let tolerance = 1e-6 * live.source.diagonal_m;
-    for (sf, lf) in src.faces().iter().zip(live.faces().iter()) {
-        if src.face_material(sf) != live.face_material(lf) {
+    for (sf, lf) in src.faces().iter()?.zip(live.faces().iter()?) {
+        if src.face_material(sf)? != live.face_material(lf)? {
             return Err(Mismatch("GLB material partition"));
         }
         for i in 0..3 {
@@ -326,7 +334,7 @@ fn check_mesh_glb(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
 
 fn check_gaussians(src: &Gaussians, live: &Gaussians, diagonal_m: f64) -> Result<(), Cause> {
     use Cause::Mismatch;
-    if src.sh_degree() != live.sh_degree() || src.active_count() != live.active_count() {
+    if src.sh_degree() != live.sh_degree() || src.active_count()? != live.active_count()? {
         return Err(Mismatch("Gaussian layout"));
     }
     let epsilon = 1e-6 * diagonal_m;
@@ -335,34 +343,34 @@ fn check_gaussians(src: &Gaussians, live: &Gaussians, diagonal_m: f64) -> Result
     }
     let close = |x: f64, y: f64| (x - y).abs() <= 1e-5 * x.abs().max(1.);
     let rotation = |g: &Gaussians, row| {
-        QuaternionWxyz::from_raw(g.rotation_wxyz(row).unwrap().map(f64::from))
+        QuaternionWxyz::from_raw(g.rotation_wxyz(row)?.map(f64::from))
             .map_err(|_| Mismatch("rotation"))
     };
-    for (old, new) in src.active().iter().zip(live.active().iter()) {
-        let (a, shift_a) = src.world_parts(old).unwrap();
-        let (b, shift_b) = live.world_parts(new).unwrap();
+    for (old, new) in src.active().iter()?.zip(live.active().iter()?) {
+        let (a, shift_a) = src.world_parts(old)?;
+        let (b, shift_b) = live.world_parts(new)?;
         let distance = length(affine_difference(Mat3::IDENTITY, a, b, shift_a, shift_b));
         if !distance.is_finite() || distance > epsilon {
             return Err(Mismatch("center"));
         }
-        if src.opacity_logit(old) != live.opacity_logit(new) {
+        if src.opacity_logit(old)? != live.opacity_logit(new)? {
             return Err(Mismatch("opacity"));
         }
         if rotation(src, old)?.angular_error_deg(rotation(live, new)?) > 0.01 {
             return Err(Mismatch("rotation"));
         }
-        let scales = |g: &Gaussians, row| g.log_scale(row).unwrap().map(|x| f64::from(x).exp());
-        if !scales(src, old)
+        let scales = |g: &Gaussians, row| g.log_scale(row).map(|v| v.map(|x| f64::from(x).exp()));
+        if !scales(src, old)?
             .into_iter()
-            .zip(scales(live, new))
+            .zip(scales(live, new)?)
             .all(|(x, y)| close(x, y))
         {
             return Err(Mismatch("scale"));
         }
         for (x, y) in coefficients(src).zip(coefficients(live)) {
             if !close(
-                f64::from(x.get(old as usize).unwrap()),
-                f64::from(y.get(new as usize).unwrap()),
+                f64::from(x.get(old as usize)?),
+                f64::from(y.get(new as usize)?),
             ) {
                 return Err(Mismatch("SH"));
             }

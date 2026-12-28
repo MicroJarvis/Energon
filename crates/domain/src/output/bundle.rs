@@ -57,8 +57,12 @@ impl Prepared<'_> {
         {
             return Err(mismatch("MTL or texture binding"));
         }
-        let expected = self.mesh.materials().unwrap();
-        let actual = live.materials().unwrap();
+        let Some(expected) = self.mesh.materials() else {
+            return Err(mismatch("missing expected materials"));
+        };
+        let Some(actual) = live.materials() else {
+            return Err(mismatch("missing decoded materials"));
+        };
         if actual.materials.len() != expected.materials.len() {
             return Err(mismatch("material count"));
         }
@@ -67,7 +71,7 @@ impl Prepared<'_> {
                 let path = &expected.textures[r.texture as usize];
                 (
                     r.uv_set,
-                    format!("textures/{}", path.rsplit('/').next().unwrap()),
+                    format!("textures/{}", path.rsplit('/').next().unwrap_or_default()),
                 )
             });
             let found = b
@@ -77,8 +81,8 @@ impl Prepared<'_> {
                 return Err(mismatch("material properties"));
             }
         }
-        for (old, new) in self.mesh.faces().iter().zip(live.faces().iter()) {
-            if self.mesh.face_material(old) != live.face_material(new) {
+        for (old, new) in self.mesh.faces().iter()?.zip(live.faces().iter()?) {
+            if self.mesh.face_material(old)? != live.face_material(new)? {
                 return Err(mismatch("material partition"));
             }
         }
@@ -95,7 +99,9 @@ impl Prepared<'_> {
         before: &mut impl FnMut(Phase, &Path) -> io::Result<()>,
     ) -> Result<(), Cause> {
         stage.owns_bundle = true;
-        let dir = stage.path.parent().unwrap();
+        let Some(dir) = stage.path.parent() else {
+            return Err(Cause::Mismatch("invalid stage path"));
+        };
         let textures = dir.join("textures");
         fs::DirBuilder::new().mode(0o700).create(&textures)?;
         for (name, bytes) in self.files() {

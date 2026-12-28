@@ -34,7 +34,7 @@ fn record(raw: &str, line: usize) -> Result<(&str, &str)> {
     if raw.len() > MAX_LINE || text.chars().any(|c| c.is_control() && c != '\t') {
         return Err(invalid(line, "oversized record or control character"));
     }
-    let text = text.split('#').next().unwrap().trim();
+    let text = text.split('#').next().unwrap_or_default().trim();
     let (tag, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     Ok((tag, args.trim()))
 }
@@ -190,7 +190,7 @@ impl ObjBundle {
         }
         let geometry = write_mesh_obj_bytes(&mesh.obj_geometry())?;
         let mut bytes = format!("mtllib {MTL}\n").into_bytes();
-        let mut faces = mesh.faces().iter();
+        let mut faces = mesh.faces().iter()?;
         let mut current = None;
         for line in geometry.split_inclusive(|b| *b == b'\n') {
             if (line.starts_with(b"o ") || line.starts_with(b"g "))
@@ -199,13 +199,16 @@ impl ObjBundle {
                 return Err(Error::Unsupported("path in OBJ name"));
             }
             if line.starts_with(b"f ") {
-                let face = faces.next().expect("one record per active face");
+                let Some(face) = faces.next() else {
+                    return Err(Error::Unsupported("OBJ face count mismatch"));
+                };
                 let id = mesh
-                    .face_material(face)
-                    .expect("active face")
+                    .face_material(face)?
                     .ok_or(Error::Unsupported("unassigned face"))?;
                 if current != Some(id) {
-                    let name = self.library.materials[id as usize].name.as_deref().unwrap();
+                    let Some(name) = self.library.materials[id as usize].name.as_deref() else {
+                        return Err(Error::Unsupported("material is missing a name"));
+                    };
                     writeln!(bytes, "usemtl {name}")?;
                     current = Some(id);
                 }
@@ -223,7 +226,11 @@ pub fn read_obj_bundle(path: &Path, tx: &SourceTransform) -> Result<(Mesh, ObjBu
     if !path.symlink_metadata()?.is_file() {
         return Err(Error::Unsupported("OBJ must be a regular file"));
     }
-    let root = path.canonicalize()?.parent().unwrap().to_owned();
+    let canonical = path.canonicalize()?;
+    let Some(parent) = canonical.parent() else {
+        return Err(Error::Unsupported("OBJ has no parent directory"));
+    };
+    let root = parent.to_owned();
     let obj = fs::read(path)?;
     let obj = std::str::from_utf8(&obj).map_err(|_| invalid(1, "OBJ UTF-8"))?;
     let mut geometry = Vec::with_capacity(obj.len());
@@ -246,7 +253,7 @@ pub fn read_obj_bundle(path: &Path, tx: &SourceTransform) -> Result<(Mesh, ObjBu
                 if tag == "f" {
                     ids.extend_from_slice(&[
                         current.ok_or_else(|| invalid(line, "unassigned face"))?
-                    ]);
+                    ])?;
                 }
                 if matches!(tag, "o" | "g") && args.contains(['/', '\\', ':']) {
                     return Err(invalid(line, "path in OBJ name"));

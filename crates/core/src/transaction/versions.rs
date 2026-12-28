@@ -72,14 +72,18 @@ impl<M, G> State<M, G> {
 
 impl<M: Asset, G: Asset> State<M, G> {
     /// Live vertices or splats in this snapshot, computed once per revision.
-    pub fn active_count(&self, id: Handle) -> Option<usize> {
-        let version = self.versions.get(id)?;
-        Some(*version.active_count.get_or_init(|| {
-            let rows = match self.objects.get(id).unwrap() {
-                Object::Mesh(m) => m.active_rows(),
-                Object::Gaussians(g) => g.active_rows(),
-            };
-            rows.iter().count()
-        }))
+    pub fn active_count(&self, id: Handle) -> Result<Option<usize>, crate::StorageError> {
+        let Some(version) = self.versions.get(id) else {
+            return Ok(None);
+        };
+        if let Some(count) = version.active_count.get() {
+            return Ok(Some(*count));
+        }
+        let rows = match self.objects.get(id)? {
+            Object::Mesh(m) => m.active_rows(),
+            Object::Gaussians(g) => g.active_rows(),
+        };
+        let count = rows.count()?;
+        Ok(Some(*version.active_count.get_or_init(|| count)))
     }
 }

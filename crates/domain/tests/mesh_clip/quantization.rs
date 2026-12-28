@@ -13,7 +13,7 @@ fn check_rectangle(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) {
     let a = mesh.triangle(0).unwrap();
     let b = mesh.triangle(1).unwrap();
     let mut shared = Vec::new();
-    for id in mesh.vertices().iter() {
+    for id in mesh.vertices().iter().unwrap() {
         let p = mesh.position(id).unwrap();
         for i in 0..3 {
             assert!((lo[i]..=hi[i]).contains(&f64::from(p[i])));
@@ -66,7 +66,10 @@ fn coincident_box_and_diagonal_across_corner_orders_axes_and_formats() {
                 assert!(r.removed_faces.is_empty());
                 assert_eq!(r.removed_vertices, [0, 1, 3]);
                 assert_eq!((r.vertices, r.clipped_faces), (4, 2));
-                assert_eq!(out.vertices().iter().collect::<Vec<_>>(), [2, 4, 5, 6]);
+                assert_eq!(
+                    out.vertices().iter().unwrap().collect::<Vec<_>>(),
+                    [2, 4, 5, 6]
+                );
                 assert_eq!(r.new_vertices.len(), 3);
                 let mut supports = Vec::new();
                 for (index, v) in r.new_vertices.iter().enumerate() {
@@ -125,7 +128,7 @@ fn coincident_surfaces_keep_separate_diagonals_and_obj_seams() {
         assert_eq!(h.boundary_loops, Measured(2));
         assert!(h.non_manifold_vertices.is_empty());
         let mut ids = Vec::new();
-        for f in m.faces().iter() {
+        for f in m.faces().iter().unwrap() {
             let (k, id) = m
                 .triangle(f)
                 .unwrap()
@@ -169,7 +172,7 @@ fn ply_rgb_rounds_exact_half_and_both_sub_ulp_neighbors() {
         let decoded = read_mesh_ply_bytes(&write_mesh_ply_bytes(&out).unwrap(), &tx).unwrap();
         for m in [&out, &decoded] {
             let mut count = 0;
-            for v in m.vertices().iter() {
+            for v in m.vertices().iter().unwrap() {
                 let [px, y, _] = m.position(v).unwrap();
                 if px == x as f32 {
                     let q = std::f32::consts::FRAC_1_SQRT_2;

@@ -76,7 +76,7 @@ impl SelectionIndex<'_> {
                 )?;
                 // Preserving all directed incidences also proves adjacency.
                 // Cyclic corner rotations preserve winding. Reflections do not.
-                for old in a.faces().iter() {
+                for old in a.faces().iter()? {
                     let tri = a.triangle(old)?.map(|i| v[i as usize]);
                     let target = b.triangle(f[old as usize])?;
                     let [x, y, z] = tri;
@@ -93,7 +93,11 @@ impl SelectionIndex<'_> {
             }
             _ => return Err(AmbiguousMapping),
         };
-        let rows = s.members.iter().map(|row| self.id(image[row as usize]));
+        let rows = s
+            .members
+            .iter()
+            .map(|row| self.id(image[row as usize]))
+            .collect::<Result<Vec<_>>>()?;
         let members = Members::ordered(self.limit, rows).map_err(|_| AmbiguousMapping)?;
         if members.len() != s.members.len() {
             return Err(AmbiguousMapping);
@@ -119,15 +123,17 @@ fn bijection(
     pairs: &[(u32, u32)],
     stable: bool,
 ) -> Result<Vec<u32>> {
-    if pairs.len() != from.iter().count() || pairs.len() != to.iter().count() {
+    if pairs.len() != from.count()? || pairs.len() != to.count()? {
         return Err(AmbiguousMapping);
     }
     let mut image = vec![u32::MAX; n as usize];
     let mut seen = RowSet::new(m);
     for &(old, new) in pairs {
         if (stable && old != new)
-            || from.require_active(old).is_err()
-            || to.require_active(new).is_err()
+            || old >= n
+            || new >= m
+            || !from.is_active(old)?
+            || !to.is_active(new)?
             || image[old as usize] != u32::MAX
             || !seen.insert(new).map_err(|_| AmbiguousMapping)?
         {

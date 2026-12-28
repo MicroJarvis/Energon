@@ -68,15 +68,15 @@ impl Sum {
 /// degenerate (docs/04 §1.1). The diagonal uses all live vertices.
 pub fn diagnose(mesh: &Mesh) -> Result<MeshDiagnostics, ContractError> {
     let diagonal_fourth = volume::bounding_diagonal_fourth(mesh)?;
-    let faces = mesh.faces().iter().count();
+    let faces = mesh.faces().count()?;
     let mut first = HashMap::with_capacity(faces);
     let mut edges = Vec::with_capacity(3 * faces);
     let mut degenerate_faces = Vec::new();
     let mut duplicate_faces = Vec::new();
     let mut area = Sum::default();
-    for face in mesh.faces().iter() {
-        let triangle = mesh.triangle(face).expect("active mesh face");
-        let area_squared = volume::face_area_squared(mesh, triangle);
+    for face in mesh.faces().iter()? {
+        let triangle = mesh.triangle(face)?;
+        let area_squared = volume::face_area_squared(mesh, triangle)?;
         let size = area_squared.area_m2();
         area.add(size);
         if area_squared.is_zero() || area_squared.below_threshold(diagonal_fourth) {
@@ -129,8 +129,10 @@ pub fn diagnose(mesh: &Mesh) -> Result<MeshDiagnostics, ContractError> {
         degenerate_faces,
         duplicate_faces,
         area_m2: area.value,
-        signed_volume_m3: reason
-            .map_or_else(|| Metric::Measured(volume::signed(mesh)), Metric::Undefined),
+        signed_volume_m3: match reason {
+            Some(reason) => Metric::Undefined(reason),
+            None => Metric::Measured(volume::signed(mesh)?),
+        },
         volume_m3: reason.map_or(Metric::Unchecked, Metric::Undefined),
         self_intersections: Metric::Unchecked,
         wall_min_m: Metric::Unchecked,

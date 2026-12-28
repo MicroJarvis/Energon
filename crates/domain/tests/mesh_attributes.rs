@@ -101,7 +101,7 @@ fn external_nodes_round_trip_geometry_once_in_both_formats() {
         let mut after = read(&bytes, &external.source_transform().unwrap());
         after.bind_nodes((*external).clone()).unwrap();
         assert_eq!(after.nodes(), Some(&graph));
-        for v in m.vertices().iter() {
+        for v in m.vertices().iter().unwrap() {
             assert_eq!(world(&after, v), world(&m, v));
         }
     }
@@ -282,7 +282,7 @@ fn clipped_children_retain_materials_nodes_marks_and_corner_sources() {
     assert_eq!(diagnose(&out).unwrap().area_m2, 4.);
     assert_eq!(report.face_sources, [0, 0, 1]);
     let mut marks = 0;
-    for f in out.faces().iter() {
+    for f in out.faces().iter().unwrap() {
         assert_eq!(
             out.face_material(f),
             m.face_material(report.face_sources[f as usize])
@@ -355,7 +355,7 @@ fn equal_intersections_keep_edited_uv_and_normal_islands_after_reopen() {
     let decoded = read_mesh_obj_bytes(&bytes, &SourceTransform::identity()).unwrap();
     for mesh in [&out, &decoded] {
         let mut ids = [None; 2];
-        for face in mesh.faces().iter() {
+        for face in mesh.faces().iter().unwrap() {
             for (k, v) in mesh.triangle(face).unwrap().into_iter().enumerate() {
                 if world(mesh, v) == [0., 1., 0.] {
                     let c = face * 3 + k as u32;

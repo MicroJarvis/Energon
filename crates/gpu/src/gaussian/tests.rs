@@ -180,8 +180,17 @@ fn the_last_partial_page_preserves_physical_ids_and_attributes() {
     g.set_sh_dc(boundary + 1, [2.; 3]).unwrap();
     let camera = request().camera;
     let uniform = camera.uniform([0.; 3]).unwrap();
-    let prepare =
-        |selection| prepare(&g, g.active_count(), camera, &uniform, selection, None).unwrap();
+    let prepare = |selection| {
+        prepare(
+            &g,
+            g.active_count().unwrap(),
+            camera,
+            &uniform,
+            selection,
+            None,
+        )
+        .unwrap()
+    };
     let rows = prepare(None);
     assert_eq!(rows.len(), boundary as usize + 1);
     let i = boundary as usize - 1;

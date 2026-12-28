@@ -1,7 +1,8 @@
 #[cfg(test)]
 use super::Page;
-use super::{Allocation, Column, PAGE_BYTES, PAGE_LEN, PageCharge, Scalar};
-use std::sync::{Arc, atomic::AtomicUsize};
+use super::{Allocation, Column, PAGE_BYTES, PAGE_LEN, Scalar};
+use crate::StorageError;
+use std::sync::Arc;
 
 /// A private destination page. Only the transaction can construct it. The
 /// asset installs it into the same column from which it was derived.
@@ -9,7 +10,6 @@ pub struct PagePatch<T: Scalar> {
     index: usize,
     data: Data<T>,
     differences: usize,
-    resident: Option<Arc<AtomicUsize>>,
 }
 
 #[derive(Clone)]
@@ -24,7 +24,6 @@ impl<T: Scalar> PagePatch<T> {
             index,
             data: Data::Sparse(Vec::new()),
             differences: 0,
-            resident: None,
         }
     }
 
@@ -33,39 +32,38 @@ impl<T: Scalar> PagePatch<T> {
             index: self.index,
             data: self.data.clone(),
             differences: self.differences,
-            resident: None,
         }
-    }
-
-    pub(crate) fn tracked(mut self, resident: &Arc<AtomicUsize>) -> Self {
-        self.resident = Some(resident.clone());
-        self
     }
 
     pub(crate) fn changed(&self) -> bool {
         self.differences != 0
     }
 
-    pub(crate) fn get(&self, row: usize, original: T) -> T {
+    pub(crate) fn get(&self, row: usize, original: T) -> Result<T, StorageError> {
         let offset = (row % PAGE_LEN) as u16;
         match &self.data {
-            Data::Sparse(entries) => entries
+            Data::Sparse(entries) => Ok(entries
                 .binary_search_by_key(&offset, |e| e.0)
-                .map_or(original, |i| entries[i].1),
-            Data::Dense(page) => page.data.0[offset as usize],
+                .map_or(original, |i| entries[i].1)),
+            Data::Dense(page) => page.get(offset as usize),
         }
     }
 
-    pub(crate) fn set(&mut self, column: &Column<T>, row: usize, value: T)
+    pub(crate) fn set(
+        &mut self,
+        column: &Column<T>,
+        row: usize,
+        value: T,
+    ) -> Result<(), StorageError>
     where
         T: PartialEq,
     {
         let offset = (row % PAGE_LEN) as u16;
         let base = &column.pages[self.index];
-        let original = base.data.0[offset as usize];
-        let old = self.get(row, original);
+        let original = base.get(offset as usize)?;
+        let old = self.get(row, original)?;
         if old == value {
-            return;
+            return Ok(());
         }
         if old == original {
             self.differences += 1;
@@ -73,7 +71,7 @@ impl<T: Scalar> PagePatch<T> {
             self.differences -= 1;
         }
         match &mut self.data {
-            Data::Dense(page) => Arc::make_mut(page).data.0[offset as usize] = value,
+            Data::Dense(page) => Arc::make_mut(page).write(offset as usize, &[value])?,
             Data::Sparse(entries) => {
                 match entries.binary_search_by_key(&offset, |e| e.0) {
                     Ok(i) if value == original => {
@@ -83,33 +81,32 @@ impl<T: Scalar> PagePatch<T> {
                     Err(i) => entries.insert(i, (offset, value)),
                 }
                 if size_of_val(entries.as_slice()) > PAGE_BYTES / 4 {
-                    let mut page = Arc::new((**base).clone());
-                    let dst = Arc::make_mut(&mut page);
-                    for &(i, v) in entries.iter() {
-                        dst.data.0[i as usize] = v;
-                    }
-                    self.data = Data::Dense(page);
+                    self.prepare(column)?;
                 }
             }
         }
+        Ok(())
     }
 
-    /// Consume the sole overlay layer. Dense promotion already paid for and
-    /// copied the page, so publishing it only moves the Arc.
-    pub fn apply(self, column: &mut Column<T>) {
-        let page = &mut Arc::make_mut(&mut column.pages)[self.index];
-        match self.data {
-            Data::Dense(new) => *page = new,
-            Data::Sparse(entries) => {
-                let dst = Arc::make_mut(page);
-                for (i, v) in entries {
-                    dst.data.0[i as usize] = v;
-                }
+    // A hidden base may have become cold since the last edit. Resolve the
+    // entire patch fallibly before calling the infallible domain bridge.
+    pub(crate) fn prepare(&mut self, column: &Column<T>) -> Result<(), StorageError> {
+        if let Data::Sparse(entries) = &self.data {
+            let mut page = (*column.pages[self.index]).clone();
+            for &(i, v) in entries {
+                page.write(i as usize, &[v])?;
             }
+            self.data = Data::Dense(Arc::new(page));
         }
-        if let Some(counter) = self.resident {
-            page.charge.track(&counter);
-        }
+        Ok(())
+    }
+
+    /// A prepared patch owns the complete destination page.
+    pub fn apply(self, column: &mut Column<T>) {
+        let Data::Dense(new) = self.data else {
+            unreachable!("unprepared page patch")
+        };
+        Arc::make_mut(&mut column.pages)[self.index] = new;
     }
 }
 
@@ -131,20 +128,20 @@ mod tests {
         let mut patch = PagePatch::new(0);
         let threshold = PAGE_BYTES / 4 / size_of::<(u16, u32)>();
         for i in (0..threshold).rev() {
-            patch.set(&base, i, 1);
-            patch.set(&base, i, 2);
+            patch.set(&base, i, 1).unwrap();
+            patch.set(&base, i, 2).unwrap();
         }
         assert!(matches!(patch.data, Data::Sparse(_)));
-        patch.set(&base, threshold, 3);
+        patch.set(&base, threshold, 3).unwrap();
         let Data::Dense(page) = &patch.data else {
             panic!()
         };
         let ptr = Arc::as_ptr(page);
         for i in 0..=threshold {
-            patch.set(&base, i, 0);
+            patch.set(&base, i, 0).unwrap();
         }
         assert!(!patch.changed());
-        patch.set(&base, 1, 4);
+        patch.set(&base, 1, 4).unwrap();
         let mut result = base.clone();
         patch.apply(&mut result);
         assert_eq!(Arc::as_ptr(&result.pages[0]), ptr);

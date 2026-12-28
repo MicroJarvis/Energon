@@ -68,12 +68,12 @@ fn same_bits(a: &Gaussians, b: &Gaussians) {
     assert!(a.active().words().chunks().eq(b.active().words().chunks()));
     assert_eq!(a.sh_degree(), b.sh_degree());
     for (left, right) in all_columns(a.columns()).zip(all_columns(b.columns())) {
-        let bits = |x: &f32| x.to_bits();
+        let bits = |x: f32| x.to_bits();
         assert!(
             left.chunks()
-                .flatten()
+                .flat_map(Result::unwrap)
                 .map(bits)
-                .eq(right.chunks().flatten().map(bits))
+                .eq(right.chunks().flat_map(Result::unwrap).map(bits))
         );
     }
 }
@@ -129,7 +129,7 @@ fn frozen_sparse_preview_and_commit_isolate_exact_pages_and_restore_every_bit() 
             .page_ids()
             .eq(b.active().words().page_ids())
     );
-    assert_eq!(b.active_count(), n - 1);
+    assert_eq!(b.active_count().unwrap(), n - 1);
     let mut shared = 0;
     for (i, (left, right)) in all_columns(a.columns())
         .zip(all_columns(b.columns()))

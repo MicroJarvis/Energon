@@ -212,7 +212,7 @@ impl Headless {
         // The input rows are already camera-relative. Only the projection
         // belongs in the f32 uniform, never the world translation or anchor.
         let uniform = request.camera.projection_uniform()?;
-        let count = g.active_count();
+        let count = g.active_count()?;
         if count == 0 {
             return Err(Failure::InvalidGaussian("no active rows".into()));
         }
@@ -311,11 +311,14 @@ fn axes(
 
 // Resolve the column pages once per page, not once per active scalar.
 // Gaussians validates equal column lengths at construction.
-fn next_page<'a, const N: usize>(
-    columns: &mut [impl Iterator<Item = &'a [f32]>; N],
+fn next_page<const N: usize, I: Iterator<Item = Result<Vec<f32>, energon_core::StorageError>>>(
+    columns: &mut [I; N],
     len: usize,
-) -> Result<[&'a [f32]; N], Failure> {
-    let page = columns.each_mut().map(|c| c.next().unwrap_or_default());
+) -> Result<[Vec<f32>; N], Failure> {
+    let mut page = std::array::from_fn(|_| Vec::new());
+    for (out, c) in page.iter_mut().zip(columns) {
+        *out = c.next().ok_or(energon_core::StorageError::OutOfBounds)??;
+    }
     if page.iter().any(|c| c.len() != len) {
         return Err(Failure::InvalidGaussian(
             "unaligned attribute columns".into(),
@@ -364,13 +367,14 @@ fn prepare(
     let mut rotations = columns.rotations_wxyz.each_ref().map(|c| c.chunks());
     let mut colors = columns.sh_dc.each_ref().map(|c| c.chunks());
     for (page, logits) in columns.opacity_logits.chunks().enumerate() {
+        let logits = logits?;
         let logs = next_page(&mut logs, logits.len())?;
         let rotations = next_page(&mut rotations, logits.len())?;
         let colors = next_page(&mut colors, logits.len())?;
-        for row in g.active().iter_page(page) {
+        for row in g.active().iter_page(page)? {
             let invalid =
                 |field: &str| Failure::InvalidGaussian(format!("row {row}: invalid {field}"));
-            let (point, shift) = g.world_parts(row).map_err(|_| invalid("center"))?;
+            let (point, shift) = g.world_parts(row)?;
             let center = view_center(&camera.world_to_view, point, shift);
             let p = center.map(|v| v as f32);
             if !p.into_iter().all(f32::is_finite)
@@ -380,10 +384,10 @@ fn prepare(
                 return Err(invalid("center"));
             }
             let i = row as usize % energon_core::PAGE_LEN;
-            let logs = logs.map(|c| c[i]);
-            let q = rotations.map(|c| c[i]);
+            let logs = std::array::from_fn(|axis| logs[axis][i]);
+            let q = std::array::from_fn(|axis| rotations[axis][i]);
             let logit = logits[i];
-            let dc = colors.map(|c| c[i]);
+            let dc = std::array::from_fn(|axis| colors[axis][i]);
             let is_selected =
                 members.is_some() && selected[row as usize / 32] & (1 << (row % 32)) != 0;
 

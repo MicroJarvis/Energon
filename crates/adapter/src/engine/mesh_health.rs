@@ -56,10 +56,16 @@ pub(super) fn inspect(
         return error_receipt("bad_args", 1);
     };
     let rev = state.metadata(handle).expect("live mesh").rev;
-    let Ok(report) = diagnose(mesh) else {
-        return error_receipt("bad_args", 1);
+    let report = match diagnose(mesh) {
+        Ok(value) => value,
+        Err(energon_domain::ContractError::Storage(e)) => return error_receipt(e.code(), 1),
+        Err(_) => return error_receipt("bad_args", 1),
     };
-    let deviation = match super::mesh_deviation_evidence(mesh, baseline) {
+    let evidence = match super::mesh_deviation_evidence(mesh, baseline) {
+        Ok(value) => value,
+        Err(e) => return error_receipt(e.code(), 1),
+    };
+    let deviation = match evidence {
         super::Evidence::Exact(super::Reading::Metres(value)) => {
             format!(r#"{{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"bounded","bounds":[{value},{value}],"witness":"vertex_bidirectional_plus_triangle_edge_v1"}}"#)
         }

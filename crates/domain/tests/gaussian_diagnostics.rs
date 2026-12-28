@@ -54,7 +54,7 @@ fn check_bins(d: &Distribution, expected: &[(usize, usize)]) {
 
 #[test]
 fn empty_deleted_and_constant_samples_have_distinct_results() {
-    let empty = diagnose(&scene(0, 0));
+    let empty = diagnose(&scene(0, 0)).unwrap();
     for d in [
         &empty.alpha,
         &empty.scale_max,
@@ -68,7 +68,7 @@ fn empty_deleted_and_constant_samples_have_distinct_results() {
     for row in 0..3 {
         g.set_log_scale(row, [0., -2., 2.]).unwrap();
     }
-    let report = diagnose(&g);
+    let report = diagnose(&g).unwrap();
     assert_eq!(report.alpha.binning, Binning::UnitInterval);
     check_bins(&report.alpha, &[(32, 3)]);
     for (d, expected) in [
@@ -87,7 +87,7 @@ fn empty_deleted_and_constant_samples_have_distinct_results() {
     for row in 0..3 {
         g.delete(row).unwrap();
     }
-    assert_eq!(diagnose(&g), empty);
+    assert_eq!(diagnose(&g).unwrap(), empty);
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn no_finite_logits_still_preserves_narrow_scale_distributions() {
         g.set_log_scale(row as u32, [log_scale; 3]).unwrap();
         g.set_opacity_logit(row as u32, f32::NAN).unwrap();
     }
-    let report = diagnose(&g);
+    let report = diagnose(&g).unwrap();
     assert_eq!(report.invalid.rows, [0, 1, 2]);
     check_bins(&report.alpha, &[]);
     for d in [&report.scale_max, &report.scale_mid, &report.scale_min] {
@@ -125,7 +125,7 @@ fn exact_log_midpoint_and_its_neighbors_stay_on_the_correct_side() {
     {
         g.set_log_scale(i as u32, [x; 3]).unwrap();
     }
-    let report = diagnose(&g);
+    let report = diagnose(&g).unwrap();
     for d in [&report.scale_max, &report.scale_mid, &report.scale_min] {
         check_bins(d, &[(0, 1), (31, 1), (32, 3), (63, 1)]);
     }
@@ -140,7 +140,7 @@ fn adjacent_linear_samples_across_a_wide_log_span_are_distinct() {
     for (i, x) in [-64., -step / 2., 0., step, 64.].into_iter().enumerate() {
         g.set_log_scale(i as u32, [x; 3]).unwrap();
     }
-    let report = diagnose(&g);
+    let report = diagnose(&g).unwrap();
     check_bins(&report.scale_max, &[(0, 1), (31, 1), (32, 2), (63, 1)]);
 }
 
@@ -153,7 +153,7 @@ fn narrow_log_cuts_rounding_to_one_can_lie_on_either_side_of_it() {
         for (row, x) in [-span, 0., span].into_iter().enumerate() {
             g.set_log_scale(row as u32, [x; 3]).unwrap();
         }
-        let d = diagnose(&g).scale_max;
+        let d = diagnose(&g).unwrap().scale_max;
         let s = d.statistics.unwrap();
         assert_eq!(s.p50, 1.0);
         assert_eq!(s.min.mul_add(s.max, -1.0) > 0., bin == 31);
@@ -174,13 +174,13 @@ fn adjacent_anisotropies_with_identical_rounded_logs_keep_their_order() {
     // All three central ratios have ln(r) == 8 in f64. The first one
     // is the representable value immediately below exp(8).
     check_bins(
-        &diagnose(&g).anisotropy,
+        &diagnose(&g).unwrap().anisotropy,
         &[(0, 1), (31, 1), (32, 2), (63, 1)],
     );
 
     g.delete(0).unwrap();
     g.delete(4).unwrap();
-    let narrow = diagnose(&g).anisotropy;
+    let narrow = diagnose(&g).unwrap().anisotropy;
     let s = narrow.statistics.unwrap();
     assert_eq!(s.min, s.p50.next_down());
     assert_eq!(s.max, s.p50.next_up());
@@ -205,7 +205,7 @@ fn all_64_bins_include_left_edges_and_the_final_maximum() {
         logs.rotate_left(row as usize % 3);
         g.set_log_scale(row, logs).unwrap();
     }
-    let report = diagnose(&g);
+    let report = diagnose(&g).unwrap();
     let mut expected = [1; 64];
     expected[63] = 2;
     for d in [
@@ -232,7 +232,7 @@ fn percentiles_use_exact_order_statistics_and_interpolate_in_linear_units() {
         let k = (row * 23) % 101;
         g.set_log_scale(row, [0., k as f32, 0.]).unwrap();
     }
-    let report = diagnose(&g);
+    let report = diagnose(&g).unwrap();
     let s = report.anisotropy.statistics.unwrap();
     assert_eq!(
         [s.min, s.p01, s.p05, s.p50, s.p95, s.p99, s.max],
@@ -242,7 +242,7 @@ fn percentiles_use_exact_order_statistics_and_interpolate_in_linear_units() {
     let mut pair = scene(2, 0);
     pair.set_opacity_logit(0, f32::MAX).unwrap();
     pair.set_opacity_logit(1, f32::MIN).unwrap();
-    let report = diagnose(&pair);
+    let report = diagnose(&pair).unwrap();
     check_bins(&report.alpha, &[(0, 1), (63, 1)]);
     assert_eq!((report.near_transparent, report.saturated), (1, 1));
     assert_eq!(
@@ -266,7 +266,7 @@ fn dense_and_masked_sh_checks_report_the_same_active_faults() {
     g.set_sh_rest(0, 44, f32::NAN).unwrap();
     g.set_sh_rest(last, 7, f32::NEG_INFINITY).unwrap();
     g.set_sh_rest(last, 44, f32::INFINITY).unwrap();
-    let dense = diagnose(&g);
+    let dense = diagnose(&g).unwrap();
     assert_eq!(dense.invalid.rows, [0, last]);
     assert_eq!(
         dense.invalid.non_finite,
@@ -278,7 +278,7 @@ fn dense_and_masked_sh_checks_report_the_same_active_faults() {
     );
     g.set_sh_rest(1, 1, f32::NAN).unwrap();
     g.delete(1).unwrap();
-    assert_eq!(diagnose(&g).invalid, dense.invalid);
+    assert_eq!(diagnose(&g).unwrap().invalid, dense.invalid);
 }
 
 #[test]
@@ -300,7 +300,7 @@ fn faults_keep_physical_rows_and_components_across_pages_without_double_counting
     g.set_rotation_wxyz(6, [f32::MAX; 4]).unwrap();
     g.set_sh_rest(last, 0, f32::NEG_INFINITY).unwrap();
     g.set_sh_rest(last, 44, f32::NAN).unwrap();
-    let report = diagnose(&g);
+    let report = diagnose(&g).unwrap();
     assert_eq!(report.active_count, PAGE_LEN);
     assert_eq!(report.invalid.rows, [0, 2, 3, 4, last]);
     assert_eq!(report.invalid.zero_quaternion, [0, 4]);
@@ -329,7 +329,7 @@ fn faults_keep_physical_rows_and_components_across_pages_without_double_counting
     }
     assert!(g.sh_rest(last, 44).unwrap().is_nan());
     assert_eq!(g.rotation_wxyz(0).unwrap(), [0.; 4]);
-    assert_eq!(diagnose(&g), report);
+    assert_eq!(diagnose(&g).unwrap(), report);
 }
 
 #[test]
@@ -341,7 +341,7 @@ fn shape_warnings_use_unfloored_condition_and_only_live_centers() {
     g.set_log_scale(1, [-25., 2., 0.]).unwrap();
     g.set_log_scale(2, [-11., -30., -20.]).unwrap();
     g.set_log_scale(3, [-25.; 3]).unwrap();
-    let report = diagnose(&g);
+    let report = diagnose(&g).unwrap();
     assert_eq!(report.invalid, InvalidParameters::default());
     assert_eq!(report.warnings.giant, Some(vec![1])); // s1 == 1 at row 0 is on the boundary.
     assert_eq!(report.warnings.tiny, [1, 2, 3]);
@@ -359,7 +359,7 @@ fn extreme_scales_keep_finite_statistics_and_separate_ratio_overflow() {
     g.set_log_scale(2, [709., 0., -745.]).unwrap();
     g.set_log_scale(3, [f32::MAX, 0., f32::MIN]).unwrap();
     g.set_log_scale(4, [0., -1000., f32::NAN]).unwrap();
-    let report = diagnose(&g);
+    let report = diagnose(&g).unwrap();
     assert_eq!(report.invalid.rows, [3, 4]);
     assert_eq!(report.invalid.non_finite, [(4, Parameter::LogScale(2))]);
     assert_eq!(report.invalid.scale_out_of_range, [3, 4]);
@@ -408,7 +408,7 @@ fn a3_negative_payloads_locate_nan_infinity_and_zero_norm() {
         g.set_rotation_wxyz(row, values[10..].try_into().unwrap())
             .unwrap();
     }
-    let report = diagnose(&g);
+    let report = diagnose(&g).unwrap();
     assert_eq!(report.invalid.rows, [0, 1, 2]);
     assert_eq!(
         report.invalid.non_finite,
@@ -425,7 +425,7 @@ fn a3_g03_glass_alpha_matches_the_three_equal_label_ranges_before_gain() {
     for (row, logit) in [-2., 0., 6.].into_iter().enumerate() {
         g.set_opacity_logit(row as u32, logit).unwrap();
     }
-    let report = diagnose(&g);
+    let report = diagnose(&g).unwrap();
     check_bins(&report.alpha, &[(7, 1), (32, 1), (63, 1)]);
     let s = report.alpha.statistics.unwrap();
     // A3 v1.0.0 G03-1 labels.edited after A4.G03.alpha_gain.
@@ -457,7 +457,7 @@ fn generated_a3_histograms_match_label_populations_and_world_scales() {
         let opts = GaussianPlyImportOptions::default().with_frame(frame);
         let doc = read_gaussian_ply_path(&dir.join(name), &opts).unwrap();
         let start = Instant::now();
-        let report = diagnose(&doc.gaussians);
+        let report = diagnose(&doc.gaussians).unwrap();
         eprintln!("{name} diagnostics only, single run {:?}", start.elapsed());
         assert_eq!(report.invalid, InvalidParameters::default());
         assert_eq!(report.warnings.giant, Some(vec![]));

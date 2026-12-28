@@ -320,7 +320,7 @@ impl GaussianPlyDocument {
     }
 
     /// Number of currently active (non-deleted) Gaussian rows.
-    pub fn active_count(&self) -> usize {
+    pub fn active_count(&self) -> Result<usize, StorageError> {
         self.gaussians.active_count()
     }
 
@@ -1641,7 +1641,7 @@ fn commit_gaussian_values(
         values.opacity,
         values.sh_dc,
         &scratch.rest_f32[..rest_len],
-    );
+    )?;
     Ok(())
 }
 
@@ -2133,7 +2133,7 @@ impl ColumnBatchBuilder {
         opacity_logit: f32,
         sh_dc: [f32; 3],
         sh_rest: &[f32],
-    ) {
+    ) -> Result<(), StorageError> {
         for i in 0..3 {
             self.centers[i].push(center[i]);
             self.log_scales[i].push(log_scale[i]);
@@ -2147,44 +2147,46 @@ impl ColumnBatchBuilder {
             dst.push(val);
         }
         if self.opacity_logits.len() == PAGE_LEN {
-            self.flush();
+            self.flush()?;
         }
+        Ok(())
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self) -> Result<(), StorageError> {
         if self.opacity_logits.is_empty() {
-            return;
+            return Ok(());
         }
         if let Some(source) = &mut self.source_centers {
             for (column, values) in source.columns.iter_mut().zip(&mut source.staging) {
-                column.extend_from_slice(values);
+                column.extend_from_slice(values)?;
                 values.clear();
             }
         }
         for i in 0..3 {
-            self.columns.centers[i].extend_from_slice(&self.centers[i]);
+            self.columns.centers[i].extend_from_slice(&self.centers[i])?;
             self.centers[i].clear();
-            self.columns.log_scales[i].extend_from_slice(&self.log_scales[i]);
+            self.columns.log_scales[i].extend_from_slice(&self.log_scales[i])?;
             self.log_scales[i].clear();
-            self.columns.sh_dc[i].extend_from_slice(&self.sh_dc[i]);
+            self.columns.sh_dc[i].extend_from_slice(&self.sh_dc[i])?;
             self.sh_dc[i].clear();
         }
         for i in 0..4 {
-            self.columns.rotations_wxyz[i].extend_from_slice(&self.rotations_wxyz[i]);
+            self.columns.rotations_wxyz[i].extend_from_slice(&self.rotations_wxyz[i])?;
             self.rotations_wxyz[i].clear();
         }
         self.columns
             .opacity_logits
-            .extend_from_slice(&self.opacity_logits);
+            .extend_from_slice(&self.opacity_logits)?;
         self.opacity_logits.clear();
         for (col, buf) in self.columns.sh_rest.iter_mut().zip(&mut self.sh_rest) {
-            col.extend_from_slice(buf);
+            col.extend_from_slice(buf)?;
             buf.clear();
         }
+        Ok(())
     }
 
     fn finish(mut self, transform: Option<&SourceTransform>) -> Result<Gaussians, ContractError> {
-        self.flush();
+        self.flush()?;
         let mut gaussians =
             Gaussians::new(self.sh_degree.degree() as u8, self.columns).map_err(|_| {
                 ContractError::MalformedHeader {
@@ -2235,7 +2237,8 @@ fn build_gaussian_export_plan(
                 detail: "export record byte stride overflow".to_string(),
             })?;
 
-    let active_count = gaussians.active_count();
+    energon_core::transaction::Asset::verify_pages(gaussians).map_err(ContractError::Storage)?;
+    let active_count = gaussians.active_count()?;
     Ok(GaussianExportPlan {
         active_count,
         sh_degree,
@@ -2299,12 +2302,13 @@ struct ActiveRowView<'a> {
     rotation_wxyz: [f32; 4],
     opacity_logit: f32,
     sh_dc: [f32; 3],
-    sh_rest_pages: &'a [&'a [f32]],
+    sh_rest_pages: &'a [Vec<f32>],
     local: usize,
 }
 
 fn for_each_active_row<E, F>(gaussians: &Gaussians, mut f: F) -> Result<(), E>
 where
+    E: From<ContractError>,
     F: FnMut(usize, ActiveRowView<'_>) -> Result<(), E>,
 {
     let cols = gaussians.columns();
@@ -2327,33 +2331,39 @@ where
     let mut dc1_pages = cols.sh_dc[1].chunks();
     let mut dc2_pages = cols.sh_dc[2].chunks();
     let mut rest_iters: Vec<_> = cols.sh_rest.iter().map(Column::chunks).collect();
-    let mut rest_page_slices: Vec<&[f32]> = Vec::with_capacity(cols.sh_rest.len());
+    let mut rest_page_slices: Vec<Vec<f32>> = Vec::with_capacity(cols.sh_rest.len());
 
+    fn next_chunk(
+        iter: &mut impl Iterator<Item = Result<Vec<f32>, StorageError>>,
+    ) -> Result<Vec<f32>, ContractError> {
+        iter.next()
+            .ok_or(StorageError::OutOfBounds)?
+            .map_err(ContractError::Storage)
+    }
     let num_pages = op_pages.len();
     for page_idx in 0..num_pages {
-        let cx = cx_pages.next().expect("aligned column pages");
-        let cy = cy_pages.next().expect("aligned column pages");
-        let cz = cz_pages.next().expect("aligned column pages");
-        let sx = sx_pages.next().expect("aligned column pages");
-        let sy = sy_pages.next().expect("aligned column pages");
-        let sz = sz_pages.next().expect("aligned column pages");
-        let rw = rw_pages.next().expect("aligned column pages");
-        let rx = rx_pages.next().expect("aligned column pages");
-        let ry = ry_pages.next().expect("aligned column pages");
-        let rz = rz_pages.next().expect("aligned column pages");
-        let op = op_pages.next().expect("aligned column pages");
-        let dc0 = dc0_pages.next().expect("aligned column pages");
-        let dc1 = dc1_pages.next().expect("aligned column pages");
-        let dc2 = dc2_pages.next().expect("aligned column pages");
+        let cx = next_chunk(&mut cx_pages)?;
+        let cy = next_chunk(&mut cy_pages)?;
+        let cz = next_chunk(&mut cz_pages)?;
+        let sx = next_chunk(&mut sx_pages)?;
+        let sy = next_chunk(&mut sy_pages)?;
+        let sz = next_chunk(&mut sz_pages)?;
+        let rw = next_chunk(&mut rw_pages)?;
+        let rx = next_chunk(&mut rx_pages)?;
+        let ry = next_chunk(&mut ry_pages)?;
+        let rz = next_chunk(&mut rz_pages)?;
+        let op = next_chunk(&mut op_pages)?;
+        let dc0 = next_chunk(&mut dc0_pages)?;
+        let dc1 = next_chunk(&mut dc1_pages)?;
+        let dc2 = next_chunk(&mut dc2_pages)?;
         rest_page_slices.clear();
         for iter in &mut rest_iters {
-            rest_page_slices.push(iter.next().expect("aligned rest column pages"));
+            rest_page_slices.push(next_chunk(iter)?);
         }
-
         let word_start = page_idx * words_per_page;
         let word_end = (word_start + words_per_page).min(total_words);
         for word_idx in word_start..word_end {
-            let mut bits = active_words.get(word_idx).expect("active word in bounds");
+            let mut bits = active_words.get(word_idx).map_err(ContractError::Storage)?;
             let local_base = (word_idx - word_start) * 32;
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
@@ -2492,7 +2502,9 @@ fn encode_gaussian_row(
     let pos_out = plan
         .imported
         .as_ref()
-        .map_or(pos_out, |c| c.export_point(row_idx, row.center));
+        .map(|c| c.export_point(row_idx, row.center))
+        .transpose()?
+        .unwrap_or(pos_out);
     let center_f32 = checked_vec3_f32(pos_out, ["x", "y", "z"], row_idx)?;
 
     let mut cursor = 0usize;

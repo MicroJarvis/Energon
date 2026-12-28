@@ -52,22 +52,37 @@ impl ActiveRows {
         Ok(true)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        self.words
-            .chunks()
-            .flatten()
-            .copied()
-            .enumerate()
-            .flat_map(live_bits)
+    /// Count only after every mask page has been read successfully.
+    pub fn count(&self) -> Result<usize, StorageError> {
+        self.words.chunks().try_fold(0, |total, page| {
+            Ok(total
+                + page?
+                    .iter()
+                    .map(|word| word.count_ones() as usize)
+                    .sum::<usize>())
+        })
     }
 
-    /// Live rows belonging to one scalar column page, without scanning preceding pages.
-    pub fn iter_page(&self, page: usize) -> impl Iterator<Item = u32> + '_ {
+    /// Snapshot the packed bits before yielding rows. This keeps count, zip and
+    /// other infallible iterator adapters from hiding a later page failure.
+    pub fn iter(&self) -> Result<impl Iterator<Item = u32>, StorageError> {
+        Ok(self
+            .words
+            .try_chunks()?
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .flat_map(live_bits))
+    }
+
+    /// A scalar page spans at most 128 mask words. Read them in one operation.
+    pub fn iter_page(&self, page: usize) -> Result<impl Iterator<Item = u32>, StorageError> {
         const WORDS: usize = crate::PAGE_LEN / 32;
-        let start = page.saturating_mul(WORDS);
-        (start..start.saturating_add(WORDS).min(self.words.len()))
-            .map(|i| (i, self.words.get(i).unwrap()))
-            .flat_map(live_bits)
+        let start = page.saturating_mul(WORDS).min(self.words.len());
+        let n = WORDS.min(self.words.len() - start);
+        let mut words = [0; WORDS];
+        self.words.read(start, &mut words[..n])?;
+        Ok((start..start + n).zip(words).flat_map(live_bits))
     }
 }
 
@@ -89,8 +104,8 @@ mod tests {
 
     #[test]
     fn masks_filter_rows_across_words_and_pages_without_tail_bits() {
-        assert_eq!(ActiveRows::new(0).iter().next(), None);
-        assert_eq!(ActiveRows::new(32).iter().count(), 32);
+        assert_eq!(ActiveRows::new(0).iter().unwrap().next(), None);
+        assert_eq!(ActiveRows::new(32).iter().unwrap().count(), 32);
         let boundary = PAGE_LEN as u32 * 32;
         let mut rows = ActiveRows::new(boundary + 2);
         let old = rows.clone();
@@ -102,8 +117,8 @@ mod tests {
             assert_eq!(old.is_active(row), Ok(true));
         }
         assert_eq!(rows.delete(boundary + 2), Err(OutOfBounds));
-        assert_eq!(rows.iter().count(), boundary as usize + 2 - 5);
-        assert_eq!(rows.iter().last(), Some(boundary + 1));
-        assert_eq!(rows.iter().take(31).last(), Some(33));
+        assert_eq!(rows.iter().unwrap().count(), boundary as usize + 2 - 5);
+        assert_eq!(rows.iter().unwrap().last(), Some(boundary + 1));
+        assert_eq!(rows.iter().unwrap().take(31).last(), Some(33));
     }
 }

@@ -99,7 +99,7 @@ impl Mesh {
             };
             self.columns.positions[0].len()
         ];
-        for face in self.faces.iter() {
+        for face in self.faces.iter()? {
             let marks = self
                 .marked
                 .as_ref()

@@ -37,7 +37,7 @@ fn main() {
             .with_requirement(energon_domain::FrameRequirement::ImportOnly),
     )
     .unwrap_or_else(|error| panic!("import {}: {error:?}", path.display()));
-    let input_count = document.active_count();
+    let input_count = document.active_count().unwrap();
     let mut scene = Scene::default();
     let handle = scene
         .insert(DomainObject::Gaussians(document.gaussians.clone()))

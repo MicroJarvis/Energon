@@ -8,7 +8,7 @@
 //! those measurements usable. No parameter is repaired or normalized in place.
 
 use crate::{Gaussians, QUATERNION_MIN_NORM, sigmoid};
-use energon_core::Column;
+use energon_core::{Column, StorageError};
 use std::array;
 
 pub const BINS: usize = 64;
@@ -108,26 +108,26 @@ pub struct GaussianDiagnostics {
 /// Scan the borrowed columns, then reduce the per-metric samples.
 /// Scratch space and running time are linear in the active sample count
 /// for a fixed SH degree, plus the scan of the active mask.
-#[must_use]
-pub fn diagnose(gaussians: &Gaussians) -> GaussianDiagnostics {
+pub fn diagnose(gaussians: &Gaussians) -> Result<GaussianDiagnostics, StorageError> {
     let columns = gaussians.columns();
-    let active_count = gaussians.active_count();
+    let active_count = gaussians.active_count()?;
     // Dense SH3 has 45 rest columns. Check contiguous pages first so the
     // row loop only revisits columns with faults to locate each component.
     // With tombstones, read exclusively through the active iterator below.
     let dense = active_count == columns.opacity_logits.len();
-    let rest_to_check: Vec<_> = columns
-        .sh_rest
-        .iter()
-        .enumerate()
-        .filter(|(_, col)| {
-            !dense
-                || col.chunks().any(|page| {
-                    // A non-short-circuit reduction allows vectorization within each page.
-                    page.iter().fold(false, |bad, v| bad | !v.is_finite())
-                })
-        })
-        .collect();
+    let mut rest_to_check = Vec::new();
+    for (i, col) in columns.sh_rest.iter().enumerate() {
+        if !dense {
+            rest_to_check.push((i, col));
+            continue;
+        }
+        for page in col.chunks() {
+            if page?.iter().fold(false, |bad, v| bad | !v.is_finite()) {
+                rest_to_check.push((i, col));
+                break;
+            }
+        }
+    }
     let mut alpha = Vec::with_capacity(active_count);
     let mut scale_rows = Vec::with_capacity(active_count);
     let [mut largest, mut middle, mut smallest, mut ratios] =
@@ -140,32 +140,36 @@ pub fn diagnose(gaussians: &Gaussians) -> GaussianDiagnostics {
     let mut hi = [f64::NEG_INFINITY; 3];
     let mut finite_box = true;
 
-    for row in gaussians.active().iter() {
+    for row in gaussians.active().iter()? {
         let before = invalid.non_finite.len();
         let mut read = |column: &Column<f32>, parameter| {
             // Gaussians::new checks that all columns cover the active mask.
-            let x = column.get(row as usize).expect("validated Gaussian layout");
+            let x = column.get(row as usize)?;
             if !x.is_finite() {
                 invalid.non_finite.push((row, parameter));
             }
-            f64::from(x)
+            Ok::<_, StorageError>(f64::from(x))
         };
         for i in 0..3 {
-            let x = read(&columns.centers[i], Parameter::Center(i));
+            let x = read(&columns.centers[i], Parameter::Center(i))?;
             finite_box &= x.is_finite();
             lo[i] = lo[i].min(x);
             hi[i] = hi[i].max(x);
         }
-        let logs: [f64; 3] =
-            array::from_fn(|i| read(&columns.log_scales[i], Parameter::LogScale(i)));
-        let q: [f64; 4] =
-            array::from_fn(|i| read(&columns.rotations_wxyz[i], Parameter::RotationWxyz(i)));
-        let logit = read(&columns.opacity_logits, Parameter::OpacityLogit);
+        let mut logs = [0.; 3];
+        for (i, x) in logs.iter_mut().enumerate() {
+            *x = read(&columns.log_scales[i], Parameter::LogScale(i))?;
+        }
+        let mut q = [0.; 4];
+        for (i, x) in q.iter_mut().enumerate() {
+            *x = read(&columns.rotations_wxyz[i], Parameter::RotationWxyz(i))?;
+        }
+        let logit = read(&columns.opacity_logits, Parameter::OpacityLogit)?;
         for (i, dc) in columns.sh_dc.iter().enumerate() {
-            read(dc, Parameter::ShDc(i));
+            read(dc, Parameter::ShDc(i))?;
         }
         for &(i, rest) in &rest_to_check {
-            read(rest, Parameter::ShRest(i));
+            read(rest, Parameter::ShRest(i))?;
         }
 
         // Squaring even the largest finite f32 fits in f64.
@@ -224,7 +228,7 @@ pub fn diagnose(gaussians: &Gaussians) -> GaussianDiagnostics {
             );
         }
     }
-    GaussianDiagnostics {
+    Ok(GaussianDiagnostics {
         active_count,
         alpha: distribution(alpha, Binning::UnitInterval),
         near_transparent,
@@ -235,7 +239,7 @@ pub fn diagnose(gaussians: &Gaussians) -> GaussianDiagnostics {
         anisotropy: distribution(ratios, Binning::Logarithmic),
         invalid,
         warnings,
-    }
+    })
 }
 
 fn distribution(mut values: Vec<f64>, binning: Binning) -> Distribution {

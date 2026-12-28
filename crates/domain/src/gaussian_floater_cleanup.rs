@@ -127,6 +127,7 @@ pub struct FloaterCommit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloaterError {
+    Storage(energon_core::StorageError),
     InvalidConfig,
     InvalidValue,
     DeleteLimitExceeded { candidates: usize, active: usize },
@@ -183,7 +184,7 @@ pub fn preview_floating_cleanup_at(
         HashSet::new()
     };
 
-    let active_rows: Vec<u32> = gaussians.active().iter().collect();
+    let active_rows: Vec<u32> = gaussians.active().iter()?.collect();
     let active_count = active_rows.len();
     let voxel = derive_voxel_edge(gaussians, &active_rows)?;
     let radius = voxel * config.radius_scale;
@@ -197,12 +198,10 @@ pub fn preview_floating_cleanup_at(
     let mut point_by_row = vec![None; gaussians.columns().opacity_logits.len()];
     for &row in &active_rows {
         let (xyz, invalid) = row_point(gaussians, row)?;
-        let (a, opacity_invalid) = match gaussians.columns().opacity_logits.get(row as usize) {
-            Ok(logit) => match sigmoid(f64::from(logit)) {
-                Ok(value) => (value, false),
-                Err(_) => (0.0, true),
-            },
-            Err(_) => return Err(FloaterError::InvalidValue),
+        let logit = gaussians.columns().opacity_logits.get(row as usize)?;
+        let (a, opacity_invalid) = match sigmoid(f64::from(logit)) {
+            Ok(value) => (value, false),
+            Err(_) => (0.0, true),
         };
         // Strict mode validates every row before publication, including rows
         // in the protected range. A protected row is excluded from deletion,
@@ -305,7 +304,7 @@ pub fn commit_floating_cleanup(
     else {
         return Err(FloaterError::Selection(InvalidDomain));
     };
-    let active = gaussians.active_count();
+    let active = gaussians.active_count()?;
     if exceeds_limit(members.len(), active, preview.config.max_delete_ratio) {
         return Err(FloaterError::DeleteLimitExceeded {
             candidates: members.len(),
@@ -354,11 +353,7 @@ fn derive_voxel_edge(gaussians: &Gaussians, rows: &[u32]) -> Result<f64, Floater
         }
         let mut values = [0.0; 3];
         for (axis, value) in values.iter_mut().enumerate() {
-            let log = f64::from(
-                gaussians.columns().log_scales[axis]
-                    .get(row as usize)
-                    .map_err(|_| FloaterError::InvalidValue)?,
-            );
+            let log = f64::from(gaussians.columns().log_scales[axis].get(row as usize)?);
             if log.is_finite() {
                 *value = log.exp();
             }
@@ -382,11 +377,7 @@ fn row_point(gaussians: &Gaussians, row: u32) -> Result<(Option<[f64; 3]>, bool)
     let mut xyz = [0.0; 3];
     let mut invalid = false;
     for (axis, value) in xyz.iter_mut().enumerate() {
-        let x = f64::from(
-            gaussians.columns().centers[axis]
-                .get(row as usize)
-                .map_err(|_| FloaterError::InvalidValue)?,
-        );
+        let x = f64::from(gaussians.columns().centers[axis].get(row as usize)?);
         if !x.is_finite() {
             invalid = true;
         }
@@ -401,28 +392,18 @@ fn row_point(gaussians: &Gaussians, row: u32) -> Result<(Option<[f64; 3]>, bool)
         .chain(gaussians.columns().sh_dc.iter())
         .chain(gaussians.columns().sh_rest.iter())
     {
-        if !column
-            .get(row as usize)
-            .map_err(|_| FloaterError::InvalidValue)?
-            .is_finite()
-        {
+        if !column.get(row as usize)?.is_finite() {
             invalid = true;
         }
     }
     for column in &gaussians.columns().log_scales {
-        let log = f64::from(
-            column
-                .get(row as usize)
-                .map_err(|_| FloaterError::InvalidValue)?,
-        );
+        let log = f64::from(column.get(row as usize)?);
         let sigma = log.exp();
         if !sigma.is_finite() || sigma <= 0.0 {
             invalid = true;
         }
     }
-    let q = gaussians
-        .rotation_wxyz(row)
-        .map_err(|_| FloaterError::InvalidValue)?;
+    let q = gaussians.rotation_wxyz(row)?;
     let norm = q
         .into_iter()
         .map(|x| f64::from(x).powi(2))
@@ -494,6 +475,12 @@ fn robust_threshold(values: &mut [f64], lambda: f64) -> (f64, f64) {
     let mean = values.iter().sum::<f64>() / values.len() as f64;
     let variance = values.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / values.len() as f64;
     (median, variance.sqrt() * lambda.min(1.0))
+}
+
+impl From<energon_core::StorageError> for FloaterError {
+    fn from(error: energon_core::StorageError) -> Self {
+        Self::Storage(error)
+    }
 }
 
 #[cfg(test)]

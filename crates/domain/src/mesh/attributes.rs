@@ -139,8 +139,10 @@ impl Mesh {
                 })
             || ids
                 .chunks()
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
                 .flatten()
-                .any(|&id| id != NO_MATERIAL && id as usize >= library.materials.len())
+                .any(|id| id != NO_MATERIAL && id as usize >= library.materials.len())
         {
             return Err(Fault::InvalidField);
         }
@@ -177,11 +179,10 @@ impl Mesh {
         if id.is_some_and(|i| i as usize >= table.materials.len()) {
             return Err(Fault::InvalidField);
         }
-        self.columns
-            .face_materials
-            .as_mut()
-            .expect("bound material column")
-            .set(face as usize, id.unwrap_or(NO_MATERIAL))?;
+        let Some(column) = self.columns.face_materials.as_mut() else {
+            return Err(Fault::InvalidField);
+        };
+        column.set(face as usize, id.unwrap_or(NO_MATERIAL))?;
         self.stamp.edit();
         Ok(())
     }

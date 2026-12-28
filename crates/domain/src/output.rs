@@ -9,7 +9,6 @@ mod verify;
 
 use crate::{GaussianPlyDocument, SceneStore};
 use energon_core::Handle;
-use energon_core::StorageError;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Read, Write},
@@ -67,6 +66,7 @@ pub enum Phase {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Cause {
+    Storage(energon_core::StorageError),
     StaleRev,
     BadArgs,
     Unsupported(String),
@@ -77,6 +77,7 @@ pub enum Cause {
 impl Cause {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Storage(e) => e.code(),
             Self::StaleRev => "stale_rev",
             Self::BadArgs => "bad_args",
             Self::Unsupported(_) => "unsupported",
@@ -89,12 +90,6 @@ impl Cause {
 impl From<io::Error> for Cause {
     fn from(error: io::Error) -> Self {
         Self::Io(error.kind())
-    }
-}
-
-impl From<StorageError> for Cause {
-    fn from(_: StorageError) -> Self {
-        Self::Mismatch("storage")
     }
 }
 
@@ -333,4 +328,10 @@ fn verify_file(
         return Err(Cause::Mismatch("directory entry"));
     }
     Ok(())
+}
+
+impl From<energon_core::StorageError> for Cause {
+    fn from(error: energon_core::StorageError) -> Self {
+        Self::Storage(error)
+    }
 }

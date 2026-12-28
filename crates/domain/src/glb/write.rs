@@ -49,12 +49,15 @@ pub fn write_mesh_glb_writer(mesh: &Mesh, mut writer: impl Write) -> Result<()> 
     };
     // Preserve face order even when material IDs repeat in disjoint runs.
     let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
-    for f in mesh.faces().iter() {
+    for f in mesh.faces().iter()? {
         let mat = mesh.face_material(f)?.unwrap_or(NO_MATERIAL);
         if groups.last().is_none_or(|(prev, _)| *prev != mat) {
             groups.push((mat, vec![]))
         }
-        groups.last_mut().unwrap().1.push(f);
+        let Some((_, faces)) = groups.last_mut() else {
+            return Err(GlbIoError::Malformed("material group allocation"));
+        };
+        faces.push(f);
     }
     if groups.is_empty() {
         return Err(GlbIoError::Unsupported("empty mesh"));

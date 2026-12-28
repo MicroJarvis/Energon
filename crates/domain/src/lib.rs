@@ -19,7 +19,8 @@ pub mod selection;
 pub mod soft_clip;
 pub mod spz;
 
-use energon_core::{ActiveRows, Column, ObjectTable, StorageError};
+pub use energon_core::StorageError;
+use energon_core::{ActiveRows, Column, ObjectTable};
 
 pub use energon_core::idempotency::{CanonicalPlan, Interrupt, Status};
 pub use energon_core::transaction::{
@@ -102,6 +103,7 @@ pub enum Field {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutError {
+    Storage(energon_core::StorageError),
     TooManyRows,
     LengthMismatch,
     InvalidTriangle,
@@ -165,6 +167,20 @@ impl DisplayColumns<'_> {
     pub fn counts(&self) -> (usize, usize) {
         (self.mesh_positions.len(), self.gs_centers.len())
     }
+}
+
+impl From<energon_core::StorageError> for LayoutError {
+    fn from(error: energon_core::StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+/// Resolve a triangle's three fallible reads without losing the first error.
+fn try_three<T, U, E>(
+    [a, b, c]: [T; 3],
+    mut read: impl FnMut(T) -> Result<U, E>,
+) -> Result<[U; 3], E> {
+    Ok([read(a)?, read(b)?, read(c)?])
 }
 
 #[cfg(test)]

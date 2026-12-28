@@ -45,10 +45,15 @@ impl fmt::Display for ContractStage {
 /// Structured, deterministic errors for coordinate, attribute, and PLY/OBJ contracts.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContractError {
+    Storage(crate::StorageError),
     /// Input does not begin with the required format magic header.
-    InvalidMagic { expected: &'static str },
+    InvalidMagic {
+        expected: &'static str,
+    },
     /// Header syntax, element declaration, or property declaration is invalid.
-    MalformedHeader { detail: String },
+    MalformedHeader {
+        detail: String,
+    },
     /// Binary payload byte length does not match the declared header schema.
     TruncatedPayload {
         expected_bytes: usize,
@@ -61,7 +66,10 @@ pub enum ContractError {
         vertex_count: usize,
     },
     /// Face arity is unsupported (M0 Mesh PLY requires triangles).
-    UnsupportedFaceArity { face_index: usize, arity: usize },
+    UnsupportedFaceArity {
+        face_index: usize,
+        arity: usize,
+    },
     /// PLY schema is ambiguous between Mesh, 3DGS, or generic point cloud; refuse to guess.
     AmbiguousPlyKind {
         vertex_properties: Vec<String>,
@@ -78,9 +86,14 @@ pub enum ContractError {
         index: Option<usize>,
     },
     /// Quaternion norm is below the validity threshold (`< 1e-6`).
-    ZeroNormQuaternion { norm: f64, index: Option<usize> },
+    ZeroNormQuaternion {
+        norm: f64,
+        index: Option<usize>,
+    },
     /// Opacity alpha is outside the open interval `(0, 1)` required for `logit`.
-    InvalidOpacityRange { alpha: f64 },
+    InvalidOpacityRange {
+        alpha: f64,
+    },
     /// Scale or log-scale is non-positive, non-finite, or overflows.
     InvalidScale {
         value: f64,
@@ -88,29 +101,46 @@ pub enum ContractError {
         index: Option<usize>,
     },
     /// Direction or normal vector has near-zero norm and cannot be normalized.
-    ZeroDirectionVector { norm: f64 },
+    ZeroDirectionVector {
+        norm: f64,
+    },
     /// Physical length unit is missing; refuse to assume meters or millimeters.
-    UnknownUnits { operation: &'static str },
+    UnknownUnits {
+        operation: &'static str,
+    },
     /// Source-to-canonical coordinate transform is missing; refuse to guess.
-    MissingTransform { operation: &'static str },
+    MissingTransform {
+        operation: &'static str,
+    },
     /// Transform linear part is singular (`|det| <= eps`) and non-invertible.
-    SingularTransform { determinant: f64 },
+    SingularTransform {
+        determinant: f64,
+    },
     /// 4x4 matrix is not affine (bottom row must be `[0, 0, 0, 1]`).
     NonAffineMatrix,
     /// Provided forward/inverse transform pair does not multiply to identity.
-    InverseTransformMismatch { max_error: f64 },
+    InverseTransformMismatch {
+        max_error: f64,
+    },
     /// Unit identifier string is unrecognized.
-    UnsupportedUnit { name: String },
+    UnsupportedUnit {
+        name: String,
+    },
     /// Axis convention is invalid (axes are not mutually orthogonal).
-    InvalidAxisConvention { detail: &'static str },
+    InvalidAxisConvention {
+        detail: &'static str,
+    },
     /// Rotation matrix is not orthogonal (`Q^T Q != I`).
-    NonOrthogonalMatrix { max_error: f64 },
+    NonOrthogonalMatrix {
+        max_error: f64,
+    },
 }
 
 impl ContractError {
     /// Pipeline stage at which this contract error applies.
     pub const fn stage(&self) -> ContractStage {
         match self {
+            Self::Storage(_) => ContractStage::Attribute,
             Self::InvalidMagic { .. }
             | Self::MalformedHeader { .. }
             | Self::TruncatedPayload { .. }
@@ -139,6 +169,7 @@ impl ContractError {
     /// Stable machine-readable protocol error code.
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::Storage(e) => e.code(),
             Self::InvalidMagic { .. } => "invalid_magic",
             Self::MalformedHeader { .. } => "malformed_header",
             Self::TruncatedPayload { .. } => "truncated_payload",
@@ -165,6 +196,7 @@ impl ContractError {
     /// Rejection reason label matching `benchmarks/m0/manifest.json` negative records.
     pub fn manifest_reason(&self) -> String {
         match self {
+            Self::Storage(e) => e.code().into(),
             Self::InvalidMagic { .. } => "magic".to_string(),
             Self::MalformedHeader { .. } => "header".to_string(),
             Self::TruncatedPayload { .. } => "length".to_string(),
@@ -192,6 +224,7 @@ impl ContractError {
 impl fmt::Display for ContractError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Storage(e) => write!(f, "storage: {e:?}"),
             Self::InvalidMagic { expected } => {
                 write!(f, "invalid file magic (expected {expected})")
             }
@@ -285,3 +318,9 @@ impl fmt::Display for ContractError {
 }
 
 impl std::error::Error for ContractError {}
+
+impl From<crate::StorageError> for ContractError {
+    fn from(error: crate::StorageError) -> Self {
+        Self::Storage(error)
+    }
+}

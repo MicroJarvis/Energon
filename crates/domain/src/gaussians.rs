@@ -28,8 +28,9 @@ pub(crate) struct ImportedCenters {
 }
 
 impl ImportedCenters {
-    fn source_point(&self, row: usize) -> [f64; 3] {
-        std::array::from_fn(|i| f64::from(self.source[i].get(row).expect("aligned source rows")))
+    fn source_point(&self, row: usize) -> Result<[f64; 3], StorageError> {
+        let [x, y, z] = &self.source;
+        Ok([x.get(row)?, y.get(row)?, z.get(row)?].map(f64::from))
     }
 
     // Compare each component to its import-time rounding. This also handles
@@ -49,15 +50,16 @@ impl ImportedCenters {
         (point, shift, edited)
     }
 
-    pub fn export_point(&self, row: usize, local: [f32; 3]) -> [f64; 3] {
-        let source = self.source_point(row);
+    pub fn export_point(&self, row: usize, local: [f32; 3]) -> Result<[f64; 3], StorageError> {
+        let source = self.source_point(row)?;
         let (point, shift, edited) = self.resolve(source, local);
         if !edited {
-            return source;
+            return Ok(source);
         }
-        self.transform
+        Ok(self
+            .transform
             .canonical_to_source()
-            .mul_point3(std::array::from_fn(|i| point[i] + shift[i]))
+            .mul_point3(std::array::from_fn(|i| point[i] + shift[i])))
     }
 }
 
@@ -188,7 +190,7 @@ impl Gaussians {
     pub fn world_parts(&self, row: u32) -> Result<([f64; 3], [f64; 3]), StorageError> {
         let local = self.center(row)?;
         if let Some(imported) = &self.imported_centers {
-            let source = imported.source_point(row as usize);
+            let source = imported.source_point(row as usize)?;
             let (point, shift, _) = imported.resolve(source, local);
             Ok((point, shift))
         } else {
@@ -211,7 +213,7 @@ impl Gaussians {
         let contains = closed_box(min_m, max_m)?;
         let mut active = self.active.clone();
         let mut removed = 0;
-        for row in self.active.iter() {
+        for row in self.active.iter()? {
             let (p, shift) = self.world_parts(row)?;
             if !p.into_iter().all(f64::is_finite) {
                 return Err(SelectionError::InvalidValue);
@@ -247,13 +249,8 @@ impl Gaussians {
         crate::soft_clip::SoftClipPlan::preview(self, params)
     }
 
-    pub fn active_count(&self) -> usize {
-        self.active
-            .words()
-            .chunks()
-            .flatten()
-            .map(|&w| w.count_ones() as usize)
-            .sum()
+    pub fn active_count(&self) -> Result<usize, StorageError> {
+        self.active.count()
     }
 
     pub fn center(&self, row: u32) -> Result<[f32; 3], StorageError> {

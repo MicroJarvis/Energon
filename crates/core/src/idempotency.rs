@@ -82,7 +82,8 @@ impl Status {
             Fault::Cancelled => "cancelled",
             Fault::EmptySelection => "empty_selection",
             Fault::AssertFailed => "assert_failed",
-            Fault::InvalidPlan | Fault::InvalidField | Fault::Storage(_) => "bad_args",
+            Fault::Storage(e) => e.code(),
+            Fault::InvalidPlan | Fault::InvalidField => "bad_args",
         };
         Some((code, failure.step))
     }
@@ -205,7 +206,7 @@ fn aborted(fault: Fault) -> Failure {
     }
 }
 
-impl<M, G> Store<M, G> {
+impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
     /// Session-scoped undo/redo shares the edit key space. Replays must
     /// resolve before the head check, even after the redo branch is gone.
     pub fn tx_request(&self, session: &str, key: &str, direction: Direction, head: TxId) -> Status {

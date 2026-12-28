@@ -1,6 +1,8 @@
 //! Immutable edit edges, with a separate publication head. Traversing an
 //! edge consumes a fresh head even when it restores the same page identities.
-use super::{Failure, Fault, Handle, HashMap, Live, State, StorageError, Store, Ticket, aborted};
+use super::{
+    Asset, Failure, Fault, Handle, HashMap, Live, State, StorageError, Store, Ticket, aborted,
+};
 use std::{
     fmt,
     sync::{
@@ -222,8 +224,12 @@ impl<M, G> Live<M, G> {
         direction: Direction,
         expected_head: Option<TxId>,
         ticket: Option<&Ticket>,
-    ) -> Result<HistoryReceipt, Failure> {
-        let root = &self.root;
+    ) -> Result<HistoryReceipt, Failure>
+    where
+        M: Asset,
+        G: Asset<Field = M::Field>,
+    {
+        let root = self.root.clone();
         if expected_head != root.head {
             return Err(HistoryError::HeadConflict.failure());
         }
@@ -235,13 +241,13 @@ impl<M, G> Live<M, G> {
             Direction::Undo => (root.cursor - 1, root.cursor - 1),
             Direction::Redo => (root.cursor, root.cursor + 1),
         };
-        let edit = &self.history.edits[index];
+        let edit = self.history.edits[index].clone();
         if ticket.is_some_and(|t| edit.owner.as_ref() != Some(&t.session)) {
             return Err(HistoryError::HeadConflict.failure());
         }
         let target = match direction {
-            Direction::Undo => &edit.before,
-            Direction::Redo => &edit.after,
+            Direction::Undo => edit.before.clone(),
+            Direction::Redo => edit.after.clone(),
         };
         let overflow = |id| aborted(Fault::Storage(StorageError::IdExhausted), 1, id);
         let tx_id = root.next_id().map_err(|_| overflow(None))?;
@@ -263,23 +269,41 @@ impl<M, G> Live<M, G> {
         let state = Arc::new(State {
             rev,
             objects: target.objects.clone(),
+            hidden: target.hidden.clone(),
             versions,
         });
+        // Pages staying hidden need validation too when traversing an
+        // older version. Visible targets are staged by switch below.
+        for &id in &edit.touched {
+            if state.hidden.contains(&id) {
+                match state.objects.get(id).unwrap() {
+                    super::Object::Mesh(m) => m.verify_pages(),
+                    super::Object::Gaussians(g) => g.verify_pages(),
+                }
+                .map_err(|error| aborted(error.into(), 1, Some(id)))?;
+            }
+        }
         let receipt = HistoryReceipt {
             tx_id,
             edit: edit.tx_id,
             rev,
             revisions,
         };
+        let session = root.session;
+        let root_len = root.len;
+        drop(root);
         let publication = ticket
             .map(|t| t.prepare(tx_id, &receipt.revisions, edit.touched.len() as u64))
             .transpose()?;
+        self.spill
+            .switch(&state, self.reserved)
+            .map_err(|fault| aborted(fault, 1, None))?;
         self.root = Arc::new(Root {
             state,
-            session: root.session,
+            session,
             head: Some(tx_id),
             cursor,
-            len: root.len,
+            len: root_len,
             tip: cursor.checked_sub(1).map(|i| self.history.edits[i].clone()),
         });
         if let Some(publication) = publication {
@@ -289,7 +313,7 @@ impl<M, G> Live<M, G> {
     }
 }
 
-impl<M, G> Store<M, G> {
+impl<M: Asset, G: Asset<Field = M::Field>> Store<M, G> {
     pub(crate) fn traverse_request(
         &self,
         direction: Direction,

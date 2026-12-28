@@ -1,10 +1,11 @@
 use super::{Asset, Disposition, Draft, Failure, Fault, PagePatch, SplatAsset, State};
 use crate::{Column, Handle, Object, PAGE_BYTES, PAGE_LEN, StorageError};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, atomic::AtomicUsize};
+use std::sync::Arc;
 
 pub(super) struct Changes<F, M> {
     names: HashMap<Handle, String>,
+    visible: HashMap<Handle, bool>,
     meshes: HashMap<Handle, (M, usize)>,
     scalars: HashMap<(Handle, F, usize), PagePatch<f32>>,
     masks: HashMap<(Handle, usize), PagePatch<u32>>,
@@ -15,6 +16,7 @@ impl<F, M> Default for Changes<F, M> {
     fn default() -> Self {
         Self {
             names: HashMap::new(),
+            visible: HashMap::new(),
             meshes: HashMap::new(),
             scalars: HashMap::new(),
             masks: HashMap::new(),
@@ -54,6 +56,11 @@ impl<F, M> Changes<F, M> {
 
     pub(super) fn dirty<G>(&self, base: &State<M, G>) -> HashSet<Handle> {
         let mut ids: HashSet<_> = self.meshes.keys().copied().collect();
+        for (&id, &visible) in &self.visible {
+            if base.hidden.contains(&id) == visible {
+                ids.insert(id);
+            }
+        }
         for (&id, name) in &self.names {
             if name.as_str() != base.versions.get(id).unwrap().name.as_ref() {
                 ids.insert(id);
@@ -72,10 +79,19 @@ impl<F, M> Changes<F, M> {
         mut self,
         state: &mut State<M, G>,
         revisions: &HashMap<Handle, u64>,
-        resident: &Arc<AtomicUsize>,
-    ) where
+    ) -> Result<(), Fault>
+    where
         M: Asset<Field = F>,
+        F: Copy,
     {
+        for (id, visible) in self.visible {
+            let hidden = Arc::make_mut(&mut state.hidden);
+            if visible {
+                hidden.remove(&id);
+            } else {
+                hidden.insert(id);
+            }
+        }
         for (&id, &rev) in revisions {
             let name = self
                 .names
@@ -83,15 +99,21 @@ impl<F, M> Changes<F, M> {
                 .map_or_else(|| state.versions.get(id).unwrap().name.clone(), Arc::from);
             state.versions.set(id, rev, name);
         }
-        for ((id, field, _), patch) in self.scalars {
+        for ((id, field, _), mut patch) in self.scalars {
             if patch.changed() {
                 // Apply later edits to the private topology first, then
                 // charge its final page set exactly once.
                 if let Some((mesh, _)) = self.meshes.get_mut(&id) {
+                    patch.prepare(mesh.column(field).ok_or(Fault::InvalidField)?)?;
                     mesh.apply(field, patch);
                     continue;
                 }
-                let patch = patch.tracked(resident);
+                let column = match state.objects.get(id)? {
+                    Object::Mesh(m) => m.column(field),
+                    Object::Gaussians(g) => g.column(field),
+                }
+                .ok_or(Fault::InvalidField)?;
+                patch.prepare(column)?;
                 match Arc::make_mut(&mut state.objects).get_mut(id).unwrap() {
                     Object::Mesh(m) => m.apply(field, patch),
                     Object::Gaussians(g) => g.apply(field, patch),
@@ -103,22 +125,17 @@ impl<F, M> Changes<F, M> {
             else {
                 unreachable!()
             };
-            let mut before = HashSet::new();
-            let mut after = HashSet::new();
-            current.collect_pages(&mut before);
-            mesh.collect_pages(&mut after);
-            for page in after.difference(&before) {
-                page.track(resident);
-            }
             *current = mesh;
         }
-        for ((id, _), patch) in self.masks {
+        for ((id, _), mut patch) in self.masks {
             let Object::Gaussians(g) = Arc::make_mut(&mut state.objects).get_mut(id).unwrap()
             else {
                 unreachable!()
             };
-            g.apply_deletions(patch.tracked(resident));
+            patch.prepare(g.active_rows().words())?;
+            g.apply_deletions(patch);
         }
+        Ok(())
     }
 }
 
@@ -168,6 +185,21 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
         }
     }
 
+    pub fn is_visible(&self) -> bool {
+        self.draft
+            .changes
+            .visible
+            .get(&self.id)
+            .copied()
+            .unwrap_or_else(|| !self.base.hidden.contains(&self.id))
+    }
+    pub fn set_visible(&mut self, visible: bool) {
+        if self.error.is_none() && visible != self.is_visible() {
+            self.draft.changes.visible.insert(self.id, visible);
+            self.draft.changes.staged = true;
+        }
+    }
+
     fn mesh_base(&self) -> Result<&M, Fault> {
         if let Some((mesh, _)) = self.draft.changes.meshes.get(&self.id) {
             return Ok(mesh);
@@ -183,7 +215,9 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
         let mut mesh = self.mesh_base()?.clone();
         for (&(id, field, _), patch) in &self.draft.changes.scalars {
             if id == self.id && patch.changed() {
-                mesh.apply(field, patch.snapshot());
+                let mut patch = patch.snapshot();
+                patch.prepare(mesh.column(field).ok_or(Fault::InvalidField)?)?;
+                mesh.apply(field, patch);
             }
         }
         Ok(mesh)
@@ -234,7 +268,7 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
         let Some(mask) = self.draft.changes.masks.get(&(self.id, word / PAGE_LEN)) else {
             return Ok(true);
         };
-        Ok(mask.get(word, rows.words().get(word)?) & (1 << (row % 32)) != 0)
+        Ok(mask.get(word, rows.words().get(word)?)? & (1 << (row % 32)) != 0)
     }
 
     pub fn delete_splat(&mut self, row: u32) -> Result<bool, Fault> {
@@ -256,8 +290,8 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
                 .masks
                 .entry(key)
                 .or_insert_with(|| PagePatch::new(key.1));
-            let value = patch.get(word, words.get(word)?) & !(1 << (row % 32));
-            patch.set(words, word, value);
+            let value = patch.get(word, words.get(word)?)? & !(1 << (row % 32));
+            patch.set(words, word, value)?;
             changes.staged = true;
             Ok(true)
         })
@@ -283,7 +317,7 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
                 .changes
                 .scalars
                 .get(&key)
-                .map_or(original, |p| p.get(row as usize, original)))
+                .map_or(Ok(original), |p| p.get(row as usize, original))?)
         })
     }
 
@@ -307,7 +341,7 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
                 .scalars
                 .entry(key)
                 .or_insert_with(|| PagePatch::new(key.2));
-            patch.set(&column, row, value);
+            patch.set(&column, row, value)?;
             changes.staged = true;
             Ok(())
         })

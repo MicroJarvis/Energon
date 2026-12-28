@@ -37,7 +37,7 @@ fn glb_roundtrip_preserves_corner_uv_and_material_partition() {
     .unwrap();
     let bytes = write_mesh_glb_bytes(&mesh).unwrap();
     let copy = read_mesh_glb_bytes(&bytes).unwrap();
-    assert_eq!(copy.faces().iter().count(), 2);
+    assert_eq!(copy.faces().iter().unwrap().count(), 2);
     assert_eq!(copy.corner_uv(0, 4).unwrap(), [1.0, 1.0]);
     assert_eq!(copy.face_material(0).unwrap(), Some(0));
     assert_eq!(copy.face_material(1).unwrap(), None);
@@ -86,7 +86,7 @@ mod samples;
 #[test]
 fn interleaved_attributes_and_shared_references_survive_edits() {
     let mut mesh = read_mesh_glb_bytes(&samples::fixture("", "")).unwrap();
-    assert_eq!(mesh.vertices().iter().count(), 3);
+    assert_eq!(mesh.vertices().iter().unwrap().count(), 3);
     assert_eq!(mesh.nodes().unwrap().nodes[2].parent, Some(1));
     let lib = mesh.materials().unwrap();
     assert_eq!(lib.materials[0].name.as_deref(), Some("材质🎨"));

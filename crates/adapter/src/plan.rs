@@ -12,6 +12,7 @@ use energon_domain::LengthUnit;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Code {
+    Storage(energon_domain::StorageError),
     BadArgs,
     AssertFailed,
     Indeterminate,
@@ -30,6 +31,7 @@ pub enum Code {
 impl Code {
     pub fn as_str(self) -> &'static str {
         match self {
+            Storage(e) => e.code(),
             BadArgs => "bad_args",
             AssertFailed => "assert_failed",
             Indeterminate => "indeterminate",
