@@ -4,8 +4,9 @@ use crate::coord::{cross3, dot3, norm3};
 use crate::selection::geometry::{
     cross, dot,
     integer::{Int, Unit},
+    sub as difference,
 };
-use std::f64::consts::TAU;
+use std::{cmp::Ordering, f64::consts::TAU};
 
 pub(super) type Point = [f64; 3];
 pub(super) type Triangle = [Point; 3];
@@ -16,6 +17,73 @@ fn sub(a: Point, b: Point) -> Point {
 
 fn normal([a, b, c]: Triangle) -> Point {
     cross3(sub(b, a), sub(c, a))
+}
+
+// Both sides are homogeneous of degree four in the same binary unit.
+// Compare the exact decimal threshold, including equality, before taking
+// any rounded differences. Open shells use their entire bounding diagonal.
+fn above_area(tri: Triangle, bounds: Option<[Point; 2]>) -> bool {
+    let unit = Unit::common(tri.iter().chain(bounds.iter().flatten()).flatten().copied());
+    let point = |p: Point| p.map(|x| unit.length(x));
+    let [a, b, c] = tri.map(point);
+    let u = difference(&b, &a);
+    let v = difference(&c, &a);
+    let n = cross(&u, &v);
+    let scale2 = if let Some([lo, hi]) = bounds {
+        let d = difference(&point(hi), &point(lo));
+        dot(&d, &d)
+    } else {
+        let w = difference(&c, &b);
+        dot(&u, &u).max(dot(&v, &v)).max(dot(&w, &w))
+    };
+    &dot(&n, &n) * &Int::Small(10_i128.pow(24)) > &Int::Small(4) * &(&scale2 * &scale2)
+}
+
+pub(super) fn compare<const N: usize>(a: &[Point; N], b: &[Point; N]) -> Ordering {
+    a.as_flattened()
+        .iter()
+        .zip(b.as_flattened())
+        .map(|(x, y)| x.total_cmp(y))
+        .find(|o| !o.is_eq())
+        .unwrap_or(Ordering::Equal)
+}
+
+// The graph chooses a consistent orientation up to one global reversal.
+// Choose the lexicographically smaller geometric sequence of the two so
+// neither the reduction order nor the subset of open samples depends on IDs.
+fn canonicalize(triangles: &mut [Triangle]) -> bool {
+    for t in triangles.iter_mut() {
+        if t[1] < t[0] && t[1] < t[2] {
+            t.rotate_left(1);
+        } else if t[2] < t[0] {
+            t.rotate_left(2);
+        }
+    }
+    let opposite = |&[a, b, c]: &Triangle| [a, c, b];
+    let forward = triangles.iter().min_by(|a, b| compare(a, b));
+    let backward = triangles.iter().map(opposite).min_by(compare);
+    let reverse = match forward.zip(backward).map(|(a, b)| compare(a, &b)) {
+        Some(Ordering::Greater) => true,
+        Some(Ordering::Equal) => {
+            // Coincident opposite faces can tie at the minimum.
+            let mut other: Vec<_> = triangles.iter().map(opposite).collect();
+            other.sort_unstable_by(compare);
+            triangles.sort_unstable_by(compare);
+            if other.as_slice() < triangles {
+                triangles.copy_from_slice(&other);
+                return true;
+            }
+            return false;
+        }
+        _ => false,
+    };
+    if reverse {
+        for t in triangles.iter_mut() {
+            t.swap(1, 2);
+        }
+    }
+    triangles.sort_unstable_by(compare);
+    reverse
 }
 
 fn sum(values: impl Iterator<Item = f64>) -> f64 {
@@ -68,6 +136,7 @@ pub(super) struct Shell {
     max: Point,
     open: bool,
     reliable: bool,
+    reversed: bool,
 }
 
 type Decision = Option<(bool, Verdict)>;
@@ -89,7 +158,7 @@ pub(super) fn directions(shells: &[Shell]) -> Vec<Decision> {
 }
 
 impl Shell {
-    pub(super) fn new(triangles: Vec<Triangle>, part: &Component) -> Self {
+    pub(super) fn new(mut triangles: Vec<Triangle>, part: &Component) -> Self {
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];
         let mut reliable = !part.conflict && !part.blocked;
@@ -105,24 +174,23 @@ impl Shell {
                 }
             }
         }
-        // A tiny, well-shaped subdivision is not a degenerate triangle.
-        // Keep the existing opening test, but scale closed faces locally.
-        let diagonal = norm3(sub(max, min));
-        reliable &= triangles.iter().all(|&tri| {
-            let scale = if part.open {
-                diagonal
-            } else {
-                longest_edge(tri)
-            };
-            norm3(normal(tri)) > 2e-12 * scale * scale
-        });
+        let bounds = part.open.then_some([min, max]);
+        reliable = reliable && triangles.iter().all(|&tri| above_area(tri, bounds));
+        let reversed = reliable && canonicalize(&mut triangles);
         Self {
             triangles,
             min,
             max,
             open: part.open && !part.blocked,
             reliable,
+            reversed,
         }
+    }
+
+    // Capture before combining bounds across blocked edges. Outer boxes
+    // precede nested boxes even if their lower corners coincide.
+    pub(super) fn order_key(&self) -> [Point; 2] {
+        [self.min, self.max.map(|x| -x)]
     }
 
     pub(super) fn include_bounds(&mut self, other: &Self) {
@@ -141,7 +209,7 @@ impl Shell {
             return None;
         }
         if self.open {
-            return Some((self.open_direction()?, Verdict::Open));
+            return Some((self.reversed ^ self.open_direction()?, Verdict::Open));
         }
         let reverse = inward(&self.triangles, norm3(sub(self.max, self.min)))?;
         let mut depth = 0;
@@ -156,7 +224,10 @@ impl Shell {
                 depth += 1;
             }
         }
-        Some((reverse ^ (depth % 2 == 1), Verdict::Closed { depth }))
+        Some((
+            self.reversed ^ reverse ^ (depth % 2 == 1),
+            Verdict::Closed { depth },
+        ))
     }
 
     // Van Oosterom–Strackee solid angles divided by 4π. Scale cancels

@@ -585,3 +585,110 @@ fn overfull_edges_split_orientation_but_keep_the_possible_enclosing_bounds() {
             .all(|r| r.verdict == Verdict::InsufficientEvidence)
     );
 }
+
+#[test]
+fn every_tetrahedron_numbering_agrees_across_the_exact_area_threshold() {
+    // The longest edge has squared length 2 and the cross product has
+    // magnitude h. These 33 stored f32 heights straddle h = 4 / 10^12.
+    let mut counts = [0; 2];
+    for step in 0..33 {
+        let h = f32::from_bits(0x2c8c_bc4c + 8 * step);
+        // For this exponent h = mantissa / 2^61. Compare as integers.
+        let significand = u128::from((h.to_bits() & 0x7f_ffff) | (1 << 23));
+        let pass = significand * 1_000_000_000_000 > 4_u128 << 61;
+        let original = [[1., 1., 0.], [0., 0., 0.], [0., h, 0.], [0., 0., 1.]];
+        for a in 0..4 {
+            for b in 0..4 {
+                for c in 0..4 {
+                    if a == b || b == c || a == c {
+                        continue;
+                    }
+                    let ids = [a, b, c, 6 - a - b - c];
+                    let mut points = [[0.; 3]; 4];
+                    for (i, id) in ids.iter().enumerate() {
+                        points[*id as usize] = original[i];
+                    }
+                    let mut faces = OUT.map(|t| t.map(|v| ids[v as usize]));
+                    faces.rotate_left(a as usize);
+                    for (i, t) in faces.iter_mut().enumerate() {
+                        t.rotate_left((i + b as usize) % 3);
+                    }
+                    let before = mesh(&points, &faces);
+                    let (next, r) = orient_mesh(&before, Whole).unwrap();
+                    let expected = if pass {
+                        Verdict::Closed { depth: 0 }
+                    } else {
+                        Verdict::InsufficientEvidence
+                    };
+                    assert_eq!(r.regions[0].verdict, expected, "{h:?} {ids:?}");
+                    assert_eq!(
+                        r.flipped_faces,
+                        if pass { vec![0, 1, 2, 3] } else { vec![] }
+                    );
+                    assert_eq!(next.is_some(), pass);
+                    counts[usize::from(pass)] += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(counts, [408, 384]);
+}
+
+#[test]
+fn exact_equality_abstains_and_the_next_height_is_accepted_at_multiple_scales() {
+    // 5^12 is not a single f32 but is the exact difference of these two
+    // endpoints. At h = 2^-11, 5^12 * h == 2 * 10^-12 * (5^12)^2.
+    let h = 2_f32.powi(-11);
+    for scale in [2_f32.powi(-100), 1., 2_f32.powi(90)] {
+        for height in [h.next_down(), h, h.next_up()] {
+            let points = [
+                [-1., 0., 0.],
+                [244140624., 0., 0.],
+                [0., height, 0.],
+                [0., 0., 1.],
+            ]
+            .map(|p| p.map(|v| v * scale));
+            let before = mesh(&points, &OUT.map(reverse));
+            let (next, r) = orient_mesh(&before, Whole).unwrap();
+            let pass = height > h;
+            assert_eq!(next.is_some(), pass, "{scale:?} {height:?}");
+            assert_eq!(
+                r.regions[0].verdict,
+                if pass {
+                    Verdict::Closed { depth: 0 }
+                } else {
+                    Verdict::InsufficientEvidence
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn vertex_renumbering_preserves_open_samples_and_mixed_region_reports() {
+    let mut pts = TET.to_vec();
+    let mut faces = OUT.map(reverse).to_vec();
+    let center = pts.len() as u32;
+    pts.push([4., 0., -1.]);
+    // More faces than the sample budget, with nonuniform rim heights.
+    for i in 0..31 {
+        let a = i as f32 * std::f32::consts::TAU / 31.;
+        pts.push([4. + a.cos(), a.sin(), 0.12 * (3. * a).cos()]);
+        let tri = [center, center + 1 + i, center + 1 + (i + 1) % 31];
+        faces.push(if i % 2 == 0 { tri } else { reverse(tri) });
+    }
+    let (_, expected) = orient_mesh(&mesh(&pts, &faces), Whole).unwrap();
+    assert_eq!(expected.regions[0].verdict, Verdict::Closed { depth: 0 });
+    assert_eq!(expected.regions[1].verdict, Verdict::Open);
+    for step in 0..pts.len() {
+        let mut ids: Vec<_> = (0..pts.len() as u32).rev().collect();
+        ids.rotate_left(step);
+        let mut reordered = pts.clone();
+        for (i, p) in pts.iter().enumerate() {
+            reordered[ids[i] as usize] = *p;
+        }
+        let remapped: Vec<_> = faces.iter().map(|t| t.map(|v| ids[v as usize])).collect();
+        let (_, actual) = orient_mesh(&mesh(&reordered, &remapped), Whole).unwrap();
+        assert_eq!(actual, expected);
+    }
+}

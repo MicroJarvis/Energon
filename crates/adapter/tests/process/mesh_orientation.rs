@@ -350,3 +350,53 @@ fn orientation_preserves_cavities_and_only_flips_exactly_selected_faces() {
         });
     }
 }
+
+#[test]
+fn orientation_rejects_a_subthreshold_face_and_its_possible_cavity() {
+    const LOWER: &str = "v 1 1 0\nv 0 0 0\nv 0 0.00000000000399998 0\nv 0 0 1\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+    const UNCERTAIN: &str = "v 1 1 0\nv 0 0 0\nv 0 0.00000000000399998 0\nv 0 0 1\nv 1e-12 2e-12 1e-12\nv 1.5e-12 2e-12 1e-12\nv 1e-12 2.5e-12 1e-12\nv 1e-12 2e-12 1.5e-12\nf 1 2 3\nf 1 4 2\nf 1 3 4\nf 2 4 3\nf 5 7 6\nf 5 6 8\nf 5 8 7\nf 6 7 8\n";
+    for (input, count) in [(LOWER, 4), (UNCERTAIN, 8)] {
+        compare_routes(|bin, pipe| {
+            let mut c = load(bin, pipe, input);
+            let body = c
+                .eval(
+                    "fix",
+                    &[
+                        ("on", r#""m1",1"#.into()),
+                        ("mesh.orient", String::new()),
+                        ("assert", r#""changed","==",0"#.into()),
+                    ],
+                    "",
+                )
+                .object()
+                .unwrap();
+            assert_eq!(body["scene"].text().unwrap(), "unchanged");
+            assert!(!body.contains_key("tx"));
+            let stats = body["repairs"].array().unwrap()[0].object().unwrap();
+            assert_eq!(
+                stats["unrepaired"].object().unwrap()["insufficient_evidence"],
+                parse(&count.to_string())
+            );
+            let map = c
+                .call("inspect", r#"{"topic":"mesh.orient","id":"fix"}"#)
+                .object()
+                .unwrap()["repairs"]
+                .array()
+                .unwrap()[0]
+                .object()
+                .unwrap();
+            assert_eq!(map["flipped_faces"], parse("[]"));
+            let regions = map["regions"].array().unwrap();
+            assert_eq!(regions.len(), count / 4);
+            for (i, region) in regions.iter().enumerate() {
+                let region = region.object().unwrap();
+                assert_eq!(
+                    region["faces"],
+                    parse(if i == 0 { "[0,1,2,3]" } else { "[4,5,6,7]" })
+                );
+                assert_eq!(region["reason"].text().unwrap(), "insufficient_evidence");
+            }
+            c.finish()
+        });
+    }
+}

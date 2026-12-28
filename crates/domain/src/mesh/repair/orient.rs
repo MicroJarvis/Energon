@@ -154,7 +154,7 @@ pub fn orient_mesh(
     if !matches!(scope, OrientationScope::Whole) && !faces.iter().any(|f| f.selected) {
         return Err(Fault::EmptySelection);
     }
-    // Every traversal, floating-point reduction and sample uses this order.
+    // This ID order is only for topology. Evidence uses coordinate order.
     faces.sort_unstable_by_key(|f| f.vertices);
     let (graph, mut groups) = adjacency(&faces);
     let mut parity = vec![None; faces.len()];
@@ -176,7 +176,8 @@ pub fn orient_mesh(
             }
             let [a, b, c] = tri;
             triangles.push(
-                [mesh.position(a)?, mesh.position(b)?, mesh.position(c)?].map(|p| p.map(f64::from)),
+                [mesh.position(a)?, mesh.position(b)?, mesh.position(c)?]
+                    .map(|p| p.map(|x| if x == 0. { 0. } else { f64::from(x) })),
             );
         }
         let shell = evidence::Shell::new(triangles, &part);
@@ -188,13 +189,14 @@ pub fn orient_mesh(
                 blocked.insert(root, shells.len());
             }
         }
+        parts.push((part, shell.order_key()));
         shells.push(shell);
-        parts.push(part);
     }
     drop(graph);
     let decisions = evidence::directions(&shells);
     let mut report = OrientationReport::default();
-    for (part, decision) in parts.iter().zip(decisions) {
+    let mut regions = Vec::new();
+    for ((part, key), decision) in parts.into_iter().zip(decisions) {
         let selected = part.indices.iter().copied().filter(|&i| faces[i].selected);
         let mut ids: Vec<_> = selected.clone().map(|i| faces[i].id).collect();
         if ids.is_empty() {
@@ -213,11 +215,18 @@ pub fn orient_mesh(
         } else {
             Verdict::InsufficientEvidence
         };
-        report.regions.push(Region {
-            faces: ids,
-            verdict,
-        });
+        regions.push((
+            key,
+            Region {
+                faces: ids,
+                verdict,
+            },
+        ));
     }
+    regions.sort_unstable_by(|(a, x), (b, y)| {
+        evidence::compare(a, b).then_with(|| x.faces.cmp(&y.faces))
+    });
+    report.regions = regions.into_iter().map(|(_, region)| region).collect();
     report.flipped_faces.sort_unstable();
     if report.flipped_faces.is_empty() {
         return Ok((None, report));
