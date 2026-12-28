@@ -23,7 +23,7 @@ from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 
 sys.dont_write_bytecode = True
-BASE = '8f3cfcf217c5fc0d03b7f7ca89c44af17f32bc5c'
+BASE = '8052d7cb81890b6ad5996890de42cbf94e968742'
 PY = [sys.executable, '-B']
 CARGO = ['--locked', '--offline']
 COLORS = [(128, 32, 8), (8, 32, 128)]
@@ -623,7 +623,7 @@ def execute(label, command, cwd=None, requests=None, **env):
         raw = capture.read()
         CAPTURES[log] = digest(raw)
         log.write_bytes(raw)
-    METRICS[label] = dict(elapsed_ms=elapsed, tree_kib=peak, wait4_bytes=usage.ru_maxrss)
+    METRICS[label] = dict(pid=child.pid, elapsed_ms=elapsed, tree_kib=peak, wait4_bytes=usage.ru_maxrss)
     require(child.returncode == 0, (label, child.returncode, log.read_text()[-1000:]))
     return log.read_text()
 
@@ -1070,6 +1070,8 @@ def topology(name, asset, **env):
             and result['AB']['samples'] == (1000000 if name == 'M02' else 202000)
             and (name != 'M02' or result['BA']['samples'] == 250000), 'sample totals')
     # Keep every witness, lock, direction and bucket. Only timing varies by run.
+    require(all(0 < int(t) < 2**64 for t in re.findall(
+            r'^(?:simplify|clip|clip_remesh)_ns=([0-9]+)$', log, flags=re.M)), 'mesh timing')
     stable = re.sub(r'^(simplify|clip|clip_remesh)_ns=[0-9]+$', r'\1_ns=*', log, flags=re.M)
     require(digest(stable.encode()) == TOPOLOGY[name], name+' complete topology receipt')
     return result
@@ -1195,7 +1197,9 @@ def inject_fault(case, out, work, repo):
     # Only touch private copies. An unguarded validator exception must reach
     # the subprocess exit, exactly as it would in a normal replay.
     out, work = Path(out), Path(work)
-    if case in ('hotcase', 'coldcase'):
+    if case in ('peak', 'early', 'postcapture'):
+        ledger_fault(case, out)
+    elif case in ('hotcase', 'coldcase'):
         history_fault(case, out, work, repo)
     elif case == 'black':
         view = next(v for v in csv.DictReader((out/'views.csv').read_text().splitlines())
@@ -1259,7 +1263,8 @@ def inject_fault(case, out, work, repo):
 
 
 def delivery_controls():
-    faults = dict(hotcase='hot tx pages', coldcase='cold tx pages',
+    faults = dict(peak='L3 disk quota', early='L3 disk quota', postcapture='L3 capture',
+                  hotcase='hot tx pages', coldcase='cold tx pages',
                   count='M01 changed sum', scene='M01 scene_rev', source='M01 corner geometry',
                   index='PLY face index', black='nz spz_psnr pixels',
                   zero='PLY repeated vertex', middle='PLY repeated vertex', cap='PLY repeated vertex',
@@ -1280,52 +1285,116 @@ def delivery_controls():
     return exits
 
 
+HOLDOUT = ['px', 'nx', 'py', 'ny', 'pz', 'nz']
+TRAIN = ['ppp', 'ppn', 'pnp', 'pnn', 'npp', 'npn', 'nnp', 'nnn']
+
+
+def check_cameras(manifest, rotated):
+    require(set(manifest) == {'version', 'statistical', 'holdout'}
+            and type(manifest['version']) is int and manifest['version'] == 1, 'camera schema')
+
+    def cross(a, b):
+        return [a[i-2]*b[i-1]-a[i-1]*b[i-2] for i in range(3)]
+
+    def unit(v):
+        return [x/math.hypot(*v) for x in v]
+
+    def dot(a, b):
+        return sum(x*y for x, y in zip(a, b, strict=True))
+
+    # Rebuild the octants, axial views and rotated holdouts from their IDs.
+    c, t = math.cos(.37), math.sin(.37)/math.sqrt(3)
+    d = (1-c)/3
+    rotation = [[d+c, d-t, d+t], [d+t, d+c, d-t], [d-t, d+t, d+c]]
+    for group, ids in [('statistical', TRAIN), ('holdout', HOLDOUT)]:
+        for name, item in zip(ids, manifest[group], strict=True):
+            cam = item['camera']
+            require(set(item) == {'id', 'camera'} and item['id'] == name and
+                    dict(cam, world_to_view=None) == dict(world_to_view=None, width=SIDE, height=SIDE,
+                    near_m=1, far_m=17, projection=dict(kind='orthographic', height_m=1.8)), 'camera')
+            if group == 'statistical':
+                back = unit([1 if v == 'p' else -1 for v in name])
+            else:
+                back = [0, 0, 0]
+                back['xyz'.index(name[1])] = 1 if name[0] == 'p' else -1
+            right = unit(cross([0, 0, 1] if abs(back[1]) == 1 else [0, 1, 0], back))
+            basis = [right, cross(back, right), back]
+            if group == 'holdout' and rotated:
+                basis = [[dot(row, col) for col in zip(*rotation)] for row in basis]
+            shift = [dot(row, [-.4, -.4, -.5]) for row in basis]
+            shift[2] -= 9
+            matrix = [list(v)+[0] for v in zip(*basis)]+[shift+[1]]
+            require(all(type(a) in (int, float) and abs(a-b) <= 4e-15
+                        for u, v in zip(cam['world_to_view'], matrix, strict=True)
+                        for a, b in zip(u, v, strict=True)), 'camera transform')
+
+
+def check_gpu_log(log, table):
+    lines = log.split('\n')
+    cases = ['alias_or_reduced_resolution_never_reaches_hardware',
+             'corrupt_cold_page_is_a_storage_error_before_render',
+             'high_detail_stops_before_holdout_and_preserves_redo',
+             'oversize_or_clipped_sh_fails_without_publication',
+             'racing_edit_wins_without_a_partial_prune',
+             'small_batch_caps_eleven_at_one_row_per_check',
+             'small_batch_rejects_nine_active_rows_without_touching_history',
+             'small_batch_signed_zero_preserves_colored_rows_and_spz']
+    require(len(lines) == 49 and lines[:2] == ['', 'running 9 tests']
+            and lines[2:4]+lines[39:45] == [f'test {x} ... ok' for x in cases]
+            and lines[38] == 'ok' and lines[45] == lines[47] == lines[48] == ''
+            and lines[4].startswith('test g04_million ... frame '), 'G04 tests')
+    elapsed = harness_time(lines[46], 9, 0)
+    require(lines[22].startswith('prune elapsed ') and lines[22].endswith('s')
+            and 0 < duration(lines[22][14:-1]) <= elapsed+.005, 'G04 elapsed')
+    require(table == '\n'.join(lines[23:31]) and lines[30] == '', 'G04 CSV vs process')
+    views = list(csv.DictReader(table.splitlines()))
+    columns = ['view', 'backend']+[x+'_covered' for x in STAGES]+[
+        pair+'_'+metric for pair, _, _ in PAIRS for metric in ('psnr', 'ssim')]
+    coverage = [(340054, 340053, 340125), (342958, 342957, 342745), (337335, 337334, 337401)]
+    for i, (name, view) in enumerate(zip(HOLDOUT, views, strict=True)):
+        require(list(view) == columns and view['view'] == name and view['backend'] == 'Metal'
+                and tuple(int(view[s+'_covered']) for s in STAGES) == coverage[i//2], 'G04 view')
+        for pair, _, _ in PAIRS:
+            require(32 <= float(view[pair+'_psnr']) < math.inf and .97 <= float(view[pair+'_ssim']) <= 1,
+                    'G04 CSV thresholds')
+    batches = re.findall(r'removed: (\d+), statistical_view: "(\w+)", pruning: Quality '
+                         r'\{ psnr_db: ([0-9.]+), ssim: ([0-9.]+)', lines[31])
+    require(lines[31].startswith('PLY 236001478 SPZ 51203944 batches [')
+            and [(int(n), name) for n, name, _, _ in batches] == [(100000, 'pnn'), (200000, 'npp')]
+            and all(name in TRAIN and 32 <= float(p) < math.inf and .97 <= float(s) <= 1
+                    for _, name, p, s in batches), 'G04 batch')
+    audit = re.findall(r'rotated (\w+) ([0-9.]+) ([0-9.]+)', log)
+    require([x[0] for x in audit] == HOLDOUT and all(32 <= float(p) < math.inf and .97 <= float(s) <= 1
+                                                     for _, p, s in audit), 'G04 rotated')
+    frames = {}
+    expected = [(i, s) for i in HOLDOUT for s in STAGES]
+    actual = re.findall(r'frame (\w+) (\w+) (\d+) (\d+) (\d+)', log)
+    for key, (view_id, stage, count, refs, upload) in zip(expected, actual, strict=True):
+        count, refs, upload = map(int, (count, refs, upload))
+        require((view_id, stage) == key and count == (1000000 if stage == 'original' else 800000)
+                and 0 < refs <= count*48*48 and upload == count*64+80+4*(48*48+1+refs), 'GPU frame')
+        buffers = max(count*(64+48+16+16)+80, 48*count+upload-count*64+2*768*768*12)
+        frames[view_id+'-'+stage] = dict(upload=upload, buffers=buffers, refs=refs)
+    # Additional fixed Metal reference, independent of this run's captures.
+    stable = re.sub(r'prune elapsed [0-9.]+s', 'prune elapsed *', log)
+    stable = re.sub(r'finished in [0-9.]+s', 'finished in *', stable)
+    require(digest(stable.encode()) == GPU_RECEIPT, 'G04 complete receipt')
+    return views, batches, audit, frames
+
+
 def gpu():
     path = WORK/'g04'
     log = rust_test('G04', 'energon-gpu', 'pruning', ENERGON_L5='1', ENERGON_L2_EVIDENCE_DIR=str(path))
-    require('9 passed; 0 failed; 0 ignored' in log and
-            'small_batch_rejects_nine_active_rows_without_touching_history ... ok' in log
-            and 'high_detail_stops_before_holdout_and_preserves_redo ... ok' in log, 'G04 negatives')
+    views, batches, audit, frames = check_gpu_log(log, (path/'views.csv').read_text())
     captured('G04', log)
     src = path/'source.ply'
     require(digest(src.read_bytes()) == '0f12030444a189b240f88746ff50381487a7ed6fe27c46e07e7b8d039fe27fc2',
             'G04 fixture')
     for name in ['views.csv', 'cameras.json', 'rotated.json']:
         shutil.copyfile(path/name, OUT/name)
-    cameras, rotated = [json.loads((path/f).read_text()) for f in ('cameras.json', 'rotated.json')]
-    train = cameras['statistical']
-    held = cameras['holdout']
-    ids = ['px', 'nx', 'py', 'ny', 'pz', 'nz']
-    require(len(train) == 8 and train == rotated['statistical']
-            and [x['id'] for x in held] == ids and len(rotated['holdout']) == 6
-            and all(a['camera'] != b['camera'] for a, b in zip(held, rotated['holdout'])), cameras)
-    batches = re.findall(r'removed: (\d+), statistical_view: "(\w+)", pruning: Quality '
-                         r'\{ psnr_db: ([0-9.]+), ssim: ([0-9.]+)', log)
-    require([int(x[0]) for x in batches] == [100000, 200000] and all(
-        name in [v['id'] for v in train] and float(p) >= 32 and float(s) >= .97
-        for _, name, p, s in batches), batches)
-    audit = re.findall(r'rotated (\w+) ([0-9.]+) ([0-9.]+)', log)
-    require([x[0] for x in audit] == ids and all(float(p) >= 32 and .97 <= float(s) <= 1
-                                                for _, p, s in audit), audit)
-    views = list(csv.DictReader((path/'views.csv').read_text().splitlines()))
-    require([v['view'] for v in views] == ids, views)
-    require(all(v['backend'] == 'Metal' for v in views), 'G04 backend')
-    frames = {}
-    for view_id, stage, count, refs, upload in re.findall(r'frame (\w+) (\w+) (\d+) (\d+) (\d+)', log):
-        count, refs, upload = map(int, (count, refs, upload))
-        require(view_id+'-'+stage not in frames and count == (1000000 if stage == 'original' else 800000)
-                and upload == count*64+80+4*(48*48+1+refs), 'GPU frame')
-        # Gaussian compute project: input + ellipse + bounds + staging + uniform.
-        # Blend: ellipses + indices + output + staging + uniform, excluding driver caches.
-        buffers = max(count*(64+48+16+16)+80, 48*count+upload-count*64+2*768*768*12)
-        frames[view_id+'-'+stage] = dict(upload=upload, buffers=buffers, refs=refs)
-    require(set(frames) == {i+'-'+s for i in ids for s in STAGES}, 'frames')
+    for name in ('cameras.json', 'rotated.json'):
+        check_cameras(exact_json((path/name).read_bytes()), name == 'rotated.json')
     independent = verify_frames(path, views, frames)
-    require((path/'views.csv').read_text() == log[log.index('view,backend'):log.index('\n\nPLY ')]+'\n',
-            'G04 CSV vs process')
-    stable = re.sub(r'prune elapsed [0-9.]+s', 'prune elapsed *', log)
-    stable = re.sub(r'finished in [0-9.]+s', 'finished in *', stable)
-    require(digest(stable.encode()) == GPU_RECEIPT, 'G04 complete receipt')
     codec = spz(path)
     size = src.stat().st_size
     require(codec['bytes']*10 <= size*3 and codec['rows'] == 1000000-int(batches[-1][0])
@@ -1340,44 +1409,54 @@ def gpu():
 def history():
     log = rust_test('L3', 'energon-domain', 'unique_page_spill',
                     'async_thousand_gaussian_edits_with_visibility_undo_redo')
-    require('1 passed; 0 failed; 0 ignored' in log and 'files=[]' in log
-            and 'unique_history_pages=10000' in log and 'commits=1000 hide=100 show=100' in log, 'L3')
-    latency = {}
-    for redo, kind, n, p95, high in re.findall(
-            r'latency redo=(\w+) (\w+) n=(\d+) p95_ns=(\d+) max_ns=(\d+)', log):
-        latency[kind+('_redo' if redo == 'true' else '_undo')] = dict(
-            n=int(n), p95_ms=int(p95)/1e6, max_ms=int(high)/1e6)
-    require(len(latency) == 4 and all(latency['hot_'+k]['n']+latency['cold_'+k]['n'] == 1000
-                                      for k in ['undo', 'redo']), latency)
+    result = check_l3(log)
+    captured('L3', log)
     quota = rust_test('L4', 'energon-core', None, 'l4_', '::l4::', 'async_exact_watermark',
                       'async_failures_retain_retry')
-    for token in ('ceiling=DiskUsage { limit: 2147483648, reserved: 0, live: 0, peak: 2147483648',
-                  'required=32768 refused=ColdQuota root=same undo=1 redo=1',
-                  'peak_with_reservations: 201326592', 'partial_enospc', 'failed_unlink',
-                  'cached=Some(ColdCorrupt) unlink=Some(ColdIo)', '12 passed; 0 failed; 0 ignored'):
-        require(token in quota, token)
+    result.update(check_quota(quota, WORK, METRICS['L4']['pid']))
+    captured('L4', quota)
     cold = execute('cold', [*PY, ROOT/'tools/test_cold_history.py', BIN, OUT/'cold'])
     routes = [exact_json(s) for s in captured('cold', cold).splitlines()]
     check_cold(routes)
     raw = execute('eof', [*PY, ROOT/'tools/test_cold_eof.py', BIN])
     eof = [exact_json(line) for line in captured('eof', raw).splitlines()]
-    require(len(eof) == 8 and all(x['exit'] == len(x['remaining']) == int(
-            x['mode'] in ('blocked', 'broken_multi')) and
-            x['sessions'] == x['cleared']+x['exit'] for x in eof), 'EOF cleanup')
-    require(digest(raw.encode()) == '63bb96774d0046d3e2fa70ad6e66d891227edda9e1bebc543067f56dab7f4643',
-            'EOF all eight outcomes')
-    check_l3(captured('L3', log), latency)
-    check_quota(captured('L4', quota))
-    require('base_bytes=573440 unique_history_pages=10000 unique_history_bytes=163840000' in log
-            and 'fork_live=573440 redo=0 files=[]' in log and log.count('expected=1000 actual=1000') == 2
-            and all(0 < v['p95_ms'] <= v['max_ms'] for v in latency.values())
-            and 0 < number(log, 'cold_files=')*16384 == number(log, 'live: ')
-            and max(map(int, re.findall(r'peak_with_reservations: (\d+)', log))) <= 192*2**20,
-            'L3 page accounting')
-    require('contenders=32 wins=1 rejected=31' in quota, 'L4 contenders')
-    return dict(latency=latency, eof=eof, cold_files=number(log, 'cold_files='),
-                peak=max(map(int, re.findall(r'peak_with_reservations: (\d+)', log))),
-                quota=number(quota, 'limit: '), routes=routes)
+    check_eof(eof, module(ROOT/'tools/test_cold_history.py'))
+    return dict(result, routes=routes, eof=eof)
+
+
+def check_eof(rows, tool):
+    expected = []
+    for binary in ('energon', 'energon-mcp'):
+        for mode in ('normal', 'repaired', 'blocked', 'broken_multi'):
+            writes = 3 if mode == 'repaired' else 1
+            depth = 9215+writes
+            failed = int(mode in ('blocked', 'broken_multi'))
+            sessions = 2 if mode == 'broken_multi' else 1
+            error = ('cold_io: could not delete session spill files\n'
+                     'cold_io: session spill shutdown failed\n') if mode == 'blocked' else ''
+            expected.append(dict(binary=binary, mode=mode, exit=failed, stdout_tail='',
+                                 before=tool.snapshot(depth, depth, writes=writes, peak=writes),
+                                 stderr=None if sessions == 2 else error, sessions=sessions,
+                                 cleared=sessions-failed, remaining=[['.cold', PAGE]]*failed))
+    tool.same(rows, expected, 'EOF history and cleanup')
+
+
+def mapping_pair(cli_record, mcp_record, i):
+    request, reply = cli_record
+    rpc, response = mcp_record
+    text = response['result']['content'][0]['text']
+    expected = dict(jsonrpc='2.0', id=i, method='tools/call', params=dict(
+        session=request['session'], name=request['tool'], arguments=request['args']))
+    result = dict(isError=not reply['ok'], structuredContent=reply, content=[dict(type='text', text=text)])
+    require(set(request) == {'session', 'tool', 'args'} and stamp(expected) == stamp(rpc)
+            and stamp(response) == stamp(dict(jsonrpc='2.0', id=i, result=result))
+            and stamp(exact_json(text)) == stamp(reply), 'mapping wire identity')
+
+
+def mapping_counts(log, matrix):
+    names = ['energon-json', 'energon-pipe', 'energon-mcp-json', 'energon-mcp-pipe']
+    require(log == ''.join(f'{name} 96 cases 1515 receipts\n' for name in names)
+            and len(matrix) == 96, 'mapping counts')
 
 
 def mappings():
@@ -1388,6 +1467,13 @@ def mappings():
     require(all(negative[key] for key in ('weld', 'fan', 'delete', 'split', 'clip', 'qem'))
             and log.count(f'{len(matrix)} cases') == 4 and
             any(x[0] == 'split' and x[3:6] == [[3, 2], [5, 4], 'ok'] for x in matrix), negative)
+    mapping_counts(log, matrix)
+    for fmt in ('json', 'pipe'):
+        with (out/f'energon-{fmt}.jsonl').open() as cli, (out/f'energon-mcp-{fmt}.jsonl').open() as rpc:
+            count = 0
+            for count, (a, b) in enumerate(zip(cli, rpc, strict=True), 1):
+                mapping_pair(exact_json(a), exact_json(b), count)
+            require(count == 1515, 'mapping trace length')
     require(file_set(out, out.iterdir()) == MAPPING, 'mapping transcripts')
     return dict(per_route=len(matrix), ambiguous=negative)
 
@@ -1413,14 +1499,14 @@ def frozen(corpus):
     for name in entries:
         check(corpus, name)
     verify = execute('verify', [*PY, home/'verify.py', corpus])
+    check_inventory(verify, M0.MANIFEST)
     require('42 inputs verified' in verify and
             digest(verify.encode()) == '2c1fa193f8d9dfa1bddf03fb91624dfd5a2de2e11fa1dd5557a203096f27808a',
             'verification')
     judge = exact_json(execute('judge', [*PY, 'judge.py', 'example.json', '--inputs', corpus], protocol))
-    require(stamp(judge) == JUDGE and judge['verdict'] == 'pass' and judge['inputs_checked'] == 42 and len(judge['cases']) == 57,
-            'judge')
+    check_judge(judge, protocol)
     tests = execute('protocol', [*PY, '-m', 'unittest', '-v'], protocol)
-    check_protocol(captured('protocol', tests))
+    seconds = check_protocol(tests)
     wrong = WORK/'wrong'
     wrong.mkdir()
     name = 'M03-1.obj'
@@ -1436,7 +1522,7 @@ def frozen(corpus):
             controls[kind] = str(e)
         else:
             raise ValueError(kind+' accepted')
-    return dict(inputs=len(entries), protocol_tests=14, cases=Counter(c['kind'] for c in judge['cases']),
+    return dict(inputs=len(entries), protocol_tests=14, protocol_seconds=seconds, cases=Counter(c['kind'] for c in judge['cases']),
                 controls=controls)
 
 
@@ -1460,7 +1546,10 @@ def check_deliveries():
 
 def check_wire(sample, calls, route):
     n = len(calls)
-    require(sample['rounds'] == sample['tool_calls'] == len(sample['call_ms']) == n
+    require(type(sample['rounds']) is type(sample['tool_calls']) is int and
+            0 < sample['elapsed_ms'] < math.inf and 0 < sample['peak_rss_kib'] < math.inf
+            and (sample['sampled_tree_peak_kib'] is None or 0 <= sample['sampled_tree_peak_kib'] < math.inf)
+            and sample['rounds'] == sample['tool_calls'] == len(sample['call_ms']) == n
             and all(0 < ms <= sample['elapsed_ms'] for ms in sample['call_ms']), 'M0 calls')
     for i, ((tool, args), req, response, row) in enumerate(zip(
             calls, sample['requests'], sample['responses'], sample['receipts'], strict=True), 1):
@@ -1486,6 +1575,8 @@ def check_wire(sample, calls, route):
                 require(stamp(row) == stamp(expected), 'M0 export')
             else:
                 path = Path(row['path'])
+                require(path.name == 'render.png' and row['upload_bytes'] == sum(
+                        row[k+'_upload_bytes'] for k in ('mesh', 'gaussian', 'marker')), 'M0 upload total')
                 require(path.parent.parent == WORK and re.fullmatch(
                     r'energon-render-\d+-0-render', path.parent.name), 'M0 render path')
 
@@ -1550,73 +1641,340 @@ def captured(label, text):
     return text
 
 
-def check_l3(log, latency):
-    page = 16384
-    stats = re.findall(r'stats=SpillStats (.*)', log)
-    require(len(stats) == 3, 'L3 snapshots')
-    for i, raw in enumerate(stats):
-        fields = dict((k, int(v)) for k, v in re.findall(r'(\w+): (\d+)', raw))
-        live = fields['live']
-        require(fields['limit'] == 2**31 and fields['reserved'] == fields['pending_pages'] == 0
-                and fields['hidden_bytes'] == fields['waits'] == 0 and fields['active_bytes'] == 573440
-                and fields['peak_retained_bytes'] == live+fields['retained_bytes'] == 10000*page
-                and live == (fields['writes']-fields['restores'])*page
-                and live <= fields['peak'] <= fields['limit']
-                and fields['peak_retained_bytes'] <= fields['peak_with_reservations'] <= 192*2**20
-                and raw.endswith('error: None, cleanup_error: None }'), 'L3 ledger')
-        if not i:
-            require(fields['restores'] == 0 and fields['writes'] == number(log, 'cold_files='), 'spill')
-    rows = re.findall(r'history=HistoryStats (.*?) \} \}', log)
-    require(len(rows) == 3 and log.count('latency redo=') == 4, 'L3 history snapshots')
-    for i, raw in enumerate(rows):
-        counts = dict((k, int(v)) for k, v in re.findall(r'(\w+): (\d+)', raw))
-        require(counts['failed'] == counts['cold_failed'] == 0
-                and counts['attempted'] == counts['verified'], 'L3 restores')
-        for direction in ('undo', 'redo'):
-            keys = ['hot_'+direction, 'cold_'+direction]
-            steps = 2000 if i == 2 and direction == 'undo' else 1000
-            if not i and direction == 'redo':
-                steps = 0
-            require(sum(counts[k] for k in keys) == steps and
-                    (steps != 1000 or all(counts[k] == latency[k]['n'] for k in keys)), 'L3 counts')
+PAGE = 16384
+QUOTA = 2**31
+UINT = r'(?:0|[1-9][0-9]{0,19})'
+DISK = r'DiskUsage \{ limit: (\d+), reserved: (\d+), live: (\d+), peak: (\d+) \}'
+SPILL = (r'SpillStats \{ disk: '+DISK+r', active_bytes: (\d+), retained_bytes: (\d+), '
+         r'hidden_bytes: (\d+), pending_pages: (\d+), writes: (\d+), restores: (\d+), '
+         r'peak_retained_bytes: (\d+), peak_with_reservations: (\d+), waits: (\d+), '
+         r'error: None, cleanup_error: None \}')
+HISTORY = (r'history=HistoryStats \{ hot_undo: (\d+), hot_redo: (\d+), cold_undo: (\d+), '
+           r'cold_redo: (\d+), failed: 0, cold_failed: 0, last: Recovery \{ attempted: (\d+), '
+           r'verified: (\d+) \} \}')
+
+
+def duration(text):
+    require(re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.[0-9]+)?', text)
+            and math.isfinite(float(text)), 'invalid duration')
+    return float(text)
+
+
+def check_l3(log):
+    # Parse every byte of the harness output before consulting any saved SHA.
+    lines = log.split('\n')
+    require(len(lines) == 17 and lines[:2] == ['', 'running 1 test']
+            and lines[12:14] == ['ok', ''] and lines[15:] == ['', ''], 'L3 harness')
+    footer = re.fullmatch(r'test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; '
+                          r'9 filtered out; finished in ([0-9.]+)s', lines[14])
+    require(footer, 'L3 outcome')
+    elapsed = duration(footer[1])
+
+    def values(n, pattern):
+        match = re.fullmatch(pattern, lines[n-1], re.ASCII)
+        require(match and all(re.fullmatch(UINT, x) and int(x) < 2**64 for x in match.groups()),
+                f'L3 line {n}')
+        return tuple(map(int, match.groups()))
+
+    disks, ledgers, histories, latency, times = [], [], [], {}, {}
+    total = 10000*PAGE
+    base = 35*PAGE
+    files = (total-(144 << 20))//PAGE+1
+
+    def disk(fields):
+        limit, reserved, live, peak = fields
+        require(limit == QUOTA and 0 <= live <= live+reserved <= peak <= limit,
+                'L3 disk quota')
+        require(reserved == 0 and live % PAGE == peak % PAGE == 0 and
+                (not disks or peak >= disks[-1]['peak']), 'L3 disk watermark')
+        disks.append(dict(limit=limit, reserved=reserved, live=live, peak=peak))
+
+    def ledger(fields):
+        disk(fields[:4])
+        active, retained, hidden, pending, writes, restores, high, charged, waits = fields[4:]
+        live = disks[-1]['live']
+        require(active == base and hidden == pending == waits == 0 and
+                high == live+retained == total and retained < 144 << 20 and
+                live == (writes-restores)*PAGE and high <= charged <= 192 << 20 and
+                charged == total+4*PAGE, 'L3 spill ledger')
+        if not ledgers:
+            require(writes == files and restores == 0 and live == disks[0]['peak'], 'L3 first spill')
+        else:
+            prev = ledgers[-1]
+            require(prev['writes'] < writes <= prev['writes']+10000
+                    and prev['restores'] < restores <= prev['restores']+10000,
+                    'L3 cumulative pages')
+        ledgers.append(dict(retained=retained, writes=writes, restores=restores,
+                            peak_retained=high, peak_charged=charged))
+
+    initial = values(3, r'test async_thousand_gaussian_edits_with_visibility_undo_redo \.\.\. '
+                     r'commits=1000 hide=100 show=100 base_bytes=573440 unique_history_pages=10000 '
+                     r'unique_history_bytes=163840000 cold_files=(\d+) stats='+SPILL)
+    require(initial[0] == files, 'L3 file count')
+    ledger(initial[1:])
+    for n, redo, direction in [(4, 'false', 'undo'), (8, 'true', 'redo')]:
+        ms, *stats = values(n, 'redo='+redo+r' checked_steps=1000 ms=(\d+) stats='+SPILL)
+        ledger(stats)
+        times[direction] = ms
+        for offset, kind in enumerate(('hot', 'cold'), 1):
+            count, p95, maximum = values(n+offset, 'latency redo='+redo+' '+kind+
+                                         r' n=(\d+) p95_ns=(\d+) max_ns=(\d+)')
+            require(0 < count <= 1000 and 0 < p95 <= maximum < (ms+1)*10**6, 'L3 latency')
+            latency[kind+'_'+direction] = dict(n=count, p95_ms=p95/1e6, max_ms=maximum/1e6)
+        cold = latency['cold_'+direction]['n']
+        restored = ledgers[-1]['restores']-ledgers[-2]['restores']
+        require(cold+latency['hot_'+direction]['n'] == 1000 and cold <= restored <= 14*cold,
+                'L3 recovery counts')
+        histories.append(values(n+3, HISTORY+' expected=1000 actual=1000'))
+    require(sum(times.values()) <= elapsed*1000+5, 'L3 cumulative duration')
+    final = values(12, r'fork_live=573440 redo=0 files=\[\] '+HISTORY+' disk='+DISK)
+    disk(final[6:])
+    require(disks[-1]['live'] == disks[-1]['reserved'] == 0, 'L3 fork cleanup')
+    histories.append(final[:6])
+    for i, (hot_u, hot_r, cold_u, cold_r, attempted, verified) in enumerate(histories):
+        require(attempted == verified <= 14 and hot_u+cold_u == (2000 if i == 2 else 1000)
+                and hot_r+cold_r == (1000 if i else 0), 'L3 history counts')
+        if i < 2:
+            require(hot_u == latency['hot_undo']['n'] and cold_u == latency['cold_undo']['n'],
+                    'L3 undo counts')
+        else:
+            require(hot_u >= histories[1][0] and cold_u >= histories[1][2], 'L3 fork undo')
+        if i:
+            require(hot_r == latency['hot_redo']['n'] and cold_r == latency['cold_redo']['n'],
+                    'L3 redo counts')
+    return dict(latency=latency, cold_files=files, peak=max(v['peak_charged'] for v in ledgers),
+                disks=disks, ledgers=ledgers, histories=list(map(list, histories)),
+                traversal_ms=times, seconds=elapsed)
 
 
 def check_history_report(result):
-    # Reconstruct the published statistics from the bound process logs.
-    log = captured('L3', (OUT/'L3.log').read_text())
-    latency = {}
-    for line in log.splitlines():
-        if line.startswith('latency '):
-            _, redo, source, n, p95, high = line.split()
-            direction = {'redo=false': 'undo', 'redo=true': 'redo'}[redo]
-            latency[source+'_'+direction] = dict(n=int(n.removeprefix('n=')),
-                p95_ms=int(p95.removeprefix('p95_ns='))/1e6, max_ms=int(high.removeprefix('max_ns='))/1e6)
-    expected = dict(latency=latency, cold_files=number(log, 'cold_files='),
-                    peak=max(map(int, re.findall(r'peak_with_reservations: (\d+)', log))),
-                    quota=number(captured('L4', (OUT/'L4.log').read_text()), 'limit: '))
+    # Validate the on-disk transcripts again, including derived measurements.
+    expected = check_l3((OUT/'L3.log').read_text())
+    expected.update(check_quota((OUT/'L4.log').read_text()))
     for key, label in [('routes', 'cold'), ('eof', 'eof')]:
-        raw = captured(label, (OUT/(label+'.log')).read_text())
-        expected[key] = [exact_json(line) for line in raw.splitlines()]
+        expected[key] = [exact_json(line) for line in (OUT/(label+'.log')).read_text().splitlines()]
     require(stamp(result) == stamp(expected), 'history report')
 
 
-def check_quota(log):
-    # Only the absolute collision filename, PIDs and elapsed time are variable.
-    stable = re.sub(r'files=\["[^"]+/l3-(\d+)-\d+/energon-\1-\d+\.cold"\]', 'files=[collision]', log)
-    stable = re.sub(r'finished in [0-9.]+s', 'finished in *', stable)
-    require(digest(stable.encode()) == 'a69f95b4b5613fa1eac83f1bb2955fbdb6e0660f6d46807d5cd8cc8368f6184f',
-            'L4 complete receipt')
+def ledger_fault(case, out):
+    global OUT, CAPTURES
+    OUT = out
+    log = out/'L3.log'
+    raw = log.read_text()
+    check_l3(raw)
+    rows = raw.splitlines(keepends=True)
+    index = 3 if case == 'early' else 11
+    match, = re.finditer(DISK, rows[index])
+    print(rows[index], end='')
+    rows[index] = rows[index][:match.start(4)]+str(QUOTA+PAGE)+rows[index][match.end(4):]
+    print(rows[index], end='', flush=True)
+    if case == 'postcapture':
+        with tempfile.TemporaryDirectory() as tmp:
+            OUT = Path(tmp)
+            copy = OUT/'L3.log'
+            copy.write_text(raw)
+            CAPTURES = {copy: file_sha(copy)}
+            copy.write_text(''.join(rows))
+            captured('L3', copy.read_text())
+    else:
+        # No captured digest exists in this subprocess.
+        check_l3(''.join(rows))
+
+
+def harness_time(line, passed, filtered):
+    prefix = (f'test result: ok. {passed} passed; 0 failed; 0 ignored; 0 measured; '
+              f'{filtered} filtered out; finished in ')
+    require(line.startswith(prefix) and line.endswith('s'), 'test totals')
+    return duration(line[len(prefix):-1])
+
+
+def check_quota(log, work=None, pid=None):
+    # Ledger order follows the single-threaded L4 scenarios. Disk columns are
+    # limit, reserved, live, peak in pages (the contention limit is one byte shy).
+    lines = log.split('\n')
+    require(len(lines) == 53 and lines[:2] == ['', 'running 12 tests']
+            and lines[49] == '' and lines[51:] == ['', ''], 'L4 harness')
+    elapsed = harness_time(lines[50], 12, 16)
+    limit = QUOTA//PAGE
+    empty, held = (1, 0, 0, 1), (1, 1, 0, 1)
+    released = (limit, 0, 0, 1)
+    cycle = [(limit, 1, 0, 1), (limit, 0, 1, 1), released]
+    disks = [(limit, 0, 0, limit), (2-1/PAGE, 0, 0, 1), (limit, 0, 0, 0),
+             *cycle, *cycle, *[released]*5, *[(256, 0, 256, 256)]*3, (256, 0, 0, 256),
+             held, empty, (2, 2, 0, 2), (2, 0, 0, 2), empty, (3, 0, 0, 3),
+             empty, empty, empty, held, empty, empty, (2, 0, 2, 2), (2, 0, 0, 2)]
+    trigger, cap = 144 << 20, 192 << 20
+    below = trigger-PAGE
+    # Active, retained, hidden, pending, writes, restores, two peaks, waits, error.
+    pressure = [(0, trigger, trigger, 1, 0, 0, trigger, trigger, 0, 'None'),
+                (0, below, below, 0, 1, 0, trigger, cap, 1, 'None'),
+                (trigger, 0, 0, 0, 1, 1, trigger, cap, 1, 'None')]
+    retry = (trigger, 0, 0, 0, 1, 1, trigger, trigger, 0, 'None')
+    spills = [(0, below, below, 0, 0, 0, below, below, 0, 'None'), *pressure, *pressure]
+    for code in ('ColdIo', 'ColdCorrupt'):
+        spills.extend([(0, trigger, trigger, 0, 0, 0, trigger, trigger, 0, f'Some({code})'), retry])
+    spills.append((trigger, 0, 0, 0, 0, 0, trigger, trigger, 0, 'None'))
+
+    def account(match):
+        values = tuple(map(int, match.groups()))
+        require(all(str(v) == raw for v, raw in zip(values, match.groups()))
+                and disks and values == tuple(int(x*PAGE) for x in disks.pop(0)), 'L4 disk scenario')
+        maximum, reserved, live, peak = values
+        require(live+reserved <= peak <= maximum, 'L4 disk quota')
+        return 'D'
+
+    def spill(match):
+        values = (*map(int, match.groups()[:-1]), match.groups()[-1])
+        require(all(str(v) == raw for v, raw in zip(values, match.groups()))
+                and spills and values == spills.pop(0), 'L4 spill scenario')
+        return 'S'
+
+    body = re.sub(DISK, account, '\n'.join(lines[2:49]))
+    pattern = SPILL.replace(DISK, 'D').replace('error: None,', r'error: (None|Some\(ColdIo\)|Some\(ColdCorrupt\)),')
+    body = re.sub(pattern, spill, body)
+    require(not disks and not spills, 'L4 missing snapshots')
+    collision = re.search(r'files=\["([^"]+)/l3-([1-9]\d*)-11/energon-\2-17\.cold"\]', body)
+    require(collision and (work is None or collision[1] == str(work))
+            and (pid is None or int(collision[2]) == pid), 'L4 collision identity')
+    body = body.replace(collision[0], 'files=[collision]')
+    # Preserve case boundaries and every failure, retry and cleanup outcome.
+    expected = [
+        'test quota::tests::l4_boundaries_and_concurrent_last_block ... ceiling=D',
+        'contenders=32 wins=1 rejected=31 final=D',
+        'ok',
+        'test transaction::spill::tests::async_exact_watermark_wait_admit_and_reject ... below=S',
+        'after_sync_before_verify=S exact_reserved=50331648 total=201326592',
+        'pressure_extra_pages=1 result=None ledger=(150978560, 50348032)',
+        'verified=S',
+        'restore_at_cap=ResourceLimit ledger=(150978560, 50348032) cold_file_retained=true',
+        'corrupt=ColdCorrupt head_unchanged=true restored=S',
+        'after_sync_before_verify=S exact_reserved=50331648 total=201326592',
+        'pressure_extra_pages=2 result=Some(ResourceLimit) ledger=(150978560, 50331648)',
+        'verified=S',
+        'restore_at_cap=ResourceLimit ledger=(150978560, 50348032) cold_file_retained=true',
+        'corrupt=ColdCorrupt head_unchanged=true restored=S',
+        'ok',
+        'test transaction::spill::tests::async_failures_retain_retry_and_reactivation_cancels_eviction '
+        '... failure=ColdIo unchanged=true files=0 ledger=S',
+        'retry=S',
+        'failure=ColdCorrupt unchanged=true files=0 ledger=S',
+        'retry=S',
+        'reactivated=S',
+        'ok',
+        'test transaction::spill::tests::l4::batch_exchange_under_fd_pressure ... test '
+        'transaction::spill::tests::l4::batch_exchange_under_fd_pressure ... fd attempt=1 '
+        'failed_after=127 ColdIo free=253 readable=256 root=same rev=3 tx=Some(TxId { session: 1, '
+        'number: 3 }) undo=1 redo=1 disk=D',
+        'fd attempt=2 failed_after=127 ColdIo free=253 readable=256 root=same rev=3 tx=Some(TxId { '
+        'session: 1, number: 3 }) undo=1 redo=1 disk=D',
+        'fd attempt=3 failed_after=127 ColdIo free=253 readable=256 root=same rev=3 tx=Some(TxId { '
+        'session: 1, number: 3 }) undo=1 redo=1 disk=D',
+        'fd retry complete edit+undo+redo free=253 disk=D files=[]',
+        'ok',
+        'test transaction::spill::tests::l4::cached_write_failure_does_not_skip_unlink ... '
+        'cached=Some(ColdCorrupt) unlink=Some(ColdIo) before=D repaired=D files=[]',
+        'ok',
+        'test transaction::spill::tests::l4::cleared_exchange_jobs_retain_failed_unlinks ... exchange '
+        'cleanup=Err(ColdIo) before=D repaired=D files=[]',
+        'ok',
+        'test transaction::spill::tests::l4::failed_unlink_stays_charged_until_cleanup ... '
+        'unlink=ColdIo retained=16384 retry=D files=[]',
+        'ok',
+        'test transaction::spill::tests::l4::later_read_failure_and_cancel_do_not_install_a_prefix ... '
+        'later status=Rejected(Failure { fault: Storage(ColdCorrupt), step: 1, object: None, '
+        'disposition: Aborted }) stats=HistoryStats { hot_undo: 0, hot_redo: 0, cold_undo: 0, '
+        'cold_redo: 0, failed: 1, cold_failed: 1, last: Recovery { attempted: 3, verified: 1 } } '
+        'root=same installed=0',
+        'cancel status=Rejected(Failure { fault: Cancelled, step: 1, object: None, disposition: Aborted'
+        ' }) stats=HistoryStats { hot_undo: 0, hot_redo: 0, cold_undo: 0, cold_redo: 0, failed: 2, '
+        'cold_failed: 2, last: Recovery { attempted: 3, verified: 3 } } root=same installed=0',
+        'retry=Recovery { attempted: 3, verified: 3 } disk=D files=[]',
+        'ok',
+        'test transaction::spill::tests::l4::mixed_reads_have_stable_priority_and_no_partial_install '
+        '... mixed=12 cold_corrupt attempts=3 verified=1 root=same retry=Recovery { attempted: 3, '
+        'verified: 3 }',
+        'ok',
+        'test transaction::spill::tests::l4::partial_enospc_collision_validation_and_stale_completion '
+        '... injection=ENOSPC error=ColdIo root=same files=[] disk=D',
+        'injection=collision error=ColdIo root=same files=[collision] disk=D',
+        'injection=checksum error=ColdCorrupt root=same files=[] disk=D',
+        'cancelled_at=8192 held=D replacement=verified last_drop=D files=[]',
+        'ok',
+        'test transaction::spill::tests::l4::quota_rejection_preserves_redo_and_refunds_whole_plan ... '
+        'required=32768 refused=ColdQuota root=same undo=1 redo=1 disk=D files=[]',
+        'ok',
+        'test transaction::spill::tests::l4::renamed_block_survives_later_exchange_failure ... second '
+        'exchange failed charged=D reread=2x2 retry=D files=[]',
+        'ok',
+    ]
+    require(body.split('\n') == expected, 'L4 case outcomes')
+    return dict(quota=QUOTA, quota_seconds=elapsed)
 
 
 def check_protocol(tests):
-    stable = re.sub(r'14 tests in [0-9.]+s', '14 tests in *', tests)
-    require(digest(stable.encode()) == 'a222ce9c1955143ada7f76538e5320c76f89c005146b1fc984cf999e4b8683b6',
-            'protocol test identities and results')
+    lines = tests.split('\n')
+    names = [
+        'test_bad_json_and_unbound_run',
+        'test_corrupt_witness_even_with_correct_receipt',
+        'test_each_a3_parameter',
+        'test_every_group_cli',
+        'test_every_required_item_and_first_error',
+        'test_expected_is_not_oracle',
+        'test_expected_refusals_are_successful_observations',
+        'test_manifest_inventory_and_references',
+        'test_race_invalid_change',
+        'test_race_outside_read_set',
+        'test_race_prefix_and_preserved_member',
+        'test_race_targets_first_read_and_live_root',
+        'test_race_version_checks',
+        'test_schema_and_plan_agree',
+    ]
+    expected = [f'{name} (test_judge.Contract.{name}) ... ok' for name in names]
+    require(len(lines) == 20 and lines[:16] == expected+['', '-'*70]
+            and lines[17:] == ['', 'OK', ''], 'protocol test identities and results')
+    prefix = 'Ran 14 tests in '
+    require(lines[16].startswith(prefix) and lines[16].endswith('s'), 'protocol count')
+    return duration(lines[16][len(prefix):-1])
+
+
+def check_inventory(text, manifest):
+    expected = [name+' OK' for name in sorted(manifest['cases'])]
+    expected += [' '.join((Path(x['path']).name, x['stage'], x['reason'])) for x in manifest['negative']]
+    require(text.split('\n') == expected+['42 inputs verified', ''], 'M0 verifier cases')
+
+
+def check_judge(judge, protocol):
+    plan = exact_json((protocol/'plan.json').read_bytes())
+    cases, groups = [], {}
+    for item in plan['cases']:
+        result = item['expected']
+        kind = 'negative' if 'error' in result else 'positive'
+        group = item['id'].split('.')[0]
+        groups.setdefault(group, Counter())[kind] += 1
+        cases.append(dict(id=item['id'], kind=kind, outcome=result.get('error', {}).get('code', result['scene'])))
+    expected = dict(schema='energon.a4.verdict/1', scope='contract', verdict='pass', groups=groups,
+                    cases=cases, plan_sha256=file_sha(protocol/'plan.json'), a3=plan['a3'],
+                    run_sha256=file_sha(protocol/'example.json'), inputs_checked=42)
+    require(len(cases) == 57 and len(groups) == 9 and judge == expected and stamp(judge) == JUDGE,
+            'judge case outcomes')
 
 
 def check_gpu_report(result):
     stable = dict(result, independent=result['independent'].copy())
-    require(stable.pop('seconds') > 0 and stable['independent'].pop('seconds') > 0, 'G04 times')
+    require(all(0 < t < math.inf for t in (stable.pop('seconds'), stable['independent'].pop('seconds'))),
+            'G04 times')
+    codec = stable['codec']
+    require([codec[k] for k in ('magic', 'version', 'rows', 'degree', 'fraction', 'flags', 'padding')]
+            == ['NGSP', 2, 800000, 3, 12, 0, 0] and codec['inflated'] == 16+64*codec['rows']
+            and codec['bytes'] == 51203944 and result['ply_bytes'] == 236001478
+            and result['ratio'] == codec['bytes']/result['ply_bytes'] <= .3, 'G04 sizes')
+    require(set(codec['maxima']) == set(codec['limits']) and all(
+        0 <= codec['maxima'][k] <= v < math.inf for k, v in codec['limits'].items()), 'SPZ limits')
+    errors = [check_scores(view, actual) for view, actual in zip(
+        result['views'], result['independent']['views'], strict=True)]
+    require(result['independent']['max_abs_error'] == {
+        m: max(x for row in errors for k, x in row.items() if k.endswith('_'+m))
+        for m in ('psnr', 'ssim')}, 'G04 score differences')
     require(stamp(stable) == '48c3845244eb5dccdf08129ac9c7564b2e9faf66710a55610e99d2a2402954f3',
             'G04 scores, frames and SPZ quantization')
 
@@ -1697,7 +2055,7 @@ def regression(corpus):
 def run(corpus, generate):
     home = ROOT/'benchmarks/m0'
     if generate:
-        execute('generate', [*PY, home/'generate.py', corpus])
+        require(execute('generate', [*PY, home/'generate.py', corpus]) == '', 'M0 generator output')
     report = dict(M0=frozen(corpus), metrics=METRICS, baseline=BASE,
                   history_sha=file_sha(ROOT/'tools/test_cold_history.py'),
                   script_sha=digest(Path(__file__).read_bytes()))
