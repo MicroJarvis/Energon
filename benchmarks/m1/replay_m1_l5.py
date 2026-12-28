@@ -23,7 +23,7 @@ from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 
 sys.dont_write_bytecode = True
-BASE = '1990252c6f156573a57214510ca3d1622fb8e963'
+BASE = '8f3cfcf217c5fc0d03b7f7ca89c44af17f32bc5c'
 PY = [sys.executable, '-B']
 CARGO = ['--locked', '--offline']
 COLORS = [(128, 32, 8), (8, 32, 128)]
@@ -1195,7 +1195,9 @@ def inject_fault(case, out, work, repo):
     # Only touch private copies. An unguarded validator exception must reach
     # the subprocess exit, exactly as it would in a normal replay.
     out, work = Path(out), Path(work)
-    if case == 'black':
+    if case in ('hotcase', 'coldcase'):
+        history_fault(case, out, work, repo)
+    elif case == 'black':
         view = next(v for v in csv.DictReader((out/'views.csv').read_text().splitlines())
                     if v['view'] == 'nz')
         with tempfile.TemporaryDirectory(dir=work) as tmp:
@@ -1257,7 +1259,8 @@ def inject_fault(case, out, work, repo):
 
 
 def delivery_controls():
-    faults = dict(count='M01 changed sum', scene='M01 scene_rev', source='M01 corner geometry',
+    faults = dict(hotcase='hot tx pages', coldcase='cold tx pages',
+                  count='M01 changed sum', scene='M01 scene_rev', source='M01 corner geometry',
                   index='PLY face index', black='nz spz_psnr pixels',
                   zero='PLY repeated vertex', middle='PLY repeated vertex', cap='PLY repeated vertex',
                   identity='M01 distance identity', reference='M01 distance identity',
@@ -1269,7 +1272,9 @@ def delivery_controls():
                Path(__file__).resolve(), case, OUT, WORK, ROOT]
         proc = subprocess.run(cmd, cwd=WORK, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         (OUT/f'fault-{case}.log').write_text(proc.stdout)
-        require(proc.returncode == 1 and proc.stdout.rstrip().endswith('ValueError: '+message),
+        require(proc.returncode == 1 and not re.search(r'^PASS', proc.stdout, re.M)
+                and not (WORK/'results.json').exists() and not (OUT/'results.json').exists()
+                and proc.stdout.rstrip().endswith('ValueError: '+message),
                 (case, proc.returncode, proc.stdout))
         exits[case] = dict(exit=proc.returncode, error=message)
     return exits
@@ -1281,6 +1286,7 @@ def gpu():
     require('9 passed; 0 failed; 0 ignored' in log and
             'small_batch_rejects_nine_active_rows_without_touching_history ... ok' in log
             and 'high_detail_stops_before_holdout_and_preserves_redo ... ok' in log, 'G04 negatives')
+    captured('G04', log)
     src = path/'source.ply'
     require(digest(src.read_bytes()) == '0f12030444a189b240f88746ff50381487a7ed6fe27c46e07e7b8d039fe27fc2',
             'G04 fixture')
@@ -1324,9 +1330,11 @@ def gpu():
     size = src.stat().st_size
     require(codec['bytes']*10 <= size*3 and codec['rows'] == 1000000-int(batches[-1][0])
             and f"PLY {size} SPZ {codec['bytes']} batches" in log, codec)
-    return dict(views=views, independent=independent, batches=batches, rotated=audit, frames=frames,
-                seconds=number(log, 'prune elapsed '), codec=codec, ply_bytes=size,
-                source_sha=digest(src.read_bytes()), ratio=codec['bytes']/size)
+    result = dict(views=views, independent=independent, batches=batches, rotated=audit, frames=frames,
+                  seconds=number(log, 'prune elapsed '), codec=codec, ply_bytes=size,
+                  source_sha=digest(src.read_bytes()), ratio=codec['bytes']/size)
+    check_gpu_report(result)
+    return result
 
 
 def history():
@@ -1349,21 +1357,17 @@ def history():
                   'cached=Some(ColdCorrupt) unlink=Some(ColdIo)', '12 passed; 0 failed; 0 ignored'):
         require(token in quota, token)
     cold = execute('cold', [*PY, ROOT/'tools/test_cold_history.py', BIN, OUT/'cold'])
-    routes = [json.loads(s) for s in cold.splitlines()]
-    require(len(routes) == 4 and all(not x['files_after_exit'] and x['final']['cold_failed'] == 3
-                                     and x['restored']['verified_pages'] == 1 for x in routes), 'cold')
-    eof = [json.loads(line) for line in
-           execute('eof', [*PY, ROOT/'tools/test_cold_eof.py', BIN]).splitlines()]
-    require(len(eof) == 8 and all(x['exit'] == 1 if x['mode'] in ('blocked', 'broken_multi')
-                                  else x['exit'] == 0 and not x['remaining'] for x in eof), 'EOF')
+    routes = [exact_json(s) for s in captured('cold', cold).splitlines()]
     check_cold(routes)
-    for row in eof:
-        check_history_row(row['before'], 9218 if row['mode'] == 'repaired' else 9216)
-        require(row['sessions'] == row['cleared']+len(row['remaining'])
-                and row['exit'] == len(row['remaining']), 'EOF counts')
-    require({(r['binary'], r['mode']) for r in eof} == {
-        (b, m) for b in ('energon', 'energon-mcp') for m in ('normal', 'blocked', 'repaired', 'broken_multi')},
-        'EOF coverage')
+    raw = execute('eof', [*PY, ROOT/'tools/test_cold_eof.py', BIN])
+    eof = [exact_json(line) for line in captured('eof', raw).splitlines()]
+    require(len(eof) == 8 and all(x['exit'] == len(x['remaining']) == int(
+            x['mode'] in ('blocked', 'broken_multi')) and
+            x['sessions'] == x['cleared']+x['exit'] for x in eof), 'EOF cleanup')
+    require(digest(raw.encode()) == '63bb96774d0046d3e2fa70ad6e66d891227edda9e1bebc543067f56dab7f4643',
+            'EOF all eight outcomes')
+    check_l3(captured('L3', log), latency)
+    check_quota(captured('L4', quota))
     require('base_bytes=573440 unique_history_pages=10000 unique_history_bytes=163840000' in log
             and 'fork_live=573440 redo=0 files=[]' in log and log.count('expected=1000 actual=1000') == 2
             and all(0 < v['p95_ms'] <= v['max_ms'] for v in latency.values())
@@ -1408,12 +1412,15 @@ def frozen(corpus):
     require(len(entries) == 42, 'inventory')
     for name in entries:
         check(corpus, name)
-    require('42 inputs verified' in execute('verify', [*PY, home/'verify.py', corpus]), 'verification')
-    judge = json.loads(execute('judge', [*PY, 'judge.py', 'example.json', '--inputs', corpus], protocol))
+    verify = execute('verify', [*PY, home/'verify.py', corpus])
+    require('42 inputs verified' in verify and
+            digest(verify.encode()) == '2c1fa193f8d9dfa1bddf03fb91624dfd5a2de2e11fa1dd5557a203096f27808a',
+            'verification')
+    judge = exact_json(execute('judge', [*PY, 'judge.py', 'example.json', '--inputs', corpus], protocol))
     require(stamp(judge) == JUDGE and judge['verdict'] == 'pass' and judge['inputs_checked'] == 42 and len(judge['cases']) == 57,
             'judge')
     tests = execute('protocol', [*PY, '-m', 'unittest', '-v'], protocol)
-    require('Ran 14 tests' in tests and tests.rstrip().endswith('OK'), 'protocol tests')
+    check_protocol(captured('protocol', tests))
     wrong = WORK/'wrong'
     wrong.mkdir()
     name = 'M03-1.obj'
@@ -1463,7 +1470,8 @@ def check_wire(sample, calls, route):
             require(set(raw) == {'jsonrpc', 'id', 'result'} and type(raw['id']) is int
                     and raw['jsonrpc'] == '2.0' and raw['id'] == i, 'M0 RPC identity')
             msg, = raw['result']['content']
-            require(msg['type'] == 'text' and raw['result']['isError'] is False
+            require(set(raw['result']) == {'content', 'structuredContent', 'isError'}
+                    and set(msg) == {'type', 'text'} and msg['type'] == 'text' and raw['result']['isError'] is False
                     and stamp(exact_json(msg['text'])) == stamp(row), 'M0 RPC content')
             raw = raw['result']['structuredContent']
         require(stamp(raw) == stamp(row) and row['ok'] is True, 'M0 receipt')
@@ -1482,50 +1490,139 @@ def check_wire(sample, calls, route):
                     r'energon-render-\d+-0-render', path.parent.name), 'M0 render path')
 
 
-def check_history_row(row, depth=9216):
-    disk = row['disk']
-    require(row['ok'] is True and row['topic'] == 'history' and row['loaded'] is True
-            and row['tx'] == 't'+str(row['rev']) and row['undo']+row['redo'] == depth
-            and row['failed'] == row['cold_failed'] and row['pending_pages'] == disk['reserved'] == 0
-            and row['error'] is row['recovery'] is row['cleanup_error'] is None
-            and 0 <= disk['live'] <= disk['peak'] <= disk['limit'] == 2147483648, 'cold history')
+def check_cold_route(history_tool, path, summary):
+    model = history_tool.History(summary['route'], summary['target'])
+    with gzip.open(path, 'rb') as stream:
+        for line in stream:
+            request, reply = exact_json(line)
+            model.accept(request, reply)
+    model.finish(summary)
 
 
 def check_cold(routes):
-    require([r['route'] for r in routes] == [binary+'-'+fmt for binary in ('energon', 'energon-mcp')
-                                            for fmt in ('json', 'pipe')], 'cold routes')
-    for r in routes:
-        before, restored, final, end = (r[k] for k in ('before', 'restored', 'final', 'end'))
-        for row in (before, final, end):
-            check_history_row(row)
-        require(before['undo'] == end['undo'] == r['target']+1 == final['undo']+1
-                and before['failed'] == 0 and final['failed'] == end['failed'] == 3
-                and before['rev']+1 == final['rev'] == end['rev']-1
-                and final['restores'] == final['cold_undo'] == 1 and not r['files_after_exit'],
-                'cold conservation')
-        rev = final['rev']
-        require(restored == dict(ok=True, scene='committed', tx=f't{rev}', rev=rev, changed=1,
-                                 revisions=dict(m1=rev+1), source='cold', cold_pages=1, verified_pages=1),
-                'cold restore')
-        faults = Counter()
-        with gzip.open(OUT/'cold'/(r['route']+'.jsonl.gz')) as stream:
-            for i, line in enumerate(stream, 1):
-                request, row = exact_json(line)
-                if 'mcp' in r['route']:
-                    require(request['id'] == row['id'] == i and request['jsonrpc'] == row['jsonrpc'] == '2.0',
-                            'cold RPC')
-                    payload = row['result']
-                    row = payload['structuredContent']
-                    require(payload['isError'] is (not row['ok'])
-                            and exact_json(payload['content'][0]['text']) == row, 'cold RPC content')
-                if row['ok'] is False:
-                    faults[row['code']] += 1
-                    require(row['changed'] == row['verified_pages'] == 0
-                            and row['source'] == 'cold' and row['cold_pages'] == 1, 'cold refusal')
-                elif row.get('scene') == 'committed':
-                    require(row['tx'] == 't'+str(row['rev']) and row['revisions'] == {'m1': row['rev']+1}
-                            and row['changed'] > 0, 'cold revision')
-        require(i == r['calls'] and faults == Counter(cold_io=3, cold_corrupt=6), 'cold fault count')
+    names = [binary+'-'+fmt for binary in ('energon', 'energon-mcp') for fmt in ('json', 'pipe')]
+    require([r['route'] for r in routes] == names, 'cold routes')
+    tool = module(ROOT/'tools/test_cold_history.py')
+    for summary in routes:
+        path = OUT/'cold'/(summary['route']+'.jsonl.gz')
+        sha = file_sha(path)
+        check_cold_route(tool, path, summary)
+        CAPTURES[path] = sha
+
+
+def history_fault(case, out, work, repo):
+    tool = module(Path(repo)/'tools/test_cold_history.py')
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        if case == 'hotcase':
+            # Intercept exactly the last redo of a fresh production process.
+            accept = tool.History.accept
+
+            def intercept(model, wire, reply):
+                if wire['args'].get('key') == 'forward':
+                    require(reply['source'] == 'hot' and reply['verified_pages'] == 0, 'hot setup')
+                    print(wire, reply, flush=True)
+                    reply = dict(reply, verified_pages=1)
+                return accept(model, wire, reply)
+
+            tool.History.accept = intercept
+            tool.route(work/'target/release/energon', False, Path(tmp))
+        else:
+            summary = exact_json((out/'cold.log').read_text().splitlines()[0])
+            path = Path(tmp)/'retry.gz'
+            changed = 0
+            with gzip.open(out/'cold/energon-json.jsonl.gz') as src, gzip.open(path, 'wb') as dst:
+                for line in src:
+                    if b'"key":"retry"' in line:
+                        if not changed:
+                            require(line.count(b'"verified_pages":1') == 1, 'cold setup')
+                            print(line, flush=True)
+                            line = line.replace(b'"verified_pages":1', b'"verified_pages":0')
+                        changed += 1
+                    dst.write(line)
+            require(changed == 2, 'retry pair')
+            check_cold_route(tool, path, summary)
+
+
+def captured(label, text):
+    # Timings, page selection and poll counts vary. Bind them to the private
+    # process capture before extracting any derived numbers from the log.
+    require(digest(text.encode()) == CAPTURES[OUT/(label+'.log')], label+' capture')
+    return text
+
+
+def check_l3(log, latency):
+    page = 16384
+    stats = re.findall(r'stats=SpillStats (.*)', log)
+    require(len(stats) == 3, 'L3 snapshots')
+    for i, raw in enumerate(stats):
+        fields = dict((k, int(v)) for k, v in re.findall(r'(\w+): (\d+)', raw))
+        live = fields['live']
+        require(fields['limit'] == 2**31 and fields['reserved'] == fields['pending_pages'] == 0
+                and fields['hidden_bytes'] == fields['waits'] == 0 and fields['active_bytes'] == 573440
+                and fields['peak_retained_bytes'] == live+fields['retained_bytes'] == 10000*page
+                and live == (fields['writes']-fields['restores'])*page
+                and live <= fields['peak'] <= fields['limit']
+                and fields['peak_retained_bytes'] <= fields['peak_with_reservations'] <= 192*2**20
+                and raw.endswith('error: None, cleanup_error: None }'), 'L3 ledger')
+        if not i:
+            require(fields['restores'] == 0 and fields['writes'] == number(log, 'cold_files='), 'spill')
+    rows = re.findall(r'history=HistoryStats (.*?) \} \}', log)
+    require(len(rows) == 3 and log.count('latency redo=') == 4, 'L3 history snapshots')
+    for i, raw in enumerate(rows):
+        counts = dict((k, int(v)) for k, v in re.findall(r'(\w+): (\d+)', raw))
+        require(counts['failed'] == counts['cold_failed'] == 0
+                and counts['attempted'] == counts['verified'], 'L3 restores')
+        for direction in ('undo', 'redo'):
+            keys = ['hot_'+direction, 'cold_'+direction]
+            steps = 2000 if i == 2 and direction == 'undo' else 1000
+            if not i and direction == 'redo':
+                steps = 0
+            require(sum(counts[k] for k in keys) == steps and
+                    (steps != 1000 or all(counts[k] == latency[k]['n'] for k in keys)), 'L3 counts')
+
+
+def check_history_report(result):
+    # Reconstruct the published statistics from the bound process logs.
+    log = captured('L3', (OUT/'L3.log').read_text())
+    latency = {}
+    for line in log.splitlines():
+        if line.startswith('latency '):
+            _, redo, source, n, p95, high = line.split()
+            direction = {'redo=false': 'undo', 'redo=true': 'redo'}[redo]
+            latency[source+'_'+direction] = dict(n=int(n.removeprefix('n=')),
+                p95_ms=int(p95.removeprefix('p95_ns='))/1e6, max_ms=int(high.removeprefix('max_ns='))/1e6)
+    expected = dict(latency=latency, cold_files=number(log, 'cold_files='),
+                    peak=max(map(int, re.findall(r'peak_with_reservations: (\d+)', log))),
+                    quota=number(captured('L4', (OUT/'L4.log').read_text()), 'limit: '))
+    for key, label in [('routes', 'cold'), ('eof', 'eof')]:
+        raw = captured(label, (OUT/(label+'.log')).read_text())
+        expected[key] = [exact_json(line) for line in raw.splitlines()]
+    require(stamp(result) == stamp(expected), 'history report')
+
+
+def check_quota(log):
+    # Only the absolute collision filename, PIDs and elapsed time are variable.
+    stable = re.sub(r'files=\["[^"]+/l3-(\d+)-\d+/energon-\1-\d+\.cold"\]', 'files=[collision]', log)
+    stable = re.sub(r'finished in [0-9.]+s', 'finished in *', stable)
+    require(digest(stable.encode()) == 'a69f95b4b5613fa1eac83f1bb2955fbdb6e0660f6d46807d5cd8cc8368f6184f',
+            'L4 complete receipt')
+
+
+def check_protocol(tests):
+    stable = re.sub(r'14 tests in [0-9.]+s', '14 tests in *', tests)
+    require(digest(stable.encode()) == 'a222ce9c1955143ada7f76538e5320c76f89c005146b1fc984cf999e4b8683b6',
+            'protocol test identities and results')
+
+
+def check_gpu_report(result):
+    stable = dict(result, independent=result['independent'].copy())
+    require(stable.pop('seconds') > 0 and stable['independent'].pop('seconds') > 0, 'G04 times')
+    require(stamp(stable) == '48c3845244eb5dccdf08129ac9c7564b2e9faf66710a55610e99d2a2402954f3',
+            'G04 scores, frames and SPZ quantization')
+
+
+def check_record(record, expected):
+    require(stamp(record) == expected, 'M0 archived session')
 
 
 def regression(corpus):
@@ -1534,6 +1631,7 @@ def regression(corpus):
     (WORK/'prepared').mkdir()
     summary, tools, instances = {}, None, set()
     proofs = {}
+    sessions = []
     with gzip.open(OUT/'m0.jsonl.gz', 'wt') as stream:
         for name in sorted(M0.MANIFEST['cases'], key=lambda k: (not k.startswith('X02'), k)):
             asset = M0.prepare_asset(name, corpus, WORK)
@@ -1578,8 +1676,9 @@ def regression(corpus):
                         if proof is None:
                             proof = comparable
                         require(tools == raw and proof == comparable, ('four routes', key, route))
-                        print(json.dumps(dict(case=key, route=route, readback=checked, **sample),
-                                         allow_nan=False), file=stream)
+                        record = dict(case=key, route=route, readback=checked, **sample)
+                        sessions.append(stamp(record))
+                        print(json.dumps(record, allow_nan=False), file=stream)
                         runs[route] = dict(ms=sample['elapsed_ms'], rss_kib=sample['peak_rss_kib'],
                                            tree_kib=sample['sampled_tree_peak_kib'],
                                            upload=checked.get('upload_bytes', 0))
@@ -1589,6 +1688,9 @@ def regression(corpus):
         require(stamp({k: v for k, v in proofs.items() if k.startswith(family)}) == expected,
                 family+' M0 receipts and files')
     CAPTURES[OUT/'m0.jsonl.gz'] = file_sha(OUT/'m0.jsonl.gz')
+    with gzip.open(OUT/'m0.jsonl.gz') as stream:
+        for line, expected in zip(stream, sessions, strict=True):
+            check_record(exact_json(line), expected)
     return summary
 
 
@@ -1597,6 +1699,7 @@ def run(corpus, generate):
     if generate:
         execute('generate', [*PY, home/'generate.py', corpus])
     report = dict(M0=frozen(corpus), metrics=METRICS, baseline=BASE,
+                  history_sha=file_sha(ROOT/'tools/test_cold_history.py'),
                   script_sha=digest(Path(__file__).read_bytes()))
     report['environment'] = {key: subprocess.check_output(command, text=True, cwd=ROOT).strip()
                              for key, command in [('rustc', ['rustc', '-V']), ('cargo', ['cargo', '-V']),
@@ -1631,7 +1734,14 @@ def run(corpus, generate):
     require(report['deliveries'] == check_deliveries(), 'late delivery change')
     for path, sha in CAPTURES.items():
         require(file_sha(path) == sha, 'changed subprocess log '+path.name)
-    dump(OUT/'results.json', report)
+    check_history_report(report['history'])
+    check_gpu_report(report['G04'])
+    require(report['G04']['seconds'] == number((OUT/'G04.log').read_text(), 'prune elapsed '),
+            'G04 prune time')
+    draft = WORK/'validated.json'
+    dump(draft, report)
+    require(stamp(exact_json(draft.read_bytes())) == stamp(report), 'results readback')
+    draft.replace(OUT/'results.json')
     (OUT/'partial.json').unlink()
 
 

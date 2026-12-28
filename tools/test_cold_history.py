@@ -1,6 +1,7 @@
 """Drive the production 144 MiB spill threshold via all four wire routes."""
 import argparse
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,184 @@ import struct
 import subprocess
 import tempfile
 import time
+
+
+PAGE = 16384
+LIMIT = 2**31
+# Frozen protocol, capability list, registry, session and tool schemas.
+CORE_SHA = "3bc3a3d8e50a4a5157f8d986579c9c1af19663ae5861c3a2ae58f3f98fe6c5ed"
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def same(actual, expected, field):
+    # True, 1 and 1.0 must be distinct on the wire.
+    if canonical(actual) != canonical(expected):
+        raise ValueError(field)
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate history field")
+    return obj
+
+
+def snapshot(rev, undo, redo=0, *, hot_undo=0, hot_redo=0, failed=0,
+             restores=0, writes=1, peak=1, pending=0):
+    return dict(ok=True, topic="history", loaded=True, rev=rev, tx=f"t{rev}",
+                undo=undo, redo=redo, hot_undo=hot_undo, hot_redo=hot_redo,
+                cold_undo=restores, cold_redo=0, failed=failed, cold_failed=failed,
+                pending_pages=pending, writes=writes, restores=restores, error=None,
+                recovery=None, cleanup_error=None, disk=dict(limit=LIMIT, reserved=pending*PAGE,
+                live=(writes-restores)*PAGE, peak=peak*PAGE))
+
+
+def commit(rev, source=None):
+    data = dict(ok=True, scene="committed", tx=f"t{rev}", rev=rev,
+                changed=1 if source else 3, revisions=dict(m1=rev+1))
+    if source:
+        pages = int(source == "cold")
+        data.update(source=source, cold_pages=pages, verified_pages=pages)
+    return data
+
+
+def refusal(key):
+    missing = key == "missing"
+    recovery = ("restore the missing block or free disk space and check access" if missing
+                else "restore the verified cold block from a trusted copy")
+    return dict(ok=False, scene="aborted", code="cold_io" if missing else "cold_corrupt",
+                first_error_step=1, step=1, changed=0, source="cold", cold_pages=1,
+                verified_pages=0, recovery=recovery+" before retrying with a new key")
+
+
+class History:
+    """Replay the fixture independently of the driver, including polls and cached reads."""
+
+    def __init__(self, name, target=None):
+        self.name = name
+        self.target = target
+        self.calls = 0
+        self.transcript = hashlib.sha256()
+        self.plan = self.steps()
+        self.expected = next(self.plan)
+
+    def steps(self):
+        pipe = self.name.endswith("-pipe")
+
+        def move(key, rev):
+            ops = (f'on("m1",{rev})|move_x(1)' if pipe else
+                   [dict(op="on", args=["m1", rev]), dict(op="move_x", args=[1])])
+            return "eval", dict(key=key, p=ops), commit(rev)
+
+        def tx(key, rev, reply, action="undo"):
+            return "tx", dict(key=key, head=f"t{rev}", action=action), reply
+
+        def poll(done, may_write=False):
+            choices = [done]
+            if may_write:
+                pending = dict(done, writes=done["writes"]-1, pending_pages=1,
+                               disk=dict(done["disk"], reserved=PAGE, live=0))
+                choices.append(pending)
+            while True:
+                row = yield "inspect", dict(topic="history"), choices
+                if row["pending_pages"] == 0:
+                    break
+
+        load = 'load("in.obj","mesh")' if pipe else [dict(op="load", args=["in.obj", "mesh"])]
+        yield "eval", dict(key="load", p=load), dict(ok=True, scene="unchanged", changed=0)
+        yield move("first", 1)
+        for rev, action in enumerate(("undo", "redo"), 1):
+            event = tx(action, rev, commit(rev+1, "hot"), action)
+            yield event
+            yield event
+        yield from poll(snapshot(3, 1, hot_undo=1, hot_redo=1, writes=0, peak=0))
+        for i in range(2, 9217):
+            yield move(f"e{i}", i+2)
+        yield from poll(snapshot(9218, 9216, hot_undo=1, hot_redo=1), True)
+        # The driver reads the chosen page after the last settled poll.
+        yield None
+        target = self.target
+        if type(target) is not int or not 0 <= target < 9216:
+            raise ValueError("cold target")
+        rev = 9218
+        for i in range(9215, target, -1):
+            yield tx(f"u{i}", rev, commit(rev+1, "hot"))
+            rev += 1
+        depth = 9215-target
+        before = snapshot(rev, target+1, depth, hot_undo=depth+1, hot_redo=1)
+        yield from poll(before)
+        core = ("inspect", {}, dict(rev=rev, tx=f"t{rev}",
+                                    objects=[dict(id="m1", kind="mesh", rev=rev+1, count=3)]))
+        yield core
+        for n, key in enumerate(("bit", "short", "missing", "retry"), 1):
+            reply = commit(rev+1, "cold") if key == "retry" else refusal(key)
+            event = tx(key, rev, reply)
+            yield event
+            yield event
+            yield "inspect", dict(topic="receipt", id=key), reply
+            if n <= 3:
+                yield from poll(dict(before, failed=n, cold_failed=n))
+                yield core
+        final = snapshot(rev+1, target, depth+1, hot_undo=depth+1, hot_redo=1,
+                         failed=3, restores=1, writes=2, peak=2)
+        yield from poll(final, True)
+        yield tx("forward", rev+1, commit(rev+2, "hot"), "redo")
+        end = dict(final, rev=rev+2, tx=f"t{rev+2}", undo=target+1, redo=depth, hot_redo=2)
+        yield from poll(end)
+        yield dict(route=self.name, target=target, before=before, restored=reply,
+                   final=final, end=end, files_after_exit=[])
+
+    def validate(self, wire, reply):
+        if self.expected is None:
+            self.expected = next(self.plan)
+        if not isinstance(self.expected, tuple):
+            raise ValueError("extra history event")
+        tool, args, expected = self.expected
+        if "-mcp-" in self.name:
+            i = self.calls+1
+            request = dict(jsonrpc="2.0", id=i, method="tools/call",
+                           params=dict(session="s", name=tool, arguments=args))
+            result = reply["result"]
+            row = result["structuredContent"]
+            text = result["content"][0]["text"]
+            same(json.loads(text, object_pairs_hook=unique), row, "history MCP text")
+            same(reply, dict(jsonrpc="2.0", id=i, result=dict(isError=not row["ok"],
+                 content=[dict(type="text", text=text)], structuredContent=row)), "history MCP")
+        else:
+            request = dict(session="s", tool=tool, args=args)
+            row = reply
+        same(wire, request, "history request order")
+        if isinstance(expected, list):
+            if canonical(row) not in map(canonical, expected):
+                raise ValueError("history counters")
+        elif tool == "inspect" and not args:
+            fixed = {k: v for k, v in row.items() if k not in expected}
+            same({k: row[k] for k in expected}, expected, "history head")
+            if hashlib.sha256(canonical(fixed).encode()).hexdigest() != CORE_SHA:
+                raise ValueError("history core")
+        else:
+            if "source" in expected:
+                fields = ("source", "cold_pages", "verified_pages")
+                same([row.get(k) for k in fields], [expected[k] for k in fields],
+                     expected["source"]+" tx pages")
+            same(row, expected, "history receipt")
+        return row
+
+    def accept(self, wire, reply):
+        row = self.validate(wire, reply)
+        self.calls += 1
+        self.transcript.update((canonical([wire, reply])+"\n").encode())
+        self.expected = self.plan.send(row)
+        return row
+
+    def finish(self, summary):
+        if not isinstance(self.expected, dict):
+            raise ValueError("incomplete history")
+        same(summary, dict(self.expected, calls=self.calls, transcript=self.transcript.hexdigest()),
+             "history summary")
 
 
 def route(binary, pipe, output):
@@ -20,6 +199,7 @@ def route(binary, pipe, output):
         cold.mkdir()
         (directory / "in.obj").write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
         counter = 0
+        history = History(name)
 
         def call(tool, **args):
             nonlocal counter
@@ -30,15 +210,10 @@ def route(binary, pipe, output):
             else:
                 wire = dict(session="s", tool=tool, args=args)
             print(json.dumps(wire), file=proc.stdin, flush=True)
-            reply = json.loads(proc.stdout.readline())
+            reply = json.loads(proc.stdout.readline(), object_pairs_hook=unique)
+            row = history.accept(wire, reply)
             print(json.dumps([wire, reply], separators=(",", ":")), file=evidence)
-            if mcp:
-                assert reply["id"] == counter
-                result = reply["result"]
-                reply = result["structuredContent"]
-                assert json.loads(result["content"][0]["text"]) == reply
-                assert result["isError"] == (not reply["ok"])
-            return reply
+            return row
 
         def edit(key, *ops):
             if pipe:
@@ -84,6 +259,7 @@ def route(binary, pipe, output):
             original = path.read_bytes()
             target = int(struct.unpack_from("=f", original)[0])
             assert 0 <= target < 9216 and len(original) == 16384
+            history.target = target
             rev = 9218
             for i in range(9215, target, -1):
                 r = tx(f"u{i}", rev)
@@ -124,9 +300,11 @@ def route(binary, pipe, output):
             proc.stdin.close()
             assert proc.wait(timeout=60) == 0
         assert not list(cold.iterdir())
-        print(json.dumps(dict(route=name, calls=counter, target=target, before=before,
-                              restored=restored, final=final, end=end, files_after_exit=[])),
-              flush=True)
+        summary = dict(route=name, calls=counter, target=target, before=before,
+                       restored=restored, final=final, end=end, files_after_exit=[],
+                       transcript=history.transcript.hexdigest())
+        history.finish(summary)
+        print(json.dumps(summary), flush=True)
 
 
 if __name__ == "__main__":
