@@ -688,3 +688,103 @@ fn l4_mixed_hidden_validation_and_resident_returns() -> Result<(), String> {
     drop((pins, hot));
     Ok(())
 }
+
+#[test]
+fn orientation_cold_faults_poison_the_entire_batch_including_late_corner_swaps()
+-> Result<(), String> {
+    fn error(e: impl std::fmt::Debug) -> String {
+        format!("{e:?}")
+    }
+
+    use energon_domain::{
+        Mesh, MeshColumns,
+        mesh_repair::{OrientationScope, orient_mesh},
+    };
+    let dir = directory("cold-orient");
+    let mut mesh = Mesh::new(MeshColumns {
+        positions: [[0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]
+            .map(|axis| Column::from_slice(&axis)),
+        corner_vertices: Column::from_slice(&[0, 1, 2, 0, 3, 1, 0, 2, 3, 1, 3, 2]),
+        uv_sets: (0..2)
+            .map(|_| std::array::from_fn(|_| Column::filled(12, 0.5)))
+            .collect(),
+        corner_normals: Some([0., 1., 0.].map(|x| Column::filled(12, x))),
+        ..Default::default()
+    })
+    .map_err(error)?;
+    mesh.mark_seam(0).map_err(error)?;
+    let mut scene = Scene::default();
+    let filler = scene
+        .insert(Object::Gaussians(ballast(8935)))
+        .map_err(error)?;
+    let pins = SceneStore::new(scene.clone(), 1, usize::MAX, metadata).map_err(error)?;
+    let id = scene.insert(Object::Mesh(mesh.clone())).map_err(error)?;
+    let store = SceneStore::new_with_spill_dir(scene, 1, usize::MAX, metadata, Some(dir.clone()))
+        .map_err(error)?;
+    let mut tx = store
+        .begin(OPTIONS, &[Step::On(filler, 1), Step::On(id, 1)])
+        .map_err(error)?;
+    for _ in 0..2 {
+        tx.step(|e| {
+            e.set_visible(false);
+            Ok(())
+        })
+        .map_err(error)?;
+    }
+    tx.commit().map_err(error)?;
+    store.flush_spills().map_err(error)?;
+    let root = store.snapshot();
+    let usage = store.usage();
+    let files: Vec<_> = fs::read_dir(&dir)
+        .map_err(error)?
+        .map(|e| e.map(|file| file.path()))
+        .collect::<Result<_, _>>()
+        .map_err(error)?;
+    // Two masks, XYZ, topology, four UV axes, three normal axes and one seam.
+    assert_eq!(files.len(), 14);
+    for path in files {
+        let bytes = fs::read(&path).map_err(error)?;
+        for expected in [StorageError::ColdCorrupt, StorageError::ColdIo] {
+            if expected == StorageError::ColdCorrupt {
+                fs::write(&path, &bytes[..PAGE_BYTES - 1]).map_err(error)?;
+            } else {
+                fs::remove_file(&path).map_err(error)?;
+            }
+            let mut tx = store
+                .begin(OPTIONS, &[Step::On(id, 2), Step::Action])
+                .map_err(error)?;
+            tx.step(|e| {
+                e.rename("discard");
+                Ok(())
+            })
+            .map_err(error)?;
+            let failure = tx
+                .step(|e| e.edit_mesh(|m| orient_mesh(m, OrientationScope::Whole)))
+                .err()
+                .ok_or("expected storage failure")?;
+            assert_eq!(failure.fault, Fault::Storage(expected));
+            assert_eq!(failure.step, 2);
+            assert_eq!(
+                failure.disposition,
+                energon_core::transaction::Disposition::RolledBack
+            );
+            assert_eq!(tx.commit().err(), Some(failure));
+            assert!(Arc::ptr_eq(&root, &store.snapshot()));
+            assert_eq!(store.usage(), usage);
+            fs::write(&path, &bytes).map_err(error)?;
+        }
+    }
+    assert_eq!(mesh.triangle(0).map_err(error)?, [0, 1, 2]);
+    assert!(mesh.seam_marked(0).map_err(error)?);
+    let (next, report) = orient_mesh(&mesh, OrientationScope::Whole).map_err(error)?;
+    assert_eq!(report.flipped_faces, [0, 1, 2, 3]);
+    assert!(
+        next.ok_or("missing oriented mesh")?
+            .seam_marked(2)
+            .map_err(error)?
+    );
+    store.undo(root.tx_id()).map_err(error)?;
+    fs::remove_dir(dir).map_err(error)?;
+    drop(pins);
+    Ok(())
+}

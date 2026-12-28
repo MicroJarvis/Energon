@@ -142,3 +142,93 @@ fn tiny_mesh_offsets_survive_large_origin_and_page_pruning() {
         }
     }
 }
+
+#[test]
+fn axis_centroids_compare_exactly_across_cancellation_origin_and_page_cache()
+-> std::result::Result<(), String> {
+    fn error(e: impl std::fmt::Debug) -> String {
+        format!("{e:?}")
+    }
+
+    use Comparison::*;
+    let big = 2.0_f32.powi(56);
+    let tiny = f32::from_bits(1);
+    for (coords, origin, bound, sign) in [
+        ([-big, 1., big], 0., 0., 1),
+        ([-big, -1., big], 0., 0., -1),
+        ([-big, 0., big], 0., 0., 0),
+        ([-big, 1., big], 0., 1. / 3., 1),
+        ([-big, -1., big], 0., -1. / 3., -1),
+        ([3., tiny, 0.], 0., 1., 1),
+        ([-3., -tiny, 0.], 0., -1., -1),
+        ([3., -tiny, 0.], 0., 1., -1),
+        ([-3., tiny, 0.], 0., -1., 1),
+        ([-big, tiny, big], f64::MAX, f64::MAX, 1),
+        ([-big, -tiny, big], f64::MIN, f64::MIN, -1),
+        ([-big, 0., big], f64::MAX, f64::MAX, 0),
+        ([-big, 0., big], f64::MIN, f64::MAX, -1),
+        ([0.; 3], 0., f64::from_bits(1), -1),
+    ] {
+        let mut mesh = Mesh::new(MeshColumns {
+            positions: std::array::from_fn(|i| {
+                let mut row = coords;
+                row.rotate_left(i);
+                Column::from_slice(&row)
+            }),
+            corner_vertices: Column::from_slice(&[0, 1, 2, 1, 2, 0, 2, 0, 1, 2, 1, 0]),
+            ..MeshColumns::default()
+        })
+        .map_err(error)?;
+        Arc::get_mut(&mut mesh.source)
+            .ok_or("shared mesh source")?
+            .transform = SourceTransform::identity()
+            .with_origin_shift([origin; 3])
+            .map_err(error)?;
+        let mut scene = Scene::default();
+        let id = scene.insert(Object::Mesh(mesh)).map_err(error)?;
+        let mut index = SelectionIndex::new(&scene, id, Domain::Face).map_err(error)?;
+        let mut check = |pred, hit| -> std::result::Result<(), String> {
+            let ids = index.preview(&pred).map_err(error)?;
+            assert_eq!(
+                ids.members().iter().count(),
+                if hit { 4 } else { 0 },
+                "{coords:?} shift {origin} {pred:?}"
+            );
+            Ok(())
+        };
+        for _ in 0..2 {
+            for axis in [Axis::X, Axis::Y, Axis::Z] {
+                let compare = |op| Predicate::Compare(Attribute::Position(axis), op, bound);
+                for (op, hit) in [
+                    (Lt, sign < 0),
+                    (Le, sign <= 0),
+                    (Eq, sign == 0),
+                    (Ne, sign != 0),
+                    (Ge, sign >= 0),
+                    (Gt, sign > 0),
+                ] {
+                    check(compare(op), hit)?;
+                }
+                check(
+                    Predicate::And(compare(Ge).into(), compare(Le).into()),
+                    sign == 0,
+                )?;
+            }
+            check(
+                Predicate::Aabb {
+                    min: [bound; 3],
+                    max: [bound; 3],
+                },
+                sign == 0,
+            )?;
+            check(
+                Predicate::Sphere {
+                    center: [bound; 3],
+                    radius: 0.,
+                },
+                sign == 0,
+            )?;
+        }
+    }
+    Ok(())
+}

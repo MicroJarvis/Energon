@@ -468,8 +468,9 @@ impl Dispatcher {
                     .unwrap_or_else(|| error_receipt("bad_args", 1)),
             };
         }
-        if topic == Some("mesh.repair") {
+        if matches!(topic, Some("mesh.repair" | "mesh.orient")) {
             return match id {
+                None if topic == Some("mesh.orient") => mesh_repair::ORIENT_HELP.into(),
                 None => mesh_repair::HELP.into(),
                 Some(key) => self
                     .repair_maps
@@ -781,7 +782,7 @@ impl Dispatcher {
                     .expect("resolved target");
                 let id = format!("s{}", self.next_selection + pending.len() as u64);
                 let n = frozen.members().len();
-                let active = match live_count(&root, handle) {
+                let active = match selection_count(&root, handle, &frozen) {
                     Ok(n) => n,
                     Err(code) => {
                         return error_receipt_scene(
@@ -878,7 +879,7 @@ impl Dispatcher {
             if let Some(active) = &selection
                 && (matches!(
                     step.command.op,
-                    Op::ClipBox | Op::CropWorldBox | Op::SoftClip
+                    Op::ClipBox | Op::CropWorldBox | Op::SoftClip | Op::Repair
                 ) || (step.command.op == Op::Delete && active.members().is_empty()))
             {
                 let code = if active.members().is_empty() {
@@ -1007,6 +1008,29 @@ impl Dispatcher {
                             }
                         }
                         Ok(())
+                    } else if step.command.op == Op::Orient {
+                        use energon_domain::mesh_repair::{OrientationScope, orient_mesh};
+                        let scope = match &selection {
+                            None => OrientationScope::Whole,
+                            // An entry-root selection cannot identify split or
+                            // renumbered rows in a new topology.
+                            Some(_) if progress.mesh_counts.is_some() => {
+                                return Err(energon_domain::Fault::InvalidPlan);
+                            }
+                            Some(s) => match s.binding().domain {
+                                SelectionDomain::Vertex => {
+                                    OrientationScope::Vertices(s.members().iter().collect())
+                                }
+                                SelectionDomain::Face => {
+                                    OrientationScope::Faces(s.members().iter().collect())
+                                }
+                                _ => return Err(energon_domain::Fault::InvalidPlan),
+                            },
+                        };
+                        let report = editor.edit_mesh(|mesh| orient_mesh(mesh, scope))?;
+                        progress.changed += report.flipped_faces.len() as u64;
+                        repairs.push_orientation(step_number, report);
+                        Ok(())
                     } else if step.command.op == Op::Repair {
                         let report = editor.edit_mesh(|mesh| {
                             energon_domain::mesh_repair::repair_mesh(
@@ -1119,7 +1143,7 @@ impl Dispatcher {
         }
         let Some(commit) = status.committed() else {
             if let Some(preview) = preview {
-                return preview;
+                return repairs.attach(preview);
             }
             if output.is_some()
                 && let Status::Unchanged(reason) = status
@@ -2070,9 +2094,15 @@ fn make_selection(
     let mut index = SelectionIndex::at(root, handle, domain).map_err(|_| "bad_args")?;
     let attribute = match (field.as_str(), domain) {
         ("opacity", SelectionDomain::Gaussian) => Attribute::Opacity,
-        ("x", SelectionDomain::Vertex | SelectionDomain::Component) => Attribute::Position(Axis::X),
-        ("y", SelectionDomain::Vertex | SelectionDomain::Component) => Attribute::Position(Axis::Y),
-        ("z", SelectionDomain::Vertex | SelectionDomain::Component) => Attribute::Position(Axis::Z),
+        ("x", SelectionDomain::Vertex | SelectionDomain::Component | SelectionDomain::Face) => {
+            Attribute::Position(Axis::X)
+        }
+        ("y", SelectionDomain::Vertex | SelectionDomain::Component | SelectionDomain::Face) => {
+            Attribute::Position(Axis::Y)
+        }
+        ("z", SelectionDomain::Vertex | SelectionDomain::Component | SelectionDomain::Face) => {
+            Attribute::Position(Axis::Z)
+        }
         _ => return Err("unsupported"),
     };
     let cmp = match cmp {
@@ -2143,6 +2173,9 @@ fn execute_real_step(
             let Some(selection) = selection else {
                 return Err(energon_domain::Fault::InvalidPlan);
             };
+            if selection.binding().domain != SelectionDomain::Vertex {
+                return Err(energon_domain::Fault::InvalidPlan);
+            }
             for row in selection.members().iter() {
                 let value = editor.read(energon_domain::Field::Position(Axis::X), row)?;
                 editor.write(
@@ -2199,6 +2232,7 @@ fn execute_real_step(
         }
         Op::ClipBox
         | Op::Repair
+        | Op::Orient
         | Op::CropWorldBox
         | Op::SoftClip
         | Op::Simplify
@@ -2407,6 +2441,14 @@ fn satisfies(
             numerator: progress.deleted,
             denominator: count,
         },
+        ("fraction", Object::Mesh(mesh))
+            if selection.is_some_and(|s| s.binding().domain == SelectionDomain::Face) =>
+        {
+            Reading::Ratio {
+                numerator: selection.ok_or(BadArgs)?.members().len() as u64,
+                denominator: mesh.faces().count().map_err(plan::Code::Storage)? as u64,
+            }
+        }
         ("fraction", _) => Reading::Ratio {
             numerator: selection.ok_or(BadArgs)?.members().len() as u64,
             denominator: count,
@@ -2482,6 +2524,20 @@ fn mesh_deviation_evidence(
         lower: Reading::Metres(lower),
         upper: Reading::Metres(upper.max(lower)),
     })
+}
+
+fn selection_count(
+    root: &SceneRoot,
+    handle: energon_domain::selection::ObjectHandle,
+    selection: &FrozenSelection,
+) -> Result<usize, &'static str> {
+    if selection.binding().domain == SelectionDomain::Face {
+        let Object::Mesh(mesh) = root.state().objects().get(handle).map_err(|e| e.code())? else {
+            return Err("bad_args");
+        };
+        return mesh.faces().count().map_err(|e| e.code());
+    }
+    live_count(root, handle)
 }
 
 fn live_count(

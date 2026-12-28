@@ -1,8 +1,12 @@
 //! Stable JSON receipts for mesh repair source maps.
-use energon_domain::mesh_repair::{FaceDisposition, RepairReport, VertexDisposition};
+use energon_domain::mesh_repair::{
+    FaceDisposition, OrientationReport, RepairReport, Verdict, VertexDisposition,
+};
 use std::fmt::Write;
 
 pub(super) const HELP: &str = r#"{"ok":true,"topic":"mesh.repair","args":[],"scope":"whole mesh","operators":["exact_degenerate","duplicate_face","weld","split_non_manifold_fan"],"mapping":"inspect mesh.repair with eval key as id"}"#;
+
+pub(super) const ORIENT_HELP: &str = r#"{"ok":true,"topic":"mesh.orient","args":[],"scope":"whole mesh or selected faces or all three vertices selected","changed":"flipped faces","mapping":"inspect mesh.orient with eval key as id"}"#;
 
 #[derive(Default)]
 pub(super) struct Receipts {
@@ -74,6 +78,34 @@ impl Receipts {
             report.output_vertices,
         ));
         self.maps.push(map);
+    }
+
+    pub fn push_orientation(&mut self, step: usize, report: OrientationReport) {
+        let changed = report.flipped_faces.len();
+        let (mut non_orientable, mut insufficient) = (0, 0);
+        let mut regions = Vec::new();
+        for region in report.regions {
+            let status = match region.verdict {
+                Verdict::Closed { depth } => format!(r#""status":"closed","depth":{depth}"#),
+                Verdict::Open => r#""status":"open""#.into(),
+                Verdict::NonOrientable => {
+                    non_orientable += region.faces.len();
+                    r#""status":"unrepaired","reason":"non_orientable""#.into()
+                }
+                Verdict::InsufficientEvidence => {
+                    insufficient += region.faces.len();
+                    r#""status":"unrepaired","reason":"insufficient_evidence""#.into()
+                }
+            };
+            regions.push(format!(r#"{{"faces":{:?},{status}}}"#, region.faces));
+        }
+        self.summaries.push(format!(
+            r#"{{"step":{step},"changed":{changed},"unrepaired":{{"non_orientable":{non_orientable},"insufficient_evidence":{insufficient}}}}}"#
+        ));
+        self.maps.push(format!(
+            r#"{{"step":{step},"changed":{changed},"face_map":"identity","vertex_map":"identity","flipped_faces":{:?},"flipped_corner_sources":[0,2,1],"regions":[{}]}}"#,
+            report.flipped_faces, regions.join(",")
+        ));
     }
 
     pub fn mapping(&self) -> Option<String> {
@@ -177,5 +209,62 @@ mod tests {
         assert!(!result.contains(r#""tx":"#));
         assert!(dispatcher.dispatch("inspect", "{}").contains(r#""rev":0"#));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn orientation_storage_fault_receipts_preserve_the_code_and_failed_step() -> Result<(), String>
+    {
+        fn error(e: impl std::fmt::Debug) -> String {
+            format!("{e:?}")
+        }
+
+        use energon_domain::{
+            Fault, Mesh, MeshColumns, Metadata, Object, Options, Scene, SceneStore, Status, Step,
+            StorageError,
+        };
+        let mut scene = Scene::default();
+        let id = scene
+            .insert(Object::Mesh(
+                Mesh::new(MeshColumns::default()).map_err(error)?,
+            ))
+            .map_err(error)?;
+        let store = SceneStore::new(scene, 1, usize::MAX, |name| Metadata {
+            name: name.into(),
+            rev: 1,
+        })
+        .map_err(error)?;
+        for (fault, code) in [
+            (StorageError::ColdIo, "cold_io"),
+            (StorageError::ColdCorrupt, "cold_corrupt"),
+        ] {
+            let mut batch = store
+                .begin(
+                    Options {
+                        if_rev: None,
+                        reserve_bytes: 0,
+                        budget_bytes: usize::MAX,
+                    },
+                    &[Step::On(id, 1), Step::Action],
+                )
+                .map_err(error)?;
+            batch
+                .step(|e| {
+                    e.rename("discard");
+                    Ok(())
+                })
+                .map_err(error)?;
+            let failure = batch
+                .step(|e| e.edit_mesh::<()>(|_| Err(Fault::Storage(fault))))
+                .err()
+                .ok_or("expected storage failure")?;
+            let text = Dispatcher::default().status_body(Status::Rejected(failure), 1);
+            let value = parse_value(&text).map_err(error)?;
+            let body = value.object().map_err(error)?;
+            assert_eq!(body["code"].text().map_err(error)?, code);
+            assert_eq!(body["scene"].text().map_err(error)?, "rolled_back");
+            assert_eq!(body["step"], parse_value("2").map_err(error)?);
+            assert_eq!(body["changed"], parse_value("0").map_err(error)?);
+        }
+        Ok(())
     }
 }
