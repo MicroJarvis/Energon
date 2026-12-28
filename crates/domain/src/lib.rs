@@ -54,7 +54,7 @@ pub use gaussian_ply::{
 pub use gaussians::{GaussianColumns, Gaussians};
 pub use mesh::{
     Material, MaterialLibrary, Mesh, MeshColumns, MeshNode, MeshNodes, NO_MATERIAL, TextureRef,
-    WeldBlock, WeldIndex, clip as mesh_clip,
+    WeldBlock, WeldIndex, clip as mesh_clip, repair as mesh_repair,
 };
 pub use obj::{
     MeshObjError, ObjNames, ObjProblem, read_mesh_obj_bytes, read_mesh_obj_reader,
