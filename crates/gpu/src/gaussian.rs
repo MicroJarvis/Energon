@@ -327,7 +327,7 @@ fn next_page<const N: usize, I: Iterator<Item = Result<Vec<f32>, energon_core::S
     Ok(page)
 }
 
-fn prepare(
+pub(crate) fn prepare(
     g: &Gaussians,
     count: usize,
     camera: Camera,
