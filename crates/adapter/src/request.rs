@@ -2,7 +2,7 @@
 //! authorize a history change nor perform rendering or file access.
 use crate::json::{Object, Reader, Result as Check, Value, closed, field};
 use crate::plan::{Code::*, Error, Prepared, compile_eval, id};
-use crate::registry::{Kind, MESH_HEALTH, inspect_topic};
+use crate::registry::{Kind, MESH_DISTANCE, MESH_HEALTH, MESH_WALL, inspect_topic};
 use crate::snapshot::Context;
 use std::{collections::BTreeMap, path::Path};
 
@@ -83,6 +83,7 @@ pub enum Request {
     Inspect {
         topic: Option<String>,
         id: Option<String>,
+        reference: Option<String>,
     },
     Eval {
         key: String,
@@ -139,24 +140,34 @@ fn other(tool: &str, args: &str, context: Option<&Context>) -> Check<Request> {
             return Err(Unsupported);
         }
         let target = optional(obj, "id")?;
+        let mut reference = None;
         if let Some(q) = obj.get("q") {
-            closed(q.object()?, &[])?;
+            if name.as_deref() == Some(MESH_DISTANCE) && target.is_some() {
+                closed(q.object()?, &["reference"])?;
+                reference = optional(q.object()?, "reference")?;
+            } else {
+                closed(q.object()?, &[])?;
+            }
         }
-        if name.as_deref() == Some(MESH_HEALTH)
-            && let Some(mesh) = &target
-        {
-            id(mesh, "m")?;
-            if let Some(ctx) = context {
-                let object = ctx.objects.get(mesh).ok_or(StaleRev)?;
-                if object.kind != Kind::Mesh {
-                    return Err(BadArgs);
-                }
-                if !object.units_known {
-                    return Err(UnitUnknown);
+        if matches!(
+            name.as_deref(),
+            Some(MESH_HEALTH | MESH_WALL | MESH_DISTANCE)
+        ) {
+            for mesh in target.iter().chain(&reference) {
+                id(mesh, "m")?;
+                if let Some(ctx) = context {
+                    let object = ctx.objects.get(mesh).ok_or(StaleRev)?;
+                    if object.kind != Kind::Mesh {
+                        return Err(BadArgs);
+                    }
+                    if !object.units_known {
+                        return Err(UnitUnknown);
+                    }
                 }
             }
         }
         return Ok(Request::Inspect {
+            reference,
             topic: name,
             id: target,
         });

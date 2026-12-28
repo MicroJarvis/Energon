@@ -83,11 +83,11 @@ fn build(nodes: &mut Vec<Node>, faces: &mut [Face], start: usize) {
             }
         }
         // Only the split heuristic uses arithmetic. Pruning uses the original
-        // closed intervals. The physical row resolves all ties deterministically.
+        // closed intervals. Break ties geometrically, then by IDs and physical row.
         let center = |f: &Face| f64::from(f.bounds.lo[axis]) + f64::from(f.bounds.hi[axis]);
         let mid = faces.len() / 2;
         faces.select_nth_unstable_by(mid, |a, b| {
-            center(a).total_cmp(&center(b)).then(a.row.cmp(&b.row))
+            center(a).total_cmp(&center(b)).then_with(|| a.order(b))
         });
         let (left, right) = faces.split_at_mut(mid);
         build(nodes, left, start);
@@ -278,3 +278,5 @@ fn intersects(a: &Face, b: &Face) -> bool {
     };
     reaches(a, b) || reaches(b, a)
 }
+
+pub mod sampling;

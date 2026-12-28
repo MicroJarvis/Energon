@@ -82,7 +82,15 @@ fn condition(draft: &impl Draft, step: &Step) -> Result<usize, Code> {
         Boolean(b) => Reading::Boolean(b),
         _ => return Err(BadArgs),
     };
-    if draft.measure(metric)?.satisfies(*cmp, limit)? {
+    let evidence = draft.measure(metric)?;
+    // These v1 methods have no proof-producing backend. Reject even a
+    // mislabeled cached value supplied by an external Draft implementation.
+    if matches!(metric.name, "wall_min_m" | "hausdorff_max")
+        && matches!(evidence, Evidence::Exact(_) | Evidence::Bounded { .. })
+    {
+        return Err(Indeterminate);
+    }
+    if evidence.satisfies(*cmp, limit)? {
         Ok(0)
     } else if let [Body(len)] = rest {
         Ok(*len)

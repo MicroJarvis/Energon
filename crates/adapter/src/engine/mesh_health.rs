@@ -76,9 +76,9 @@ pub(super) fn inspect(
         }
         Err(_) => return error_receipt("bad_args", 1),
     };
-    let evidence = match super::mesh_deviation_evidence(mesh, baseline) {
+    let evidence = match super::mesh_samples::identity(mesh, baseline) {
         Ok(value) => value,
-        Err(e) => return error_receipt(e.code(), 1),
+        Err(e) => return error_receipt(e.as_str(), 1),
     };
     let deviation = match evidence {
         super::Evidence::Exact(super::Reading::Metres(value)) => {

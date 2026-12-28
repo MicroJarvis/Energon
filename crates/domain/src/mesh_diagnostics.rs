@@ -296,3 +296,5 @@ fn topology(mut edges: Vec<HalfEdge>, vertices: usize) -> Topology {
         inconsistent_winding_edges,
     }
 }
+
+pub use intersection::sampling;

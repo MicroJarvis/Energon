@@ -287,6 +287,23 @@ m1@4 | mesh.simplify(50000)
 
 度量记录包括 method、version、unit、quality、value、bounds 和 witness。精确值直接比较，区间必须整体满足才能通过，整体违反即失败，跨越阈值报 indeterminate。未支持、超时、未测以及无法证明均不能变成通过。断言沿用未舍入数值。
 
+### M1-R5　只读网格采样与硬断言
+
+以下是同一会话的 CLI JSONL 输入。MCP `tools/call` 使用相同工具名和 arguments。eval 的 p 也可写成 `load("a.obj","mesh")|load("b.obj","mesh")`。两个查询固定单个已发布根。省略 id 查看方法说明。
+
+```jsonl
+{"session":"r5","tool":"eval","args":{"key":"load","p":[{"op":"load","args":["a.obj","mesh"]},{"op":"load","args":["b.obj","mesh"]}]}}
+{"session":"r5","tool":"inspect","args":{"topic":"mesh.wall","id":"m2"}}
+{"session":"r5","tool":"inspect","args":{"topic":"mesh.distance","id":"m2","q":{"reference":"m1"}}}
+{"session":"r5","tool":"eval","args":{"key":"guard","p":"m2@1|move_x(0.001)|assert(\"wall_min_m\",\">=\",\"1mm\")"}}
+```
+
+- `src` 和 `scene_rev` 标识目标与场景。距离查询的 B 是 id 当前对象，A 是 `q.reference` 当前网格。省略 reference 时使用 B 在载入时的不可变网格。两端均须已归一化为右手系、+Y 向上、米，使用各自 origin_shift 的差值对齐。返回世界坐标和零基物理面行号，删除留空号。单位未知报 `unit_unknown`。严格距离断言相对该对象自身的载入版，inspect 的 reference 不会修改契约。
+- 两种方法均取活面重心。按 F1 排除零面积和面积小于 10⁻¹² D² 的面，D 为活顶点包围盒对角线。规范化 ±0，循环旋转到字典序最小角点开始，保留绕序。等值按三角形有序坐标、顶点 ID、面行号依次取小，先源后目标。采样在存储的 f32 几何上用 f64 计算，误差没有经过认证的界。有效观测标 `quality=sampled`，`bounds=null`。`ok=true` 仅指查询完成。
+- `centroid_inward_first_exit_v1` 假设法线朝材料外部，包括空腔内壁。每个闭合、绕序一致的有效面沿负单位法线发一条射线，跳过源面，取最近交点。零距离、非出射、近切向或命中不可靠连通片计 ambiguous，平行面不构成交点。开放连通片计 open，过满边、分裂顶点扇或绕序冲突优先计 unoriented。没有额外推断实际内外，也不保证无自交。live = degenerate + open + unoriented + rays，rays = hits + misses + ambiguous。`value.minimum` 给出最薄观测的 source_face、target_face、source_m、target_m 和局部 distance_m，direction 是该射线。无命中时两者为 null，质量 undefined。
+- `centroid_to_surface_v1` 求源重心到目标有效闭三角形并集的最近点，包括边与角点。a_to_b、b_to_a 和 symmetric 各有 live、degenerate、samples、uncovered，后者等于 live 减去退化和成功采样数。每个成功样本权重 1，不按面积加权。对称统计合并两方向样本，最大值平局取 A→B。statistics 给出 max_m、rms_m、p95_m、最大样本的 direction 和 witness。P95 取升序第 ⌈0.95 N⌉ 项，RMS 取平方均值的平方根。任一端无有效面时两向均无样本，statistics 为 null，质量 undefined。最大观测不能给出全局 Hausdorff 上界。
+- `assert` 和 `when` 对 `wall_min_m`、`hausdorff_max` 按长度解析，读取实时私有草稿。没有有效观测报 `undefined_metric`，即便全覆盖也仅有采样时为 `indeterminate`。获取可靠界后才能重试严格任务。旧 `wall_min` 和 `self_intersections` 硬断言仍按 M0 报 `unsupported`，mesh.health 的 wall_min_m 保持 unchecked。`deviation_max` 仅在核实非空、无退化、原点相同、所有活面行号、连接和坐标一致时有独立的精确零证明，适用于相同的开放表面。其余情况保守拒绝，旧体检对不同表面返回 unchecked，不沿用顶点集合推断表面界。该证明后的同对象几何写入也拒绝。冷页损坏和缺失分别报 `cold_corrupt` 与 `cold_io`，须先恢复并校验存储。失败回执带 step、recovery 和 changed=0，有暂存写入为 rolled_back，否则为 aborted。失败不会发布子输出。
+
 ## 05　严格事务、重试与增量回执
 
 解析整批 → 核对能力和读集 → 在隔离快照执行 → 校验断言 → 再核对版本 → 一次发布全部变化。

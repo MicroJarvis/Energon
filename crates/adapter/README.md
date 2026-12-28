@@ -114,7 +114,7 @@ ENERGON_D5_BIN_DIR="$PWD/target/release" cargo test --locked --offline --release
 
 `self_intersections` 的 `quality=measured` 表示已在存储的 f32 坐标上判定全部活面，`value` 为唯一无序相交面偶的数量。`self_intersection_pairs` 按零基物理面号列出 `[小号, 大号]`，字典序排列。按闭三角形判定，排除交集仅为共享拓扑点或边的合法邻接。不同 ID 的同位置接触、穿透、共面重叠、重复面均计入。例如三个完全重复的面贡献三个相交对。
 
-所有活面先做 F1 精确退化检查。存在退化面或没有活面时返回 `quality=indeterminate` 和 `reason=degenerate` 或 `empty`，不提供总数。`degenerate_face_ids` 定位问题面，面偶列表保留其余面间已确认的相交，空列表不能证明通过。非有限活顶点在领域层保留 `NonFiniteValue` 错误，体检报 `indeterminate`。冷页读取失败直接报 `cold_corrupt` 或 `cold_io`。体检成功的 `ok` 只表示查询完成。M0 PV6 的硬断言仍拒绝为 `unsupported`，壁厚留给 R5。
+所有活面先做 F1 精确退化检查。存在退化面或没有活面时返回 `quality=indeterminate` 和 `reason=degenerate` 或 `empty`，不提供总数。`degenerate_face_ids` 定位问题面，面偶列表保留其余面间已确认的相交，空列表不能证明通过。非有限活顶点在领域层保留 `NonFiniteValue` 错误，体检报 `indeterminate`。冷页读取失败直接报 `cold_corrupt` 或 `cold_io`。体检成功的 `ok` 只表示查询完成。M0 PV6 的硬断言仍拒绝为 `unsupported`，薄壁与表面距离由 R5 独立提供。
 
 BVH 在最长轴上按包围盒中心和行号做中位划分，仅按闭区间不相交剪枝。方向谓词先检查浮点误差界，无法确定符号时用整数精确累加行列式。共面线段使用非奇异投影和分离轴检查。包围盒大量重叠时，候选检查次数最坏按面数平方增长，结果存储与实际命中数成正比。
 
@@ -200,3 +200,9 @@ CLI 与 MCP 共用 `obj-bundle-v1`，可用 `inspect` 的 `export` 主题发现�
 - OBJ 相对自身解析 MTL，MTL 相对自身解析纹理。引用由 ASCII 字母、数字、点、下划线和连字符组成，以 / 分隔。拒绝空段、点段、尾点、前导连字符、绝对路径和符号链接。相同源路径复用同一文件，不同路径的文件名忽略大小写后冲突则拒绝。输出为 `model.obj`、`materials.mtl` 和 `textures/<文件名>`。
 - Rust 接口 `obj::read_obj_bundle` 返回网格与不可变的 `ObjBundle`。直接使用 I1 绑定的网格可用 `ObjBundle::from_materials` 指定纹理根目录。用 `output::Format::ObjBundle(&bundle)` 发布同一材质表的当前网格快照。加载时在场景外保留纹理字节，导出前重新核对源文件，丢失或变更即拒绝。
 - 输入树和目标父目录须受信且稳定。目标为新目录，已有文件、空目录、非空目录和链接均拒绝。隐藏同级目录内逐文件同步、独立回读并比对，复核对象版本后一次重命名，随后再次回读。重命名成功后的回读或父目录同步错误沿用已发布回执。安全标准库未提供独占目录重命名，直接调用域接口时须串行化场景提交与目标名变更。适配器串行处理同一会话请求。
+
+## M1-R5　薄壁与双向表面距离
+
+见[协议第 04 节](../../docs/03-agent-protocol-v1.md)的 mesh.wall、mesh.distance、断言和回执。R5 复用 R4 活面 BVH，额外空间 O(V + F)，通常 O(F log F)，大量重叠包围盒时查询可退化至平方复杂度。单根法向射线便于直接核实局部厚度。算法草案的五射线锥中位数尚未实现。真实进程反例的尖端距参考平面 3 m，两向重心观测最大值只有 1 m，1.5 m 硬上限必须拒绝。
+
+按前文预建两个入口并设置 ENERGON_D5_BIN_DIR。执行 `cargo test --locked --offline --workspace mesh_samples -- --include-ignored --test-threads=1` 检查适配器和进程，再执行 `cargo test --locked --offline -p energon-domain --test mesh_samples` 检查几何。用 `python3 -B tools/check_mesh_samples.py "$ENERGON_D5_BIN_DIR/energon"` 跑 M01 规模的确定性合成 PLY，两个输入各 15 万顶点、30 万面，含三个开口、重复面和零面积面。脚本校验已知厚度、平移、样本数及覆盖，标准输出为可跨构建比较的结果，标准错误为单次进程内请求耗时。

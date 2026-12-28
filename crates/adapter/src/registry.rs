@@ -6,12 +6,16 @@ pub const MAX_STEPS: usize = 64;
 pub const RATIO_PLACES: u32 = 18;
 pub const TOOLS: [&str; 4] = ["inspect", "eval", "tx", "output"];
 pub const MESH_HEALTH: &str = "mesh.health";
-pub const CAPABILITIES: [&str; 8] = [
+pub const MESH_WALL: &str = "mesh.wall";
+pub const MESH_DISTANCE: &str = "mesh.distance";
+pub const CAPABILITIES: [&str; 10] = [
     "eval.output",
     "gs.floaters",
     "gs.crop_world_box",
     "gs.soft_clip",
     MESH_HEALTH,
+    MESH_WALL,
+    MESH_DISTANCE,
     "mesh.clip_box",
     "obj-bundle-v1",
     "mesh.repair",
@@ -19,7 +23,10 @@ pub const CAPABILITIES: [&str; 8] = [
 
 /// Read-only inspection topics do not add operations to the edit grammar.
 pub fn inspect_topic(name: &str) -> bool {
-    matches!(name, "render" | "errors" | "receipt" | MESH_HEALTH) || topic(name).next().is_some()
+    matches!(
+        name,
+        "render" | "errors" | "receipt" | MESH_HEALTH | MESH_WALL | MESH_DISTANCE
+    ) || topic(name).next().is_some()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +219,8 @@ pub static METRICS: &[Metric] = &[
     metric!("deleted_fraction", Mixed, Object, Ratio, true),
     metric!("deviation_max", Mesh, Object, NonnegativeLength, true),
     metric!("volume_loss", Mesh, Object, Ratio, true),
+    metric!("wall_min_m", Mesh, Object, NonnegativeLength, true),
+    metric!("hausdorff_max", Mesh, Object, NonnegativeLength, true),
     metric!("wall_min", Mesh, Object, NonnegativeLength, false),
     metric!("self_intersections", Mesh, Object, Count, false),
     metric!("roundtrip.ok", Mixed, Object, Boolean, false),

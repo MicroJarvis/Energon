@@ -564,3 +564,24 @@ fn dotted_commands_and_conditional_reads_follow_the_registry() {
         Err(error(UnitUnknown, 7))
     );
 }
+
+#[test]
+fn sampled_methods_reject_mislabeled_cached_readings() -> Result<(), Error> {
+    struct Cached;
+    impl Draft for Cached {
+        fn apply(&mut self, _: usize, _: &Step) -> Result<(), Code> {
+            Ok(())
+        }
+        fn measure(&self, _: &Metric) -> Result<Evidence, Code> {
+            Ok(Evidence::Exact(Reading::Metres(1.)))
+        }
+    }
+    let ctx = scene();
+    for name in ["wall_min_m", "hausdorff_max"] {
+        let json = format!(r#"[{M},{{"op":"assert","args":["{name}","==","1m"]}}]"#);
+        let pipe = format!(r#"m1@4|assert("{name}","==","1m")"#);
+        let ready = pair(&json, &pipe, &ctx)?;
+        assert_eq!(ready.stage(Cached).err(), Some(error(Indeterminate, 2)));
+    }
+    Ok(())
+}
