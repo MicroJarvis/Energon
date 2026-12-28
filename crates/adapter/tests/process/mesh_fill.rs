@@ -418,3 +418,193 @@ fn fill_holes_empty_selection_rejects_dynamic_frozen_and_moved_drafts() {
         c.finish()
     });
 }
+
+const TRIANGLE: &[u8] = b"v 0 0 0\nv 3 0 0\nv 0 3 0\nf 1 2 3\n";
+
+fn pair(bin: &str, pipe: bool, second: &[u8]) -> Client {
+    let mut c = Client::new(bin, pipe);
+    fs::write(c.dir.join("a.obj"), GAP).unwrap();
+    fs::write(c.dir.join("b.obj"), second).unwrap();
+    let load = [
+        ("load", r#""a.obj","mesh""#.into()),
+        ("load", r#""b.obj","mesh""#.into()),
+    ];
+    assert_eq!(
+        c.eval("load", &load, "").object().unwrap()["ok"],
+        Value::Bool(true)
+    );
+    c
+}
+
+fn fill_then_switch() -> Vec<(&'static str, String)> {
+    vec![
+        ("on", r#""m1",1"#.into()),
+        ("select", r#""vertex","z>-1m""#.into()),
+        ("mesh.fill_holes", String::new()),
+        ("on", r#""m2",1"#.into()),
+    ]
+}
+
+fn check_pair(c: &mut Client, expected: [(&str, u32, u32); 2]) {
+    for (src, faces, edges) in expected {
+        let (id, _) = src.split_once('@').unwrap();
+        let h = c
+            .call(
+                "inspect",
+                &format!(r#"{{"topic":"mesh.health","id":"{id}"}}"#),
+            )
+            .object()
+            .unwrap();
+        assert_eq!(h["src"].text().unwrap(), src);
+        assert_eq!(h["faces"], parse(&faces.to_string()));
+        assert_eq!(h["boundary_edges"], parse(&edges.to_string()));
+    }
+}
+
+#[test]
+fn fill_holes_target_controls_guards_branches_and_measurements() {
+    compare_routes(|bin, pipe| {
+        let mut c = pair(bin, pipe, GAP);
+        let mut steps = fill_then_switch();
+        steps.push(("assert", r#""faces","==",4"#.into()));
+        reject(
+            c.eval("guard", &steps, ""),
+            "assert_failed",
+            5,
+            "rolled_back",
+        );
+        check_pair(&mut c, [("m1@1", 3, 3), ("m2@1", 3, 3)]);
+        steps.pop();
+        let measure = ("measure", r#""deviation_max""#.into());
+        steps.extend([
+            measure.clone(),
+            ("select", r#""vertex","z>-1m""#.into()),
+            (
+                "when",
+                r#""faces","==",4,[{"op":"mesh.fill_holes","args":[]}]"#.into(),
+            ),
+            ("on", r#""m1",1"#.into()),
+            ("assert", r#""faces","==",4"#.into()),
+            measure,
+        ]);
+        let r = c.eval("branch", &steps, "").object().unwrap();
+        assert_eq!(r["changed"], parse("1"));
+        let values = r["measurements"].array().unwrap();
+        assert_eq!(values.len(), 2);
+        for (i, step) in [5, 11].into_iter().enumerate() {
+            let m = values[i].object().unwrap();
+            assert_eq!(m["step"], parse(&step.to_string()));
+            assert_eq!(
+                m["deviation_max"].object().unwrap()["bounds"] == parse("[0,0]"),
+                i == 0
+            );
+        }
+        check_pair(&mut c, [("m1@2", 4, 0), ("m2@1", 3, 3)]);
+        c.finish()
+    });
+}
+
+#[test]
+fn fill_holes_counts_follow_each_draft_but_changed_spans_the_batch() {
+    compare_routes(|bin, pipe| {
+        let mut c = pair(bin, pipe, TRIANGLE);
+        let a = ("on", r#""m1",1"#.into());
+        let b = ("on", r#""m2",1"#.into());
+        let repair = ("mesh.repair", String::new());
+        let control = [
+            a.clone(),
+            repair.clone(),
+            b.clone(),
+            ("assert", r#""faces","==",3"#.into()),
+        ];
+        reject(
+            c.eval("control", &control, ""),
+            "assert_failed",
+            4,
+            "aborted",
+        );
+        let mut steps = fill_then_switch();
+        let shift = ("move_x", "1".into());
+        steps.extend([shift.clone(), ("assert", r#""changed","==",5"#.into())]);
+        reject(
+            c.eval("wrong", &steps, ""),
+            "assert_failed",
+            6,
+            "rolled_back",
+        );
+        check_pair(&mut c, [("m1@1", 3, 3), ("m2@1", 1, 3)]);
+        steps.pop();
+        steps.extend([
+            ("assert", r#""changed","==",4"#.into()),
+            ("assert", r#""vertices","==",3"#.into()),
+            repair,
+            a,
+            ("assert", r#""faces","==",4"#.into()),
+            ("assert", r#""vertices","==",4"#.into()),
+            shift,
+            b,
+            ("assert", r#""faces","==",1"#.into()),
+            ("assert", r#""changed","==",8"#.into()),
+        ]);
+        let r = c.eval("roundtrip", &steps, "").object().unwrap();
+        assert_eq!(r["changed"], parse("8"));
+        check_pair(&mut c, [("m1@2", 4, 0), ("m2@2", 1, 3)]);
+        c.finish()
+    });
+}
+
+#[test]
+fn fill_holes_other_target_keeps_use_and_rebind_valid_with_or_without_list() {
+    compare_routes(|bin, pipe| {
+        let mut runs = vec![];
+        for binding in ["use", "rebind"] {
+            for list in [false, true] {
+                let mut c = pair(bin, pipe, GAP);
+                let freeze = [
+                    ("on", r#""m2",1"#.into()),
+                    ("select", r#""vertex","z>-1m""#.into()),
+                ];
+                let s = c.eval("pick", &freeze, "").object().unwrap();
+                assert_eq!(s["sel"].text().unwrap(), "s1");
+                let mut steps = fill_then_switch();
+                if list {
+                    steps.push(("mesh.fill_holes", r#""list""#.into()));
+                }
+                steps.extend([
+                    (binding, r#""s1""#.into()),
+                    ("mesh.fill_holes", String::new()),
+                ]);
+                let r = c.eval("both", &steps, "").object().unwrap();
+                assert_eq!(r["changed"], parse("2"));
+                assert_eq!(r["revisions"], parse(r#"{"m1":2,"m2":2}"#));
+                check_pair(&mut c, [("m1@2", 4, 0), ("m2@2", 4, 0)]);
+                runs.push(c.finish());
+            }
+        }
+        runs
+    });
+}
+
+#[test]
+fn fill_holes_returning_to_a_moved_mesh_after_clipping_another() {
+    compare_routes(|bin, pipe| {
+        let mut c = pair(bin, pipe, TRIANGLE);
+        let steps = [
+            ("on", r#""m1",1"#.into()),
+            ("move_x", "10".into()),
+            ("on", r#""m2",1"#.into()),
+            ("mesh.clip_box", "[-1,-1,-1],[2,4,1]".into()),
+            ("assert", r#""faces","==",2"#.into()),
+            ("on", r#""m1",1"#.into()),
+            ("assert", r#""faces","==",3"#.into()),
+            ("select", r#""vertex","x>9m""#.into()),
+            ("mesh.fill_holes", String::new()),
+            ("on", r#""m2",1"#.into()),
+            ("assert", r#""faces","==",2"#.into()),
+        ];
+        let r = c.eval("cut", &steps, "").object().unwrap();
+        assert_eq!(r["scene"].text().unwrap(), "committed");
+        check_pair(&mut c, [("m1@2", 4, 0), ("m2@2", 2, 4)]);
+        c.finish()
+    });
+}
