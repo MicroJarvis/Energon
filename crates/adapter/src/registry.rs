@@ -6,9 +6,10 @@ pub const MAX_STEPS: usize = 64;
 pub const RATIO_PLACES: u32 = 18;
 pub const TOOLS: [&str; 4] = ["inspect", "eval", "tx", "output"];
 pub const MESH_HEALTH: &str = "mesh.health";
-pub const CAPABILITIES: [&str; 5] = [
+pub const CAPABILITIES: [&str; 6] = [
     "eval.output",
     "gs.floaters",
+    "gs.crop_world_box",
     "gs.soft_clip",
     MESH_HEALTH,
     "mesh.clip_box",
@@ -160,6 +161,7 @@ commands! {
     MoveX, "move_x", Object, Mesh, "deform", true, [Distance];
     MoveSelectionX, "move_x", Selection, Mesh, "deform", true, [SelectionLiteral, Distance];
     ClipBox, "mesh.clip_box", Object, Mesh, "mesh.clip_box", true, [Point, Point];
+    CropWorldBox, "crop_world_box", Object, Gaussian, "gs", true, [Point, Point];
     SoftClip, "gs.soft_clip", Object, Gaussian, "gs", true, [Point, Point, NonnegativeGain, NonnegativeGain];
     Simplify, "mesh.simplify", Object, Mesh, "mesh.simplify", true, [PositiveU32];
     Opacity, "gs.opacity", Object, Gaussian, "gs", true, [EditScope, NormalizedOpacity];
@@ -174,6 +176,11 @@ pub fn topic(name: &str) -> impl Iterator<Item = &'static Command> + '_ {
 }
 
 pub fn lookup(name: &str, arity: usize) -> Option<&'static Command> {
+    let name = if matches!(name, "!box" | "gs.crop_world_box") {
+        "crop_world_box"
+    } else {
+        name
+    };
     COMMANDS
         .iter()
         .find(|c| c.name == name && c.parameters.len() == arity)

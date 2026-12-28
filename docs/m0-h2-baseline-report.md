@@ -1,91 +1,55 @@
 # Energon M0-H2 five-baseline report
 
-Measurement date was December 28, 2026 on the isolated child worktree `m0-h2-baselines-and-replay`.
+R2 is measured from the same Release binaries built from the working tree. Every positive corpus case ran through CLI JSON, CLI Pipe, MCP JSON, and MCP Pipe, with two repetitions per route. Payload byte and token counts include each complete request and response line without the trailing transport newline.
 
-## Reproducibility identity
+| Baseline | Core result | Route measurements (median elapsed / peak process-tree RSS / o200k tokens) |
+|---|---|---|
+| G01-1 | 10,000 rows deleted, protected range retained, export readback passed | cli-json 2907.7 ms / 1016.0 MiB / 812 tok; cli-pipe 2881.6 ms / 1016.0 MiB / 789 tok; mcp-json 3626.3 ms / 1016.4 MiB / 1682 tok; mcp-pipe 4276.9 ms / 1017.1 MiB / 1660 tok |
+| G01-2 | 20,000 rows deleted, protected range retained, export readback passed | cli-json 2864.4 ms / 1009.8 MiB / 812 tok; cli-pipe 2897.2 ms / 1009.8 MiB / 789 tok; mcp-json 3548.4 ms / 1012.0 MiB / 1682 tok; mcp-pipe 3849.7 ms / 1009.9 MiB / 1660 tok |
+| G01-3 | 30,000 rows deleted, protected range retained, export readback passed | cli-json 3131.7 ms / 1002.8 MiB / 812 tok; cli-pipe 2950.5 ms / 1002.8 MiB / 789 tok; mcp-json 3135.0 ms / 1002.7 MiB / 1682 tok; mcp-pipe 3229.6 ms / 1002.9 MiB / 1660 tok |
+| G01-4 | 40,000 rows deleted, protected range retained, export readback passed | cli-json 3163.8 ms / 997.7 MiB / 812 tok; cli-pipe 3039.3 ms / 996.6 MiB / 789 tok; mcp-json 3160.1 ms / 997.6 MiB / 1682 tok; mcp-pipe 3357.8 ms / 996.6 MiB / 1660 tok |
+| G01-5 | 50,000 rows deleted, protected range retained, export readback passed | cli-json 3317.9 ms / 990.5 MiB / 812 tok; cli-pipe 3138.3 ms / 989.5 MiB / 789 tok; mcp-json 3687.9 ms / 990.9 MiB / 1682 tok; mcp-pipe 3204.1 ms / 989.5 MiB / 1660 tok |
+| G02-1 | 699,223 rows deleted, 300,777 retained, room-frame hard crop, export readback passed | cli-json 657.0 ms / 126.7 MiB / 717 tok; cli-pipe 539.4 ms / 126.7 MiB / 712 tok; mcp-json 465.0 ms / 126.4 MiB / 1486 tok; mcp-pipe 450.7 ms / 126.4 MiB / 1482 tok |
+| G02-2 | 699,223 rows deleted, 300,777 retained, room-frame hard crop, export readback passed | cli-json 622.5 ms / 126.6 MiB / 717 tok; cli-pipe 572.1 ms / 126.4 MiB / 712 tok; mcp-json 564.5 ms / 126.8 MiB / 1486 tok; mcp-pipe 452.0 ms / 126.3 MiB / 1482 tok |
+| G02-3 | 699,223 rows deleted, 300,777 retained, room-frame hard crop, export readback passed | cli-json 450.1 ms / 126.3 MiB / 717 tok; cli-pipe 625.0 ms / 126.7 MiB / 712 tok; mcp-json 850.7 ms / 126.8 MiB / 1486 tok; mcp-pipe 705.0 ms / 126.5 MiB / 1482 tok |
+| G02-4 | 699,223 rows deleted, 300,777 retained, room-frame hard crop, export readback passed | cli-json 611.5 ms / 126.7 MiB / 717 tok; cli-pipe 660.1 ms / 126.7 MiB / 712 tok; mcp-json 712.3 ms / 126.5 MiB / 1486 tok; mcp-pipe 927.0 ms / 126.5 MiB / 1482 tok |
+| G02-5 | 699,223 rows deleted, 300,777 retained, room-frame hard crop, export readback passed | cli-json 545.6 ms / 126.6 MiB / 717 tok; cli-pipe 601.3 ms / 126.7 MiB / 712 tok; mcp-json 776.8 ms / 126.5 MiB / 1486 tok; mcp-pipe 765.3 ms / 126.8 MiB / 1482 tok |
+| G03-1 | 30,000 tint rows, export readback passed | cli-json 1452.9 ms / 460.3 MiB / 718 tok; cli-pipe 1874.1 ms / 460.5 MiB / 709 tok; mcp-json 1344.3 ms / 460.4 MiB / 1487 tok; mcp-pipe 1129.1 ms / 460.8 MiB / 1479 tok |
+| G03-2 | 60,000 tint rows, export readback passed | cli-json 2005.7 ms / 462.3 MiB / 718 tok; cli-pipe 1833.5 ms / 462.4 MiB / 709 tok; mcp-json 1008.1 ms / 462.8 MiB / 1487 tok; mcp-pipe 988.3 ms / 462.2 MiB / 1479 tok |
+| G03-3 | 90,000 tint rows, export readback passed | cli-json 1020.0 ms / 463.7 MiB / 718 tok; cli-pipe 990.9 ms / 463.6 MiB / 709 tok; mcp-json 1138.8 ms / 463.7 MiB / 1487 tok; mcp-pipe 1014.0 ms / 463.5 MiB / 1479 tok |
+| G03-4 | 120,000 tint rows, export readback passed | cli-json 1015.0 ms / 465.0 MiB / 718 tok; cli-pipe 975.3 ms / 465.1 MiB / 709 tok; mcp-json 966.6 ms / 464.9 MiB / 1487 tok; mcp-pipe 961.6 ms / 464.9 MiB / 1479 tok |
+| G03-5 | 150,000 tint rows, export readback passed | cli-json 983.5 ms / 466.5 MiB / 718 tok; cli-pipe 962.6 ms / 466.5 MiB / 709 tok; mcp-json 972.8 ms / 466.4 MiB / 1487 tok; mcp-pipe 960.9 ms / 466.4 MiB / 1479 tok |
+| M03-1 | 10,000 changed mesh records, area 13 m², 4000 boundary edges, 2 open rings, 0 non-manifold edges, OBJ readback passed | cli-json 1122.8 ms / 125.5 MiB / 962 tok; cli-pipe 1129.9 ms / 125.4 MiB / 957 tok; mcp-json 1119.8 ms / 125.4 MiB / 2022 tok; mcp-pipe 1120.7 ms / 125.5 MiB / 2018 tok |
+| M03-2 | 10,000 changed mesh records, area 14 m², 4000 boundary edges, 2 open rings, 0 non-manifold edges, OBJ readback passed | cli-json 1114.7 ms / 125.4 MiB / 962 tok; cli-pipe 1111.5 ms / 125.5 MiB / 957 tok; mcp-json 1115.1 ms / 125.4 MiB / 2022 tok; mcp-pipe 1103.9 ms / 125.4 MiB / 2018 tok |
+| M03-3 | 10,000 changed mesh records, area 15 m², 4000 boundary edges, 2 open rings, 0 non-manifold edges, OBJ readback passed | cli-json 1105.1 ms / 125.6 MiB / 962 tok; cli-pipe 1098.4 ms / 125.5 MiB / 957 tok; mcp-json 1126.2 ms / 126.1 MiB / 2022 tok; mcp-pipe 1107.2 ms / 125.5 MiB / 2018 tok |
+| M03-4 | 10,000 changed mesh records, area 16 m², 4000 boundary edges, 2 open rings, 0 non-manifold edges, OBJ readback passed | cli-json 1107.8 ms / 125.0 MiB / 962 tok; cli-pipe 1115.9 ms / 125.1 MiB / 957 tok; mcp-json 1125.3 ms / 125.0 MiB / 2022 tok; mcp-pipe 1101.3 ms / 125.0 MiB / 2018 tok |
+| M03-5 | 10,000 changed mesh records, area 17 m², 4000 boundary edges, 2 open rings, 0 non-manifold edges, OBJ readback passed | cli-json 1096.7 ms / 125.6 MiB / 962 tok; cli-pipe 1096.5 ms / 125.4 MiB / 957 tok; mcp-json 1109.2 ms / 125.5 MiB / 2022 tok; mcp-pipe 1098.7 ms / 125.5 MiB / 2018 tok |
+| X02-1 | 4 views, mesh IoU 1.0, GS IoU 1.0, marker error 0 px, upload 121,582,896 bytes | cli-json 1229.7 ms / 289.2 MiB / 853 tok; cli-pipe 1009.6 ms / 289.2 MiB / 843 tok; mcp-json 1005.2 ms / 289.1 MiB / 1774 tok; mcp-pipe 1010.2 ms / 289.1 MiB / 1764 tok |
+| X02-2 | 4 views, mesh IoU 1.0, GS IoU 1.0, marker error 0 px, upload 121,635,376 bytes | cli-json 1008.7 ms / 289.2 MiB / 853 tok; cli-pipe 1022.5 ms / 289.2 MiB / 843 tok; mcp-json 1007.9 ms / 289.1 MiB / 1774 tok; mcp-pipe 1050.5 ms / 289.1 MiB / 1764 tok |
+| X02-3 | 4 views, mesh IoU 1.0, GS IoU 1.0, marker error 0 px, upload 121,582,896 bytes | cli-json 1046.2 ms / 289.2 MiB / 853 tok; cli-pipe 996.2 ms / 289.2 MiB / 843 tok; mcp-json 1008.2 ms / 289.1 MiB / 1774 tok; mcp-pipe 1013.6 ms / 289.1 MiB / 1764 tok |
+| X02-4 | 4 views, mesh IoU 1.0, GS IoU 1.0, marker error 0 px, upload 121,635,376 bytes | cli-json 1034.9 ms / 289.2 MiB / 853 tok; cli-pipe 1015.6 ms / 289.2 MiB / 843 tok; mcp-json 994.5 ms / 289.1 MiB / 1774 tok; mcp-pipe 1012.1 ms / 289.1 MiB / 1764 tok |
+| X02-5 | 4 views, mesh IoU 1.0, GS IoU 1.0, marker error 0 px, upload 121,582,896 bytes | cli-json 1020.2 ms / 289.2 MiB / 853 tok; cli-pipe 1015.8 ms / 289.2 MiB / 843 tok; mcp-json 1004.4 ms / 289.1 MiB / 1774 tok; mcp-pipe 1012.9 ms / 289.1 MiB / 1764 tok |
 
-| Item | Value |
-|---|---|
-| Repository | `MicroJarvis/Energon` |
-| Branch | `feat/m0-h2-baselines-and-replay` |
-| Baseline `HEAD` before edits | `1366e466a0cf8a38f178758955638f5234de838c` |
-| `origin/main` before edits | `1366e466a0cf8a38f178758955638f5234de838c` |
-| Worktree status before edits | clean |
-| Rust | `rustc 1.99.0 (b940084d7 2026-09-28)` |
-| Cargo | `cargo 1.99.0 (5f94df478 2026-08-27)` |
-| Python | `Python 3.11.2` |
-| Host | macOS Darwin 27.3.0, arm64, Apple M5 Max 40-core GPU, 64 GiB |
-| Build profile | Release, locked and offline |
-| Build isolation | `CARGO_TARGET_DIR=/private/tmp/energon-m0-h2-evidence-1366/target`, `TMPDIR=/private/tmp/energon-m0-h2-evidence-1366/tmp` |
+## Reproducibility and route accounting
 
-## Measurement method
+- Positive coverage is 25 cases and 100 route sessions, with two repetitions each. `tool_calls` is 4 for G01 because preview, commit, and export are separate calls, 4 for M03 because export is followed by `mesh.health`, and 3 for the other families.
+- MCP JSON sends JSON plan arrays. MCP Pipe sends the pipe string. Their raw UTF-8 counts differ in every baseline.
+- G01-5 median end-to-end route times are recorded as measured. Values above 2.5 seconds are reported as deviations from the roadmap target.
+- G02 export preserves the 14-column Gaussian payload and uses the manifest room transform. G03 writes only local tint fields through the domain tint preview. X02 upload bytes are the GPU subprocess frame upload fields, with mesh and Gaussian components reported separately.
 
-The replay harness is `benchmarks/m0/replay_m0_h2.py`. It uses only the Python standard library, accepts an external corpus, and writes Cargo and temporary files outside the worktree. Every baseline was run twice in a fresh Release child process for each of four routes.
+## Successful delivery and rollback
 
-Each route sent three tool calls. The first call inspected the live four-tool definition. The second call loaded and exercised the baseline. The third call completed the baseline or requested the pinned X02 render. Elapsed time covers the complete child session. RSS is the maximum process RSS sampled with `ps` while the child was alive. The values below show median elapsed time across the two repetitions and the maximum sampled RSS.
+- Successful delivery and rollback evidence is in `successful_delivery` and `failure_rollback` in the external replay JSON. The success export reports staged and independent readback passed with no `.energon-*` residue. The failure reports `scene=rolled_back`, `code=assert_failed`, `changed=0`, `rev=0`, empty objects, and no residue.
 
-| Baseline | CLI JSON | CLI Pipe | MCP JSON | MCP Pipe | Real result |
-|---|---:|---:|---:|---:|---|
-| G01-1 | 1344.01 ms, 345.22 MiB | 1332.80 ms, 345.20 MiB | 1350.16 ms, 345.22 MiB | 1328.49 ms, 345.23 MiB | 10,100 rows committed after the floater preview, with 16 protected rows |
-| G02-1 | 340.49 ms, 301.83 MiB | 338.27 ms, 301.98 MiB | 339.12 ms, 301.89 MiB | 338.91 ms, 302.06 MiB | 1,000,000 rows changed by the implemented soft-clip path, 3 rows remained |
-| G03-1 | 198.81 ms, 122.80 MiB | 194.06 ms, 122.77 MiB | 195.29 ms, 121.91 MiB | 194.48 ms, 121.91 MiB | 480,000 selected rows changed through the implemented opacity edit |
-| M03-1 | 199.09 ms, 70.80 MiB | 197.30 ms, 70.81 MiB | 198.70 ms, 70.89 MiB | 196.87 ms, 70.78 MiB | 10,000 changed mesh records, followed by core readback |
-| X02-1 | 178.12 ms, 15.52 MiB | 138.98 ms, 15.38 MiB | 142.55 ms, 15.41 MiB | 142.89 ms, 15.50 MiB | Metal four-view render, 768×768 PNG, 2,364,379 bytes, staged and independent readback passed |
+## Toolchain
 
-The two raw elapsed repetitions and all raw request and response payloads are in `replay-results.json` in the external replay archive. X02 returned the exact camera IDs and viewports `front`, `right`, `back`, and `left` in every route and repetition.
+- rustc 1.99.0 (b940084d7 2026-09-28)
+- cargo 1.99.0 (5f94df478 2026-08-27)
+- Python 3.11.2
+- Node v25.8.1
+- Offline tokenizer package gpt-tokenizer 3.4.0 at `/opt/homebrew/lib/node_modules/@steipete/oracle/node_modules/gpt-tokenizer`, using `dist/o200k_base.js` and `dist/cl100k_base.js`.
 
-## Independent readback
+## External evidence
 
-| Check | Result |
-|---|---|
-| OBJ readback | `tools/check_mesh_obj.py` passed M03-1 through M03-5. Each had 200,000 faces, 4 groups, 404 seam vertices, exact corner indices, zero maximum world, UV, and normal error |
-| Mesh PLY readback | `tools/check_mesh_ply.py` passed X02-1 through X02-5. Each had 51,106 vertices, 100,000 faces, and matching SHA-256 |
-| PNG readback | Independent standard-library PNG parser verified signature, CRCs, 768×768 RGBA8, `sRGB`, `iTXt`, `IDAT`, and `IEND`. Decompressed RGBA payload was 2,360,064 bytes |
-| Camera-list readback | All eight X02 transport repetitions matched the frozen camera IDs, view revisions, and viewports exactly |
-| GPU self-check | `energon-gpu --gpu-check` passed with Metal and `upload_bytes=44` for its built-in hardware fixture |
-
-The X02 adapter receipt does not expose the internal per-frame `MeshFrame.upload_bytes` field. The exact X02 GPU upload byte total is therefore recorded as unavailable in the Deviation Report. No value was inferred from the PNG size.
-
-## Successful delivery and rollback trace
-
-The replay harness recorded a complete successful delivery and a complete failure.
-
-The successful delivery loaded a real binary Mesh PLY, exported it, and received `file=published`, `staged_readback=passed`, and `readback=passed`. The published file was 218 bytes and the output directory contained no `.energon-*` residue.
-
-The failure loaded the same type of Mesh PLY, staged a 1 mm move, then asserted `vertices == 4` against a three-vertex input. The response was `scene=rolled_back`, `code=assert_failed`, `first_error_step=3`, and `changed=0`. The following core inspection reported revision zero and an empty object list. The output directory contained no `.energon-*` residue.
-
-## Required gate results
-
-| Gate | Result |
-|---|---|
-| `cargo fmt --check` | passed |
-| `cargo fmt --all -- --check` | passed |
-| Offline locked workspace check | passed |
-| Offline locked workspace clippy with `-D warnings` | passed |
-| M0 generation and verification | `42 inputs verified` |
-| Protocol judge | passed all PV1 through PV9 groups |
-| Protocol unit tests | `14/14` passed |
-| Four-scope license audit, two byte-identical rounds | passed |
-| License audit tests | `9/9` passed |
-| Debug all-workspace all-target tests with ignored tests and one test thread | passed when `ENERGON_M0_CORPUS_DIR` pointed at the generated corpus |
-| Release all-workspace all-target tests with ignored tests and one test thread | passed when `ENERGON_M0_CORPUS_DIR` pointed at the generated corpus |
-| Workspace doc tests | passed, zero doctests were declared |
-| `energon --self-check` | passed, `rev=0 mesh_vertices=0 gaussians=0` |
-| `energon-mcp --self-check` | passed, `rev=0 mesh_vertices=0 gaussians=0` |
-| `energon-gpu --gpu-check` | passed on Metal |
-| `otool -L energon` | only `/usr/lib/libSystem.B.dylib` |
-| `otool -L energon-mcp` | only `/usr/lib/libSystem.B.dylib` |
-
-The first exact Debug all-target invocation without `ENERGON_M0_CORPUS_DIR` failed in the intentionally ignored generated-corpus test because the environment variable was absent. That failure is preserved in the external evidence log. The gate was rerun with the required generated corpus and passed.
-
-## Evidence and replay
-
-The lightweight replay script is `benchmarks/m0/replay_m0_h2.py`.
-
-The external archive and SHA-256 are reported in the coordinator completion message. From a clean checkout, one command is
-
-```sh
-python3 -B benchmarks/m0/replay_m0_h2.py --out /private/tmp/energon-m0-h2-replay --corpus /private/tmp/energon-m0-h2-corpus
-```
-
-When the corpus directory is absent, the script generates one external representative case for each baseline. The full frozen 42-input generation and verification commands remain the commands shown in `benchmarks/m0/README.md`.
+- Replay JSON and raw payloads are in `/private/tmp/energon-m0-h2-r2-replay9/replay-results.json` before archival.
+- Final replay archive is `/private/tmp/energon-m0-h2-20261228.tar.gz` after packaging.

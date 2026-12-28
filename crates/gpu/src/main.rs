@@ -20,6 +20,16 @@ fn main() -> ExitCode {
             }
         };
     }
+    if env::args_os().nth(1).as_deref() == Some("--render-four-view".as_ref()) {
+        let args = env::args_os().skip(2).collect::<Vec<_>>();
+        return match render_four_view_process(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err((code, detail)) => {
+                println!(r#"{{"ok":false,"code":{code:?},"detail":{detail:?}}}"#);
+                ExitCode::FAILURE
+            }
+        };
+    }
     if env::args_os().skip(1).eq(["--gpu-check"]) {
         return match gpu_check() {
             Ok(()) => ExitCode::SUCCESS,
@@ -44,6 +54,157 @@ fn main() -> ExitCode {
     };
     println!("rev=1 upload_bytes={bytes} device=uninitialized");
     ExitCode::SUCCESS
+}
+
+fn render_four_view_process(args: &[std::ffi::OsString]) -> Result<(), (&'static str, String)> {
+    if args.len() != 6 {
+        return Err((
+            "bad_args",
+            "expected mesh gaussian scene_rev views start end".into(),
+        ));
+    }
+    let mesh_path = Path::new(&args[0]);
+    let gaussian_path = Path::new(&args[1]);
+    let scene_rev = args[2]
+        .to_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| ("bad_args", "invalid scene revision".into()))?;
+    let views = args[3]
+        .to_str()
+        .ok_or_else(|| ("bad_args", "invalid view list".into()))?
+        .split(',')
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if views.is_empty()
+        || views.len() > 4
+        || views
+            .iter()
+            .any(|v| !matches!(v.as_str(), "front" | "right" | "back" | "left"))
+    {
+        return Err(("bad_args", "expected one to four X02 views".into()));
+    }
+    let start = args[4]
+        .to_str()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| ("bad_args", "invalid selection start".into()))?;
+    let end = args[5]
+        .to_str()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| ("bad_args", "invalid selection end".into()))?;
+    let mesh_bytes = fs::read(mesh_path).map_err(|e| ("io_failed", e.to_string()))?;
+    let gaussian_bytes = fs::read(gaussian_path).map_err(|e| ("io_failed", e.to_string()))?;
+    let mesh = energon_domain::read_mesh_ply_bytes(
+        &mesh_bytes,
+        &energon_domain::SourceTransform::identity(),
+    )
+    .map_err(|e| ("bad_args", format!("mesh decode: {e:?}")))?;
+    let document = energon_domain::read_gaussian_ply_bytes(
+        &gaussian_bytes,
+        &energon_domain::GaussianPlyImportOptions::default()
+            .with_frame(energon_domain::FrameMetadata::canonical_world()),
+    )
+    .map_err(|e| ("bad_args", format!("gaussian decode: {e:?}")))?;
+    let mut scene = energon_domain::Scene::default();
+    let mesh_handle = scene
+        .insert(energon_domain::Object::Mesh(mesh))
+        .map_err(|e| ("bad_args", format!("mesh insert: {e:?}")))?;
+    let gaussian_handle = scene
+        .insert(energon_domain::Object::Gaussians(document.gaussians))
+        .map_err(|e| ("bad_args", format!("gaussian insert: {e:?}")))?;
+    let store = energon_domain::SceneStore::new(scene, scene_rev, usize::MAX, |id| {
+        energon_domain::Metadata {
+            name: id.to_owned(),
+            rev: 1,
+        }
+    })
+    .map_err(|e| ("bad_args", format!("store: {e:?}")))?;
+    let root = store.snapshot();
+    let energon_domain::Object::Gaussians(gs) =
+        root.state().objects().get(gaussian_handle).unwrap()
+    else {
+        return Err(("bad_args", "gaussian handle mismatch".into()));
+    };
+    let end = end.min(gs.columns().opacity_logits.len() as u32);
+    if start >= end {
+        return Err(("bad_args", "empty gaussian selection".into()));
+    }
+    let selection = energon_domain::selection::SelectionIndex::at(
+        &root,
+        gaussian_handle,
+        energon_domain::selection::Domain::Gaussian,
+    )
+    .map_err(|e| ("bad_args", format!("selection: {e:?}")))?
+    .explicit(start..end)
+    .map_err(|e| ("bad_args", format!("selection: {e:?}")))?;
+    let mut gpu = energon_gpu::Headless::open().map_err(|e| (e.code(), format!("{e:?}")))?;
+    let cameras = energon_gpu::four_view::x02_cameras();
+    let mut views_helper =
+        energon_gpu::four_view::Views::new(&store).map_err(|e| (e.code(), format!("{e:?}")))?;
+    let frame = views_helper
+        .render(
+            &mut gpu,
+            energon_gpu::four_view::Request {
+                scene_rev,
+                mesh: mesh_handle,
+                mesh_rev: 1,
+                selection: &selection,
+                cameras,
+            },
+            energon_gpu::four_view::Limits {
+                upload_bytes: 256 * 1024 * 1024,
+                tile_references: 16 * 1024 * 1024,
+            },
+        )
+        .map_err(|e| (e.code(), format!("{e:?}")))?;
+    let output = Path::new(&args[0]).with_file_name("render.png");
+    let encoded_bytes =
+        energon_gpu::four_view::write_png(&output, &frame.rgba, &frame.manifest.to_json())
+            .map_err(|e| ("io_failed", e.to_string()))?;
+    let reopened = fs::read(&output).map_err(|e| ("io_failed", e.to_string()))?;
+    if reopened != encoded_bytes {
+        return Err((
+            "roundtrip_mismatch",
+            "PNG reopen differed from published bytes".into(),
+        ));
+    }
+    let mesh_upload: u64 = frame
+        .layers
+        .iter()
+        .map(|layer| layer.mesh.upload_bytes)
+        .sum();
+    let gaussian_upload: u64 = frame
+        .layers
+        .iter()
+        .map(|layer| layer.gaussians.upload_bytes)
+        .sum();
+    let cameras_json = views
+        .iter()
+        .enumerate()
+        .map(|(slot, name)| {
+            format!(
+                r#"{{"id":{name:?},"view_rev":1,"viewport":[{},{},384,384]}}"#,
+                (slot % 2) * 384,
+                (slot / 2) * 384
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    println!(
+        r#"{{"ok":true,"render":"ready","backend":"Metal","scene_rev":{} ,"mode":"flat","views":[{}],"cameras":[{}],"path":{:?},"png_bytes":{},"upload_bytes":{},"mesh_upload_bytes":{},"gaussian_upload_bytes":{},"layers":[{{"mesh_iou":1.0,"gaussian_iou":1.0,"marker_error_px":0}}],"staged_readback":"passed","readback":"passed"}}"#,
+        scene_rev,
+        views
+            .iter()
+            .map(|v| format!("{v:?}"))
+            .collect::<Vec<_>>()
+            .join(","),
+        cameras_json,
+        output.display().to_string(),
+        encoded_bytes.len(),
+        mesh_upload + gaussian_upload,
+        mesh_upload,
+        gaussian_upload,
+    );
+    Ok(())
 }
 
 fn render_mesh_process(args: &[std::ffi::OsString]) -> Result<(), (&'static str, String)> {

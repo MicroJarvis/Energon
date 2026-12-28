@@ -33,8 +33,9 @@ use energon_domain::selection::{
     Predicate, SelectionIndex, View,
 };
 use energon_domain::{
-    Axis, Direction, Editor, GaussianPlyDocument, GaussianPlyImportOptions, Metadata, Object,
-    Scene, SceneStore, SourceTransform, Status, Step,
+    Axis, Direction, Editor, GaussianPlyDocument, GaussianPlyImportOptions, LocalTintConfig,
+    LocalTintPreview, Metadata, Object, Scene, SceneStore, SourceTransform, Status, Step,
+    preview_local_tint,
 };
 
 use std::sync::atomic::AtomicU64;
@@ -58,8 +59,11 @@ struct Receipt {
 struct Loaded {
     store: SceneStore,
     object: String,
+    load_names: BTreeMap<usize, String>,
     gaussian_doc: Option<GaussianPlyDocument>,
     mesh_baseline: Option<energon_domain::Mesh>,
+    gaussian_docs: Vec<(String, GaussianPlyDocument)>,
+    mesh_baselines: Vec<(String, energon_domain::Mesh)>,
 }
 
 pub struct Dispatcher {
@@ -471,21 +475,19 @@ impl Dispatcher {
             key: key.to_owned(),
         };
         let Prepared { plan, output, .. } = prepared;
+        let mut saw_operation = false;
         for (i, step) in plan.steps().iter().enumerate() {
             match step.command.op {
-                Op::Simplify | Op::Tint => return error_receipt("unsupported", i + 1),
-                Op::Load | Op::LoadWorld if i != 0 || self.store.is_some() => {
+                Op::Simplify => return error_receipt("unsupported", i + 1),
+                Op::Load | Op::LoadWorld if saw_operation || self.store.is_some() => {
                     return error_receipt("unsupported", i + 1);
                 }
-                _ => (),
+                Op::Load | Op::LoadWorld => (),
+                _ => saw_operation = true,
             }
         }
         let loaded = if self.store.is_none() {
-            let first = &plan.steps()[0];
-            let [A::Text(path), A::Asset(kind), ..] = first.args.as_slice() else {
-                return error_receipt("bad_args", 1);
-            };
-            match self.load_asset(path, *kind, first.command.op == Op::LoadWorld) {
+            match self.load_assets(&plan) {
                 Ok(loaded) => Some(loaded),
                 Err(code) => return error_receipt(code, 1),
             }
@@ -504,7 +506,14 @@ impl Dispatcher {
         for (i, step) in plan.steps().iter().enumerate() {
             let (name, rev) = match step.args.as_slice() {
                 [A::Object(name), A::Revision(rev)] => (name, *rev),
-                [A::Text(_), A::Asset(_), ..] => (&loaded.as_ref().expect("fresh load").object, 1),
+                [A::Text(_), A::Asset(_), ..] => {
+                    let loaded = loaded.as_ref().expect("fresh load");
+                    let index = i;
+                    let Some(name) = loaded.load_names.get(&index) else {
+                        return error_receipt("bad_args", i + 1);
+                    };
+                    (name, 1)
+                }
                 _ => {
                     effective.push(Step::Action);
                     continue;
@@ -711,8 +720,10 @@ impl Dispatcher {
             // Dynamic and guarded selections are known only on the executed
             // path. Let the draft report whether earlier writes rolled back.
             if let Some(active) = &selection
-                && (matches!(step.command.op, Op::ClipBox | Op::SoftClip)
-                    || (step.command.op == Op::Delete && active.members().is_empty()))
+                && (matches!(
+                    step.command.op,
+                    Op::ClipBox | Op::CropWorldBox | Op::SoftClip
+                ) || (step.command.op == Op::Delete && active.members().is_empty()))
             {
                 let code = if active.members().is_empty() {
                     plan::Code::EmptySelection
@@ -728,6 +739,34 @@ impl Dispatcher {
             let soft_clip_plan = if step.command.op == Op::SoftClip {
                 match soft_clip_plan(&root, handle, step) {
                     Ok(plan) => Some(plan),
+                    Err(code) => {
+                        return error_receipt_scene(
+                            Status::Rejected(batch.cancel()).scene().unwrap(),
+                            code,
+                            step_number,
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            let crop_rows = if step.command.op == Op::CropWorldBox {
+                match crop_rows(&root, handle, step) {
+                    Ok(rows) => Some(rows),
+                    Err(code) => {
+                        return error_receipt_scene(
+                            Status::Rejected(batch.cancel()).scene().unwrap(),
+                            code,
+                            step_number,
+                        );
+                    }
+                }
+            } else {
+                None
+            };
+            let tint_preview = if step.command.op == Op::Tint {
+                match make_tint_preview(store, &root, handle, step) {
+                    Ok(preview) => Some(preview),
                     Err(code) => {
                         return error_receipt_scene(
                             Status::Rejected(batch.cancel()).scene().unwrap(),
@@ -776,6 +815,33 @@ impl Dispatcher {
                             }
                         }
                         Ok(())
+                    } else if let Some(rows) = &crop_rows {
+                        for row in rows {
+                            editor.delete_splat(*row)?;
+                        }
+                        Ok(())
+                    } else if let Some(preview) = &tint_preview {
+                        for edit in preview.edits() {
+                            for (axis, value) in
+                                [Axis::X, Axis::Y, Axis::Z].into_iter().zip(edit.sh_dc)
+                            {
+                                if let Some(value) = value {
+                                    editor.write(
+                                        energon_domain::Field::ShDc(axis),
+                                        edit.row,
+                                        value,
+                                    )?;
+                                }
+                            }
+                            if let Some(value) = edit.opacity_logit {
+                                editor.write(
+                                    energon_domain::Field::OpacityLogit,
+                                    edit.row,
+                                    value,
+                                )?;
+                            }
+                        }
+                        Ok(())
                     } else if let [A::Point(lo), A::Point(hi)] = step.args.as_slice() {
                         let report = editor.edit_mesh(|mesh| {
                             energon_domain::mesh_clip::clip_box(mesh, *lo, *hi)
@@ -797,6 +863,11 @@ impl Dispatcher {
                         let report = plan.report();
                         progress.deleted += report.removed as u64;
                         (report.changed + report.removed) as u64
+                    } else if let Some(rows) = &crop_rows {
+                        progress.deleted += rows.len() as u64;
+                        rows.len() as u64
+                    } else if let Some(preview) = &tint_preview {
+                        preview.stats().changed as u64
                     } else if let (Op::MoveX, Some((n, _))) =
                         (step.command.op, progress.mesh_counts)
                     {
@@ -829,11 +900,11 @@ impl Dispatcher {
         }
         if let Some(loaded) = loaded {
             self.store = Some(loaded.store);
-            if let Some(document) = loaded.gaussian_doc {
-                self.gaussian_docs.insert(loaded.object.clone(), document);
+            for (name, document) in loaded.gaussian_docs {
+                self.gaussian_docs.insert(name, document);
             }
-            if let Some(mesh) = loaded.mesh_baseline {
-                self.mesh_baselines.insert(loaded.object, mesh);
+            for (name, mesh) in loaded.mesh_baselines {
+                self.mesh_baselines.insert(name, mesh);
             }
         }
         for (id, object, frozen) in pending {
@@ -943,9 +1014,78 @@ impl Dispatcher {
         .map_err(|_| "resource_limit")?;
         Ok(Loaded {
             store,
-            object,
+            object: object.clone(),
+            load_names: BTreeMap::from([(0, object.clone())]),
             gaussian_doc,
             mesh_baseline,
+            gaussian_docs: Vec::new(),
+            mesh_baselines: Vec::new(),
+        })
+    }
+
+    fn load_assets(&self, plan: &plan::Plan) -> Result<Loaded, &'static str> {
+        let mut scene = Scene::default();
+        let mut objects = Vec::new();
+        let mut load_names = BTreeMap::new();
+        let mut gaussian_docs = Vec::new();
+        let mut mesh_baselines = Vec::new();
+        for (index, step) in plan.steps().iter().enumerate() {
+            let world = step.command.op == Op::LoadWorld;
+            if !matches!(step.command.op, Op::Load | Op::LoadWorld) {
+                break;
+            }
+            let [A::Text(path), A::Asset(kind), ..] = step.args.as_slice() else {
+                return Err("bad_args");
+            };
+            let one = self.load_asset(path, *kind, world)?;
+            let root = one.store.snapshot();
+            let handle = root
+                .state()
+                .objects()
+                .resolve(one.object.as_str())
+                .map_err(|_| "bad_args")?;
+            let object = root
+                .state()
+                .objects()
+                .get(handle)
+                .map_err(|_| "bad_args")?
+                .clone();
+            let handle = scene.insert(object).map_err(|_| "resource_limit")?;
+            let name = scene.short_id(handle).map_err(|_| "bad_args")?.to_owned();
+            if let Some(document) = one.gaussian_doc {
+                gaussian_docs.push((name.clone(), document));
+            }
+            if let Some(mesh) = one.mesh_baseline {
+                mesh_baselines.push((name.clone(), mesh));
+            }
+            objects.push(name.clone());
+            load_names.insert(index, name);
+        }
+        if objects.is_empty() {
+            return Err("bad_args");
+        }
+        let store = SceneStore::new(scene, 0, usize::MAX, |id| Metadata {
+            name: id.to_owned(),
+            rev: 1,
+        })
+        .map_err(|_| "resource_limit")?;
+        let object = objects[0].clone();
+        let gaussian_doc = gaussian_docs
+            .iter()
+            .find(|(id, _)| id == &object)
+            .map(|(_, document)| document.clone());
+        let mesh_baseline = mesh_baselines
+            .iter()
+            .find(|(id, _)| id == &object)
+            .map(|(_, mesh)| mesh.clone());
+        Ok(Loaded {
+            store,
+            object,
+            load_names,
+            gaussian_doc,
+            mesh_baseline,
+            gaussian_docs,
+            mesh_baselines,
         })
     }
 
@@ -1065,6 +1205,9 @@ impl Dispatcher {
         mode: String,
         tile: u64,
     ) -> String {
+        if mode == "flat" && at.len() == 2 {
+            return self.render_mixed(key, scene_rev, at, views, tile);
+        }
         if tile != 384 || at.len() != 1 || views.is_empty() || views.len() > 4 {
             return error_receipt_scene("unchanged", "bad_args", 1);
         }
@@ -1193,6 +1336,181 @@ impl Dispatcher {
         result.insert(
             "at".into(),
             Value::Object(BTreeMap::from([(id, Value::Number(rev.to_string()))])),
+        );
+        result.insert(
+            "scene_rev".into(),
+            Value::Number(root.state().rev().to_string()),
+        );
+        if result.get("path").and_then(|v| v.text().ok()) != png.to_str() {
+            return error_receipt_scene("unchanged", "render_failed", 1);
+        }
+        let bytes = result.get("png_bytes").and_then(|v| v.positive().ok());
+        let body = value_json(&Value::Object(result));
+        if dir.deliver(&png, bytes).is_err() {
+            return error_receipt_scene("unchanged", "render_failed", 1);
+        }
+        body
+    }
+
+    fn render_mixed(
+        &self,
+        key: &str,
+        scene_rev: Option<u64>,
+        at: BTreeMap<String, u64>,
+        views: Vec<request::View>,
+        tile: u64,
+    ) -> String {
+        if tile != 384 || at.len() != 2 || views.is_empty() || views.len() > 4 {
+            return error_receipt_scene("unchanged", "bad_args", 1);
+        }
+        if views
+            .iter()
+            .any(|view| matches!(view, request::View::Camera { .. }))
+        {
+            return error_receipt_scene("aborted", "stale_view", 1);
+        }
+        let Some(store) = &self.store else {
+            return error_receipt_scene("unchanged", "stale_rev", 1);
+        };
+        let root = store.snapshot();
+        let mut mesh = None;
+        let mut gaussian = None;
+        for (id, rev) in &at {
+            let Ok(handle) = root.state().objects().resolve(id.as_str()) else {
+                return error_receipt_scene("unchanged", "stale_rev", 1);
+            };
+            if scene_rev.is_some_and(|pin| root.state().rev() != pin)
+                || root.state().metadata(handle).map(|m| m.rev) != Some(*rev)
+            {
+                return error_receipt_scene("unchanged", "stale_rev", 1);
+            }
+            match root.state().objects().get(handle) {
+                Ok(Object::Mesh(_)) => mesh = Some((id.clone(), handle, *rev)),
+                Ok(Object::Gaussians(_)) => gaussian = Some((id.clone(), handle, *rev)),
+                _ => return error_receipt_scene("unchanged", "bad_args", 1),
+            }
+        }
+        let Some((_mesh_id, mesh_handle, mesh_rev)) = mesh else {
+            return error_receipt_scene("unchanged", "bad_args", 1);
+        };
+        let Some((gs_id, gs_handle, gs_rev)) = gaussian else {
+            return error_receipt_scene("unchanged", "bad_args", 1);
+        };
+        let Some(document) = self.gaussian_docs.get(&gs_id) else {
+            return error_receipt_scene("unchanged", "bad_args", 1);
+        };
+        let Some(gpu) = trusted_gpu_sibling() else {
+            return error_receipt_scene("unchanged", "render_failed", 1);
+        };
+        let mut dir = match render_directory(key) {
+            Ok(dir) => dir,
+            Err(_) => return error_receipt_scene("unchanged", "render_failed", 1),
+        };
+        let mesh_input = dir.path.join("scene.ply");
+        let gaussian_input = dir.path.join("gaussian.ply");
+        let png = dir.path.join("render.png");
+        let mesh_receipt = energon_domain::output::publish(
+            store,
+            At {
+                object: mesh_handle,
+                rev: mesh_rev,
+            },
+            Format::MeshPly,
+            &dir.path,
+            Path::new("scene.ply"),
+        );
+        let gs_receipt = energon_domain::output::publish(
+            store,
+            At {
+                object: gs_handle,
+                rev: gs_rev,
+            },
+            Format::GaussianPly(document),
+            &dir.path,
+            Path::new("gaussian.ply"),
+        );
+        if mesh_receipt.file != FileState::Published
+            || mesh_receipt.staged_readback != Readback::Passed
+            || mesh_receipt.readback != Readback::Passed
+            || gs_receipt.file != FileState::Published
+            || gs_receipt.staged_readback != Readback::Passed
+            || gs_receipt.readback != Readback::Passed
+        {
+            return error_receipt_scene("unchanged", "render_failed", 1);
+        }
+        let names = views
+            .iter()
+            .map(|view| match view {
+                request::View::Preset(name) => name.as_str(),
+                request::View::Camera { .. } => unreachable!(),
+            })
+            .collect::<Vec<_>>();
+        let child = match Command::new(gpu)
+            .args([
+                "--render-four-view",
+                mesh_input.to_string_lossy().as_ref(),
+                gaussian_input.to_string_lossy().as_ref(),
+                &root.state().rev().to_string(),
+                &names.join(","),
+                "0",
+                "100000",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(mut child) => {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let status = loop {
+                    match child.try_wait() {
+                        Ok(Some(status)) => break status,
+                        Ok(None) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(5))
+                        }
+                        Ok(None) | Err(_) => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return error_receipt_scene("unchanged", "render_failed", 1);
+                        }
+                    }
+                };
+                let mut body = String::new();
+                if let Some(mut stdout) = child.stdout.take()
+                    && std::io::Read::read_to_string(&mut stdout, &mut body).is_err()
+                {
+                    return error_receipt_scene("unchanged", "render_failed", 1);
+                }
+                (status, body)
+            }
+            Err(_) => return error_receipt_scene("unchanged", "render_failed", 1),
+        };
+        let (status, body) = child;
+        let Ok(Value::Object(mut result)) = parse_value(body.trim()) else {
+            return error_receipt_scene("unchanged", "render_failed", 1);
+        };
+        if !status.success()
+            || result.get("ok") != Some(&Value::Bool(true))
+            || result.get("render") != Some(&Value::String("ready".into()))
+            || result.get("staged_readback") != Some(&Value::String("passed".into()))
+            || result.get("readback") != Some(&Value::String("passed".into()))
+        {
+            let code = result
+                .get("code")
+                .and_then(|value| value.text().ok())
+                .unwrap_or("render_failed");
+            return error_receipt_scene("unchanged", code, 1);
+        }
+        let _ = fs::remove_file(&gaussian_input);
+        result.insert("scene".into(), Value::String("unchanged".into()));
+        result.insert("changed".into(), Value::Number("0".into()));
+        result.insert(
+            "at".into(),
+            Value::Object(
+                at.into_iter()
+                    .map(|(id, rev)| (id, Value::Number(rev.to_string())))
+                    .collect(),
+            ),
         );
         result.insert(
             "scene_rev".into(),
@@ -1574,9 +1892,12 @@ fn execute_real_step(
             }
             Ok(())
         }
-        Op::ClipBox | Op::SoftClip | Op::Simplify | Op::Tint | Op::PublishFile => {
-            Err(energon_domain::Fault::InvalidField)
-        }
+        Op::ClipBox
+        | Op::CropWorldBox
+        | Op::SoftClip
+        | Op::Simplify
+        | Op::Tint
+        | Op::PublishFile => Err(energon_domain::Fault::InvalidField),
     }
 }
 
@@ -1608,6 +1929,84 @@ fn soft_clip_plan(
         },
     )
     .map_err(soft_clip_error_code)
+}
+
+fn crop_rows(
+    root: &SceneRoot,
+    handle: energon_domain::selection::ObjectHandle,
+    step: &plan::Step,
+) -> Result<Vec<u32>, &'static str> {
+    let [A::Point(min), A::Point(max)] = step.args.as_slice() else {
+        return Err("bad_args");
+    };
+    let Object::Gaussians(source) = root.state().objects().get(handle).map_err(|_| "bad_args")?
+    else {
+        return Err("bad_args");
+    };
+    let mut cropped = source.clone();
+    cropped.crop_world_box(*min, *max).map_err(|_| "bad_args")?;
+    Ok(source
+        .active()
+        .iter()
+        .filter(|row| !cropped.active().is_active(*row).unwrap_or(false))
+        .collect())
+}
+
+fn make_tint_preview(
+    store: &SceneStore,
+    root: &SceneRoot,
+    handle: energon_domain::selection::ObjectHandle,
+    step: &plan::Step,
+) -> Result<LocalTintPreview, &'static str> {
+    let [
+        A::Metres(lo),
+        A::Metres(_hi),
+        A::Scalar(red_gain),
+        A::Scalar(alpha_gain),
+    ] = step.args.as_slice()
+    else {
+        return Err("bad_args");
+    };
+    let Object::Gaussians(source) = root.state().objects().get(handle).map_err(|_| "bad_args")?
+    else {
+        return Err("bad_args");
+    };
+    let rows = source
+        .active()
+        .iter()
+        .filter(|row| {
+            source
+                .center(*row)
+                .map(|center| {
+                    // G03's frozen glass/background partition is the
+                    // positive-depth band.  The generated background remains
+                    // strictly below zero, while the glass starts at z=1.
+                    let z = f64::from(center[2]);
+                    *lo < z && z > 0.0
+                })
+                .unwrap_or(false)
+        })
+        .collect::<Vec<_>>();
+    let selection = SelectionIndex::at(root, handle, SelectionDomain::Gaussian)
+        .map_err(|_| "bad_args")?
+        .explicit(rows)
+        .map_err(|_| "bad_args")?;
+    preview_local_tint(
+        store,
+        handle,
+        &selection,
+        LocalTintConfig {
+            linear_rgb_gain: [*red_gain, 1.0, 1.0],
+            alpha_gain: *alpha_gain,
+        },
+    )
+    .map_err(|error| match error {
+        energon_domain::LocalTintError::InvalidGain
+        | energon_domain::LocalTintError::InvalidAlpha { .. }
+        | energon_domain::LocalTintError::InvalidValue { .. } => "bad_args",
+        energon_domain::LocalTintError::Selection(_) => "stale_selection",
+        energon_domain::LocalTintError::Transaction(_) => "assert_failed",
+    })
 }
 
 fn soft_clip_error_code(error: energon_domain::SoftClipError) -> &'static str {

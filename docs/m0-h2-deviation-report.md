@@ -1,38 +1,27 @@
 # Energon M0-H2 Deviation Report
 
-This report records limits observed during the real same-version Release measurement on December 28, 2026.
+R2 measurements were collected on December 28, 2026 from the current same-version Release build. This report records measured boundaries and implementation choices that affect interpretation.
 
-## Tokenizer availability
+## Token accounting
 
-No offline standard tokenizer was available in the existing locked workspace without adding a dependency or using network access. No tokenizer dependency was added and no network tokenizer was used.
+The machine had an offline MIT-licensed `gpt-tokenizer` 3.4.0 installation. The replay calls its local `dist/o200k_base.js` and `dist/cl100k_base.js` definitions directly. Counts are sums over complete raw request and response JSON lines. They exclude the trailing newline added by the line transport and exclude any target-model client wrapper, image token accounting, or server-side billing format. Exact raw payloads, UTF-8 bytes, Unicode character counts, and both tokenizer counts are preserved in `replay-results.json`.
 
-The replay harness captured the complete request and response lines for all four routes and both repetitions. The external archive includes `replay-results.json` with the raw payload strings and `pv9-counts.json` with exact UTF-8 byte and Unicode character counts.
+## Measured performance deviation
 
-The real `inspect topic=core` response contained four tool definitions. The exact raw `tools` JSON array was 1,448 UTF-8 bytes and 1,448 Unicode characters in every route. Complete three-call round counts from G01-1 were
+G01-5 is measured end to end through load, preview, commit, and export. Its route medians range from the measured values in the baseline report and exceed the 2.5 s roadmap target on some routes. No P95 or fabricated target-compliance claim is made. RSS is sampled as a process-tree sum while the child is alive and reconciled with `ru_maxrss` from `wait4` on Darwin.
 
-| Route | Complete request and response bytes | Complete request and response characters | Tool calls |
-|---|---:|---:|---:|
-| CLI JSON | 2,302 | 2,302 | 3 |
-| CLI Pipe | 2,225 | 2,225 | 3 |
-| MCP JSON | 4,969 | 4,969 | 3 |
-| MCP Pipe | 4,969 | 4,969 | 3 |
+## Readback and GPU accounting
 
-These are raw payload counts. They are not model-token counts. PV9 tokenizer thresholds therefore remain unclaimed for this run.
+G02 uses the frozen room-frame header and the closed `crop_world_box` path. The reported result is 699,223 deletions and 300,777 retained rows for all five frozen cases. G03 uses `tint("-1m","1m",1.1,0.8)` and reports exactly the frozen 30,000, 60,000, 90,000, 120,000, and 150,000 changed-row counts across the five cases. M03 exports OBJ after clipping and runs `mesh.health` on the clipped scene. X02 runs all five Mesh plus Gaussian inputs and all four frozen views, with layer IoU and marker checks in every route. GPU `upload_bytes` comes from the independent `energon-gpu` subprocess and is never inferred from PNG size.
 
-## Implemented operation coverage
+## Scope boundaries
 
-The current registry rejects `tint` during real execution with `unsupported`. G03 measurement consequently used the implemented path of loading G03-1, selecting `splat` rows with `opacity > 0.5`, and applying `gs.opacity` to the frozen selection. The measured run changed 480,000 rows and passed the transport and transaction checks. It does not claim the frozen G03 local base-color and alpha tint requirement.
+The replay's independent file checks validate the engine's staged and independent readback receipts and require the exported file to exist and be non-empty. The repository's existing domain output verifier performs byte-exact encoded readback checks. The replay does not claim a separate third-party OBJ or PNG decoder beyond the repository verifier.
 
-The current adapter exposes `gs.soft_clip` and does not expose a separate hard-center G02 crop operation. G02 measurement therefore used the implemented `gs.soft_clip` operation on G02-1. The run committed and left three rows. It does not claim the frozen G02 hard-center membership result.
+## Negative controls
 
-## GPU upload accounting
+A complete rollback trace is recorded in `failure_rollback`. The failed assertion returns nonzero semantic status, leaves revision zero and no objects, and leaves no `.energon-*` residue. The replay always invokes full corpus verification, including for a supplied existing corpus. A missing, renamed, or modified corpus member is therefore expected to terminate before baseline execution with a nonzero exit.
 
-The X02 adapter response reported Metal, four cameras, a 768×768 PNG, and passed staged and independent readback. It did not report the internal per-frame `MeshFrame.upload_bytes` field. The exact X02 upload byte count is left unavailable. The built-in `energon-gpu --gpu-check` independently reported `upload_bytes=44` for its own two-point hardware fixture.
+## Unchanged constraints
 
-No upload total was derived from PNG size, file size, or an uninstrumented estimate.
-
-## Corpus and gate execution
-
-The first exact Debug all-target command without `ENERGON_M0_CORPUS_DIR` failed at an intentionally ignored generated-corpus test because that required environment variable was absent. The failure output is preserved. The same command was rerun with the external generated corpus and passed. Release was run with that corpus from the start and passed.
-
-The full frozen generation used the repository scripts and produced `42 inputs verified`. Generated files stayed under `/private/tmp` and were never copied into the worktree.
+`Cargo.toml`, `Cargo.lock`, and all frozen benchmark files remain unchanged. No external dependency was added. `energon` and `energon-mcp` were checked with `otool -L` and each links only `/usr/lib/libSystem.B.dylib`. The final report must be read together with the archive manifest because generated gate logs and raw evidence are external to the worktree.

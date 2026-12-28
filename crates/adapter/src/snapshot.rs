@@ -87,6 +87,7 @@ pub(crate) fn consumes_selection(op: Op) -> bool {
             | Op::Delete
             | Op::Rename
             | Op::ClipBox
+            | Op::CropWorldBox
             | Op::SoftClip
             | Op::Simplify
             | Op::Tint
