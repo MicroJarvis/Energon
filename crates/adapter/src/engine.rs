@@ -482,7 +482,7 @@ impl Dispatcher {
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
             "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1, gs-spz-v1 or obj-bundle-v1"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
-            "errors" => r#"{"ok":true,"topic":"errors","codes":["bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","undefined_metric","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","roundtrip_mismatch","history_conflict"]}"#.into(),
+            "errors" => r#"{"ok":true,"topic":"errors","codes":["bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","roundtrip_mismatch","history_conflict"]}"#.into(),
             _ => format!("{{\"ok\":true,\"topic\":{:?},\"commands\":{}}}", topic, command_names(topic)),
         }
     }
@@ -2297,7 +2297,7 @@ fn satisfies(
                     })?
                     .volume_m3
                 {
-                    Metric::Undefined(_) => plan::Code::UndefinedMetric,
+                    Metric::Undefined(_) | Metric::Indeterminate(_) => plan::Code::UndefinedMetric,
                     Metric::Unchecked | Metric::Measured(_) => Unsupported,
                 },
             );

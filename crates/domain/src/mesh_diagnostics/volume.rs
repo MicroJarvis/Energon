@@ -1,4 +1,4 @@
-//! Exact sum of det(a,b,c) over a closed, oriented triangle mesh. Computing
+//! Exact area, orientation signs and sum of det(a,b,c) over a closed, oriented mesh. Computing
 //! the normals in f64 first can lose the entire determinant of thin shells.
 //! Use the stored binary32 coordinates directly and round only the final /6.
 
@@ -216,11 +216,8 @@ impl ExactAreaSquared {
     }
 }
 
-pub(super) fn face_area_squared(
-    mesh: &Mesh,
-    triangle: [u32; 3],
-) -> Result<ExactAreaSquared, crate::ContractError> {
-    let [a, b, c] = crate::try_three(triangle, |v| mesh.position(v))?.map(|p| p.map(area_part));
+pub(super) fn face_area_squared(points: [[f32; 3]; 3]) -> ExactAreaSquared {
+    let [a, b, c] = points.map(|p| p.map(area_part));
     let u = [
         [
             DifferenceTerm {
@@ -292,17 +289,23 @@ pub(super) fn face_area_squared(
     ];
     let mut bins = [0_i128; AREA_LIMBS];
     for component in components {
-        for left in component {
-            for right in component {
+        // Square the eight terms once per unordered pair. Off-diagonal
+        // products occur twice, still well within the same bin bound.
+        for (i, left) in component.iter().enumerate() {
+            if left.left.mantissa == 0 || left.right.mantissa == 0 {
+                continue;
+            }
+            for (j, right) in component[..=i].iter().enumerate() {
+                let multiplicity = if i == j { 1 } else { 2 };
                 add_four_factor_product(
                     &mut bins,
-                    left.sign * right.sign,
+                    multiplicity * left.sign * right.sign,
                     [left.left, left.right, right.left, right.right],
                 );
             }
         }
     }
-    Ok(ExactAreaSquared { bins })
+    ExactAreaSquared { bins }
 }
 
 pub(super) fn bounding_diagonal_fourth(
@@ -383,20 +386,40 @@ fn split(x: f32) -> Part {
 // 6 * (u32::MAX / 3) terms in one bin, 72 + 15 + 33 bits fit in i128.
 const BINS: usize = 48;
 
+fn add_det(bins: &mut [i128; BINS], [a, b, c]: [[Part; 3]; 3], scale: i128) {
+    let mut add = |x: Part, y: Part, z: Part, sign: i128| {
+        let shift = x.shift + y.shift + z.shift;
+        let product = x.mantissa * y.mantissa * z.mantissa;
+        bins[shift / 16] += (sign * product) << (shift % 16);
+    };
+    for (i, j, k) in [(0, 1, 2), (1, 2, 0), (2, 0, 1)] {
+        add(a[i], b[j], c[k], scale);
+        add(a[i], b[k], c[j], -scale);
+    }
+}
+
+/// Sign of det(a-d,b-d,c-d). Multilinearity cancels terms containing d
+/// twice. Never round the coordinate differences, even across exponent gaps.
+pub(super) fn orient_exact(points: [[f32; 3]; 4]) -> i8 {
+    let [a, b, c, d] = points.map(|p| p.map(split));
+    let mut bins = [0_i128; BINS];
+    add_det(&mut bins, [a, b, c], 1);
+    add_det(&mut bins, [d, b, c], -1);
+    add_det(&mut bins, [a, d, c], -1);
+    add_det(&mut bins, [a, b, d], -1);
+    normalize(&mut bins);
+    if bins[BINS - 1] < 0 {
+        -1
+    } else {
+        i8::from(bins.iter().any(|&n| n != 0))
+    }
+}
+
 pub(super) fn signed(mesh: &Mesh) -> Result<f64, crate::ContractError> {
     let mut bins = [0_i128; BINS];
     for face in mesh.faces().iter()? {
-        let [a, b, c] =
-            crate::try_three(mesh.triangle(face)?, |v| mesh.position(v))?.map(|p| p.map(split));
-        let mut add = |x: Part, y: Part, z: Part, sign: i128| {
-            let shift = x.shift + y.shift + z.shift;
-            let product = x.mantissa * y.mantissa * z.mantissa;
-            bins[shift / 16] += (sign * product) << (shift % 16);
-        };
-        for (i, j, k) in [(0, 1, 2), (1, 2, 0), (2, 0, 1)] {
-            add(a[i], b[j], c[k], 1);
-            add(a[i], b[k], c[j], -1);
-        }
+        let points = crate::try_three(mesh.triangle(face)?, |v| mesh.position(v))?;
+        add_det(&mut bins, points.map(|p| p.map(split)), 1);
     }
     Ok(finish(bins))
 }

@@ -45,6 +45,7 @@ fn nearly_flat_integer_tetrahedra_keep_their_sign_under_reordering() {
                         }
                     }
                     let r = diagnose(&mesh(&points, &faces)).unwrap();
+                    assert_eq!(r.self_intersections, Measured(0));
                     let expected = if reverse { -1. / 6. } else { 1. / 6. };
                     assert_eq!(r.signed_volume_m3, Measured(expected), "n={n}, {faces:?}");
                     assert_eq!(r.volume_m3, Unchecked);
@@ -97,7 +98,7 @@ fn closed_translated_tetrahedron_has_signed_integral_but_no_solid_certificate() 
         assert!((r.area_m2 - (3. + 3_f64.sqrt()) / 2.).abs() < 1e-15);
         assert_eq!(r.signed_volume_m3, Measured(sign / 6.));
         assert_eq!(r.volume_m3, Unchecked);
-        assert_eq!(r.self_intersections, Unchecked);
+        assert_eq!(r.self_intersections, Measured(0));
         assert_eq!(r.wall_min_m, Unchecked);
         assert_eq!(diagnose(&m).unwrap(), r);
     }
@@ -130,7 +131,7 @@ fn empty_and_no_live_faces_have_no_volume() {
         assert_eq!(r.boundary_loops, Measured(0));
         assert_eq!(r.volume_m3, Undefined(Empty));
         assert_eq!(r.signed_volume_m3, Undefined(Empty));
-        assert_eq!(r.self_intersections, Unchecked);
+        assert_eq!(r.self_intersections, Indeterminate(Empty));
     }
 }
 
@@ -373,4 +374,126 @@ fn full_size_tubes_and_split_panels_match_analytic_area_and_open_rings() {
             assert!(r.duplicate_faces.is_empty() && r.degenerate_faces.is_empty());
         }
     }
+}
+
+#[test]
+fn exact_contacts_exclude_only_the_shared_simplex() -> Result<(), ContractError> {
+    let points = [
+        [0., -0., 0.],
+        [6., 0., 0.],
+        [0., 6., 0.],
+        [-2., 0., 0.],
+        [0., -2., 0.],
+        [0., 0., 4.],
+        [1., 1., -2.],
+        [1., 1., 2.],
+        [2., 1., 2.],
+        [1., 1., 0.],
+        [2., 1., 0.],
+        [1., 2., 0.],
+        [4., 4., 0.],
+        [4., -1., 0.],
+        [-1., 4., 0.],
+        [0., 0., -0.],
+        [6., 0., 0.],
+        [6., 6., 0.],
+        [4., 3., 0.],
+        [3., 4., 0.],
+        [8., 1., 0.],
+    ];
+    for (second, hit) in [
+        ([0, 3, 4], false),    // one shared point, coplanar
+        ([0, 3, 5], false),    // one shared point, different planes
+        ([1, 0, 4], false),    // exterior common edge
+        ([0, 1, 5], false),    // crease
+        ([1, 2, 17], false),   // exterior diagonal
+        ([12, 18, 19], false), // overlapping boxes, separated in plane
+        ([6, 7, 8], true),     // crossing through the interior
+        ([9, 10, 7], true),    // one edge lies in the interior
+        ([9, 7, 8], true),     // isolated tip in the interior
+        ([0, 6, 7], true),     // shared vertex plus transverse penetration
+        ([0, 10, 11], true),   // shared vertex plus coplanar overlap
+        ([0, 1, 9], true),     // folded over a shared edge
+        ([9, 10, 11], true),   // containment
+        ([12, 13, 14], true),  // crossing edges, no contained vertices
+        ([9, 12, 20], true),   // partial overlap
+        ([15, 3, 4], true),    // geometric point without shared ID
+        ([15, 16, 4], true),   // geometric edge without shared IDs
+        ([2, 1, 0], true),     // duplicate
+    ] {
+        for i in 0..3 {
+            for j in 0..3 {
+                for reverse in [false, true] {
+                    let mut faces = [[0, 1, 2], second];
+                    faces[0].rotate_left(i);
+                    faces[1].rotate_left(j);
+                    if reverse {
+                        faces.reverse();
+                    }
+                    let report = diagnose(&mesh(&points, &faces))?;
+                    assert_eq!(
+                        report.self_intersections,
+                        Measured(usize::from(hit)),
+                        "{faces:?}"
+                    );
+                    assert_eq!(
+                        report.self_intersection_pairs,
+                        if hit { vec![[0, 1]] } else { vec![] }
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bvh_orders_physical_rows_and_keeps_partial_evidence() -> Result<(), ContractError> {
+    let mut points = Vec::new();
+    let mut faces = Vec::new();
+    for i in 0..32 {
+        let x = (i * 4) as f32;
+        points.extend([[x, 0., 0.], [x + 2., 0., 0.], [x, 2., 0.]]);
+        faces.push([3 * i, 3 * i + 1, 3 * i + 2]);
+    }
+    faces.extend([faces[29], faces[1], faces[29], [0, 0, 0]]);
+    let mut m = mesh(&points, &faces);
+    m.delete_face(2)?;
+    let before = diagnose(&m)?;
+    assert_eq!(before.self_intersections, Indeterminate(Degenerate));
+    assert_eq!(before.degenerate_faces, [35]);
+    assert_eq!(
+        before.self_intersection_pairs,
+        [[1, 33], [29, 32], [29, 34], [32, 34]]
+    );
+    m.delete_face(29)?;
+    m.delete_face(35)?;
+    let after = diagnose(&m)?;
+    assert_eq!(after.self_intersections, Measured(2));
+    assert_eq!(after.self_intersection_pairs, [[1, 33], [32, 34]]);
+    Ok(())
+}
+
+#[test]
+fn lone_degenerate_faces_cannot_certify_zero() -> Result<(), ContractError> {
+    for h in [0., -0., f32::from_bits(1), 1.0e-13] {
+        let m = mesh(&[[0.; 3], [1., 0., 0.], [0.5, h, 0.]], &[[0, 1, 2]]);
+        let report = diagnose(&m)?;
+        assert_eq!(report.self_intersections, Indeterminate(Degenerate));
+        assert!(report.self_intersection_pairs.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn extreme_exponents_do_not_erase_a_fold_or_invent_one() -> Result<(), ContractError> {
+    // A subnormal lift off the plane changes a folded pair into a legal
+    // crease. Neither face is small, even with the largest finite span.
+    let max = f32::MAX;
+    for h in [0., f32::from_bits(1), -f32::from_bits(1)] {
+        let points = [[-max, 0., 0.], [max, 0., 0.], [0., max, 0.], [0., max, h]];
+        let r = diagnose(&mesh(&points, &[[0, 1, 2], [1, 0, 3]]))?;
+        assert_eq!(r.self_intersections, Measured(usize::from(h == 0.)));
+    }
+    Ok(())
 }

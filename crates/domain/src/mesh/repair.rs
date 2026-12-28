@@ -142,7 +142,7 @@ impl UnionFind {
 }
 
 fn diagnose(mesh: &Mesh) -> Result<mesh_diagnostics::MeshDiagnostics, Fault> {
-    mesh_diagnostics::diagnose(mesh).map_err(|error| match error {
+    mesh_diagnostics::diagnose_topology(mesh).map_err(|error| match error {
         crate::ContractError::Storage(e) => Fault::Storage(e),
         _ => Fault::InvalidField,
     })

@@ -108,13 +108,21 @@ ENERGON_D5_BIN_DIR="$PWD/target/release" cargo test --locked --offline --release
 - `faces` 和 `area_m2` 按输入逐面统计，保留重复面。面积用 f64 补偿求和。零面积或面积小于活跃顶点包围盒对角线平方的 10⁻¹² 倍视为退化。
 - `degenerate_face_ids` 是零基物理面行号。按三个顶点 ID 的无序组合识别重复，`duplicate_face_pairs` 每项为 [首个活跃原面, 后续重复面]。删除留下的行号间隙保留。UV、法线和组不影响拓扑，不焊接同位置的不同顶点。
 - 半边按无向端点排序。索引在面内重复时，该面只参与几何与缺陷统计。其余面保留实际邻接次数。单面边为边界，超过两个面共享的边为非流形边。非流形顶点包括这类边的端点和面扇不连通的顶点。边界各顶点度数均为 2 时按连通分量计环，出现分支时 `boundary_loops` 返回 `undefined`。
-- `quality=measured` 带数值，`undefined` 带原因，`unchecked` 表示未检查。后两者均无 `value`。仅非空、闭合、绕序一致且无退化、重复或非流形缺陷时返回 `signed_volume_m3` 的有向积分，反转绕序会变号。自交与壁厚分别留给 R4 和 R5，因此即使有积分，实体 `volume_m3` 仍为 `unchecked`。开放曲面的两项体积均为 `undefined`。对开放输入断言 `volume_loss` 或以它作条件会报 `undefined_metric`，实体证据未检查时报 `unsupported`。
+- `quality=measured` 带数值，`undefined` 带原因，`unchecked` 表示未检查。后两者均无 `value`。仅非空、闭合、绕序一致且无退化、重复或非流形缺陷时返回 `signed_volume_m3` 的有向积分，反转绕序会变号。自交计数无法单独证明实体有效性，即使有积分，实体 `volume_m3` 仍为 `unchecked`。开放曲面的两项体积均为 `undefined`。对开放输入断言 `volume_loss` 或以它作条件会报 `undefined_metric`，实体证据未检查时报 `unsupported`。
+
+### R4 · 自交诊断
+
+`self_intersections` 的 `quality=measured` 表示已在存储的 f32 坐标上判定全部活面，`value` 为唯一无序相交面偶的数量。`self_intersection_pairs` 按零基物理面号列出 `[小号, 大号]`，字典序排列。按闭三角形判定，排除交集仅为共享拓扑点或边的合法邻接。不同 ID 的同位置接触、穿透、共面重叠、重复面均计入。例如三个完全重复的面贡献三个相交对。
+
+所有活面先做 F1 精确退化检查。存在退化面或没有活面时返回 `quality=indeterminate` 和 `reason=degenerate` 或 `empty`，不提供总数。`degenerate_face_ids` 定位问题面，面偶列表保留其余面间已确认的相交，空列表不能证明通过。非有限活顶点在领域层保留 `NonFiniteValue` 错误，体检报 `indeterminate`。冷页读取失败直接报 `cold_corrupt` 或 `cold_io`。体检成功的 `ok` 只表示查询完成。M0 PV6 的硬断言仍拒绝为 `unsupported`，壁厚留给 R5。
+
+BVH 在最长轴上按包围盒中心和行号做中位划分，仅按闭区间不相交剪枝。方向谓词先检查浮点误差界，无法确定符号时用整数精确累加行列式。共面线段使用非奇异投影和分离轴检查。包围盒大量重叠时，候选检查次数最坏按面数平方增长，结果存储与实际命中数成正比。
 
 有向体积按存储的有限 f32 位置计算。通过拓扑与退化检查后，逐面展开行列式的六个带符号乘积，按二进制指数分组，用 i128 精确累加。最终除以 6，保留舍入所需的余数信息，按最近偶数舍入为 f64。近共面四面体和多个壳体相消时也保留低位。精度保证仅针对导入后实际存储的坐标。
 
 在仓库根目录复跑。快速测试可单跑 `cargo test --locked --offline -p energon-domain --test mesh_diagnostics`。完整 debug 和 release 回归需要硬件 Metal 或 Vulkan、Python 3.11+ 和生成语料。五个 M03 管身各有 200,000 面、2,000 条边界边和 2 个环，五个 X02 网格各有 100,000 面、2,200 条边界边和 6 个环。测试还按各变体尺寸独立计算面积。
 
-`tools/check_mesh_health.py` 用固定种子 19 向真实 CLI 提交二进制 PLY，独立遍历顶点链接图，以整数行列式和有理数计算体积参考值。每种构建核对 512 组随机三角网格、128 个普通四面体、128 个重排和缩放的近共面四面体、128 个跨尺度四面体及 4 个极值与退化样例。
+`tools/check_mesh_health.py` 用固定种子 19 向真实 CLI 提交二进制 PLY，独立遍历顶点链接图，以整数行列式和有理数计算体积参考值，另用有理数半空间裁剪穷举核对相交面偶。每种构建核对 512 组随机三角网格、128 个普通四面体、128 个重排和缩放的近共面四面体、128 个跨尺度四面体及 4 个极值与退化样例。
 
 ```sh
 set -eu

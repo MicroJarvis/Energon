@@ -1,7 +1,8 @@
-//! Read-only M0-F1 diagnostics in canonical metres. Locations are zero-based
+//! Read-only mesh diagnostics in canonical metres. Locations are zero-based
 //! physical rows. Deletion leaves gaps, and UV/normal seams never split edges.
 //! Topology uses vertex IDs, without welding or silently repairing the mesh.
 
+mod intersection;
 mod volume;
 
 use crate::{ContractError, Mesh};
@@ -22,6 +23,7 @@ pub enum Reason {
 pub enum Metric<T> {
     Measured(T),
     Undefined(Reason),
+    Indeterminate(Reason),
     Unchecked,
 }
 
@@ -42,9 +44,12 @@ pub struct MeshDiagnostics {
     pub area_m2: f64,
     /// Algebraic integral only. Reversing all faces reverses its sign.
     pub signed_volume_m3: Metric<f64>,
-    /// Solid volume requires additional intersection evidence (R4).
+    /// A signed integral alone cannot establish solid volume.
     pub volume_m3: Metric<f64>,
     pub self_intersections: Metric<usize>,
+    /// Lexicographic [lower, higher] physical rows. If indeterminate, these
+    /// are confirmed hits among the non-degenerate faces only.
+    pub self_intersection_pairs: Vec<[u32; 2]>,
     pub wall_min_m: Metric<f64>,
 }
 
@@ -63,12 +68,24 @@ impl Sum {
     }
 }
 
-/// Scan live rows and sort three half-edges per triangle. O(V + F log F)
-/// time and O(V + F) scratch. Zero area and area < 1e-12 * diag² are
+/// Scan live rows, classify topology and test closed AABB overlaps.
+/// The BVH and topology require O(V + F) scratch plus the reported pairs.
+/// Overlapping bounds can require O(F²) tests. Zero area and area < 1e-12 * diag² are
 /// degenerate (docs/04 §1.1). The diagonal uses all live vertices.
 pub fn diagnose(mesh: &Mesh) -> Result<MeshDiagnostics, ContractError> {
+    scan(mesh, true)
+}
+
+// Repair evaluates many trial welds and only consumes topology and area.
+// Avoid enumerating potentially quadratic duplicate pairs before deduplication.
+pub(crate) fn diagnose_topology(mesh: &Mesh) -> Result<MeshDiagnostics, ContractError> {
+    scan(mesh, false)
+}
+
+fn scan(mesh: &Mesh, intersections: bool) -> Result<MeshDiagnostics, ContractError> {
     let diagonal_fourth = volume::bounding_diagonal_fourth(mesh)?;
     let faces = mesh.faces().count()?;
+    let mut candidates = Vec::with_capacity(if intersections { faces } else { 0 });
     let mut first = HashMap::with_capacity(faces);
     let mut edges = Vec::with_capacity(3 * faces);
     let mut degenerate_faces = Vec::new();
@@ -76,11 +93,18 @@ pub fn diagnose(mesh: &Mesh) -> Result<MeshDiagnostics, ContractError> {
     let mut area = Sum::default();
     for face in mesh.faces().iter()? {
         let triangle = mesh.triangle(face)?;
-        let area_squared = volume::face_area_squared(mesh, triangle)?;
+        let points = crate::try_three(triangle, |v| mesh.position(v))?;
+        let area_squared = volume::face_area_squared(points);
         let size = area_squared.area_m2();
         area.add(size);
         if area_squared.is_zero() || area_squared.below_threshold(diagonal_fourth) {
             degenerate_faces.push(face);
+        } else if intersections {
+            if let Some(candidate) = intersection::Face::new(face, triangle, points) {
+                candidates.push(candidate);
+            } else {
+                degenerate_faces.push(face);
+            }
         }
 
         let mut key = triangle;
@@ -119,6 +143,16 @@ pub fn diagnose(mesh: &Mesh) -> Result<MeshDiagnostics, ContractError> {
     } else {
         None
     };
+    let self_intersection_pairs = intersection::pairs(candidates);
+    let self_intersections = if !intersections {
+        Metric::Unchecked
+    } else if faces == 0 {
+        Metric::Indeterminate(Reason::Empty)
+    } else if !degenerate_faces.is_empty() {
+        Metric::Indeterminate(Reason::Degenerate)
+    } else {
+        Metric::Measured(self_intersection_pairs.len())
+    };
     Ok(MeshDiagnostics {
         faces,
         boundary_edges: topology.boundary_edges,
@@ -134,7 +168,8 @@ pub fn diagnose(mesh: &Mesh) -> Result<MeshDiagnostics, ContractError> {
             None => Metric::Measured(volume::signed(mesh)?),
         },
         volume_m3: reason.map_or(Metric::Unchecked, Metric::Undefined),
-        self_intersections: Metric::Unchecked,
+        self_intersections,
+        self_intersection_pairs,
         wall_min_m: Metric::Unchecked,
     })
 }
