@@ -88,6 +88,7 @@ pub(crate) fn consumes_selection(op: Op) -> bool {
             | Op::Rename
             | Op::ClipBox
             | Op::Repair
+            | Op::Orient
             | Op::CropWorldBox
             | Op::SoftClip
             | Op::Simplify
@@ -237,8 +238,10 @@ impl State {
             (Op::When, [.., A::Body(len)]) => self.branch = Some((index + len, self.selection)),
             (Op::Assert, _) => (),
             (op, _) if consumes_selection(op) => {
-                // Whole-surface clipping never silently widens a selection.
-                if matches!(command.op, Op::ClipBox | Op::SoftClip) && self.selection.is_some() {
+                // A whole-surface operation never silently widens a selection.
+                if matches!(command.op, Op::ClipBox | Op::SoftClip | Op::Repair)
+                    && self.selection.is_some()
+                {
                     return Err(if self.selection == Some(true) {
                         EmptySelection
                     } else {

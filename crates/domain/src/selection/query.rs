@@ -282,7 +282,7 @@ impl SelectionIndex<'_> {
         use Attribute::*;
         match (self.object, self.binding.domain, attr) {
             (_, _, Row)
-            | (Object::Mesh(_), Domain::Vertex | Domain::Component, Position(_))
+            | (Object::Mesh(_), Domain::Vertex | Domain::Component | Domain::Face, Position(_))
             | (Object::Gaussians(_), _, Opacity | Scale(_) | ScaleMax | Color(_))
             | (Object::Mesh(_), _, Component)
             | (_, Domain::Face, Normal(_)) => {}
@@ -370,8 +370,15 @@ impl SelectionIndex<'_> {
                 .as_ref()
                 .ok_or(MissingAttribute)?
                 .get(i)? as f64,
+            (Object::Mesh(m), Position(axis)) if self.binding.domain == Domain::Face => {
+                let k = axis as usize;
+                let mut values = self.triangle(row)?.map(|p| p[k]);
+                values.sort_unstable_by(f64::total_cmp);
+                values.iter().sum::<f64>() / 3. + m.source_transform().origin_shift()[k]
+            }
             (Object::Mesh(m), Position(axis)) => {
-                m.columns().positions[axis as usize].get(i)?.into()
+                f64::from(m.columns().positions[axis as usize].get(i)?)
+                    + m.source_transform().origin_shift()[axis as usize]
             }
             (Object::Mesh(m), Component) => {
                 let vertex = if self.binding.domain == Domain::Face {

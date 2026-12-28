@@ -235,8 +235,12 @@ impl Source {
 // Topology edits retain original decimal tables and name declarations.
 // Only the live corner references are rebuilt in the new face order.
 impl Source {
+    pub(crate) fn corner_columns_mut(&mut self) -> impl Iterator<Item = &mut Column<u32>> {
+        self.vt.iter_mut().chain(&mut self.vn)
+    }
+
     pub(crate) fn reset_corners(&mut self) {
-        for ids in [&mut self.vt, &mut self.vn].into_iter().flatten() {
+        for ids in self.corner_columns_mut() {
             *ids = Column::default();
         }
     }

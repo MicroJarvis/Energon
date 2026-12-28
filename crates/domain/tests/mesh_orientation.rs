@@ -1,0 +1,411 @@
+use energon_core::Column;
+use energon_domain::{
+    Fault, Mesh, MeshColumns, SourceTransform,
+    mesh_diagnostics::diagnose,
+    mesh_repair::{
+        OrientationScope::{self, Whole},
+        Verdict, orient_mesh,
+    },
+    read_mesh_obj_bytes, write_mesh_obj_bytes,
+};
+
+type Tri = [u32; 3];
+const TET: [[f32; 3]; 4] = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+const OUT: [Tri; 4] = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+const BOWL: [[f32; 3]; 5] = [
+    [0., 0., -1.],
+    [1., 0., 0.],
+    [0., 1., 0.],
+    [-1., 0., 0.],
+    [0., -1., 0.],
+];
+const OPEN: [Tri; 4] = [[0, 2, 1], [0, 3, 2], [0, 4, 3], [0, 1, 4]];
+const STRIP: [[f32; 3]; 6] = [
+    [0., 0., 0.],
+    [0., 1., 0.],
+    [1., 0., 0.],
+    [1., 1., 0.],
+    [2., 0., 1.],
+    [2., 1., -1.],
+];
+const MOBIUS: [Tri; 6] = [
+    [0, 2, 1],
+    [1, 2, 3],
+    [2, 4, 3],
+    [3, 4, 5],
+    [4, 1, 5],
+    [5, 1, 0],
+];
+
+fn reverse([a, b, c]: Tri) -> Tri {
+    [a, c, b]
+}
+
+fn mesh(points: &[[f32; 3]], tris: &[Tri]) -> Mesh {
+    let n = tris.len();
+    let column = |offset: usize| {
+        Column::from_slice(&(0..n * 3).map(|i| (i + offset) as f32).collect::<Vec<_>>())
+    };
+    let mut m = Mesh::new(MeshColumns {
+        positions: std::array::from_fn(|k| {
+            Column::from_slice(&points.iter().map(|p| p[k]).collect::<Vec<_>>())
+        }),
+        vertex_rgb: Some(Column::from_slice(
+            &(0..points.len() as u32).collect::<Vec<_>>(),
+        )),
+        vertex_normals: Some([0., 1., 0.].map(|x| Column::filled(points.len(), x))),
+        corner_vertices: Column::from_slice(tris.as_flattened()),
+        uv_sets: vec![[column(0), column(123)], [column(500), column(222)]],
+        corner_normals: Some(std::array::from_fn(|axis| {
+            Column::from_slice(
+                &(0..n * 3)
+                    .map(|i| if i % 3 == axis { 1. } else { -0. })
+                    .collect::<Vec<_>>(),
+            )
+        })),
+        face_groups: Some(Column::from_slice(&(0..n as u32).collect::<Vec<_>>())),
+        face_materials: Some(Column::from_slice(&(0..n as u32).rev().collect::<Vec<_>>())),
+    })
+    .unwrap();
+    for i in 0..n as u32 {
+        m.mark_seam(3 * i + i % 3).unwrap();
+    }
+    m
+}
+
+fn attributes(before: &Mesh, after: &Mesh, flipped: &[u32]) {
+    assert_eq!(
+        before.vertices().iter().unwrap().collect::<Vec<_>>(),
+        after.vertices().iter().unwrap().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        before.faces().iter().unwrap().collect::<Vec<_>>(),
+        after.faces().iter().unwrap().collect::<Vec<_>>()
+    );
+    for v in before.vertices().iter().unwrap() {
+        assert_eq!(before.position(v).unwrap(), after.position(v).unwrap());
+        assert_eq!(
+            before.vertex_normal(v).unwrap(),
+            after.vertex_normal(v).unwrap()
+        );
+        assert_eq!(before.vertex_rgb(v).unwrap(), after.vertex_rgb(v).unwrap());
+    }
+    for f in before.faces().iter().unwrap() {
+        let swap = flipped.contains(&f);
+        assert_eq!(
+            before.face_material(f).unwrap(),
+            after.face_material(f).unwrap()
+        );
+        assert_eq!(before.obj_names(f).unwrap(), after.obj_names(f).unwrap());
+        let group = |m: &Mesh| {
+            m.columns()
+                .face_groups
+                .as_ref()
+                .map(|g| g.get(f as usize).unwrap())
+        };
+        assert_eq!(group(before), group(after));
+        assert_eq!(
+            before.columns().uv_sets.len(),
+            after.columns().uv_sets.len()
+        );
+        for local in 0..3 {
+            let dst = f * 3 + local;
+            let src = if swap { f * 3 + (3 - local) % 3 } else { dst };
+            assert_eq!(
+                before.corner_vertex(src).unwrap(),
+                after.corner_vertex(dst).unwrap()
+            );
+            assert_eq!(
+                before.obj_corner_indices(src).unwrap(),
+                after.obj_corner_indices(dst).unwrap()
+            );
+            assert_eq!(
+                before
+                    .corner_normal(src)
+                    .unwrap()
+                    .map(|n| n.map(f32::to_bits)),
+                after
+                    .corner_normal(dst)
+                    .unwrap()
+                    .map(|n| n.map(f32::to_bits))
+            );
+            for set in 0..before.columns().uv_sets.len() {
+                assert_eq!(
+                    before.corner_uv(set, src).unwrap().map(f32::to_bits),
+                    after.corner_uv(set, dst).unwrap().map(f32::to_bits)
+                );
+            }
+            let edge = if swap { f * 3 + 2 - local } else { dst };
+            assert_eq!(
+                before.seam_marked(edge).unwrap(),
+                after.seam_marked(dst).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn every_local_flip_pattern_of_closed_and_open_shells_is_idempotent() {
+    for (points, target, verdict) in [
+        (&TET[..], OUT, Verdict::Closed { depth: 0 }),
+        (&BOWL[..], OPEN, Verdict::Open),
+    ] {
+        for mask in 0..16 {
+            let mut source = target;
+            let mut flips = Vec::new();
+            for (i, t) in source.iter_mut().enumerate() {
+                if mask & (1 << i) != 0 {
+                    *t = reverse(*t);
+                    flips.push(i as u32);
+                }
+            }
+            let before = mesh(points, &source);
+            let (next, r) = orient_mesh(&before, Whole).unwrap();
+            assert_eq!(r.regions[0].verdict, verdict);
+            assert_eq!(r.flipped_faces, flips);
+            assert_eq!(next.is_none(), mask == 0);
+            let fixed = next.as_ref().unwrap_or(&before);
+            attributes(&before, fixed, &flips);
+            for (i, t) in target.iter().enumerate() {
+                assert_eq!(fixed.triangle(i as u32).unwrap(), *t);
+            }
+            assert_eq!(diagnose(fixed).unwrap().inconsistent_winding_edges, 0);
+            let (again, r) = orient_mesh(fixed, Whole).unwrap();
+            assert!(again.is_none() && r.flipped_faces.is_empty());
+        }
+    }
+}
+
+#[test]
+fn translated_nested_cavities_alternate_and_aabb_overlap_is_not_containment() {
+    let mut points = Vec::new();
+    let mut faces = Vec::new();
+    for (shift, scale, inward) in [
+        (0., 128., true),
+        (8., 64., false),
+        (16., 8., true),
+        (100., 8., false),
+        (200., 16., true),
+    ] {
+        let base = points.len() as u32;
+        points.extend(TET.map(|p| p.map(|v| 10_000_000. + shift + v * scale)));
+        faces.extend(
+            OUT.map(|t| if inward { reverse(t) } else { t })
+                .map(|t| t.map(|v| v + base)),
+        );
+    }
+    let before = mesh(&points, &faces);
+    let (next, r) = orient_mesh(&before, Whole).unwrap();
+    let flipped: Vec<_> = (0..12).chain(16..20).collect();
+    assert_eq!(r.flipped_faces, flipped);
+    let next = next.unwrap();
+    attributes(&before, &next, &flipped);
+    for (region, depth) in r.regions.iter().zip([0, 1, 2, 0, 0]) {
+        assert_eq!(region.verdict, Verdict::Closed { depth });
+    }
+    assert!(orient_mesh(&next, Whole).unwrap().0.is_none());
+    let (_, partial) = orient_mesh(&before, OrientationScope::Faces((4..8).collect())).unwrap();
+    assert_eq!(partial.flipped_faces, vec![4, 5, 6, 7]);
+    assert_eq!(partial.regions[0].verdict, Verdict::Closed { depth: 1 });
+}
+
+#[test]
+fn partial_face_and_vertex_edits_preserve_all_unselected_rows_and_tombstones() {
+    let mut before = mesh(
+        &TET,
+        &[[0, 1, 2], [0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]],
+    );
+    before.delete_face(0).unwrap();
+    for scope in [
+        OrientationScope::Faces([1].into()),
+        OrientationScope::Vertices([0, 1, 2].into()),
+    ] {
+        let (next, report) = orient_mesh(&before, scope).unwrap();
+        assert_eq!(report.flipped_faces, [1]);
+        assert_eq!(report.regions[0].faces, [1]);
+        attributes(&before, &next.unwrap(), &[1]);
+    }
+    assert!(matches!(
+        orient_mesh(&before, OrientationScope::Vertices([0, 1].into())),
+        Err(Fault::EmptySelection)
+    ));
+    assert_eq!(before.triangle(1).unwrap(), [0, 1, 2]);
+}
+
+#[test]
+fn obj_declared_normals_uv_and_group_identity_follow_corners() {
+    let input=b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nvt 0 0\nvt 1 0\nvt 0 1\nvt 1 0\nvn 1 0 0\nvn 0 1 0\nvn 0 0 1\nvn 0 0 1\ng bottom\nf 1/1/1 2/4/4 3/3/2\ng top\nf 1/1/1 2/2/2 4/3/3\nf 1/1/1 4/2/2 3/3/3\nf 2/1/1 3/2/2 4/3/3\n";
+    let tx = SourceTransform::identity();
+    let before = read_mesh_obj_bytes(input, &tx).unwrap();
+    let (next, r) = orient_mesh(&before, Whole).unwrap();
+    assert_eq!(r.flipped_faces, [0]);
+    let next = next.unwrap();
+    attributes(&before, &next, &[0]);
+    assert_eq!(next.obj_corner_indices(2).unwrap(), (Some(3), Some(3)));
+    let bytes = write_mesh_obj_bytes(&next).unwrap();
+    let read = read_mesh_obj_bytes(&bytes, &tx).unwrap();
+    assert_eq!(read.triangle(0).unwrap(), OUT[0]);
+    for c in 0..12 {
+        assert_eq!(
+            read.corner_normal(c).unwrap(),
+            next.corner_normal(c).unwrap()
+        );
+        assert_eq!(read.corner_uv(0, c).unwrap(), next.corner_uv(0, c).unwrap());
+    }
+}
+
+#[test]
+fn conflict_flat_double_sided_shallow_and_zero_volume_regions_are_never_partially_fixed() {
+    let flat = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]];
+    let mut thin = TET;
+    thin[3][2] = 1e-13;
+    let mut shallow = BOWL;
+    shallow[0][2] = -1e-5;
+    for (before, reason) in [
+        (mesh(&STRIP, &MOBIUS), Verdict::NonOrientable),
+        (mesh(&flat, &[[0, 1, 2]]), Verdict::InsufficientEvidence),
+        (
+            mesh(&flat, &[[0, 1, 2], [0, 3, 2]]),
+            Verdict::InsufficientEvidence,
+        ),
+        (
+            mesh(&flat, &[[0, 1, 2], [2, 1, 0]]),
+            Verdict::InsufficientEvidence,
+        ),
+        (mesh(&flat, &OUT), Verdict::InsufficientEvidence),
+        (
+            mesh(&thin, &OUT.map(reverse)),
+            Verdict::InsufficientEvidence,
+        ),
+        (
+            mesh(&shallow, &[OPEN[0], reverse(OPEN[1]), OPEN[2], OPEN[3]]),
+            Verdict::InsufficientEvidence,
+        ),
+    ] {
+        for scope in [Whole, OrientationScope::Faces([0].into())] {
+            let (after, r) = orient_mesh(&before, scope).unwrap();
+            assert!(after.is_none() && r.flipped_faces.is_empty());
+            assert_eq!(r.regions.len(), 1);
+            assert_eq!(r.regions[0].verdict, reason);
+        }
+    }
+}
+
+#[test]
+fn overfull_edges_do_not_join_or_propagate_between_surfaces() {
+    let m = mesh(&BOWL, &[[0, 1, 2], [0, 1, 3], [0, 4, 1]]);
+    let (after, r) = orient_mesh(&m, Whole).unwrap();
+    assert!(after.is_none());
+    assert_eq!(r.regions.len(), 3);
+    assert!(
+        r.regions
+            .iter()
+            .all(|p| p.faces.len() == 1 && p.verdict == Verdict::InsufficientEvidence)
+    );
+}
+
+#[test]
+fn permutation_and_cyclic_corner_invariance_in_mixed_repair() {
+    let mut points = Vec::new();
+    let mut tris = Vec::new();
+    for (p, t) in [
+        (&TET[..], &OUT[..]),
+        (&BOWL[..], &OPEN[..]),
+        (&STRIP[..], &MOBIUS[..]),
+        (&TET[..], &OUT[..1]),
+    ] {
+        let base = points.len() as u32;
+        points.extend(p.iter().map(|&pt| pt.map(|x| x + base as f32)));
+        tris.extend(t.iter().map(|tri| tri.map(|v| v + base)));
+    }
+    for i in [1, 3, 4, 6, 8, 14] {
+        tris[i] = reverse(tris[i]);
+    }
+    for seed in 0..30 {
+        let mut order: Vec<_> = (0..tris.len()).collect();
+        order.rotate_left(seed % tris.len());
+        if seed % 2 == 0 {
+            order.reverse();
+        }
+        let rotated: Vec<_> = order
+            .iter()
+            .map(|&i| {
+                let mut t = tris[i];
+                t.rotate_left((seed + i) % 3);
+                t
+            })
+            .collect();
+        let before = mesh(&points, &rotated);
+        let (next, r) = orient_mesh(&before, Whole).unwrap();
+        attributes(&before, &next.unwrap(), &r.flipped_faces);
+        let remap = |ids: &[u32]| {
+            let mut source: Vec<_> = ids.iter().map(|&i| order[i as usize]).collect();
+            source.sort_unstable();
+            source
+        };
+        assert_eq!(remap(&r.flipped_faces), [1, 3, 4, 6]);
+        assert_eq!(r.regions.len(), 4);
+        for (region, (start, end, verdict)) in r.regions.iter().zip([
+            (0, 4, Verdict::Closed { depth: 0 }),
+            (4, 8, Verdict::Open),
+            (8, 14, Verdict::NonOrientable),
+            (14, 15, Verdict::InsufficientEvidence),
+        ]) {
+            assert_eq!(region.verdict, verdict);
+            assert_eq!(remap(&region.faces), (start..end).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn sampled_hemisphere_keeps_its_rim_across_translation_scale_and_reordering() {
+    // Latitude rings on the lower hemisphere. The ordered cross products
+    // point away from the sphere center even on the outermost ring.
+    let mut points = vec![[0., 0., -1.]];
+    let mut outward = Vec::new();
+    let sectors = 24;
+    for ring in 0..4 {
+        let latitude = std::f32::consts::FRAC_PI_2 * (ring + 1) as f32 / 4.;
+        for i in 0..sectors {
+            let angle = std::f32::consts::TAU * i as f32 / sectors as f32;
+            points.push([
+                latitude.sin() * angle.cos(),
+                latitude.sin() * angle.sin(),
+                -latitude.cos(),
+            ]);
+            let a = 1 + ring * sectors + i;
+            let b = 1 + ring * sectors + (i + 1) % sectors;
+            if ring == 0 {
+                outward.push([0, b, a]);
+            } else {
+                outward.extend([[a - sectors, b, a], [a - sectors, b - sectors, b]]);
+            }
+        }
+    }
+    for (scale, shift) in [(1., 0.), (1e-18, 0.), (1e20, 0.), (8., 1_000_000.)] {
+        let points: Vec<_> = points
+            .iter()
+            .map(|p| p.map(|x| scale * x + shift))
+            .collect();
+        outward.reverse();
+        for (i, t) in outward.iter_mut().enumerate() {
+            t.rotate_left(i % 3);
+        }
+        let input: Vec<_> = outward
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, t)| if i % 4 == 0 { t } else { reverse(t) })
+            .collect();
+        let before = mesh(&points, &input);
+        let (next, r) = orient_mesh(&before, Whole).unwrap();
+        assert_eq!(r.regions[0].verdict, Verdict::Open);
+        let fixed = next.unwrap();
+        attributes(&before, &fixed, &r.flipped_faces);
+        assert_eq!(diagnose(&fixed).unwrap().boundary_edges, sectors as usize);
+        for (i, t) in outward.iter().enumerate() {
+            assert_eq!(fixed.triangle(i as u32).unwrap(), *t);
+        }
+        assert!(orient_mesh(&fixed, Whole).unwrap().0.is_none());
+    }
+}

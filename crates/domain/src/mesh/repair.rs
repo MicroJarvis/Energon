@@ -1,5 +1,8 @@
 //! Conservative, deterministic M1 mesh repair.
 
+mod orient;
+pub use orient::{OrientationReport, OrientationScope, Region, Verdict, orient_mesh};
+
 use super::{Mesh, MeshColumns, MeshSource, WeldBlock, frame};
 use crate::{Fault, mesh_diagnostics, row_count};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

@@ -228,6 +228,19 @@ g1@7 | use("s1") | assert("fraction","<=",0.05) | delete()
 | 度量和回读 | measure、assert、when、roundtrip(format,profile)。roundtrip 在隔离区编解码后比对工作快照，无公开文件。外部写文件仅允许 output。 |
 | 可选受限解码 | spec --topic select --gbnf 或 inspect 的 q.format=gbnf 由注册表生成当前子集语法，限制命令、常量和参数形状。未支持的客户端用普通 JSON。版本、单位、成员关系仍由执行器验证。 |
 
+### 网格修复与定向（M1-R1 / R2）
+
+CLI 与 MCP 共用 `eval` 计划。整网格清理 `mesh.repair()` 去退化面和重复面、焊接、分拆非流形扇区，拒绝显式选区。输入绕序冲突时可先执行独立步骤 `mesh.orient()`。它只改变有把握的面绕序，保留设计开口。以下两条 eval 写法等价，实际调用任选其一，键和对象版本由调用方提供。
+
+```jsonl
+{"key":"orient","p":"m1@1 | mesh.orient() | assert(\"changed\",\">=\",0)"}
+{"key":"orient","p":[{"op":"on","args":["m1",1]},{"op":"mesh.orient","args":[]},{"op":"assert","args":["changed",">=",0]}]}
+```
+
+无显式选区时定向当前网格。局部示例为 `m1@1 | select("face","z<0.1m") | mesh.orient()`。面按世界坐标重心筛选，顶点选区仅允许三个顶点全部命中的面。也可用同版 `use` 引用冻结选区。没有可编辑面时报 `empty_selection`。定向消费选区，读取完整壳作为证据，仅写命中行，选区边界仍可能有绕序冲突。清理或裁切后若需局部定向，请在新批次按结果版本重新选择，避免入口行号误指新面。
+
+`changed` 按实际翻面数累加。仅定向且无翻面时返回 `unchanged`、零变化，不增加版本或历史。成功回执的 `repairs` 按步骤列出变化数，以及 `unrepaired` 中的 `non_orientable`（方向冲突）和 `insufficient_evidence`（含退化、非流形边界或内外难判）面数。未修复区域保留原始绕序及属性。调用 `inspect({"topic":"mesh.orient","id":"orient"})` 或以相同键查询 `mesh.repair` 可取得逐步映射。定向的 `regions` 列出零基物理面号和 `closed`（含嵌套深度）、`open` 或 `unrepaired` 与原因。面和顶点映射为恒等，`flipped_faces` 中的面按 `flipped_corner_sources=[0,2,1]` 追溯原角。失败批次不发布映射。冷页读取失败保留 `cold_corrupt` 或 `cold_io`，断言失败按整批回滚。撤销、重做和提交后导出沿用 `tx` 与 `output`。
+
 ### 静态 GLB 文件交换（M1-I2）
 
 CLI 使用逐行 JSON。下面在新会话载入网格，沿世界 X 轴平移 1 米并导出，随后撤销和重做。第一条的 `p` 也可以写成 `"load(\"in.glb\",\"mesh\")"`，第二条也可用 `[{"op":"on","args":["m1",1]},{"op":"move_x","args":[1]}]`。MCP 通过 `tools/call` 传同一组参数，读取 `result.structuredContent` 和 `result.isError`。

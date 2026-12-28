@@ -569,3 +569,89 @@ fn cold_mesh_diagnostics_and_both_exporters_retain_page_errors() {
         "mesh pages=6 corrupt=6 missing=6 diagnostics=Storage OBJ=Storage PLY=Storage publish=Encode/Storage restored=6 identical=true files=0"
     );
 }
+
+#[test]
+fn orientation_cold_faults_poison_the_entire_batch_including_late_corner_swaps() {
+    use energon_domain::{
+        Mesh, MeshColumns,
+        mesh_repair::{OrientationScope, orient_mesh},
+    };
+    let dir = directory("cold-orient");
+    let mut mesh = Mesh::new(MeshColumns {
+        positions: [[0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]
+            .map(|axis| Column::from_slice(&axis)),
+        corner_vertices: Column::from_slice(&[0, 1, 2, 0, 3, 1, 0, 2, 3, 1, 3, 2]),
+        uv_sets: (0..2)
+            .map(|_| std::array::from_fn(|_| Column::filled(12, 0.5)))
+            .collect(),
+        corner_normals: Some([0., 1., 0.].map(|x| Column::filled(12, x))),
+        ..Default::default()
+    })
+    .unwrap();
+    mesh.mark_seam(0).unwrap();
+    let mut scene = Scene::default();
+    let filler = scene.insert(Object::Gaussians(ballast(8935))).unwrap();
+    let pins = SceneStore::new(scene.clone(), 1, usize::MAX, metadata).unwrap();
+    let id = scene.insert(Object::Mesh(mesh.clone())).unwrap();
+    let store =
+        SceneStore::new_with_spill_dir(scene, 1, usize::MAX, metadata, Some(dir.clone())).unwrap();
+    let mut tx = store
+        .begin(OPTIONS, &[Step::On(filler, 1), Step::On(id, 1)])
+        .unwrap();
+    for _ in 0..2 {
+        tx.step(|e| {
+            e.set_visible(false);
+            Ok(())
+        })
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    store.flush_spills().unwrap();
+    let root = store.snapshot();
+    let usage = store.usage();
+    let files: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    // Two masks, XYZ, topology, four UV axes, three normal axes and one seam.
+    assert_eq!(files.len(), 14);
+    for path in files {
+        let bytes = fs::read(&path).unwrap();
+        for expected in [StorageError::ColdCorrupt, StorageError::ColdIo] {
+            if expected == StorageError::ColdCorrupt {
+                fs::write(&path, &bytes[..PAGE_BYTES - 1]).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            let mut tx = store
+                .begin(OPTIONS, &[Step::On(id, 2), Step::Action])
+                .unwrap();
+            tx.step(|e| {
+                e.rename("discard");
+                Ok(())
+            })
+            .unwrap();
+            let failure = tx
+                .step(|e| e.edit_mesh(|m| orient_mesh(m, OrientationScope::Whole)))
+                .unwrap_err();
+            assert_eq!(failure.fault, Fault::Storage(expected));
+            assert_eq!(failure.step, 2);
+            assert_eq!(
+                failure.disposition,
+                energon_core::transaction::Disposition::RolledBack
+            );
+            assert_eq!(tx.commit().unwrap_err(), failure);
+            assert!(Arc::ptr_eq(&root, &store.snapshot()));
+            assert_eq!(store.usage(), usage);
+            fs::write(&path, &bytes).unwrap();
+        }
+    }
+    assert_eq!(mesh.triangle(0).unwrap(), [0, 1, 2]);
+    assert!(mesh.seam_marked(0).unwrap());
+    let (next, report) = orient_mesh(&mesh, OrientationScope::Whole).unwrap();
+    assert_eq!(report.flipped_faces, [0, 1, 2, 3]);
+    assert!(next.unwrap().seam_marked(2).unwrap());
+    store.undo(root.tx_id()).unwrap();
+    fs::remove_dir(dir).unwrap();
+    drop(pins);
+}
