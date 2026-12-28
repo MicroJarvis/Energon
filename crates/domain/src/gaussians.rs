@@ -252,7 +252,7 @@ impl Gaussians {
             .words()
             .chunks()
             .flatten()
-            .map(|&w| w.count_ones() as usize)
+            .map(|w| w.count_ones() as usize)
             .sum()
     }
 

@@ -205,7 +205,7 @@ fn aborted(fault: Fault) -> Failure {
     }
 }
 
-impl<M, G> Store<M, G> {
+impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
     /// Session-scoped undo/redo shares the edit key space. Replays must
     /// resolve before the head check, even after the redo branch is gone.
     pub fn tx_request(&self, session: &str, key: &str, direction: Direction, head: TxId) -> Status {

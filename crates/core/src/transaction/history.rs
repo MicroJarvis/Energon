@@ -1,7 +1,11 @@
 //! Immutable edit edges, with a separate publication head. Traversing an
 //! edge consumes a fresh head even when it restores the same page identities.
-use super::{Failure, Fault, Handle, HashMap, Live, State, StorageError, Store, Ticket, aborted};
+use super::{
+    Asset, Failure, Fault, Handle, HashMap, Live, Object, PAGE_BYTES, State, StorageError, Store,
+    Ticket, aborted,
+};
 use std::{
+    collections::HashSet,
     fmt,
     sync::{
         Arc,
@@ -187,6 +191,48 @@ impl<M, G> History<M, G> {
 }
 
 impl<M, G> Live<M, G> {
+    pub(super) fn spill_history_for(&mut self, candidate: &State<M, G>) -> Result<(), StorageError>
+    where
+        M: Asset,
+        G: Asset<Field = M::Field>,
+    {
+        let Some(directory) = self.spill_dir.clone() else {
+            return Ok(());
+        };
+        let mut active = HashSet::new();
+        collect_state_pages(candidate, &mut active);
+        let mut seen = HashSet::new();
+        let mut hot_extra = 0usize;
+        let mut states = Vec::with_capacity(self.history.edits.len() * 2 + 1);
+        states.push(self.root.state.clone());
+        for edit in &self.history.edits {
+            states.push(edit.before.clone());
+            states.push(edit.after.clone());
+        }
+        for state in states {
+            let mut pages = HashSet::new();
+            for (_, object) in state.objects().iter() {
+                match object {
+                    Object::Mesh(mesh) => mesh.collect_pages(&mut pages),
+                    Object::Gaussians(gaussians) => gaussians.collect_pages(&mut pages),
+                }
+            }
+            for page in pages {
+                let key = page.key();
+                if active.contains(&key) || !seen.insert(key) || !page.resident() {
+                    continue;
+                }
+                hot_extra = hot_extra.saturating_add(PAGE_BYTES);
+                if hot_extra > super::HISTORY_SPILL_TRIGGER && page.spill(&directory, key)? {
+                    self.cold_written += 1;
+                    hot_extra -= PAGE_BYTES;
+                }
+            }
+        }
+        self.history_hot = hot_extra;
+        Ok(())
+    }
+
     pub(super) fn publish(
         &mut self,
         state: Arc<State<M, G>>,
@@ -222,8 +268,12 @@ impl<M, G> Live<M, G> {
         direction: Direction,
         expected_head: Option<TxId>,
         ticket: Option<&Ticket>,
-    ) -> Result<HistoryReceipt, Failure> {
-        let root = &self.root;
+    ) -> Result<HistoryReceipt, Failure>
+    where
+        M: Asset,
+        G: Asset<Field = M::Field>,
+    {
+        let root = self.root.clone();
         if expected_head != root.head {
             return Err(HistoryError::HeadConflict.failure());
         }
@@ -235,13 +285,13 @@ impl<M, G> Live<M, G> {
             Direction::Undo => (root.cursor - 1, root.cursor - 1),
             Direction::Redo => (root.cursor, root.cursor + 1),
         };
-        let edit = &self.history.edits[index];
+        let edit = self.history.edits[index].clone();
         if ticket.is_some_and(|t| edit.owner.as_ref() != Some(&t.session)) {
             return Err(HistoryError::HeadConflict.failure());
         }
         let target = match direction {
-            Direction::Undo => &edit.before,
-            Direction::Redo => &edit.after,
+            Direction::Undo => edit.before.clone(),
+            Direction::Redo => edit.after.clone(),
         };
         let overflow = |id| aborted(Fault::Storage(StorageError::IdExhausted), 1, id);
         let tx_id = root.next_id().map_err(|_| overflow(None))?;
@@ -271,15 +321,20 @@ impl<M, G> Live<M, G> {
             rev,
             revisions,
         };
+        let session = root.session;
+        let root_len = root.len;
+        drop(root);
+        self.spill_history_for(&state)
+            .map_err(|error| aborted(Fault::Storage(error), 1, None))?;
         let publication = ticket
             .map(|t| t.prepare(tx_id, &receipt.revisions, edit.touched.len() as u64))
             .transpose()?;
         self.root = Arc::new(Root {
             state,
-            session: root.session,
+            session,
             head: Some(tx_id),
             cursor,
-            len: root.len,
+            len: root_len,
             tip: cursor.checked_sub(1).map(|i| self.history.edits[i].clone()),
         });
         if let Some(publication) = publication {
@@ -289,7 +344,21 @@ impl<M, G> Live<M, G> {
     }
 }
 
-impl<M, G> Store<M, G> {
+fn collect_state_pages<M: Asset, G: Asset<Field = M::Field>>(
+    state: &State<M, G>,
+    keys: &mut HashSet<usize>,
+) {
+    for (_, object) in state.objects().iter() {
+        let mut pages = HashSet::new();
+        match object {
+            Object::Mesh(mesh) => mesh.collect_pages(&mut pages),
+            Object::Gaussians(gaussians) => gaussians.collect_pages(&mut pages),
+        }
+        keys.extend(pages.into_iter().map(|page| page.key()));
+    }
+}
+
+impl<M: Asset, G: Asset<Field = M::Field>> Store<M, G> {
     pub(crate) fn traverse_request(
         &self,
         direction: Direction,

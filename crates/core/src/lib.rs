@@ -28,6 +28,10 @@ pub enum StorageError {
     InvalidShortId,
     StaleHandle,
     IdExhausted,
+    /// A cold page could not be created or read back from its session file.
+    ColdIo,
+    /// A cold page failed its length or checksum validation.
+    ColdCorrupt,
 }
 
 pub struct Snapshot<T> {

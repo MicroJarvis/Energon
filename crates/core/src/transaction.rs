@@ -29,6 +29,7 @@ pub use history::{Direction, HistoryError, HistoryReceipt, Root, TxId};
 use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -50,6 +51,9 @@ pub trait Asset: Clone {
 pub trait SplatAsset: Asset {
     fn apply_deletions(&mut self, patch: PagePatch<u32>);
 }
+
+pub const HISTORY_SPILL_TRIGGER: usize = 144 * 1024 * 1024;
+pub const HISTORY_SPILL_LIMIT: usize = 192 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -155,6 +159,10 @@ struct Live<M, G> {
     history: History<M, G>,
     resident: Arc<AtomicUsize>,
     reserved: usize,
+    spill_dir: Option<PathBuf>,
+    cold_written: usize,
+    cold_read: usize,
+    history_hot: usize,
 }
 
 pub struct Store<M, G> {
@@ -178,7 +186,17 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
         objects: ObjectTable<M, G>,
         rev: u64,
         limit: usize,
+        metadata: impl FnMut(&str) -> Metadata,
+    ) -> Result<Self, Fault> {
+        Self::new_with_spill_dir(objects, rev, limit, metadata, None::<PathBuf>)
+    }
+
+    pub fn new_with_spill_dir(
+        objects: ObjectTable<M, G>,
+        rev: u64,
+        limit: usize,
         mut metadata: impl FnMut(&str) -> Metadata,
+        spill_dir: Option<PathBuf>,
     ) -> Result<Self, Fault> {
         let mut pages = HashSet::new();
         let mut versions = Versions::default();
@@ -193,8 +211,14 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
         let resident = pages
             .len()
             .checked_mul(PAGE_BYTES)
-            .filter(|&bytes| bytes <= limit)
             .ok_or(Fault::ResourceLimit)?;
+        if resident > limit {
+            return Err(Fault::ResourceLimit);
+        }
+        let resident_counter = Arc::new(AtomicUsize::new(0));
+        for page in &pages {
+            page.track(&resident_counter);
+        }
         let state = Arc::new(State {
             rev,
             objects: Arc::new(objects),
@@ -208,8 +232,12 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
                 history: History::new(),
                 // The base pages are always reachable through the first
                 // pre-state. New pages carry their own last-owner refund.
-                resident: Arc::new(AtomicUsize::new(resident)),
+                resident: resident_counter,
                 reserved: 0,
+                spill_dir,
+                cold_written: 0,
+                cold_read: 0,
+                history_hot: 0,
             }),
             limit,
         })
@@ -243,6 +271,11 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
     pub fn usage(&self) -> (usize, usize) {
         let live = self.lock();
         (live.resident.load(Ordering::Acquire), live.reserved)
+    }
+
+    pub fn cold_stats(&self) -> (usize, usize) {
+        let live = self.lock();
+        (live.cold_written, live.cold_read)
     }
 
     pub fn begin(&self, options: Options, plan: &[Step]) -> Result<Batch<'_, M, G>, Failure> {
@@ -307,7 +340,15 @@ impl<M, G> Lease<'_, M, G> {
         let mut live = self.store.lock();
         let extra = bytes - self.bytes;
         let resident = live.resident.load(Ordering::Acquire);
-        if bytes > self.limit || extra > self.store.limit - resident - live.reserved {
+        if bytes > self.limit
+            || live.history_hot.saturating_add(extra) > HISTORY_SPILL_LIMIT
+            || extra
+                > self
+                    .store
+                    .limit
+                    .saturating_sub(resident)
+                    .saturating_sub(live.reserved)
+        {
             return Err(Fault::ResourceLimit);
         }
         live.reserved += extra;
@@ -411,6 +452,7 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
         // drops first, then the draft drops its changes before its lease.
         let mut draft = self.draft?;
         let changes = &draft.changes;
+        let staged = changes.staged;
         if self.cursor != self.targets.len() {
             return Err(changes.failure(
                 Fault::InvalidPlan,
@@ -457,6 +499,16 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
         let mut state = (*root.state).clone();
         state.rev = rev;
         draft.changes.apply(&mut state, &revisions, &live.resident);
+        live.spill_history_for(&state).map_err(|error| Failure {
+            fault: Fault::Storage(error),
+            step: 1,
+            object: None,
+            disposition: if staged {
+                Disposition::RolledBack
+            } else {
+                Disposition::Aborted
+            },
+        })?;
         // All destination pages are now charged individually, even if the
         // last cancellation check below discards this private state.
         live.reserved -= draft.lease.bytes;

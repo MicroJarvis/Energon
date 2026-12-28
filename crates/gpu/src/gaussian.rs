@@ -311,10 +311,10 @@ fn axes(
 
 // Resolve the column pages once per page, not once per active scalar.
 // Gaussians validates equal column lengths at construction.
-fn next_page<'a, const N: usize>(
-    columns: &mut [impl Iterator<Item = &'a [f32]>; N],
+fn next_page<const N: usize, I: Iterator<Item = Vec<f32>>>(
+    columns: &mut [I; N],
     len: usize,
-) -> Result<[&'a [f32]; N], Failure> {
+) -> Result<[Vec<f32>; N], Failure> {
     let page = columns.each_mut().map(|c| c.next().unwrap_or_default());
     if page.iter().any(|c| c.len() != len) {
         return Err(Failure::InvalidGaussian(
@@ -380,10 +380,10 @@ fn prepare(
                 return Err(invalid("center"));
             }
             let i = row as usize % energon_core::PAGE_LEN;
-            let logs = logs.map(|c| c[i]);
-            let q = rotations.map(|c| c[i]);
+            let logs = std::array::from_fn(|axis| logs[axis][i]);
+            let q = std::array::from_fn(|axis| rotations[axis][i]);
             let logit = logits[i];
-            let dc = colors.map(|c| c[i]);
+            let dc = std::array::from_fn(|axis| colors[axis][i]);
             let is_selected =
                 members.is_some() && selected[row as usize / 32] & (1 << (row % 32)) != 0;
 

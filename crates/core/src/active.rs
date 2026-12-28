@@ -56,7 +56,6 @@ impl ActiveRows {
         self.words
             .chunks()
             .flatten()
-            .copied()
             .enumerate()
             .flat_map(live_bits)
     }

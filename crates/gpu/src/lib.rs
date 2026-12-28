@@ -208,18 +208,18 @@ impl Headless {
         self.fault.get().map_or(Ok(()), |e| Err(e.clone()))
     }
 
-    fn upload<'a, T: bytemuck::Pod>(
+    fn upload<T: bytemuck::Pod>(
         &self,
         len: usize,
-        chunks: impl Iterator<Item = &'a [T]>,
+        chunks: impl Iterator<Item = impl AsRef<[T]>>,
     ) -> Result<Buffer, Failure> {
         self.upload_buffer(len, chunks, BufferUsages::STORAGE)
     }
 
-    fn upload_buffer<'a, T: bytemuck::Pod>(
+    fn upload_buffer<T: bytemuck::Pod>(
         &self,
         len: usize,
-        chunks: impl Iterator<Item = &'a [T]>,
+        chunks: impl Iterator<Item = impl AsRef<[T]>>,
         usage: BufferUsages,
     ) -> Result<Buffer, Failure> {
         let buffer = self.device.create_buffer(&BufferDescriptor {
@@ -236,7 +236,7 @@ impl Headless {
                 .map_err(|_| Failure::ResourceLimit)?;
             let mut offset = 0;
             for chunk in chunks {
-                let bytes = bytemuck::cast_slice(chunk);
+                let bytes = bytemuck::cast_slice(chunk.as_ref());
                 view.slice(offset..offset + bytes.len())
                     .copy_from_slice(bytes);
                 offset += bytes.len();

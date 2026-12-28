@@ -2299,7 +2299,7 @@ struct ActiveRowView<'a> {
     rotation_wxyz: [f32; 4],
     opacity_logit: f32,
     sh_dc: [f32; 3],
-    sh_rest_pages: &'a [&'a [f32]],
+    sh_rest_pages: &'a [Vec<f32>],
     local: usize,
 }
 
@@ -2327,7 +2327,7 @@ where
     let mut dc1_pages = cols.sh_dc[1].chunks();
     let mut dc2_pages = cols.sh_dc[2].chunks();
     let mut rest_iters: Vec<_> = cols.sh_rest.iter().map(Column::chunks).collect();
-    let mut rest_page_slices: Vec<&[f32]> = Vec::with_capacity(cols.sh_rest.len());
+    let mut rest_page_slices: Vec<Vec<f32>> = Vec::with_capacity(cols.sh_rest.len());
 
     let num_pages = op_pages.len();
     for page_idx in 0..num_pages {

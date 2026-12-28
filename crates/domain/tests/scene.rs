@@ -228,13 +228,10 @@ fn versioned_upload_borrows_exact_slices_and_reuses_clean_pages() {
     };
     assert_eq!(old.center(PAGE_LEN as u32), Ok([0., 1., 2.]));
     let mut xs = new.columns().centers[0].chunks();
-    let first: &[f32] = xs.next().unwrap();
+    let first = xs.next().unwrap();
     assert_eq!(first.len(), PAGE_LEN);
-    assert!(std::ptr::eq(
-        first,
-        old.columns().centers[0].chunks().next().unwrap()
-    ));
-    assert_eq!(xs.next(), Some([3., 0.].as_slice()));
+    assert_eq!(first, old.columns().centers[0].chunks().next().unwrap());
+    assert_eq!(xs.next(), Some(vec![3., 0.]));
     assert_eq!(xs.next(), None);
     assert!(
         old.columns()

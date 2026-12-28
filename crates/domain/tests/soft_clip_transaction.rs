@@ -48,12 +48,7 @@ fn params() -> SoftClipParams {
 }
 
 fn active_words(source: &Gaussians) -> Vec<u32> {
-    source
-        .active()
-        .words()
-        .chunks()
-        .flat_map(|page| page.iter().copied())
-        .collect()
+    source.active().words().chunks().flatten().collect()
 }
 
 fn constant_rows(n: usize) -> Gaussians {

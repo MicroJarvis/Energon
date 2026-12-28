@@ -68,7 +68,7 @@ fn same_bits(a: &Gaussians, b: &Gaussians) {
     assert!(a.active().words().chunks().eq(b.active().words().chunks()));
     assert_eq!(a.sh_degree(), b.sh_degree());
     for (left, right) in all_columns(a.columns()).zip(all_columns(b.columns())) {
-        let bits = |x: &f32| x.to_bits();
+        let bits = |x: f32| x.to_bits();
         assert!(
             left.chunks()
                 .flatten()
