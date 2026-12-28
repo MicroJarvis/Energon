@@ -52,9 +52,7 @@ pub fn verify_spz_psnr_14_view_with_frames(
 
 fn snapshot(g: Gaussians) -> Result<SceneSnapshot, ImportanceError> {
     let mut scene = Scene::default();
-    scene
-        .insert(Object::Gaussians(g))
-        .map_err(|e| ImportanceError::Spz(format!("{e:?}")))?;
+    scene.insert(Object::Gaussians(g))?;
     Ok(SceneSnapshot::new(1, scene))
 }
 
@@ -81,7 +79,7 @@ fn render(
 
 // G3 delivers opaque sRGB8. Invert its transfer function before differencing.
 // The display quantization is part of the measurement on both sides.
-fn linear(code: u8) -> f64 {
+pub(crate) fn linear(code: u8) -> f64 {
     let c = f64::from(code) / 255.;
     if c <= 0.04045 {
         c / 12.92
@@ -97,9 +95,9 @@ fn compare(
 ) -> Result<SpzPsnrReport, ImportanceError> {
     camera_set.validate()?;
     validate_gaussians(gaussians)?;
-    let encoded = write_spz_bytes(gaussians).map_err(|e| ImportanceError::Spz(e.to_string()))?;
+    let encoded = write_spz_bytes(gaussians)?;
     let encoded_bytes = encoded.len();
-    let decoded = read_spz_bytes(&encoded).map_err(|e| ImportanceError::Spz(e.to_string()))?;
+    let decoded = read_spz_bytes(&encoded)?;
     drop(encoded);
     let decoded_count = decoded.active_count()?;
     let source_count = gaussians.active_count()?;

@@ -5,6 +5,7 @@ pub mod four_view;
 pub mod gaussian;
 pub mod importance;
 mod mesh;
+pub mod pruning;
 mod target;
 pub use camera::{Camera, Projection};
 pub use gaussian::{GaussianFrame, GaussianMode, GaussianRequest};
