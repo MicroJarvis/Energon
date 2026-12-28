@@ -689,3 +689,100 @@ fn empty_delete_preserves_the_batch_disposition_and_leaves_the_child_free() {
         (c.finish(), proofs)
     });
 }
+
+#[test]
+fn crop_and_local_tint_export_exact_rows_through_history() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        let path = c.dir.join("input.ply");
+        let mut rows = fixture(&path);
+        rows[8..12].copy_from_slice(&1f32.to_le_bytes());
+        rows[12..16].copy_from_slice(&1.75f32.to_le_bytes());
+        let mut file = fs::read(&path).unwrap();
+        file.truncate(file.len() - rows.len());
+        file.extend(&rows);
+        fs::write(path, file).unwrap();
+        let crop = [
+            ("load", r#""input.ply","gs","world""#.into()),
+            ("crop_world_box", "[-1,-1,-1],[1,1,1]".into()),
+        ];
+        assert_eq!(
+            c.eval("crop", &crop, "").object().unwrap()["changed"],
+            parse("4")
+        );
+        c.core(1, 36);
+        let tint = |rev| {
+            [
+                ("on", format!(r#""g1",{rev}"#)),
+                ("tint", r#""-1m","1m",1.1,0.8"#.into()),
+            ]
+        };
+        let edit = c.eval("tint", &tint(2), "").object().unwrap();
+        assert_eq!(edit["changed"], parse("1"));
+        assert_eq!(edit["clamped_red"], parse("1"));
+        for (i, action) in ["undo", "undo", "redo", "redo"].iter().enumerate() {
+            let head = i + 2;
+            let args = format!(r#"{{"key":"a{head}","action":"{action}","head":"t{head}"}}"#);
+            assert_eq!(
+                c.call("tx", &args).object().unwrap()["ok"],
+                Value::Bool(true)
+            );
+            let rev = head as u64 + 1;
+            let name = format!("r{rev}.ply");
+            assert_eq!(
+                c.call("output", &output(&name, &name, rev, rev + 1))
+                    .object()
+                    .unwrap()["readback"]
+                    .text()
+                    .unwrap(),
+                "passed"
+            );
+            let data = fs::read(c.dir.join(name)).unwrap();
+            let expected: Vec<_> = rows
+                .as_chunks::<STRIDE>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(n, _)| i == 1 || !matches!(n, 7 | 15 | 16 | 33))
+                .flat_map(|(_, row)| row.iter().copied())
+                .collect();
+            let actual = &data[data.len() - expected.len()..];
+            if i == 3 {
+                assert_ne!(&actual[12..16], &expected[12..16]);
+                assert_eq!(&actual[16..204], &expected[16..204]);
+                assert_eq!(&actual[208..], &expected[208..]);
+            } else {
+                assert_eq!(actual, expected);
+            }
+        }
+        c.finish()
+    });
+}
+
+#[test]
+fn mixed_shaded_and_flat_check_both_pins_before_render() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        fixture(&c.dir.join("input.ply"));
+        fs::write(
+            c.dir.join("mesh.obj"),
+            "v 0 0 0\nv 0 1 0\nv 1 0 0\nf 1 2 3\n",
+        )
+        .unwrap();
+        let load = [
+            ("load", r#""mesh.obj","mesh""#.into()),
+            ("load", r#""input.ply","gs","world""#.into()),
+        ];
+        assert_eq!(
+            c.eval("load", &load, "").object().unwrap()["ok"],
+            Value::Bool(true)
+        );
+        for (mode, m, g) in [("shaded", 1, 2), ("flat", 2, 1)] {
+            let args = format!(
+                r#"{{"key":"{mode}","kind":"render","at":{{"m1":{m},"g1":{g}}},"q":{{"mode":"{mode}","views":["front","right","back","left"]}}}}"#
+            );
+            reject(c.call("output", &args), "stale_rev", 1, "unchanged");
+        }
+        c.finish()
+    });
+}

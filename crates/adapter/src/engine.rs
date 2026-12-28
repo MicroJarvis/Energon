@@ -548,6 +548,7 @@ impl Dispatcher {
         let mut skip = 0usize;
         let mut progress = Progress::default();
         let mut clips = mesh_clip::Receipts::default();
+        let mut clamped = None;
         for (index, (step, target)) in plan.steps().iter().zip(effective).enumerate() {
             let step_number = index + 1;
             if token.load(Ordering::Acquire) {
@@ -765,7 +766,7 @@ impl Dispatcher {
                 None
             };
             let tint_preview = if step.command.op == Op::Tint {
-                match make_tint_preview(store, &root, handle, step) {
+                match make_tint_preview(store, &root, handle, step, selection.as_ref()) {
                     Ok(preview) => Some(preview),
                     Err(code) => {
                         return error_receipt_scene(
@@ -867,6 +868,7 @@ impl Dispatcher {
                         progress.deleted += rows.len() as u64;
                         rows.len() as u64
                     } else if let Some(preview) = &tint_preview {
+                        clamped = Some(clamped.unwrap_or(0usize) + preview.stats().clamped_rgba[0]);
                         preview.stats().changed as u64
                     } else if let (Op::MoveX, Some((n, _))) =
                         (step.command.op, progress.mesh_counts)
@@ -937,7 +939,11 @@ impl Dispatcher {
             return clips.attach(self.status_body(status, 1));
         };
         let Some(child) = output else {
-            return clips.attach(self.status_body(status, 1));
+            let mut body = clips.attach(self.status_body(status, 1));
+            if let Some(count) = clamped {
+                body.insert_str(body.len() - 1, &format!(r#","clamped_red":{count}"#));
+            }
+            return body;
         };
 
         // D4 admits one loaded asset. Use the original handle-to-name
@@ -1205,8 +1211,8 @@ impl Dispatcher {
         mode: String,
         tile: u64,
     ) -> String {
-        if mode == "flat" && at.len() == 2 {
-            return self.render_mixed(key, scene_rev, at, views, tile);
+        if matches!(mode.as_str(), "flat" | "shaded") && at.len() == 2 {
+            return self.render_mixed(key, scene_rev, at, views, tile, &mode);
         }
         if tile != 384 || at.len() != 1 || views.is_empty() || views.len() > 4 {
             return error_receipt_scene("unchanged", "bad_args", 1);
@@ -1359,6 +1365,7 @@ impl Dispatcher {
         at: BTreeMap<String, u64>,
         views: Vec<request::View>,
         tile: u64,
+        mode: &str,
     ) -> String {
         if tile != 384 || at.len() != 2 || views.is_empty() || views.len() > 4 {
             return error_receipt_scene("unchanged", "bad_args", 1);
@@ -1445,6 +1452,9 @@ impl Dispatcher {
                 request::View::Camera { .. } => unreachable!(),
             })
             .collect::<Vec<_>>();
+        if names != ["front", "right", "back", "left"] {
+            return error_receipt_scene("unchanged", "bad_args", 1);
+        }
         let child = match Command::new(gpu)
             .args([
                 "--render-four-view",
@@ -1454,6 +1464,9 @@ impl Dispatcher {
                 &names.join(","),
                 "0",
                 "100000",
+                mode,
+                &mesh_rev.to_string(),
+                &gs_rev.to_string(),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1490,6 +1503,7 @@ impl Dispatcher {
             return error_receipt_scene("unchanged", "render_failed", 1);
         };
         if !status.success()
+            || result.get("mode").and_then(|v| v.text().ok()) != Some(mode)
             || result.get("ok") != Some(&Value::Bool(true))
             || result.get("render") != Some(&Value::String("ready".into()))
             || result.get("staged_readback") != Some(&Value::String("passed".into()))
@@ -1957,10 +1971,11 @@ fn make_tint_preview(
     root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
     step: &plan::Step,
+    selected: Option<&FrozenSelection>,
 ) -> Result<LocalTintPreview, &'static str> {
     let [
         A::Metres(lo),
-        A::Metres(_hi),
+        A::Metres(hi),
         A::Scalar(red_gain),
         A::Scalar(alpha_gain),
     ] = step.args.as_slice()
@@ -1971,22 +1986,20 @@ fn make_tint_preview(
     else {
         return Err("bad_args");
     };
-    let rows = source
-        .active()
-        .iter()
-        .filter(|row| {
-            source
-                .center(*row)
-                .map(|center| {
-                    // G03's frozen glass/background partition is the
-                    // positive-depth band.  The generated background remains
-                    // strictly below zero, while the glass starts at z=1.
-                    let z = f64::from(center[2]);
-                    *lo < z && z > 0.0
-                })
-                .unwrap_or(false)
-        })
-        .collect::<Vec<_>>();
+    // Front half-space, bounded by a half-open world-height interval.
+    // An explicit selection can only narrow the band.
+    let candidates: Box<dyn Iterator<Item = u32> + '_> = match selected {
+        Some(sel) => Box::new(sel.members().iter()),
+        None => Box::new(source.active().iter()),
+    };
+    let mut rows = Vec::new();
+    for row in candidates {
+        let (p, shift) = source.world_parts(row).map_err(|_| "bad_args")?;
+        let y = p[1] + shift[1];
+        if *lo <= y && y < *hi && p[2] + shift[2] > 0. {
+            rows.push(row);
+        }
+    }
     let selection = SelectionIndex::at(root, handle, SelectionDomain::Gaussian)
         .map_err(|_| "bad_args")?
         .explicit(rows)

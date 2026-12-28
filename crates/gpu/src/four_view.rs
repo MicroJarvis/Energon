@@ -107,6 +107,20 @@ impl<'a> Views<'a> {
         request: Request<'_>,
         limits: Limits,
     ) -> Result<&Frame, Failure> {
+        self.render_mode(gpu, request, limits, MeshMode::Flat)
+    }
+
+    /// Use the same mesh pipeline for capture and subsequent manifest replay.
+    pub fn render_mode(
+        &mut self,
+        gpu: &mut Headless,
+        request: Request<'_>,
+        limits: Limits,
+        mode: MeshMode,
+    ) -> Result<&Frame, Failure> {
+        if mode == MeshMode::Wire {
+            return Err(Failure::InvalidMode("wire".into()));
+        }
         let root = self.store.snapshot();
         let rev = self
             .current
@@ -114,7 +128,8 @@ impl<'a> Views<'a> {
             .map_or(0, |f| f.manifest.view_rev)
             .checked_add(1)
             .ok_or(Failure::ResourceLimit)?;
-        let manifest = Manifest::pin(&root, request, self.stream, rev, gpu.backend)?;
+        let mut manifest = Manifest::pin(&root, request, self.stream, rev, gpu.backend)?;
+        manifest.mode = mode;
         let Object::Gaussians(g) = root
             .state()
             .objects()
@@ -132,7 +147,7 @@ impl<'a> Views<'a> {
                 MeshRequest {
                     revision: request.scene_rev,
                     object: &manifest.mesh,
-                    mode: MeshMode::Flat,
+                    mode,
                     camera,
                     upload_budget: limits.upload_bytes,
                 },
@@ -209,7 +224,7 @@ impl<'a> Views<'a> {
         let selection = index
             .explicit(manifest.selected.iter().flat_map(|&[lo, hi]| lo..hi))
             .map_err(Failure::Selection)?;
-        self.render(
+        self.render_mode(
             gpu,
             Request {
                 scene_rev: manifest.scene_rev,
@@ -219,6 +234,7 @@ impl<'a> Views<'a> {
                 cameras: manifest.cameras,
             },
             limits,
+            manifest.mode,
         )
     }
 

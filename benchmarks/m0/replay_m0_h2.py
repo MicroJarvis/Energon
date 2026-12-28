@@ -1,67 +1,58 @@
 #!/usr/bin/env python3
-"""Replay Energon M0-H2 from a clean directory using only the standard library.
-
-The script keeps Cargo build and temporary files outside the repository. It can
-consume a previously generated corpus with --corpus, or generate one external
-corpus containing one frozen case for each M0 baseline.
-"""
+"""Offline M0-H2 replay. Requires the local gpt-tokenizer install and a GPU."""
 from __future__ import annotations
 
 import argparse
+from collections import Counter, defaultdict
+from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
-import resource
-import signal
 import struct
-import zlib
 import subprocess
 import sys
-import tempfile
+import shutil
+import threading
 import time
-from typing import Any
+import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
-MANIFEST = json.loads((ROOT / "benchmarks/m0/manifest.json").read_text(encoding="utf-8"))
-CASES = {
-    **{f"G01-{i}": (f"G01-{i}.ply", "gs") for i in range(1, 6)},
-    **{f"G02-{i}": (f"G02-{i}.ply", "gs") for i in range(1, 6)},
-    **{f"G03-{i}": (f"G03-{i}.ply", "gs") for i in range(1, 6)},
-    **{f"M03-{i}": (f"M03-{i}.obj", "mesh") for i in range(1, 6)},
-    **{f"X02-{i}": (f"X02-{i}-mesh.ply", "mesh") for i in range(1, 6)},
-}
+TOKENIZER = Path(os.environ.get('GPT_TOKENIZER_DIR',
+    '/opt/homebrew/lib/node_modules/@steipete/oracle/node_modules/gpt-tokenizer')).resolve()
+ENCODINGS = ('o200k_base', 'cl100k_base')
+ROUTES = ('cli-json', 'cli-pipe', 'mcp-json', 'mcp-pipe')
+MODES = {'G01': ['cleanup'], 'G02': ['hard', 'soft_clip'], 'G03': ['tint'],
+         'M03': ['clip'], 'X02': ['flat', 'shaded']}
+HEALTH = {'topic': 'mesh.health', 'id': 'm1'}
 
 
-def run(command: list[str], *, cwd: Path, env: dict[str, str]) -> str:
-    completed = subprocess.run(command, cwd=cwd, env=env, check=True,
-                               text=True, capture_output=True)
-    return completed.stdout
+def require(condition, detail):
+    if not condition:
+        raise ValueError(detail)
 
 
-def make_env(out: Path) -> dict[str, str]:
-    target = out / "cargo-target"
-    tmp = out / "tmp"
-    target.mkdir(parents=True, exist_ok=True)
-    tmp.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
-    env.update({"CARGO_TARGET_DIR": str(target), "TMPDIR": str(tmp), "LC_ALL": "C"})
-    return env
+def compact(value):
+    return json.dumps(value, separators=(',', ':'), allow_nan=False)
 
 
-def ensure_corpus(corpus: Path, env: dict[str, str]) -> None:
-    required = [filename for filename, _ in CASES.values()]
-    required += [f"X02-{i}.ply" for i in range(1, 6)]
-    required += ["negative/ambiguous.ply"]
-    missing = [name for name in required if not (corpus / name).is_file()]
+def run(*command):
+    print('+', *command, flush=True)
+    subprocess.run(command, cwd=ROOT, check=True)
+
+
+def prepare(corpus, out):
     corpus.mkdir(parents=True, exist_ok=True)
-    if missing:
-        for name in [*CASES, "negative"]:
-            run([sys.executable, "-B", "benchmarks/m0/generate.py", str(corpus), "--case", name], cwd=ROOT, env=env)
-    run([sys.executable, "-B", "benchmarks/m0/verify.py", str(corpus)], cwd=ROOT, env=env)
+    if not any(corpus.iterdir()):
+        run(sys.executable, '-B', 'benchmarks/m0/generate.py', corpus)
+    # A partial or substituted existing corpus must fail, never be repaired.
+    run(sys.executable, '-B', 'benchmarks/m0/verify.py', corpus)
+    run('cargo', 'build', '--offline', '--locked', '--workspace', '--release', '--bins')
+    (out / 'prepared').mkdir()
 
 
 def prepare_asset(name: str, corpus: Path, out: Path) -> Path:
-    source = corpus / CASES[name][0]
+    source = corpus / MANIFEST["cases"][name]["files"][0]["path"]
     if not name.startswith("G02-"):
         return source
     prepared = out / "prepared" / source.name
@@ -81,103 +72,101 @@ def prepare_asset(name: str, corpus: Path, out: Path) -> Path:
     return prepared
 
 
-def build(env: dict[str, str]) -> None:
-    run(["cargo", "build", "--locked", "--offline", "--release", "--workspace", "--bins"],
-        cwd=ROOT, env=env)
+def requests(name, asset, mode, route):
+    family = name[:3]
+    labels = MANIFEST['cases'][name]['labels']
+    calls = [('inspect', {'topic': 'core'})]
 
+    def plan(key, *steps):
+        if route.endswith('json'):
+            payload = [{'op': op, 'args': args} for op, *args in steps]
+        else:
+            payload = '|'.join(op + '(' + compact(args)[1:-1] + ')' for op, *args in steps)
+        calls.append(('eval', {'key': key, 'p': payload}))
 
-def cli_wire(tool: str, args: dict[str, Any]) -> str:
-    return json.dumps({"session": "m0-h2", "tool": tool, "args": args}, separators=(",", ":"))
-
-
-def mcp_wire(index: int, tool: str, args: dict[str, Any]) -> str:
-    return json.dumps({"jsonrpc": "2.0", "id": index, "method": "tools/call",
-                       "params": {"session": "m0-h2", "name": tool,
-                                   "arguments": args}}, separators=(",", ":"))
-
-
-def pipe(*steps: str) -> str:
-    return "|".join(steps)
-
-
-def quoted(value: str) -> str:
-    return json.dumps(value, separators=(",", ":"))
-
-
-def baseline_requests(name: str, asset: Path, kind: str, route: str, output_dir: Path) -> list[str]:
     path = str(asset)
-    family = name.split("-", 1)[0]
-    case = MANIFEST["cases"][name]
-    if family == "G01":
-        lo, hi = case["labels"]["protected"]
-        first_json = {"key": "preview", "p": [{"op": "load", "args": [path, kind, "world"]}, {"op": "gs.floaters", "args": [lo, hi, 0.05]}]}
-        second_json = {"key": "commit", "p": [{"op": "on", "args": ["g1", 1]}, {"op": "use", "args": ["s1"]}, {"op": "delete", "args": []}]}
-        first_pipe = pipe(f"load({quoted(path)},{quoted(kind)},\"world\")", f"gs.floaters({lo},{hi},0.05)")
-        second_pipe = 'on("g1",1)|use("s1")|delete()'
-    elif family == "G02":
-        lo, hi = case["labels"]["box_m"]
-        # The frozen G02 corpus carries the room-frame comments.  Omitting the
-        # explicit world override makes the loader consume those comments,
-        # preserving the cm -> canonical-metre transform from manifest.json.
-        first_json = {"key": "crop", "p": [{"op": "load", "args": [path, kind]}, {"op": "crop_world_box", "args": [lo, hi]}]}
-        second_json = {"topic": "core"}
-        first_pipe = pipe(f"load({quoted(path)},{quoted(kind)})", f"crop_world_box({lo},{hi})")
-        second_pipe = 'assert("splats",">",0)'
-    elif family == "G03":
-        first_json = {"key": "tint", "p": [{"op": "load", "args": [path, kind, "world"]}, {"op": "tint", "args": ["-1m", "1m", 1.1, 0.8]}]}
-        second_json = {"topic": "core"}
-        first_pipe = pipe(f"load({quoted(path)},{quoted(kind)},\"world\")", 'tint("-1m","1m",1.1,0.8)')
-        second_pipe = 'assert("changed",">",0)'
-    elif family == "M03":
-        lo, hi = case["labels"]["box_m"]
-        first_json = {"key": "clip", "p": [{"op": "load", "args": [path, kind]}, {"op": "mesh.clip_box", "args": [lo, hi]}]}
-        second_json = {"topic": "core"}
-        first_pipe = pipe(f"load({quoted(path)},{quoted(kind)})", f"mesh.clip_box({lo},{hi})")
-        second_pipe = 'assert("faces",">",0)'
-    elif family == "X02":
-        gaussian = str(asset.with_name(name + ".ply"))
-        first_json = {"key": "load", "p": [{"op": "load", "args": [path, "mesh"]}, {"op": "load", "args": [gaussian, "gs", "world"]}]}
-        second_json = {"key": "render", "kind": "render", "at": {"m1": 1, "g1": 1}, "q": {"mode": "flat", "tile": 384, "views": ["front", "right", "back", "left"]}}
-        first_pipe = pipe(f"load({quoted(path)},\"mesh\")", f"load({quoted(gaussian)},\"gs\",\"world\")")
-        second_pipe = None
+    if family == 'G01':
+        plan('preview', ('load', path, 'gs', 'world'),
+             ('gs.floaters', *labels['protected'], MANIFEST['A4']['G01']['max_removed_fraction']))
+        plan('edit', ('on', 'g1', 1), ('use', 's1'), ('assert', 'fraction', '<=', 0.05),
+             ('delete',))
+    elif family == 'G02':
+        # Read the room transform in the prepared header without a world override.
+        box = labels['box_m']
+        op = ('crop_world_box', *box) if mode == 'hard' else ('gs.soft_clip', *box, 3, 0.000001)
+        plan('edit', ('load', path, 'gs'), op)
+    elif family == 'G03':
+        gains = MANIFEST['A4']['G03']
+        plan('edit', ('load', path, 'gs', 'world'),
+             ('tint', '-1m', '1m', gains['linear_red_gain'], gains['alpha_gain']))
+    elif family == 'M03':
+        plan('edit', ('load', path, 'mesh'), ('mesh.clip_box', *labels['box_m']))
     else:
-        raise ValueError(name)
-    if route == "cli-json":
-        calls = [cli_wire("inspect", {"topic": "core"}), cli_wire("eval", first_json)]
-    elif route == "cli-pipe":
-        calls = [cli_wire("inspect", {"topic": "core"}), cli_wire("eval", {"key": "first", "p": first_pipe})]
-    elif route == "mcp-json":
-        calls = [mcp_wire(1, "inspect", {"topic": "core"}), mcp_wire(2, "eval", first_json)]
-    else:
-        calls = [mcp_wire(1, "inspect", {"topic": "core"}), mcp_wire(2, "eval", {"key": "first", "p": first_pipe})]
-    if family == "X02":
-        calls.append(mcp_wire(3, "output", second_json) if route.startswith("mcp") else cli_wire("output", second_json))
-    elif family in {"G01", "G02", "G03", "M03"}:
-        if family == "G01":
-            commit = second_json if route in {"cli-json", "mcp-json"} else {"key": "commit", "p": second_pipe}
-            calls.append(mcp_wire(3, "eval", commit) if route.startswith("mcp") else cli_wire("eval", commit))
-        output_path = str(output_dir / ("export.obj" if family == "M03" else "export.ply"))
-        verify = "mesh-v1" if family == "M03" else "gs-v1"
-        object_name = "m1" if family == "M03" else "g1"
-        export_json = {"key": "export", "kind": "export", "at": {object_name: 2},
-                       "q": {"path": output_path, "verify": verify}}
-        output_index = 4 if family == "G01" else 3
-        calls.append(mcp_wire(output_index, "output", export_json) if route.startswith("mcp") else cli_wire("output", export_json))
-        if family == "M03":
-            health = {"topic": "mesh.health", "id": "m1"}
-            inspect_index = 4
-            calls.append(mcp_wire(inspect_index, "inspect", health) if route.startswith("mcp") else cli_wire("inspect", health))
-    else:
-        payload = second_json if route == "cli-json" else {"key": "second", "p": second_pipe}
-        calls.append(mcp_wire(3, "eval", payload) if route.startswith("mcp") else cli_wire("eval", payload))
+        plan('load', ('load', str(asset.with_name(name + '-mesh.ply')), 'mesh'),
+             ('load', str(asset.with_name(name + '.ply')), 'gs', 'world'))
+        calls.append(('output', dict(key='render', kind='render', at={'m1': 1, 'g1': 1},
+                     q=dict(mode=mode, tile=384, views=[v['id'] for v in RIG['views']]))))
+    if family != 'X02':
+        mesh = family == 'M03'
+        target = 'export.obj' if mesh else 'export.ply'
+        calls.append(('output', dict(key='publish', kind='export', at={'m1' if mesh else 'g1': 2},
+                     q=dict(path=target, verify='mesh-v1' if mesh else 'gs-v1'))))
+        if mesh:
+            calls.append(('inspect', HEALTH))
     return calls
 
-def unwrap(route: str, line: str) -> dict[str, Any]:
+
+def wire(route, index, tool, args):
+    if route.startswith('mcp'):
+        return compact(dict(jsonrpc='2.0', id=index, method='tools/call',
+                            params=dict(session='m0-h2', name=tool, arguments=args)))
+    return compact(dict(session='m0-h2', tool=tool, args=args))
+
+
+def unwrap(route, index, line):
     value = json.loads(line)
-    if route.startswith("mcp"):
-        text = value["result"]["content"][0]["text"]
-        return json.loads(text)
+    if route.startswith('mcp'):
+        require(value['id'] == index and value['jsonrpc'] == '2.0', 'RPC envelope')
+        result = value['result']
+        msg, = result['content']
+        value = json.loads(msg['text'])
+        require(msg['type'] == 'text' and result['structuredContent'] == value
+                and result['isError'] is (not value['ok']), 'MCP content mismatch')
     return value
+
+
+# Load each named CJS module once. The two dist bundles can alias a default vocabulary.
+NODE = """
+const encoders = process.argv.slice(1).map(file => require(file));
+const probe = encoders.map(t => t.encode('玻璃裁剪与重放'));
+if (JSON.stringify(probe[0]) === JSON.stringify(probe[1])) throw Error('aliased vocabularies');
+require('readline').createInterface({input: process.stdin}).on('line', line => {
+  const texts = JSON.parse(line);
+  console.log(JSON.stringify(encoders.map(t => texts.map(s => t.encode(s).length))));
+});
+"""
+
+
+def add_payload_metrics(result):
+    lines = result['requests'] + result['responses']
+    print(compact(lines), file=encoder.stdin, flush=True)
+    counts = json.loads(encoder.stdout.readline())
+    metrics = {'utf8_bytes': [len(s.encode()) for s in lines], 'utf8_chars': list(map(len, lines))}
+    for encoding, values in zip(ENCODINGS, counts, strict=True):
+        require(len(values) == len(lines), 'incomplete tokenizer output')
+        metrics['tokens_' + encoding] = values
+    result['line_metrics'] = metrics
+    result.update({key: sum(values) for key, values in metrics.items()})
+
+
+def definitions(result, route):
+    line = result['responses'][0]
+    if route.startswith('mcp'):
+        line = json.loads(line)['result']['content'][0]['text']
+    start = line.index('[', line.index('"tools":'))
+    tools, size = json.JSONDecoder().raw_decode(line[start:])
+    require([t['name'] for t in tools] == ['inspect', 'eval', 'tx', 'output'], 'tool set')
+    return line[start:start+size]
 
 
 def process_tree_rss_kib(pid: int) -> int:
@@ -203,300 +192,485 @@ def process_tree_rss_kib(pid: int) -> int:
         return 0
 
 
-def offline_tokens_batch(texts: list[str], encoding: str) -> list[int] | None:
-    tokenizer = f"/opt/homebrew/lib/node_modules/@steipete/oracle/node_modules/gpt-tokenizer/dist/{encoding}.js"
-    script = "const t=require(process.argv[1]); const x=JSON.parse(process.argv[2]); console.log(JSON.stringify(x.map(s=>t.encode(s).length)));"
-    try:
-        result = subprocess.run(["node", "-e", script, tokenizer, json.dumps(texts), encoding],
-                                check=True, capture_output=True, text=True)
-        values = json.loads(result.stdout)
-        return [int(value) for value in values]
-    except (OSError, subprocess.CalledProcessError, ValueError, TypeError):
-        return None
+def measure_session(binary, route, calls, work):
+    lines = [wire(route, i, *call) for i, call in enumerate(calls, 1)]
+    responses, durations = [], []
+    done = threading.Event()
+    sampled = 0
 
+    def sample():
+        nonlocal sampled
+        while not done.wait(0.02):
+            sampled = max(sampled, process_tree_rss_kib(child.pid))
 
-def add_payload_metrics(result: dict[str, Any]) -> None:
-    payloads = result["requests"] + result["responses"]
-    result["utf8_bytes"] = sum(len(line.encode("utf-8")) for line in payloads)
-    result["utf8_chars"] = sum(len(line) for line in payloads)
-    result["tokenizer"] = {
-        "package": "gpt-tokenizer",
-        "version": "3.4.0",
-        "path": "/opt/homebrew/lib/node_modules/@steipete/oracle/node_modules/gpt-tokenizer",
-        "encodings": ["o200k_base", "cl100k_base"],
-    }
-    for encoding, key in (("o200k_base", "tokens_o200k_base"),
-                          ("cl100k_base", "tokens_cl100k_base")):
-        values = offline_tokens_batch(payloads, encoding)
-        if values is None:
-            raise RuntimeError(f"offline gpt-tokenizer failed for {encoding}")
-        result[key] = sum(values)
-
-
-def request_source_path(result: dict[str, Any], filename: str) -> Path:
-    def walk(value: Any) -> str | None:
-        if isinstance(value, str):
-            if value.endswith(filename):
-                return value
-            marker = value.find(filename)
-            if marker >= 0:
-                start = value.rfind('"', 0, marker)
-                end = value.find('"', marker)
-                if start >= 0 and end > start:
-                    return value[start + 1:end]
-        if isinstance(value, dict):
-            for child in value.values():
-                found = walk(child)
-                if found:
-                    return found
-        if isinstance(value, list):
-            for child in value:
-                found = walk(child)
-                if found:
-                    return found
-        return None
-    for line in result["requests"]:
-        found = walk(json.loads(line))
-        if found:
-            return Path(found)
-    raise RuntimeError(f"source path missing for {filename}")
-
-
-def ply_header_and_payload(path: Path) -> tuple[int, int, bytes]:
-    data = path.read_bytes()
-    marker = b"end_header\n"
-    offset = data.find(marker)
-    if offset < 0:
-        raise RuntimeError(f"{path}: missing PLY header")
-    header_end = offset + len(marker)
-    header = data[:header_end].decode("ascii")
-    count = next((int(line.split()[2]) for line in header.splitlines() if line.startswith("element vertex ")), None)
-    if count is None:
-        raise RuntimeError(f"{path}: missing vertex count")
-    return count, header_end, data[header_end:]
-
-
-def independent_readback(name: str, result: dict[str, Any], output_receipt: dict[str, Any]) -> None:
-    family = name.split("-", 1)[0]
-    output = Path(output_receipt["path"])
-    if family == "X02":
-        data = output.read_bytes()
-        if data[:8] != b"\x89PNG\r\n\x1a\n":
-            raise RuntimeError(f"{name}: invalid PNG signature")
-        pos = 8
-        chunks = []
-        while pos + 12 <= len(data):
-            length = int.from_bytes(data[pos:pos + 4], "big")
-            typ = data[pos + 4:pos + 8]
-            body = data[pos + 8:pos + 8 + length]
-            crc = int.from_bytes(data[pos + 8 + length:pos + 12 + length], "big")
-            if zlib.crc32(typ + body) & 0xffffffff != crc:
-                raise RuntimeError(f"{name}: PNG CRC failure")
-            chunks.append(typ)
-            if typ == b"IHDR" and (int.from_bytes(body[:4], "big"), int.from_bytes(body[4:8], "big")) != (768, 768):
-                raise RuntimeError(f"{name}: PNG dimensions mismatch")
-            pos += 12 + length
-            if typ == b"IEND": break
-        if chunks[:1] != [b"IHDR"] or b"IDAT" not in chunks or chunks[-1:] != [b"IEND"]:
-            raise RuntimeError(f"{name}: incomplete PNG chunk stream")
-        cameras = output_receipt.get("cameras", [])
-        if [camera.get("id") for camera in cameras] != ["front", "right", "back", "left"]:
-            raise RuntimeError(f"{name}: camera list mismatch")
-        return
-    count, header_end, payload = ply_header_and_payload(output) if family != "M03" else (0, 0, b"")
-    if family == "M03":
-        text = output.read_text(encoding="utf-8")
-        vertices = sum(line.startswith("v ") for line in text.splitlines())
-        faces = sum(line.startswith("f ") for line in text.splitlines())
-        if vertices < 100_000 or faces < 200_000:
-            raise RuntimeError(f"{name}: OBJ readback counts too small")
-        return
-    expected_count = 1_000_000 - (MANIFEST["cases"][name]["labels"]["noise"][1] - MANIFEST["cases"][name]["labels"]["noise"][0]) if family == "G01" else (MANIFEST["cases"][name]["labels"].get("kept", 500_000) if family == "G02" else 500_000)
-    if count != expected_count:
-        raise RuntimeError(f"{name}: PLY vertex count {count}, expected {expected_count}")
-    if len(payload) != count * 14 * 4 and family == "G02":
-        raise RuntimeError(f"{name}: G02 payload length mismatch")
-    if family == "G02":
-        source = request_source_path(result, name + ".ply")
-        source_count, source_end, source_payload = ply_header_and_payload(source)
-        rows = []
-        lo, hi = MANIFEST["cases"][name]["labels"]["box_m"]
-        for row in range(source_count):
-            vals = struct.unpack_from("<14f", source_payload, row * 56)
-            world = (1.0 + vals[0] / 100.0, vals[2] / 100.0, -vals[1] / 100.0)
-            if all(a <= b <= c for a, b, c in zip(lo, world, hi)):
-                rows.append(source_payload[row * 56:(row + 1) * 56])
-        expected = b"".join(rows)
-        if len(expected) != len(payload):
-            raise RuntimeError(f"{name}: G02 retained ID count changed during export")
-        for offset in range(0, len(expected), 56):
-            before = struct.unpack_from("<14f", expected, offset)
-            after = struct.unpack_from("<14f", payload, offset)
-            if any(abs(a - b) > 2e-6 for a, b in zip(before, after)):
-                raise RuntimeError(f"{name}: G02 attribute changed beyond f32 re-encoding tolerance")
-
-
-def assert_semantics(name: str, route: str, result: dict[str, Any]) -> None:
-    receipts = result["receipts"]
-    family = name.split("-", 1)[0]
-    expected_receipts = 4 if family in {"G01", "M03"} else 3
-    if len(receipts) != expected_receipts or not receipts[0].get("ok") or receipts[0].get("topic") != "core":
-        raise RuntimeError(f"{name} {route}: core/tool discovery failed")
-    if len(receipts[0].get("tools", [])) != 4:
-        raise RuntimeError(f"{name} {route}: fixed four-tool definition missing")
-    baseline_receipt = receipts[2] if family == "G01" else receipts[1]
-    output_receipt = receipts[-2] if family == "M03" else receipts[-1]
-    if not baseline_receipt.get("ok"):
-        raise RuntimeError(f"{name} {route}: baseline failed {baseline_receipt}")
-    if not output_receipt.get("ok") or output_receipt.get("readback") != "passed":
-        raise RuntimeError(f"{name} {route}: independent export readback failed {output_receipt}")
-    export_path = Path(output_receipt.get("path", ""))
-    if not export_path.is_file() or export_path.stat().st_size <= 0:
-        raise RuntimeError(f"{name} {route}: export file missing")
-    independent_readback(name, result, output_receipt)
-    if family == "X02":
-        if output_receipt.get("upload_bytes", 0) != (output_receipt.get("mesh_upload_bytes", 0) + output_receipt.get("gaussian_upload_bytes", 0)):
-            raise RuntimeError(f"{name} {route}: upload byte accounting mismatch")
-        if output_receipt.get("upload_bytes", 0) <= 0:
-            raise RuntimeError(f"{name} {route}: mixed render/upload evidence missing")
-        if any(layer.get("mesh_iou") != 1.0 or layer.get("gaussian_iou") != 1.0 or layer.get("marker_error_px") != 0
-               for layer in output_receipt.get("layers", [])):
-            raise RuntimeError(f"{name} {route}: mixed layer metrics failed")
-    elif family == "G01":
-        expected = MANIFEST["cases"][name]["labels"]["noise"]
-        if baseline_receipt.get("changed", 0) != expected[1] - expected[0]:
-            raise RuntimeError(f"{name} {route}: floater count mismatch")
-    elif family == "G03" and baseline_receipt.get("changed", 0) != MANIFEST["cases"][name]["labels"]["glass"][1]:
-        raise RuntimeError(f"{name} {route}: tint count mismatch")
-    elif family == "G02" and baseline_receipt.get("changed", 0) != 1_000_000 - MANIFEST["cases"][name]["labels"]["kept"]:
-        raise RuntimeError(f"{name} {route}: crop count mismatch")
-    elif family == "M03" and baseline_receipt.get("changed", 0) <= 0:
-        raise RuntimeError(f"{name} {route}: mesh clip made no change")
-    if family == "M03":
-        health = receipts[-1]
-        loops = health.get("boundary_loops", {})
-        expected_area = MANIFEST["cases"][name]["labels"]["area_m2"]
-        if (not health.get("ok") or loops.get("value") != 2 or health.get("boundary_edges") != 4000
-                or health.get("non_manifold_edges") != 0 or abs(health.get("area_m2", 0) - expected_area) > expected_area * 0.002):
-            raise RuntimeError(f"{name} {route}: clipped mesh health mismatch {health}")
-    add_payload_metrics(result)
-
-
-def measure_session(binary: Path, route: str, requests: list[str], cwd: Path, env: dict[str, str]) -> dict[str, Any]:
     start = time.perf_counter_ns()
-    child = subprocess.Popen([str(binary)], cwd=cwd, env=env, stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    assert child.stdin is not None and child.stdout is not None
-    responses: list[str] = []
-    receipts: list[dict[str, Any]] = []
-    peak_rss_kib = process_tree_rss_kib(child.pid)
-    for request in requests:
-        peak_rss_kib = max(peak_rss_kib, process_tree_rss_kib(child.pid))
-        child.stdin.write(request + "\n")
-        child.stdin.flush()
-        response = child.stdout.readline()
-        if not response:
-            raise RuntimeError(f"no response for {request}")
-        responses.append(response.rstrip("\n"))
-        receipts.append(unwrap(route, response))
-        peak_rss_kib = max(peak_rss_kib, process_tree_rss_kib(child.pid))
-    child.stdin.close()
-    stderr = child.stderr.read() if child.stderr else ""
-    _, status, usage = os.wait4(child.pid, 0)
-    child.returncode = os.waitstatus_to_exitcode(status)
-    wait_rss_kib = int(usage.ru_maxrss / 1024) if sys.platform == "darwin" else int(usage.ru_maxrss)
-    peak_rss_kib = max(peak_rss_kib, wait_rss_kib)
-    elapsed_ns = time.perf_counter_ns() - start
-    if child.returncode:
-        raise RuntimeError(f"{route} exited {child.returncode}: {stderr}")
-    result = {"elapsed_ms": elapsed_ns / 1_000_000, "peak_rss_kib": peak_rss_kib,
-              "requests": requests, "responses": responses, "receipts": receipts,
-              "tool_calls": len(requests), "stderr": stderr}
-    return result
-
-def successful_delivery(binary: Path, out: Path, env: dict[str, str]) -> dict[str, Any]:
-    work = out / "success"
-    work.mkdir(parents=True, exist_ok=True)
-    source = work / "input.ply"
-    target = work / "published.ply"
-    payload = (b"ply\nformat binary_little_endian 1.0\n"
-               b"element vertex 3\nproperty float x\nproperty float y\nproperty float z\n"
-               b"element face 1\nproperty list uchar int vertex_indices\nend_header\n" +
-               b"\0" * (3 * 12) + b"\3\0\0\0\0\1\0\0\0\2\0\0\0")
-    source.write_bytes(payload)
-    requests = [cli_wire("eval", {"key": "load", "p": [{"op": "load", "args": [str(source), "mesh"]}]}),
-                cli_wire("output", {"key": "publish", "kind": "export", "at": {"m1": 1},
-                                      "q": {"path": str(target), "verify": "mesh-v1"}})]
-    result = measure_session(binary, "cli-json", requests, work, env)
-    result["target_bytes"] = target.stat().st_size
-    result["stage_residue"] = sorted(p.name for p in work.iterdir() if p.name.startswith(".energon-"))
+    with subprocess.Popen([binary], cwd=work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          encoding='utf-8') as child:
+        # Only a GPU render spawns a helper. wait4 covers the endpoint high-water mark.
+        monitor = threading.Thread(target=sample) if any(a.get('kind') == 'render' for _, a in calls) else None
+        if monitor:
+            monitor.start()
+        try:
+            for line in lines:
+                before = time.perf_counter_ns()
+                print(line, file=child.stdin, flush=True)
+                response = child.stdout.readline()
+                end = time.perf_counter_ns()
+                require(response.endswith(chr(10)), f'missing response to {line}')
+                responses.append(response[:-1])
+                durations.append((end-before)/1e6)
+            child.stdin.close()
+            require(not child.stdout.read(), 'unsolicited response')
+            _, status, usage = os.wait4(child.pid, 0)
+            child.returncode = os.waitstatus_to_exitcode(status)
+            require(child.returncode == 0, f'{binary} exited {child.returncode}')
+        finally:
+            done.set()
+            if monitor:
+                monitor.join()
+    peak = usage.ru_maxrss / (1024 if sys.platform == 'darwin' else 1)
+    result = dict(elapsed_ms=(end-start)/1e6, call_ms=durations, peak_rss_kib=peak,
+                  sampled_tree_peak_kib=sampled if monitor else None, requests=lines, responses=responses,
+                  receipts=[unwrap(route, i, line) for i, line in enumerate(responses, 1)],
+                  rounds=len(lines), tool_calls=len(lines))
     return result
 
 
-def rollback_failure(binary: Path, out: Path, env: dict[str, str]) -> dict[str, Any]:
-    work = out / "failure"
-    work.mkdir(parents=True, exist_ok=True)
-    source = work / "input.ply"
-    source.write_bytes(b"ply\nformat binary_little_endian 1.0\nelement vertex 3\n"
-                       b"property float x\nproperty float y\nproperty float z\n"
-                       b"element face 1\nproperty list uchar int vertex_indices\nend_header\n"
-                       + b"\0" * 36 + b"\3\0\0\0\0\1\0\0\0\2\0\0\0")
-    batch = [{"op": "load", "args": [str(source), "mesh"]},
-             {"op": "move_x", "args": ["1mm"]},
-             {"op": "assert", "args": ["vertices", "==", 4]}]
-    requests = [cli_wire("eval", {"key": "rollback", "p": batch}),
-                cli_wire("inspect", {"topic": "core"})]
-    result = measure_session(binary, "cli-json", requests, work, env)
-    result["zero_objects"] = result["receipts"][1].get("objects") == []
-    result["stage_residue"] = sorted(p.name for p in work.iterdir() if p.name.startswith(".energon-"))
+def ply(path, width):
+    header, data = path.read_bytes().split(b'end_header' + bytes([10]), 1)
+    lines = header.decode('ascii').splitlines()
+    require(lines[:2] == ['ply', 'format binary_little_endian 1.0'], path)
+    count, = (int(line.split()[2]) for line in lines if line.startswith('element vertex '))
+    props = [line for line in lines if line.startswith('property ')]
+    require(len(props) == width and len(data) == count * width * 4, path)
+    return props, data
+
+
+def check_soft(expected, payload):
+    require(len(payload) == len(expected), 'soft clip length')
+    shrunk = 0
+    for offset in range(0, len(expected), 56):
+        before = expected[offset:offset+56]
+        after = payload[offset:offset+56]
+        require(before[:28] == after[:28] and before[40:] == after[40:], ('soft column', offset))
+        x, y, z = struct.unpack_from('<3f', before)
+        # Source axes in cm. Frozen rotations are identity, so the three
+        # face distances can be checked directly before axis permutation.
+        room = (min(x+200, -x), 100-abs(y), 100-abs(z))
+        old = struct.unpack_from('<3f', before, 28)
+        new = struct.unpack_from('<3f', after, 28)
+        crossing = any(3*math.exp(v) > d+1e-4 for v, d in zip(old, room))
+        if crossing:
+            require(all(b < a and 3*math.exp(b) <= d+1e-4 for a, b, d in zip(old, new, room)),
+                    ('support overflow', offset, room, new))
+            shrunk += 1
+        else:
+            require(before == after, ('interior row', offset))
+    require(shrunk == 43052, ('soft clip changed scales', shrunk))
+    return shrunk
+
+
+def check_tint(source, payload, labels):
+    lo, hi = labels['glass']
+    require(lo == 0 and len(payload) == len(source) == 500000*236, 'G03 length')
+    require(payload[hi*236:] == source[hi*236:], 'background bit drift')
+    max_red = max_alpha = clamped = checked = 0
+    for band in labels['edited']:
+        start, stop = band['ids']
+        require(start == checked and stop <= hi, 'glass partition')
+        for row in range(start, stop):
+            offset = row * 236
+            a, b = source[offset:offset+236], payload[offset:offset+236]
+            require(a[:12] == b[:12] and a[16:204] == b[16:204] and a[208:] == b[208:],
+                    ('non-editable column', row))
+            dc, logit = struct.unpack_from('<12xf188xf', a)
+            new_dc, new_logit = struct.unpack_from('<12xf188xf', b)
+            gain = (0.5 + dc/math.sqrt(4*math.pi))*1.1
+            alpha = 0.8/(1+math.exp(-logit))
+            clamped += int(not 0 <= gain <= 1)
+            red_out = 0.5 + new_dc/math.sqrt(4*math.pi)
+            alpha_out = 1/(1+math.exp(-new_logit))
+            require(math.isfinite(red_out) and math.isfinite(alpha_out) and dc != new_dc
+                    and logit != new_logit, ('missing or invalid tint', row))
+            max_red = max(max_red, abs(red_out-min(1, max(0, gain))), abs(red_out-band['red']))
+            max_alpha = max(max_alpha, abs(alpha_out-alpha), abs(alpha_out-band['alpha']))
+            checked += 1
+    require(checked == hi and clamped == labels['clamped'] and max(max_alpha, max_red) <= 1e-5,
+            ('tint', checked, clamped, max_red, max_alpha))
+    return dict(glass=checked, clamped_red=clamped, max_red_error=max_red,
+                max_alpha_error=max_alpha, background_and_sh_exact=True)
+
+
+def check_gaussian(name, mode, original, target):
+    labels = MANIFEST['cases'][name]['labels']
+    width = 14 if name.startswith('G02') else 59
+    fields, source = ply(original, width)
+    output_fields, payload = ply(target, width)
+    require(fields == output_fields, 'PLY property order')
+    if name.startswith('G03'):
+        return check_tint(source, payload, labels)
+    if name.startswith('G01'):
+        lo, hi = labels['noise']
+        left, right = labels['protected']
+        require(0 <= left < right <= lo and hi == 1000000, 'protected range')
+        require(payload == source[:lo*236] and len(payload) == labels['retained']*236,
+                'wrong removed IDs or retained attributes')
+        return dict(removed_ids=[lo, hi], protected=[left, right], protected_deleted=0,
+                    retained=lo, exact_columns=width)
+    # Reconstruct ordered physical IDs from the frozen probes and half-open grid ranges.
+    x, y, z = [range(*bounds) for bounds in labels['keep_grid_ijk']]
+    chunks = [source[i*56:(i+1)*56] for i in labels['keep_probes']]
+    for k in z:
+        for j in y:
+            base = 16 + 10000*k + 100*j
+            chunks.append(source[(base+x.start)*56:(base+x.stop)*56])
+    expected = b''.join(chunks)
+    require(len(expected) == 56 * labels['kept'] == 56 * 300777, 'wrong G02 gold size')
+    if mode == 'hard':
+        require(payload == expected, 'hard crop changed IDs or bits')
+        return dict(retained=len(payload)//56, exact_columns=14, payload_sha256=sha256(payload).hexdigest())
+    return dict(retained=len(payload)//56, shrunk=check_soft(expected, payload))
+
+
+def check_obj(target, labels):
+    vertices, areas = [], []
+    edges = Counter()
+    low, high = labels['box_m']
+    with target.open(encoding='ascii') as obj:
+        for line in obj:
+            if line.startswith('v '):
+                point = tuple(map(float, line.split()[1:]))
+                require(len(point) == 3 and all(l-1e-6 <= v <= h+1e-6
+                        for v, l, h in zip(point, low, high)), ('outside box', point))
+                vertices.append(point)
+            elif line.startswith('f '):
+                i, j, k = (int(s.split('/')[0])-1 for s in line.split()[1:])
+                require(min(i, j, k) >= 0, 'invalid face')
+                a, b, c = vertices[i], vertices[j], vertices[k]
+                u, v, w = (b[n]-a[n] for n in range(3))
+                x, y, z = (c[n]-a[n] for n in range(3))
+                area = math.hypot(v*z-w*y, w*x-u*z, u*y-v*x)/2
+                require(area > 0, 'degenerate triangle')
+                areas.append(area)
+                for p, q in ((i, j), (j, k), (k, i)):
+                    edges[(p, q) if p < q else (q, p)] += 1
+    boundary = defaultdict(set)
+    for (a, b), count in edges.items():
+        require(count <= 2, ('non-manifold edge', a, b))
+        if count == 1:
+            boundary[a].add(b)
+            boundary[b].add(a)
+    require(len(boundary) == 4000 and all(len(n) == 2 for n in boundary.values()), 'boundary degree')
+    rings = []
+    while boundary:
+        todo = [next(iter(boundary))]
+        plane = vertices[todo[0]][0]
+        length = 0
+        while todo:
+            a = todo.pop()
+            if a in boundary:
+                require(vertices[a][0] == plane, 'ring crosses cut planes')
+                length += 1
+                todo.extend(boundary.pop(a))
+        rings.append((plane, length))
+    area = math.fsum(areas)
+    require(sorted(rings) == [(x, 2000) for x in labels['open_rings_x']]
+            and len(areas) == 202000 and abs(area/labels['area_m2'] - 1) <= 0.002,
+            ('OBJ geometry', area, rings))
+    return dict(area_m2=area, rings=rings, boundary_edges=sum(n for _, n in rings),
+                non_manifold_edges=0, faces=len(areas))
+
+
+def decode_png(data):
+    require(data[:8] == b"\x89PNG\r\n\x1a\n", 'PNG integrity')
+    offset, chunks = 8, {}
+    while offset < len(data):
+        n, tag = struct.unpack_from(">I4s", data, offset)
+        payload = data[offset+8:offset+8+n]
+        crc, = struct.unpack_from(">I", data, offset+8+n)
+        require(crc == zlib.crc32(tag + payload) and tag not in chunks, 'PNG integrity')
+        chunks[tag] = payload
+        offset += 12+n
+    require(offset == len(data) and list(chunks) == [b"IHDR", b"sRGB", b"iTXt", b"IDAT", b"IEND"], 'PNG integrity')
+    require(chunks[b"IEND"] == b"" and chunks[b"sRGB"] == b"\0", 'PNG integrity')
+    w, h, *mode = struct.unpack(">IIBBBBB", chunks[b"IHDR"])
+    require([w, h] == RIG["render"]["png"] == [768, 768] and mode == [8, 6, 0, 0, 0], 'PNG integrity')
+    decoder = zlib.decompressobj()
+    raw = decoder.decompress(chunks[b"IDAT"]) + decoder.flush()
+    require(decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail, 'PNG integrity')
+    stride = w * 4 + 1
+    require(len(raw) == stride*h and not any(raw[::stride]), 'PNG integrity')
+    pixels = b"".join(raw[i+1:i+stride] for i in range(0, len(raw), stride))
+    prefix = b'energon.view' + bytes(5)
+    require(pixels[3::4] == bytes([255])*768**2 and chunks[b'iTXt'].startswith(prefix), 'PNG metadata')
+    return json.loads(chunks[b'iTXt'][len(prefix):]), pixels
+
+
+def check_render(receipt, labels, mode):
+    path = Path(receipt['path'])
+    require(path.name == 'render.png' and list(path.parent.iterdir()) == [path], 'render residue')
+    data = path.read_bytes()
+    meta, pixels = decode_png(data)
+    require(receipt['png_bytes'] == len(data) and receipt['mode'] == mode
+            and receipt['render'] == 'ready' and receipt['backend'] == 'Metal'
+            and receipt['at'] == {'m1': 1, 'g1': 1} and receipt['scene_rev'] == 0
+            and receipt['views'] == [v['id'] for v in RIG['views']], 'render receipt')
+    require((meta['scene_rev'], meta['mesh'], meta['mesh_rev'], meta['gaussian'],
+             meta['gaussian_rev'], meta['sh_degree']) == (0, 'm1', 1, 'g1', 1, 3)
+            and meta['selected_ranges'] == [labels['selected']]
+            and meta['modes'] == [mode, 'selection'], 'render metadata')
+    for key in ('png', 'background_linear', 'selected_linear', 'unselected_linear',
+                'exposure_ev', 'aa', 'seed', 'output'):
+        require(meta[key] == RIG['render'][key], key)
+    checks = {}
+    for expected, view, camera, layer in zip(RIG['views'], meta['views'], receipt['cameras'],
+                                             receipt['layers'], strict=True):
+        slot = expected['id']
+        require(view['slot'] == slot and camera == {k: expected[k] for k in ('id', 'view_rev', 'viewport')},
+                ('camera', slot))
+        for key in ('eye', 'view_rev', 'world_to_view', 'viewport'):
+            require(view[key] == expected[key], (slot, key))
+        for key in ('target', 'up', 'projection', 'height_m', 'near_m', 'far_m', 'view_to_clip'):
+            require(view[key] == RIG[key], (slot, key))
+        gold = labels['views'][slot]
+        result = {}
+        for field, key in (('mesh', 'mesh_mask'), ('gaussian', 'selection_mask')):
+            # Equal bounding boxes imply containment in the gold rectangle.
+            # Equal cardinality then proves exact coverage of the rectangle.
+            left, top, right, bottom, hits = layer[field]
+            require(layer[field][:4] == gold[key], (slot, key, layer[field]))
+            result[field+'_iou'] = hits / ((right-left)*(bottom-top))
+            require(result[field+'_iou'] == 1, (slot, key, hits))
+        center = [s / layer['marker_n'] + 0.5 for s in layer['marker_sum_xy']]
+        result['marker_px_error'] = math.dist(center, gold['marker_px'])
+        require(result['marker_px_error'] == 0, (slot, center))
+        left, top, right, bottom = gold['overlap']
+        x0, y0, _, _ = view['viewport']
+        for y in range(top, bottom):
+            for x in range(left, right):
+                p = ((y+y0)*768 + x+x0)*4
+                require((pixels[p]-pixels[p+1] > 100) == (gold['front'] == 'selection'),
+                        ('occlusion', mode, slot, x, y))
+        result.update(front=gold['front'], overlap_pixels=(right-left)*(bottom-top))
+        checks[slot] = result
+    uploads = [receipt[k+'_upload_bytes'] for k in ('mesh', 'gaussian', 'marker')]
+    require(min(uploads) > 0 and sum(uploads) == receipt['upload_bytes'], 'GPU upload accounting')
+    return dict(views=checks, png_sha256=sha256(data).hexdigest(), rgba_sha256=sha256(pixels).hexdigest(),
+                upload_bytes=sum(uploads), frame_upload_bytes=sum(uploads[:2]))
+
+
+def check_health(r, src, faces, edges, loops, area):
+    require(r['ok'] is True and r['topic'] == 'mesh.health' and r['src'] == src
+            and r['faces'] == faces and r['boundary_edges'] == edges
+            and r['boundary_loops'] == dict(quality='measured', value=loops)
+            and r['non_manifold_edges'] == r['non_manifold_vertices'] == 0
+            and r['inconsistent_winding_edges'] == r['degenerate_faces'] == r['duplicate_faces'] == 0
+            and abs(r['area_m2']/area-1) <= 0.002, r)
+
+
+def check_output(r):
+    require(r['ok'] is True and r['scene'] == 'unchanged' and r['changed'] == 0
+            and r['staged_readback'] == r['readback'] == 'passed', r)
+
+
+def check_run(name, mode, result, work, corpus):
+    labels = MANIFEST['cases'][name]['labels']
+    rows = result['receipts']
+    require(all(r['ok'] is True and 'code' not in r for r in rows), rows[1:])
+    core = rows[0]
+    require(core['topic'] == 'core' and core['rev'] == 0 and core['objects'] == [], core)
+    if name.startswith('X02'):
+        _, load, render = rows
+        require(load['scene'] == 'unchanged' and load['changed'] == 0 and not list(work.iterdir()), load)
+        check_output(render)
+        return check_render(render, labels, mode)
+    mesh = name.startswith('M03')
+    if name.startswith('G01'):
+        _, preview, edit, export = rows
+        changed = labels['noise'][1]-labels['noise'][0]
+        require(preview['sel'] == 's1' and preview['src'] == 'g1@1' and preview['changed'] == 0
+                and preview['active'] == 1000000 and preview['n'] == changed
+                and preview['protected'] == labels['protected'][1]-labels['protected'][0]
+                and preview['fraction'] == changed/1000000, preview)
+    elif mesh:
+        _, edit, export, health = rows
+        changed = 10000
+        require(edit['clips'][0]['clipped_faces'] == labels['crossing_faces']
+                and health['scene_rev'] == 1, edit)
+        check_health(health, 'm1@2', 202000, 4000, 2, labels['area_m2'])
+    else:
+        _, edit, export = rows
+        if name.startswith('G02'):
+            changed = 1000000-labels['kept'] + (43052 if mode == 'soft_clip' else 0)
+        else:
+            changed = labels['glass'][1]
+            require(edit['clamped_red'] == labels['clamped'], edit)
+    require(edit['scene'] == 'committed' and edit['tx'] == 't1' and edit['rev'] == 1
+            and edit['changed'] == changed and edit['revisions'] == {'m1' if mesh else 'g1': 2}, edit)
+    check_output(export)
+    target = work/('export.obj' if mesh else 'export.ply')
+    require(export['file'] == 'published' and export['at'] == edit['revisions']
+            and export['path'] == target.name and list(work.iterdir()) == [target], export)
+    if mesh:
+        return check_obj(target, labels)
+    return check_gaussian(name, mode, corpus/(name+'.ply'), target)
+
+
+def write_mesh(path, vertices, faces, points, triangles):
+    header = ['ply', 'format binary_little_endian 1.0', f'element vertex {vertices}',
+              'property float x', 'property float y', 'property float z', f'element face {faces}',
+              'property list uchar int vertex_indices', 'end_header', '']
+    with path.open('wb') as stream:
+        stream.write(chr(10).join(header).encode())
+        for point in points:
+            stream.write(struct.pack('<3f', *point))
+        for face in triangles:
+            stream.write(struct.pack('<B3i', 3, *face))
+
+
+def triangle(work):
+    work.mkdir()
+    write_mesh(work/'input.ply', 3, 1, [(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 1, 2)])
+    return dict(op='load', args=['input.ply', 'mesh'])
+
+
+def successful_delivery(binary, out):
+    work = out/'success'
+    calls = [('eval', dict(key='load', p=[triangle(work)])),
+             ('output', dict(key='publish', kind='export', at={'m1': 1},
+                             q=dict(path='published.ply', verify='mesh-v1')))]
+    result = measure_session(binary, 'cli-json', calls, work)
+    load, delivery = result['receipts']
+    require(load['ok'] is True and load['changed'] == 0 and load['scene'] == 'unchanged', load)
+    check_output(delivery)
+    target = work/'published.ply'
+    result['target_bytes'] = target.stat().st_size
+    result['stage_residue'] = sorted(p.name for p in work.iterdir() if p.name not in ('input.ply', target.name))
+    require(delivery['file'] == 'published' and delivery['at'] == {'m1': 1}
+            and delivery['path'] == target.name and delivery['readback'] == 'passed'
+            and result['target_bytes'] > 0 and result['stage_residue'] == [], delivery)
+    require(target.read_bytes().split(b'end_header'+bytes([10]), 1)[1] ==
+            (work/'input.ply').read_bytes().split(b'end_header'+bytes([10]), 1)[1], 'triangle changed')
+    add_payload_metrics(result)
     return result
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--repo", type=Path,
-                        help="repository checkout containing Cargo.toml and benchmarks/m0")
-    parser.add_argument("--out", type=Path, default=Path(tempfile.mkdtemp(prefix="energon-m0-h2-replay-")))
-    parser.add_argument("--corpus", type=Path)
+def rollback_failure(binary, out):
+    work = out/'failure'
+    batch = [triangle(work), dict(op='move_x', args=['1mm']), dict(op='assert', args=['vertices', '==', 4])]
+    calls = [('eval', dict(key='rollback', p=batch)), ('tx', dict(key='undo', action='undo', head='t1')),
+             ('inspect', dict(topic='core'))]
+    result = measure_session(binary, 'cli-json', calls, work)
+    failure, undo, core = result['receipts']
+    result['zero_objects'] = core['objects'] == []
+    result['stage_residue'] = sorted(p.name for p in work.iterdir() if p.name != 'input.ply')
+    require(failure['ok'] is False and failure['scene'] == 'rolled_back' and failure['code'] == 'assert_failed'
+            and failure['first_error_step'] == 3 and failure['changed'] == 0 and 'tx' not in failure, failure)
+    require(undo['ok'] is False and undo['code'] == 'history_conflict' and undo['changed'] == 0, undo)
+    require(core['ok'] is True and core['rev'] == 0 and result['zero_objects'] is True
+            and result['stage_residue'] == [] and (work/'input.ply').is_file(), core)
+    add_payload_metrics(result)
+    return result
+
+
+def million_faces(binary, out):
+    work = out/'f1'
+    work.mkdir()
+
+    def triangles():
+        for j in range(500):
+            for i in range(1000):
+                a = j*1001+i
+                yield a, a+1, a+1002
+                yield a, a+1002, a+1001
+
+    write_mesh(work/'grid.ply', 501501, 1000000,
+               ((x, y, 0) for y in range(501) for x in range(1001)), triangles())
+    calls = [('eval', dict(key='load', p=[dict(op='load', args=['grid.ply', 'mesh'])])), ('inspect', HEALTH)]
+    samples = []
+    for _ in range(2):
+        result = measure_session(binary, 'cli-json', calls, work)
+        load, health = result['receipts']
+        require(load['ok'] is True and load['changed'] == 0, load)
+        check_health(health, 'm1@1', 1000000, 3000, 1, 500000)
+        result['diagnostic_ms'] = result['call_ms'][1]
+        add_payload_metrics(result)
+        samples.append(result)
+    return samples
+
+
+def measure_all(out, corpus, binaries, results):
+    cli = binaries/'energon'
+    results['successful_delivery'] = successful_delivery(cli, out)
+    results['failure_rollback'] = rollback_failure(cli, out)
+    results['f1'] = million_faces(cli, out)
+    cases = results['baselines'] = {}
+    for family, modes in MODES.items():
+        for index in range(1, 6):
+            name = f'{family}-{index}'
+            asset = prepare_asset(name, corpus, out)
+            cases[name] = {}
+            for mode in modes:
+                cases[name][mode] = {}
+                for route in ROUTES:
+                    binary = cli if route.startswith('cli') else binaries/'energon-mcp'
+                    calls = requests(name, asset, mode, route)
+                    samples = cases[name][mode][route] = []
+                    for repeat in range(2):
+                        work = out/name/mode/route/str(repeat)
+                        work.mkdir(parents=True)
+                        result = measure_session(binary, route, calls, work)
+                        result['readback'] = check_run(name, mode, result, work, corpus)
+                        add_payload_metrics(result)
+                        raw = definitions(result, route)
+                        if 'tools' not in results:
+                            tools = dict(requests=[raw], responses=[])
+                            add_payload_metrics(tools)
+                            results['tools'] = tools
+                        require(results['tools']['requests'] == [raw], 'tool definitions changed')
+                        samples.append(result)
+                        print(name, mode, route, repeat, result['elapsed_ms'], 'ms OK', flush=True)
+    require(set(cases) == set(MANIFEST['cases']), 'case coverage')
+    return results
+
+
+def main():
+    global MANIFEST, RIG, encoder
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, required=True, help='empty directory outside the repository')
+    parser.add_argument('--corpus', type=Path, help='empty or fully verified corpus directory')
     args = parser.parse_args()
-    global ROOT
-    if args.repo:
-        ROOT = args.repo.resolve()
-    global MANIFEST
-    MANIFEST = json.loads((ROOT / "benchmarks/m0/manifest.json").read_text(encoding="utf-8"))
     out = args.out.resolve()
+    corpus = (args.corpus or out/'corpus').resolve()
+    require(not any(p.is_relative_to(ROOT) for p in (out, corpus)) and not out.is_relative_to(corpus),
+            'use separate external directories')
     out.mkdir(parents=True, exist_ok=True)
-    env = make_env(out)
-    corpus = (args.corpus or (out / "corpus")).resolve()
-    ensure_corpus(corpus, env)
-    build(env)
-    cli = out / "cargo-target" / "release" / "energon"
-    mcp = out / "cargo-target" / "release" / "energon-mcp"
-    results: dict[str, Any] = {
-        "toolchain": run(["rustc", "--version"], cwd=ROOT, env=env).strip(),
-        "successful_delivery": successful_delivery(cli, out, env),
-        "failure_rollback": rollback_failure(cli, out, env),
-        "baselines": {},
-    }
-    for name, (filename, kind) in CASES.items():
-        asset = prepare_asset(name, corpus, out)
-        results["baselines"][name] = {}
-        for route, binary in [("cli-json", cli), ("cli-pipe", cli),
-                              ("mcp-json", mcp), ("mcp-pipe", mcp)]:
-            repeats = []
-            for repeat in (1, 2):
-                route_dir = out / "runs" / name / route / f"repeat-{repeat}"
-                route_dir.mkdir(parents=True, exist_ok=True)
-                requests = baseline_requests(name, asset, kind, route, route_dir)
-                measured = measure_session(binary, route, requests, route_dir, env)
-                assert_semantics(name, route, measured)
-                repeats.append(measured)
-            results["baselines"][name][route] = repeats
-    report = out / "replay-results.json"
-    report.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(report)
-    return 0
+    require(not any(out.iterdir()), 'output directory must be empty')
+    (out/'tmp').mkdir()
+    os.environ.pop('PYTHONOPTIMIZE', None)
+    os.environ.update(CARGO_TARGET_DIR=str(out/'cargo-target'), TMPDIR=str(out/'tmp'), LC_ALL='C')
+    MANIFEST = json.loads((ROOT/'benchmarks/m0/manifest.json').read_bytes())
+    cameras = (ROOT/'benchmarks/m0/cameras.json').read_bytes()
+    require(sha256(cameras).hexdigest() == MANIFEST['cameras_sha256'], 'camera digest')
+    RIG = json.loads(cameras)
+    prepare(corpus, out)
+    package = json.loads((TOKENIZER/'package.json').read_bytes())
+    modules = [str(TOKENIZER/'cjs'/'encoding'/f'{encoding}.js') for encoding in ENCODINGS]
+    require(package['version'] == '3.4.0' and package['license'] == 'MIT', 'tokenizer version or license')
+    results = dict(tokenizer=dict(root=str(TOKENIZER), modules=modules, version=package['version'],
+                                  license=package['license']), toolchain={})
+    for command in ('rustc', 'cargo', 'node', sys.executable):
+        results['toolchain'][command] = dict(path=shutil.which(command), version=subprocess.check_output(
+            [command, '--version'], cwd=ROOT, text=True).strip())
+    with subprocess.Popen(['node', '-e', NODE, *modules], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, encoding='utf-8') as encoder:
+        measure_all(out, corpus, out/'cargo-target/release', results)
+        encoder.stdin.close()
+        require(encoder.wait() == 0, 'tokenizer failed')
+    target = out/'replay-results.json'
+    target.write_text(json.dumps(results, indent=2, allow_nan=False)+chr(10), encoding='utf-8')
+    print('PASS 25 cases, 280 sessions, delivery, rollback, F1', target)
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == '__main__':
+    main()

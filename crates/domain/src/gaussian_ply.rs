@@ -169,9 +169,8 @@ fn canonical_f32_bits(v: f32) -> u32 {
     }
 }
 
-/// Compact per-row source/canonical geometry sidecar allocated ONLY when importing under a
-/// non-similarity (general affine/shear) transform. Similarity and identity imports keep this
-/// `None` (zero extra memory).
+/// Preserve source scale and orientation across non-identity linear transforms.
+/// Even a similarity can lose bits when rounding canonical log scales to f32.
 #[derive(Clone)]
 struct AffineSourceCache {
     source_linear: Mat3,
@@ -691,6 +690,14 @@ pub fn read_gaussian_ply_path(
     read_gaussian_ply_reader(file, options)
 }
 
+fn source_geometry<'a>(g: &'a Gaussians, tx: &SourceTransform) -> Option<&'a AffineSourceCache> {
+    g.import
+        .as_ref()?
+        .affine_source_cache
+        .as_ref()
+        .filter(|cache| cache.source_linear == tx.linear())
+}
+
 /// Export active rows of [`Gaussians`] to an in-memory binary little-endian PLY byte buffer,
 /// transforming from shifted canonical space back into the source frame of `source_transform`.
 pub fn write_gaussian_ply_bytes(
@@ -698,7 +705,12 @@ pub fn write_gaussian_ply_bytes(
     source_transform: &SourceTransform,
     options: &GaussianPlyExportOptions,
 ) -> Result<Vec<u8>, ContractError> {
-    write_gaussian_ply_bytes_with_cache(gaussians, source_transform, options, None)
+    write_gaussian_ply_bytes_with_cache(
+        gaussians,
+        source_transform,
+        options,
+        source_geometry(gaussians, source_transform),
+    )
 }
 
 fn write_gaussian_ply_bytes_with_cache(
@@ -744,7 +756,13 @@ pub fn write_gaussian_ply_writer<W: Write>(
     source_transform: &SourceTransform,
     options: &GaussianPlyExportOptions,
 ) -> Result<GaussianPlyWriteSummary, GaussianPlyIoError> {
-    write_gaussian_ply_writer_with_cache(writer, gaussians, source_transform, options, None)
+    write_gaussian_ply_writer_with_cache(
+        writer,
+        gaussians,
+        source_transform,
+        options,
+        source_geometry(gaussians, source_transform),
+    )
 }
 
 fn write_gaussian_ply_writer_with_cache<W: Write>(
@@ -798,7 +816,13 @@ pub fn write_gaussian_ply_path(
     source_transform: &SourceTransform,
     options: &GaussianPlyExportOptions,
 ) -> Result<GaussianPlyWriteSummary, GaussianPlyIoError> {
-    write_gaussian_ply_path_with_cache(path, gaussians, source_transform, options, None)
+    write_gaussian_ply_path_with_cache(
+        path,
+        gaussians,
+        source_transform,
+        options,
+        source_geometry(gaussians, source_transform),
+    )
 }
 
 fn write_gaussian_ply_path_with_cache(
@@ -1030,16 +1054,10 @@ fn prepare_gaussian_import(
 }
 
 fn init_affine_source_cache(plan: &GaussianImportPlan) -> Option<AffineSourceCache> {
-    if plan.frame_resolution.is_err() {
+    let (_, Some(tx)) = plan.frame_resolution.as_ref().ok()? else {
         return None;
-    }
-    match &plan.transform {
-        Some(PreparedGaussianTransform {
-            action: LinearAction::Affine { linear, .. },
-            ..
-        }) => Some(AffineSourceCache::new(*linear)),
-        _ => None,
-    }
+    };
+    (tx.linear() != Mat3::IDENTITY).then(|| AffineSourceCache::new(tx.linear()))
 }
 
 fn finalize_imported_document(
@@ -2461,6 +2479,16 @@ fn encode_gaussian_row(
         (pos_out, scale_f32, rot_f32)
     };
 
+    // A similarity, unlike a shear, does not couple orientation to scale.
+    // A soft clip can edit scales while retaining the source quaternion.
+    let rot_f32 = if matches!(transform.action, LinearAction::Similarity { .. })
+        && let Some(cache) = affine_cache
+        && cache.can_rotations_wxyz.get(row_idx) == Some(&row.rotation_wxyz)
+    {
+        cache.src_rotations_wxyz[row_idx]
+    } else {
+        rot_f32
+    };
     let pos_out = plan
         .imported
         .as_ref()

@@ -1,5 +1,5 @@
 use super::{PRESETS, Request, SceneRoot, TILE, viewport};
-use crate::{Camera, Failure, Projection};
+use crate::{Camera, Failure, MeshMode, Projection};
 use energon_core::Handle;
 use energon_domain::{
     Mat4, Object,
@@ -66,6 +66,7 @@ pub struct Manifest {
     origins: [[f64; 3]; 2],
     degree: u8,
     pub(super) selected: Vec<[u32; 2]>,
+    pub(super) mode: MeshMode,
     pub(super) backend: wgpu::Backend,
     pub(super) cameras: [Camera; 4],
 }
@@ -122,6 +123,7 @@ impl Manifest {
             ],
             degree: gs.sh_degree(),
             selected: Vec::new(),
+            mode: MeshMode::Flat,
             backend,
             cameras: request.cameras,
         };
@@ -236,7 +238,14 @@ impl Manifest {
         s.push_str(concat!(
             r#""space":"world_m_RH_+Y_camera_-Z","matrix":"column_major_column_vectors","ndc_depth":[0,1],"clip":"[near,far)","#,"\n",
             r#""png":[768,768],"pixel_origin":"top_left","pixel_center":[0.5,0.5],"viewport_order":"xywh","#,"\n",
-            r#""modes":["flat","selection"],"light":"world_face_normal","background_linear":[0.125,0.125,0.125],"exposure_ev":0,"aa":"none","seed":0,"output":"sRGB","#,"\n",
+        ));
+        let (mode, light) = if self.mode == MeshMode::Shaded {
+            ("shaded", "world_vertex_normal")
+        } else {
+            ("flat", "world_face_normal")
+        };
+        writeln!(s,r#""modes":["{mode}","selection"],"light":"{light}","background_linear":[0.125,0.125,0.125],"exposure_ev":0,"aa":"none","seed":0,"output":"sRGB","#).unwrap();
+        s.push_str(concat!(
             r#""selected_linear":[1,0,0],"unselected_linear":[0.25,0.25,0.25],"depth":"front_to_back_mesh_wins_ties","pick":"first_visible_selected_alpha_ge_0.5","views":["#,"\n"
         ));
         for (i, c) in self.cameras.iter().enumerate() {
@@ -313,6 +322,11 @@ impl Manifest {
             ],
             degree: number(s, "sh_degree")?,
             selected: rows(s, "selected_ranges")?,
+            mode: if field(s, "modes")?.starts_with(r#"["shaded","selection"]"#) {
+                MeshMode::Shaded
+            } else {
+                MeshMode::Flat
+            },
             backend,
             cameras: cameras.try_into().map_err(|_| BAD)?,
         };
@@ -385,9 +399,19 @@ mod tests {
             origins: [[0., -0.5, 3.], [1e15, 4., 0.]],
             degree: 3,
             selected: vec![[3, 7], [9, 11]],
+            mode: MeshMode::Flat,
             backend: wgpu::Backend::Metal,
             cameras,
         }
+    }
+
+    #[test]
+    fn shaded_mode_round_trips_and_binds_light() {
+        let mut m = sample();
+        m.mode = MeshMode::Shaded;
+        let text = m.to_json();
+        assert_eq!(Manifest::from_json(&text).unwrap(), m);
+        assert!(Manifest::from_json(&text.replace("shaded", "flat")).is_err());
     }
 
     #[test]

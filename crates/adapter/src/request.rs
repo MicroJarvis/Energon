@@ -229,11 +229,11 @@ fn render(q: &Object, kinds: &[Kind], context: Option<&Context>) -> Check<Output
         "color" => Kind::Gaussian,
         _ => return Err(BadArgs),
     };
-    let mixed_flat = mode == "flat"
+    let mixed = matches!(mode, "flat" | "shaded")
         && kinds.len() == 2
         && kinds.contains(&Kind::Mesh)
         && kinds.contains(&Kind::Gaussian);
-    if !mixed_flat && kinds.iter().any(|k| *k != required) {
+    if !mixed && kinds.iter().any(|k| *k != required) {
         return Err(BadArgs);
     }
     let tile = q
