@@ -7,6 +7,7 @@ use crate::{ContractError, Mesh};
 use std::{array::from_fn, cmp::Ordering};
 
 mod ray;
+pub mod texels;
 
 type V = [f64; 3];
 
@@ -169,13 +170,31 @@ impl Surface {
     }
 
     // Visit the nearer subtree first, retaining equal lower bounds for ties.
-    fn visit<'a>(&'a self, i: usize, query: &Query, best: &mut Option<Hit<'a>>) {
+    fn visit<'a>(
+        &'a self,
+        i: usize,
+        query: &Query,
+        best: &mut Option<Hit<'a>>,
+        ties: &mut Vec<Hit<'a>>,
+    ) {
         let node = &self.nodes[i];
         if i + 1 == node.skip {
             for target in &self.faces[node.start..node.end] {
-                if let Some(hit) = query.hit(target)
-                    && best.as_ref().is_none_or(|old| hit.compare(old).is_lt())
-                {
+                if let Some(hit) = query.hit(target) {
+                    if let Some(old) = best {
+                        if hit.distance > old.distance {
+                            continue;
+                        }
+                        if hit.distance == old.distance {
+                            if hit.compare(old).is_lt() {
+                                ties.push(std::mem::replace(old, hit));
+                            } else {
+                                ties.push(hit);
+                            }
+                            continue;
+                        }
+                    }
+                    ties.clear();
                     *best = Some(hit);
                 }
             }
@@ -194,7 +213,7 @@ impl Surface {
                     .as_ref()
                     .is_none_or(|b| lower <= b.distance * (1. + 64. * f64::EPSILON))
             {
-                self.visit(j, query, best);
+                self.visit(j, query, best, ties);
             }
         }
     }
@@ -410,6 +429,22 @@ pub fn wall(mesh: &Mesh) -> Result<Wall, ContractError> {
     Ok(r)
 }
 
+fn distribution(values: &mut [f64], max: f64) -> (f64, f64) {
+    values.sort_unstable_by(f64::total_cmp);
+    let mut sum = Sum::default();
+    // Scale before squaring to keep very small distances representable.
+
+    if max > 0. {
+        for &v in values.iter() {
+            sum.add((v / max).powi(2));
+        }
+    }
+    (
+        max * (sum.value / values.len() as f64).sqrt(),
+        values[values.len() - 1 - values.len() / 20],
+    )
+}
+
 fn summarize(
     live: usize,
     degenerate: usize,
@@ -417,20 +452,12 @@ fn summarize(
     maximum: Option<(Direction, Witness)>,
 ) -> Coverage {
     let statistics = maximum.map(|(direction, maximum)| {
-        values.sort_unstable_by(f64::total_cmp);
-        let mut sum = Sum::default();
-        // Scale before squaring to keep very small distances representable.
-        let max = maximum.distance_m;
-        if max > 0. {
-            for &v in values.iter() {
-                sum.add((v / max).powi(2));
-            }
-        }
+        let (rms_m, p95_m) = distribution(values, maximum.distance_m);
         Statistics {
             maximum,
             direction,
-            rms_m: max * (sum.value / values.len() as f64).sqrt(),
-            p95_m: values[values.len() - 1 - values.len() / 20],
+            rms_m,
+            p95_m,
         }
     });
     Coverage {
@@ -450,6 +477,7 @@ fn directed(
     let start = values.len();
     let offset = sub(from.origin, to.origin);
     let mut maximum: Option<(&Face, Hit)> = None;
+    let mut ties = Vec::new();
     if !to.nodes.is_empty() {
         for source in &from.faces {
             let query = Query {
@@ -464,7 +492,7 @@ fn directed(
                 });
             }
             let mut best = None;
-            to.visit(0, &query, &mut best);
+            to.visit(0, &query, &mut best, &mut ties);
             if let Some(hit) = best {
                 values.push(hit.distance);
                 if maximum.as_ref().is_none_or(|(old, h)| {
@@ -493,6 +521,7 @@ fn directed(
 /// Equal weight per valid source face. Symmetric statistics pool both
 /// directions, with A to B winning an exact tie. P95 uses nearest rank.
 pub fn distance(a: &Mesh, b: &Mesh) -> Result<Distance, ContractError> {
+    Mesh::verify_inputs(&[a, b])?;
     let mut a = Surface::read(a)?;
     let mut b = Surface::read(b)?;
     a.index();

@@ -12,7 +12,7 @@ use crate::{
     selection::FrozenSelection,
 };
 use attributes::{Attributes, rows};
-use energon_core::StorageError;
+
 use quadric::{Quadric, dot, normal};
 use topology::slot;
 
@@ -204,7 +204,22 @@ impl Work {
         };
         let f = removed[0] as usize;
         let refs = edge.map(|i| 3 * f + slot(self.tri[f], i));
-        let Some(sample) = self.attrs.sample(edge, refs, &self.pos, p) else {
+        let mut incident = removed;
+        incident.sort_unstable_by_key(|&face| {
+            let mut key = self.tri[face as usize].map(|v| self.rank[v as usize]);
+            key.sort_unstable();
+            key
+        });
+        let incident = incident.map(|f| {
+            let mut corners = [0, 1, 2];
+            let t = self.tri[f as usize];
+            corners.sort_unstable_by_key(|&i| self.rank[t[i] as usize]);
+            (
+                corners.map(|i| self.pos[t[i] as usize]),
+                corners.map(|i| 3 * f as usize + i),
+            )
+        });
+        let Some(sample) = self.attrs.sample(edge, refs, &self.pos, p, incident) else {
             blocked.attributes += 1;
             return false;
         };
@@ -302,6 +317,13 @@ impl Work {
             }
         }
         out.stamp.topology_changed();
+        out.record_edit(
+            mesh,
+            Vec::new(),
+            report.merged.iter().flatten().copied(),
+            [],
+            [],
+        )?;
         Ok(out)
     }
 }
@@ -317,17 +339,7 @@ pub fn simplify(
     if target == 0 {
         return Err(Fault::InvalidField);
     }
-    let mut pages = Vec::new();
-    mesh.extend_pages(&mut pages);
-    // Verify in column order and prefer corruption over missing files,
-    // including on the already-at-target path.
-    if let Some(error) = pages
-        .into_iter()
-        .filter_map(|page| page.verify().err())
-        .min_by_key(|e| (*e != StorageError::ColdCorrupt, e.code()))
-    {
-        return Err(error.into());
-    }
+    mesh.verify_pages()?;
     let live: Vec<_> = mesh.faces.iter()?.collect();
     let mut report = Report {
         input_faces: live.len(),

@@ -138,6 +138,7 @@ pub fn orient_mesh(
     mesh: &Mesh,
     scope: OrientationScope,
 ) -> Result<(Option<Mesh>, OrientationReport), Fault> {
+    mesh.verify_pages()?;
     let mut faces = Vec::new();
     for id in mesh.faces().iter()? {
         let mut vertices = mesh.triangle(id)?;
@@ -236,6 +237,7 @@ pub fn orient_mesh(
         flip(&mut next, id as usize)?;
     }
     next.stamp.topology_changed();
+    next.record_edit(mesh, Vec::new(), [], [], [])?;
     Ok((Some(next), report))
 }
 

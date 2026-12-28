@@ -155,6 +155,7 @@ pub fn repair_mesh(
     mesh: &Mesh,
     options: RepairOptions,
 ) -> Result<(Option<Mesh>, RepairReport), Fault> {
+    mesh.verify_pages()?;
     let vertex_count = mesh.columns.positions[0].len();
     let source_faces: Vec<u32> = mesh.faces().iter()?.collect();
     let source_vertices: Vec<u32> = mesh.vertices().iter()?.collect();
@@ -443,6 +444,24 @@ pub fn repair_mesh(
         output_vertices,
         removed_vertices,
     };
+    if changed {
+        let invalid = report
+            .welds
+            .iter()
+            .flat_map(|w| [w.first, w.second, w.output])
+            .chain(report.split_vertices.iter().copied());
+        final_mesh.record_edit(
+            mesh,
+            Vec::new(),
+            invalid,
+            report.removed_duplicate_faces.iter().flatten().copied(),
+            report
+                .welds
+                .iter()
+                .flat_map(|w| [w.first, w.second])
+                .map(|v| (v, vertex_union.root_const(v))),
+        )?;
+    }
     Ok((changed.then_some(final_mesh), report))
 }
 

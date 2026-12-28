@@ -11,7 +11,7 @@ use crate::{
     mesh_diagnostics::{self, intersection},
     selection::{Domain, FrozenSelection},
 };
-use energon_core::transaction::Asset;
+
 use geometry::*;
 use std::collections::{HashMap, HashSet};
 
@@ -105,6 +105,8 @@ struct Patch {
     target: f64,
     min_area: f64,
     report: Report,
+    merged: Vec<u32>,
+    invalid_faces: HashSet<u32>,
 }
 
 /// Consume the exact selection bound to this mesh. Vertex selection induces
@@ -120,6 +122,7 @@ pub fn remesh_selection(
     let faces = match selection.binding().domain {
         Domain::Face => selection.members().iter().collect(),
         Domain::Vertex => {
+            mesh.verify_pages()?;
             let ids: HashSet<_> = selection.members().iter().collect();
             let mut faces = Vec::new();
             for f in mesh.faces.iter()? {
@@ -150,11 +153,7 @@ pub fn remesh(mesh: &Mesh, faces: &[u32], target_m: f64) -> Result<(Option<Mesh>
     }
     // Include importer caches and masks even on no-ops. Copying a reference
     // into a fresh mesh is not evidence that its cold payload is readable.
-    let mut pages = HashSet::new();
-    mesh.collect_pages(&mut pages);
-    for page in pages {
-        page.verify()?;
-    }
+    mesh.verify_pages()?;
     let mut selected = vec![false; nf];
     for &id in faces {
         let flag = selected.get_mut(id as usize).ok_or(Fault::InvalidField)?;

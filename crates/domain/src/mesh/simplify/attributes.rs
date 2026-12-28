@@ -152,6 +152,7 @@ impl Attributes {
         [i, j]: [usize; 2],
         pos: &[Point],
         p: Point,
+        incident: [([Point; 3], [usize; 3]); 2],
     ) -> Option<Sample> {
         let [a, b] = edge.map(|v| v as usize);
         let d = diff(pos[b], pos[a]);
@@ -171,8 +172,35 @@ impl Attributes {
             let y = col[b].to_le_bytes().map(f32::from);
             u32::from_le_bytes(lerp(x, y, t).map(|v| v.round() as u8))
         });
+        // A full-rank minimizer can leave the edge. Use the nearest
+        // interior projection on its incident chart when closer than the
+        // edge projection. Endpoints are seam-locked before this step.
+        let mut uv: Vec<_> = self.uv.iter().map(|set| lerp(set[i], set[j], t)).collect();
+        let displacement = diff(p, pos[a]);
+        let delta: Vector = std::array::from_fn(|k| displacement[k] - t * d[k]);
+        let mut best = dot(delta, delta);
+        if best > 0. && !uv.is_empty() {
+            for ([x, y, z], corners) in incident {
+                let n = super::normal([x, y, z]);
+                let den = dot(n, n);
+                let distance = dot(diff(p, x), n).powi(2) / den;
+                if distance >= best {
+                    continue;
+                }
+                let w =
+                    [[y, z], [z, x], [x, y]].map(|[r, s]| dot(super::normal([p, r, s]), n) / den);
+                if w.iter().all(|v| (0.0..=1.0).contains(v)) {
+                    best = distance;
+                    for (value, set) in uv.iter_mut().zip(&self.uv) {
+                        *value = std::array::from_fn(|k| {
+                            dot(w, corners.map(|m| f64::from(set[m][k]))) as f32
+                        });
+                    }
+                }
+            }
+        }
         Some(Sample {
-            uv: self.uv.iter().map(|set| lerp(set[i], set[j], t)).collect(),
+            uv,
             normal,
             vertex_normal,
             rgb,

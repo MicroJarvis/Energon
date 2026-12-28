@@ -159,3 +159,52 @@ fn mesh_remesh_local_history_and_rejection() {
         (c.finish(), obj)
     });
 }
+
+#[test]
+fn split_rejects_one_parent_and_preserves_order_after_obj_resort() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        assert!(fs::write(c.dir.join("in.obj"),"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv 2 0 0\nv 2 1 0\nf 1 2 3\nf 1 3 4\nf 3 2 5\nf 3 5 6\n").is_ok());
+        c.eval("load", &[("load", r#""in.obj","mesh""#.into())], "");
+        let on = ("on", r#""m1",1"#.into());
+        for (key, ids) in [("outside", "[3,2]"), ("partial", "[3,0]")] {
+            c.eval(
+                key,
+                &[on.clone(), ("select", format!(r#""face",{ids}"#))],
+                "",
+            );
+        }
+        let mut plan = vec![
+            on,
+            ("select", r#""face",[1,0]"#.into()),
+            ("mesh.remesh", "0.8".into()),
+        ];
+        plan.push(("rebind", r#""s2""#.into()));
+        reject(
+            c.eval("bad", &plan, ""),
+            "ambiguous_mapping",
+            4,
+            "rolled_back",
+        );
+        plan.pop();
+        plan.push(("rebind", r#""s1""#.into()));
+        assert_eq!(field(c.eval("ok", &plan, ""), "changed"), Some(&parse("1")));
+        assert_eq!(
+            field(
+                c.call("inspect", r#"{"topic":"select","id":"s4"}"#),
+                "members"
+            ),
+            Some(&parse("[5,4]"))
+        );
+        let next = [
+            ("on", r#""m1",2"#.into()),
+            ("use", r#""s4""#.into()),
+            ("mesh.remesh", "0.8".into()),
+        ];
+        assert_eq!(
+            field(c.eval("consume", &next, ""), "changed"),
+            Some(&parse("1"))
+        );
+        c.finish()
+    });
+}

@@ -123,6 +123,7 @@ impl Patch {
                 self.marks.insert([x, v], flags);
                 self.marks.insert([v, y], flags);
             }
+            self.invalid_faces.insert(f.parent as u32);
             self.replace(row, children[i][0]);
             self.replace(self.faces.len(), children[i][1]);
         }
@@ -218,6 +219,7 @@ impl Patch {
         if !planar {
             self.protect_creases(edits.into_iter().map(|(_, f)| f));
         }
+        self.merged.extend([a as u32, b as u32]);
         self.vertices[a].live = false;
         self.report.collapses += 1;
         true
@@ -286,6 +288,7 @@ impl Patch {
         {
             return Ok(false);
         }
+        self.merged.extend([a as u32, b as u32]);
         self.vertices[a].live = false;
         self.report.collapses += 1;
         Ok(true)
@@ -399,6 +402,8 @@ impl Patch {
             && self.valid(r, left)
             && (planar || self.swept([a, b, c, d], &[i, j]))
         {
+            self.invalid_faces
+                .extend([l.parent as u32, r.parent as u32]);
             self.replace(i, left);
             self.replace(j, right);
             if !planar {
