@@ -1,12 +1,12 @@
 //! M0 planning capabilities. A signature is positional and exact.
 //! The registry describes accepted plans, not installed execution backends.
-pub const VERSION: &str = "1.1";
+pub const VERSION: &str = "1.2";
 pub const MAX_STEPS: usize = 64;
 /// Decimal places after removing trailing zeroes, for ratios in [0, 1].
 pub const RATIO_PLACES: u32 = 18;
 pub const TOOLS: [&str; 4] = ["inspect", "eval", "tx", "output"];
 pub const MESH_HEALTH: &str = "mesh.health";
-pub const CAPABILITIES: [&str; 8] = [
+pub const CAPABILITIES: [&str; 9] = [
     "eval.output",
     "gs.floaters",
     "gs.crop_world_box",
@@ -15,6 +15,7 @@ pub const CAPABILITIES: [&str; 8] = [
     "mesh.clip_box",
     "obj-bundle-v1",
     "mesh.repair",
+    "mesh.simplify",
 ];
 
 /// Read-only inspection topics do not add operations to the edit grammar.

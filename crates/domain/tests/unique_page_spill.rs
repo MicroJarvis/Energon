@@ -532,6 +532,11 @@ fn cold_mesh_diagnostics_and_both_exporters_retain_page_errors() {
                 fs::write(&file, &original[..PAGE_BYTES - 1]).unwrap()
             }
             assert_eq!(diagnose(&mesh), Err(ContractError::Storage(error)));
+            for target in [1, 2] {
+                assert!(
+                    matches!(energon_domain::mesh_simplify::simplify(&mesh,target,None),Err(Fault::Storage(e)) if e==error)
+                );
+            }
             assert!(matches!(
                 energon_domain::mesh_repair::repair_mesh(&mesh, Default::default()),
                 Err(Fault::Storage(e)) if e == error

@@ -61,7 +61,7 @@ pub use glb::{
 };
 pub use mesh::{
     Material, MaterialLibrary, Mesh, MeshColumns, MeshNode, MeshNodes, NO_MATERIAL, TextureRef,
-    WeldBlock, WeldIndex, clip as mesh_clip, repair as mesh_repair,
+    WeldBlock, WeldIndex, clip as mesh_clip, repair as mesh_repair, simplify as mesh_simplify,
 };
 pub use obj::{
     MeshObjError, ObjNames, ObjProblem, read_mesh_obj_bytes, read_mesh_obj_reader,

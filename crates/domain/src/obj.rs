@@ -235,6 +235,20 @@ impl Source {
 // Topology edits retain original decimal tables and name declarations.
 // Only the live corner references are rebuilt in the new face order.
 impl Source {
+    // A collapsed smooth fan uses one surviving pair of source IDs.
+    pub(crate) fn set_corner_refs(
+        &mut self,
+        corner: usize,
+        (uv, normal): (Option<u32>, Option<u32>),
+    ) -> std::result::Result<(), StorageError> {
+        for (ids, value) in [(&mut self.vt, uv), (&mut self.vn, normal)] {
+            if let Some(ids) = ids {
+                ids.set(corner, value.ok_or(StorageError::OutOfBounds)?)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn reset_corners(&mut self) {
         for ids in [&mut self.vt, &mut self.vn].into_iter().flatten() {
             *ids = Column::default();

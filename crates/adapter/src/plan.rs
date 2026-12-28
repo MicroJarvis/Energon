@@ -274,6 +274,9 @@ fn predicate(domain: Domain, s: &str) -> Check<Argument> {
             ratio(n)?;
             finite(n)?
         }
+        "row" if domain == Domain::Face => {
+            literal.parse::<u32>().map(f64::from).map_err(|_| BadArgs)?
+        }
         "x" | "y" | "z" => explicit_metres(literal)?,
         _ => return Err(BadArgs),
     };

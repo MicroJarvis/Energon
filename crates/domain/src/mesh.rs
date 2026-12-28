@@ -2,6 +2,7 @@ mod attributes;
 pub mod clip;
 pub(crate) mod frame;
 pub mod repair;
+pub mod simplify;
 mod weld;
 
 pub use attributes::{Material, MaterialLibrary, MeshNode, MeshNodes, NO_MATERIAL, TextureRef};
