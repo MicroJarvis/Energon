@@ -135,6 +135,7 @@ impl Patch {
             source: (*mesh.source).clone(),
             surface,
             cover: None,
+            reference: None,
             normals,
             target,
             min_area: 2e-12 * diag * diag,
@@ -144,7 +145,15 @@ impl Patch {
     }
 
     pub(super) fn sample(&self, f: Face, weights: Point) -> Result<Corner, Fault> {
-        let data = f.corners.map(|i| &self.corners[i]);
+        Self::sample_corner(&self.corners, f, weights)
+    }
+
+    pub(super) fn sample_corner(
+        corners: &[Corner],
+        f: Face,
+        weights: Point,
+    ) -> Result<Corner, Fault> {
+        let data = f.corners.map(|i| &corners[i]);
         let uv = (0..data[0].uv.len())
             .map(|k| blend(data.map(|c| c.uv[k]), weights))
             .collect();
@@ -160,7 +169,16 @@ impl Patch {
         weights: Point,
         point: Point,
     ) -> Result<Vertex, Fault> {
-        let v = f.ids.map(|i| &self.vertices[i]);
+        Self::interpolate(&self.vertices, f, weights, point)
+    }
+
+    pub(super) fn interpolate(
+        vertices: &[Vertex],
+        f: Face,
+        weights: Point,
+        point: Point,
+    ) -> Result<Vertex, Fault> {
+        let v = f.ids.map(|i| &vertices[i]);
         let rgb = if let [Some(a), Some(b), Some(c)] = v.map(|v| v.rgb) {
             Some(std::array::from_fn(|k| {
                 dot([a, b, c].map(|p| p[k] as f64), weights).round() as u8

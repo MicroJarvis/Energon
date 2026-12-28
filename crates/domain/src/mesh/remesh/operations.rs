@@ -240,70 +240,117 @@ impl Patch {
         if !self.link(a, b, [left.ids[2], right.ids[2]]) {
             return Ok(false);
         }
-        let p = rounded(scale(add(self.point(a), self.point(b)), 0.5));
-        let Some(n) = unit(area(self.points(left))) else {
+        let Some(n) = unit(add(area(self.points(left)), area(self.points(right)))) else {
             return Ok(false);
         };
-        if !self.planar(left, p) {
-            return Ok(false);
-        }
         let mut edits = Vec::new();
-        let row = self.corners.len();
+        let mut planar = true;
         for (from, to) in [(a, b), (b, a)] {
             for &i in &self.vertices[from].fan {
                 let Some(f) = self.faces[i].at(from) else {
                     return Ok(false);
                 };
-                if !f.selected || !self.planar(left, self.point(f.ids[1])) {
+                if !f.selected {
                     return Ok(false);
                 }
-                if f.ids.contains(&to) {
-                    if from == a {
-                        edits.push((i, Face { live: false, ..f }));
-                    }
-                } else {
-                    let [_, x, y] = f.ids;
-                    if [x, y]
-                        .iter()
-                        .any(|&v| norm(sub(self.point(v), p)) > self.high())
-                    {
-                        return Ok(false);
-                    }
-                    edits.push((
-                        i,
-                        Face {
-                            ids: [b, x, y],
-                            corners: [row, f.corners[1], f.corners[2]],
-                            ..f
-                        },
-                    ));
+                planar &= self.planar(left, self.point(f.ids[1]));
+                let live = !f.ids.contains(&to);
+                if live || from == a {
+                    edits.push((i, Face { live, ..f }));
                 }
             }
         }
-        if !self.clear(a, p, n) || !self.clear(b, p, n) {
+        let mid = scale(add(self.point(a), self.point(b)), 0.5);
+        let (corner, attrs) = if planar && self.planar(left, rounded(mid)) {
+            let w = [0.5, 0.5, 0.];
+            (
+                self.sample(left, w)?,
+                self.sample_vertex(left, w, rounded(mid))?,
+            )
+        } else {
+            planar = false;
+            let Some(projected) = self.project(left.parent, mid, n)? else {
+                return Ok(false);
+            };
+            projected
+        };
+        let q = attrs.point;
+        if edits.iter().any(|(_, f)| {
+            f.live
+                && f.ids[1..]
+                    .iter()
+                    .any(|&v| norm(sub(self.point(v), q)) > self.high())
+        }) || !self.clear(a, q, n)
+            || !self.clear(b, q, n)
+            || !self.relocate(b, edits, n, planar, corner, attrs)
+        {
             return Ok(false);
-        }
-        let w = [0.5, 0.5, 0.];
-        let corner = self.sample(left, w)?;
-        let attrs = self.sample_vertex(left, w, p)?;
-        let old = self.point(b);
-        self.corners.push(corner);
-        self.vertices[b].point = p;
-        if !edits.iter().all(|&(i, new)| {
-            !new.live || (self.valid(self.faces[i], new) && dot(area(self.points(new)), n) > 0.)
-        }) {
-            self.vertices[b].point = old;
-            self.corners.pop();
-            return Ok(false);
-        }
-        self.vertices[b].normal = attrs.normal;
-        self.vertices[b].rgb = attrs.rgb;
-        for (i, f) in edits {
-            self.replace(i, f);
         }
         self.vertices[a].live = false;
         self.report.collapses += 1;
         Ok(true)
+    }
+
+    // Edits are rotated so the moving endpoint comes first. The two
+    // disappearing faces of a contraction occur exactly once, flagged dead.
+    // Validate against unmodified old positions and attributes using a
+    // temporary vertex. Neither the live fans nor BVH see the proposal.
+    fn relocate(
+        &mut self,
+        keep: usize,
+        mut edits: Vec<(usize, Face)>,
+        n: Point,
+        planar: bool,
+        corner: Corner,
+        attrs: Vertex,
+    ) -> bool {
+        let tip = self.vertices.len();
+        let row = self.corners.len();
+        let q = attrs.point;
+        let normal = attrs.normal;
+        let rgb = attrs.rgb;
+        self.vertices.push(attrs);
+        self.corners.push(corner);
+        let safe = (planar || self.swept_disk(&edits, keep, tip, n))
+            && edits.iter().all(|&(_, old)| {
+                if !old.live {
+                    return true;
+                }
+                let mut new = old;
+                new.ids[0] = tip;
+                new.corners[0] = row;
+                dot(area(self.points(new)), n) > 0. && self.valid(old, new)
+            });
+        self.vertices.pop();
+        let Some(value) = self.corners.pop() else {
+            return false;
+        };
+        if !safe {
+            return false;
+        }
+        let v = &mut self.vertices[keep];
+        v.point = q;
+        v.normal = normal;
+        v.rgb = rgb;
+        for (i, f) in &mut edits {
+            // Each live corner belongs to one endpoint. Reuse its slot
+            // across rounds, including corners shared by split children.
+            if f.live {
+                self.corners[f.corners[0]].clone_from(&value);
+            }
+            if f.live && f.ids[0] == keep {
+                self.refit(*i, *f);
+            } else {
+                if f.live {
+                    f.ids[0] = keep;
+                }
+                self.replace(*i, *f);
+            }
+        }
+        if !planar {
+            self.protect_creases(edits.into_iter().map(|(_, f)| f));
+        }
+        true
     }
 
     fn flip(&mut self, e @ [a, b]: Edge) {
@@ -379,9 +426,11 @@ impl Patch {
         let mut normal = [0.; 3];
         let mut sum = [0.; 3];
         let mut weight = 0.;
+        let mut planar = true;
         for &(_, f) in &fan {
             let pts @ [_, x, y] = self.points(f);
-            if !f.selected || !self.planar(first, x) {
+            planar &= self.planar(first, x);
+            if !f.selected {
                 return Ok(());
             }
             let n = area(pts);
@@ -393,48 +442,48 @@ impl Patch {
         let Some(n) = unit(normal) else { return Ok(()) };
         let offset = scale(sum, 1. / weight);
         let tangent = sub(offset, scale(n, dot(n, offset)));
-        let q = rounded(add(p, scale(tangent, 0.6)));
-        if norm(sub(q, p)) < self.target * 1e-4 || !self.planar(first, q) {
+        let proposal = add(p, scale(tangent, 0.6));
+        if norm(sub(proposal, p)) < self.target * 1e-4 {
             return Ok(());
         }
+        let (corner, attrs) = if planar && self.planar(first, rounded(proposal)) {
+            let q = rounded(proposal);
+            let Some((sample, w)) = fan
+                .iter()
+                .find_map(|&(_, f)| barycentric(self.points(f), q).map(|w| (f, w)))
+            else {
+                return Ok(());
+            };
+            (self.sample(sample, w)?, self.sample_vertex(sample, w, q)?)
+        } else {
+            planar = false;
+            let Some(projected) = self.project(first.parent, proposal, n)? else {
+                return Ok(());
+            };
+            projected
+        };
+        let q = attrs.point;
         let bad = |pos: Point| {
             fan.iter()
                 .filter(|(_, f)| !self.in_range(norm(sub(pos, self.point(f.ids[1])))))
                 .count()
         };
-        if bad(q) > bad(p) || !self.clear(v, q, n) {
+        // Reprojection must not trade a short edge for an overlong one.
+        if !planar
+            && fan.iter().any(|(_, f)| {
+                let x = self.point(f.ids[1]);
+                norm(sub(q, x)) > self.high() && norm(sub(p, x)) <= self.high()
+            })
+        {
             return Ok(());
         }
-        let Some((sample, w)) = fan
-            .iter()
-            .find_map(|&(_, f)| barycentric(self.points(f), q).map(|w| (f, w)))
-        else {
-            return Ok(());
-        };
-        let value = self.sample(sample, w)?;
-        let attrs = self.sample_vertex(sample, w, q)?;
-        let row = self.corners.len();
-        self.corners.push(value);
-        self.vertices[v].point = q;
-        let valid = fan.iter().all(|&(_, f)| {
-            let mut new = f;
-            new.corners[0] = row;
-            self.valid(f, new) && dot(area(self.points(new)), n) > 0.
-        });
-        let Some(value) = self.corners.pop() else {
-            return Err(Fault::InvalidField);
-        };
-        if !valid {
-            self.vertices[v].point = p;
-            return Ok(());
+        if norm(sub(q, p)) >= self.target * 1e-4
+            && bad(q) <= bad(p)
+            && self.clear(v, q, n)
+            && self.relocate(v, fan, n, planar, corner, attrs)
+        {
+            self.report.moves += 1;
         }
-        for (i, f) in fan {
-            self.refit(i, f);
-            self.corners[f.corners[0]] = value.clone();
-        }
-        self.vertices[v].normal = attrs.normal;
-        self.vertices[v].rgb = attrs.rgb;
-        self.report.moves += 1;
         Ok(())
     }
 }

@@ -395,3 +395,6 @@ fn equal_obj_uv_values_with_distinct_indices_stay_split() -> Result<(), String> 
     assert_eq!((vt.len(), vn.len()), (2, 1));
     Ok(())
 }
+
+#[path = "mesh_remesh/curved.rs"]
+mod curved;

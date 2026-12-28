@@ -3,6 +3,7 @@
 mod attributes;
 mod geometry;
 mod operations;
+mod reference;
 
 use super::{Mesh, MeshSource};
 use crate::{
@@ -100,6 +101,7 @@ struct Patch {
     surface: intersection::Tree,
     cover: Option<intersection::Cover>,
     normals: Vec<Point>,
+    reference: Option<reference::Reference>,
     target: f64,
     min_area: f64,
     report: Report,
@@ -163,6 +165,9 @@ pub fn remesh(mesh: &Mesh, faces: &[u32], target_m: f64) -> Result<(Option<Mesh>
     }
     let mut patch = Patch::load(mesh, selected, target_m)?;
     patch.features(mesh)?;
+    if patch.cover.is_some() {
+        patch.reference = Some(reference::Reference::freeze(&patch));
+    }
     for _ in 0..ROUNDS {
         let before = patch.report.changed();
         patch.round()?;

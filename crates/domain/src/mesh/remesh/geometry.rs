@@ -166,6 +166,62 @@ impl Patch {
         }
         (angle - std::f64::consts::TAU).abs() < 1e-8
     }
+    // In projection along n the unchanged outer cycle must wind once about
+    // the new tip, with every sector positive. Hence the boundary is simple.
+    // The old and intermediate triangulations of the disk have degree one
+    // there as well, provided no projected area changes sign.
+    pub(super) fn swept_disk(
+        &self,
+        edits: &[(usize, Face)],
+        keep: usize,
+        tip: usize,
+        n: Point,
+    ) -> bool {
+        let q = self.point(tip);
+        let removed: Vec<_> = edits.iter().map(|&(i, _)| i).collect();
+        let mut sectors = Vec::new();
+        for &(_, f) in edits {
+            let [p, x, y] = self.points(f);
+            let Some(m) = unit(area([p, x, y])) else {
+                return false;
+            };
+            if dot(m, n) < 0.9
+                || !self.clear_path(p, q, m)
+                || !self.swept([f.ids[0], f.ids[1], f.ids[2], tip], &removed)
+            {
+                return false;
+            }
+            if f.live {
+                let u = sub(x, q);
+                let v = sub(y, q);
+                let cross = cross(u, v);
+                if unit(cross).is_none_or(|m| dot(m, n) < 0.9) {
+                    return false;
+                }
+                sectors.push((
+                    f.ids,
+                    dot(cross, n).atan2(dot(u, v) - dot(u, n) * dot(v, n)),
+                ));
+            } else {
+                // Both endpoints move. After factoring out (1-t) from
+                // the shrinking edge, signed area is affine in t.
+                let limit = if f.ids[1] == keep {
+                    cross(sub(x, p), sub(y, q))
+                } else {
+                    cross(sub(x, q), sub(y, p))
+                };
+                if unit(limit).is_none_or(|m| dot(m, n) < 0.9)
+                    || !self.clear_path(self.point(keep), q, m)
+                {
+                    return false;
+                }
+            }
+        }
+        sectors.sort_unstable_by_key(|(ids, _)| *ids);
+        let angle: f64 = sectors.iter().map(|(_, theta)| theta).sum();
+        (angle - std::f64::consts::TAU).abs() < 1e-8
+    }
+
     pub(super) fn valid(&self, old: Face, new: Face) -> bool {
         let p = self.points(new.canonical());
         let n = area(p);
@@ -179,10 +235,11 @@ impl Patch {
         if (0..3).any(|i| size < 0.08715574274765817 * lengths[i] * lengths[(i + 1) % 3]) {
             return false;
         }
-        (0..self.corners[old.corners[0]].uv.len()).all(|k| {
-            let orientation = |f: Face| uv_sign(f.corners.map(|c| self.corners[c].uv[k]));
-            orientation(old) == orientation(new)
-        })
+        self.follows_surface(new)
+            && (0..self.corners[old.corners[0]].uv.len()).all(|k| {
+                let orientation = |f: Face| uv_sign(f.corners.map(|c| self.corners[c].uv[k]));
+                orientation(old) == orientation(new)
+            })
     }
 }
 
