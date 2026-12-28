@@ -228,6 +228,29 @@ g1@7 | use("s1") | assert("fraction","<=",0.05) | delete()
 | 度量和回读 | measure、assert、when、roundtrip(format,profile)。roundtrip 在隔离区编解码后比对工作快照，无公开文件。外部写文件仅允许 output。 |
 | 可选受限解码 | spec --topic select --gbnf 或 inspect 的 q.format=gbnf 由注册表生成当前子集语法，限制命令、常量和参数形状。未支持的客户端用普通 JSON。版本、单位、成员关系仍由执行器验证。 |
 
+### 静态 GLB 文件交换（M1-I2）
+
+CLI 使用逐行 JSON。下面在新会话载入网格，沿世界 X 轴平移 1 米并导出，随后撤销和重做。第一条的 `p` 也可以写成 `"load(\"in.glb\",\"mesh\")"`，第二条也可用 `[{"op":"on","args":["m1",1]},{"op":"move_x","args":[1]}]`。MCP 通过 `tools/call` 传同一组参数，读取 `result.structuredContent` 和 `result.isError`。
+
+```jsonl
+{"session":"s","tool":"eval","args":{"key":"open","p":[{"op":"load","args":["in.glb","mesh"]}]}}
+{"session":"s","tool":"eval","args":{"key":"move","p":"on(\"m1\",1)|move_x(1)","output":{"key":"save","kind":"export","q":{"path":"edited.glb","verify":"mesh-v1"}}}}
+{"session":"s","tool":"tx","args":{"key":"back","action":"undo","head":"t1"}}
+{"session":"s","tool":"tx","args":{"key":"again","action":"redo","head":"t2"}}
+{"session":"s","tool":"output","args":{"key":"check","kind":"export","scene_rev":3,"at":{"m1":4},"q":{"path":"redo.glb","verify":"mesh-v1"}}}
+```
+
+实际调用用回执里的版本和事务头。载入本身只建立初始场景。单独导出初始网格用 `scene_rev=0` 和 `at={"m1":1}`。CLI 的 `tool`、`args` 对应 MCP 的 `params.name`、`params.arguments`，例如新进程重开时发送
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"session":"r","name":"eval","arguments":{"key":"read","p":"load(\"edited.glb\",\"mesh\")"}}}
+```
+
+- 小写 `.glb` 配合 `mesh` 和 `mesh-v1`。读取 glTF 2.0 JSON 与单个内嵌 BIN，按 I1 的单网格实例模型载入一棵或多棵树。若声明场景，须为覆盖全部根的单场景。无节点和场景时补一个单位节点。局部 TRS 使用 XYZW 四元数和 T·R·S，矩阵为列主序。编辑使用带精度偏移的世界米制坐标，法线用逆转置，反射时一同调整角序。导出保留局部矩阵及父子关系，位置和法线恢复到网格局部空间。
+- 支持一个或多个 TRIANGLES 图元（默认 mode 4），可省略索引，或用无符号 8、16、32 位索引。POSITION 必须为带 min 和 max 的 float VEC3。可选单位 NORMAL 和单套 TEXCOORD_0，所有图元的属性种类须一致。UV 可用 float 或归一化无符号 8、16 位。支持对齐的偏移和交错步幅。写出按连续材质分段，按顶点和逐角 UV、法线拆点。保留面序与角属性，顶点编号、未引用顶点、原始图元分段、JSON extras 和编码布局不保证保留。
+- 支持基础色贴图、材质因子、采样器及共享引用。PNG、JPEG 必须嵌在 bufferView 中。产品检查 MIME 和文件容器结构，原样保存编码数据，不解压像素。禁止 URI，含 data URI。拒绝动画、蒙皮、形变目标或权重、非三角模式、稀疏访问器、扩展声明（含 Draco、Meshopt）、相机、多实例、奇异或剪切局部变换、额外顶点属性和其他贴图槽。
+- 载入遇不支持的能力返回 `unsupported`，结构、越界或引用错误返回 `bad_args`，GLB 解码原因见 `detail`。失败批次为 `scene=aborted`、`changed=0`，不产生子输出。独立输出只读已固定的版本，无法保留的属性在暂存前拒绝。成功要求 `file=published`、`staged_readback=passed`、`readback=passed`。已存在目标返回 `io_failed` 并保留原文件。若编辑已提交而子输出失败，沿用下文的仅重试输出规则。
+
 ### GBNF 固定任务子集示例
 
 ```gbnf

@@ -320,7 +320,7 @@ fn original(columns: &[Column<f32>; 3], row: usize) -> [f32; 3] {
         .map(|c| c.get(row).expect("aligned source column"))
 }
 
-fn source_position(mesh: &Mesh, id: u32) -> Result<[f32; 3]> {
+pub(crate) fn source_position(mesh: &Mesh, id: u32) -> Result<[f32; 3]> {
     let row = id as usize;
     let current = finite(mesh.position(id).expect("active vertex"), XYZ, row)?;
     let Some(positions) = &mesh.source.positions else {

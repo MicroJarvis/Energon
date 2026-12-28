@@ -145,6 +145,7 @@ impl Mesh {
             return Err(Fault::InvalidField);
         }
         self.columns.face_materials = Some(ids);
+        self.glb_resources = None;
         self.materials = Some(Arc::new(library));
         self.stamp.edit();
         Ok(())
@@ -152,6 +153,11 @@ impl Mesh {
 
     pub fn materials(&self) -> Option<&MaterialLibrary> {
         self.materials.as_deref()
+    }
+
+    /// Embedded image payloads in glTF image index order.
+    pub fn texture_bytes(&self) -> Option<&[Vec<u8>]> {
+        self.glb_resources.as_ref().map(|r| r.images.as_slice())
     }
 
     pub fn face_material(&self, face: u32) -> Result<Option<u32>, StorageError> {

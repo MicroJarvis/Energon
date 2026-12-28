@@ -7,9 +7,11 @@ use crate::{
     coord::{dot3, normalize3},
     gaussian_ply::GaussianImport,
     mesh::frame::{affine_difference, length},
-    parse_ply_header, read_gaussian_ply_bytes, read_mesh_obj_bytes, read_mesh_ply_bytes,
+    parse_ply_header, read_gaussian_ply_bytes, read_mesh_glb_bytes, read_mesh_obj_bytes,
+    read_mesh_ply_bytes,
     spz::decode_spz,
-    write_gaussian_ply_document_bytes, write_mesh_obj_bytes, write_mesh_ply_bytes, write_spz_bytes,
+    write_gaussian_ply_document_bytes, write_mesh_glb_bytes, write_mesh_obj_bytes,
+    write_mesh_ply_bytes, write_spz_bytes,
 };
 use energon_core::{Handle, transaction::Root};
 use std::collections::HashMap;
@@ -17,6 +19,7 @@ use std::collections::HashMap;
 enum Expected<'a> {
     MeshPly(&'a Mesh),
     MeshObj(&'a Mesh),
+    MeshGlb(&'a Mesh),
     GaussianPly(&'a Gaussians, &'a GaussianImport),
     GaussianSpz(&'a Gaussians),
 }
@@ -49,6 +52,10 @@ impl<'a> Manifest<'a> {
             (Object::Mesh(m), Format::MeshObj) => (
                 write_mesh_obj_bytes(m).map_err(unsupported)?,
                 Expected::MeshObj(m),
+            ),
+            (Object::Mesh(m), Format::MeshGlb) => (
+                write_mesh_glb_bytes(m).map_err(unsupported)?,
+                Expected::MeshGlb(m),
             ),
             (Object::Gaussians(g), Format::GaussianPly(source)) => {
                 let import = source.import_for(g).ok_or(Cause::BadArgs)?;
@@ -96,6 +103,16 @@ impl<'a> Manifest<'a> {
                 let live = read_mesh_obj_bytes(actual, mesh.source_transform())
                     .map_err(|_| Mismatch("OBJ"))?;
                 check_mesh(mesh, &live)?;
+            }
+            Expected::MeshGlb(mesh) => {
+                let live = read_mesh_glb_bytes(actual).map_err(|_| Mismatch("GLB"))?;
+                check_mesh_glb(mesh, &live)?;
+                if Some(mesh.nodes().unwrap_or(&crate::glb::default_nodes())) != live.nodes()
+                    || mesh.materials() != live.materials()
+                    || mesh.glb_resources != live.glb_resources
+                {
+                    return Err(Mismatch("GLB metadata"));
+                }
             }
             Expected::GaussianPly(g, import) => {
                 // No frame override: require the exported header to stand on its own.
@@ -235,6 +252,51 @@ fn check_mesh(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
                 {
                     return Err(Mismatch("UV or seam"));
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_mesh_glb(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
+    use Cause::Mismatch;
+    if src.faces().iter().count() != live.faces().iter().count()
+        || src.columns().uv_sets.len() != live.columns().uv_sets.len()
+        || (src.columns().corner_normals.is_some() || src.columns().vertex_normals.is_some())
+            != live.columns().corner_normals.is_some()
+    {
+        return Err(Mismatch("GLB layout"));
+    }
+    let tolerance = 1e-6 * live.source.diagonal_m;
+    for (sf, lf) in src.faces().iter().zip(live.faces().iter()) {
+        if src.face_material(sf) != live.face_material(lf) {
+            return Err(Mismatch("GLB material partition"));
+        }
+        for i in 0..3 {
+            let sc = sf * 3 + i;
+            let lc = lf * 3 + i;
+            let sp = src.position(src.corner_vertex(sc)?)?;
+            let lp = live.position(live.corner_vertex(lc)?)?;
+            let distance = length(affine_difference(
+                Mat3::IDENTITY,
+                sp.map(f64::from),
+                lp.map(f64::from),
+                src.source_transform().origin_shift(),
+                live.source_transform().origin_shift(),
+            ));
+            if !distance.is_finite() || distance > tolerance {
+                return Err(Mismatch("GLB position"));
+            }
+            if !src.columns().uv_sets.is_empty()
+                && src.corner_uv(0, sc)? != live.corner_uv(0, lc)?
+            {
+                return Err(Mismatch("GLB UV"));
+            }
+            let normal = src
+                .corner_normal(sc)?
+                .or(src.vertex_normal(src.corner_vertex(sc)?)?);
+            if !normal_matches(normal, live.corner_normal(lc)?) {
+                return Err(Mismatch("GLB normal"));
             }
         }
     }

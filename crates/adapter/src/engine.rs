@@ -56,6 +56,33 @@ struct Receipt {
     body: String,
 }
 
+struct LoadFailure {
+    code: &'static str,
+    detail: Option<String>,
+    step: usize,
+}
+
+impl From<&'static str> for LoadFailure {
+    fn from(code: &'static str) -> Self {
+        Self {
+            code,
+            detail: None,
+            step: 1,
+        }
+    }
+}
+
+impl LoadFailure {
+    fn receipt(self) -> String {
+        let mut body = error_receipt(self.code, self.step);
+        if let Some(detail) = self.detail {
+            body.pop();
+            body.push_str(&format!(r#","detail":{}}}"#, quote(&detail)));
+        }
+        body
+    }
+}
+
 struct Loaded {
     store: SceneStore,
     object: String,
@@ -489,7 +516,7 @@ impl Dispatcher {
         let loaded = if self.store.is_none() {
             match self.load_assets(&plan) {
                 Ok(loaded) => Some(loaded),
-                Err(code) => return error_receipt(code, 1),
+                Err(error) => return error.receipt(),
             }
         } else {
             None
@@ -974,7 +1001,7 @@ impl Dispatcher {
         clips.attach(combine(self.status_body(status, 1), result))
     }
 
-    fn load_asset(&self, path: &str, kind: Kind, world: bool) -> Result<Loaded, &'static str> {
+    fn load_asset(&self, path: &str, kind: Kind, world: bool) -> Result<Loaded, LoadFailure> {
         let path = Path::new(path);
         let mut scene = Scene::default();
         let mut gaussian_doc = None;
@@ -985,6 +1012,16 @@ impl Dispatcher {
                 let mesh = if path.extension().and_then(|ext| ext.to_str()) == Some("obj") {
                     energon_domain::read_mesh_obj_bytes(&bytes, &SourceTransform::identity())
                         .map_err(|_| "bad_args")?
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some("glb") {
+                    energon_domain::read_mesh_glb_bytes(&bytes).map_err(|e| LoadFailure {
+                        code: if matches!(e, energon_domain::GlbIoError::Unsupported(_)) {
+                            "unsupported"
+                        } else {
+                            "bad_args"
+                        },
+                        detail: Some(e.to_string()),
+                        step: 1,
+                    })?
                 } else {
                     energon_domain::read_mesh_ply_bytes(&bytes, &SourceTransform::identity())
                         .map_err(|_| "bad_args")?
@@ -995,6 +1032,9 @@ impl Dispatcher {
                     .map_err(|_| "resource_limit")?
             }
             Kind::Gaussian => {
+                if path.extension().and_then(|ext| ext.to_str()) == Some("glb") {
+                    return Err("unsupported".into());
+                }
                 if path.extension().and_then(|ext| ext.to_str()) == Some("spz") {
                     let gaussians = energon_domain::read_spz_path(path).map_err(|e| match e {
                         energon_domain::SpzError::Io(_) => "io_failed",
@@ -1043,7 +1083,7 @@ impl Dispatcher {
         })
     }
 
-    fn load_assets(&self, plan: &plan::Plan) -> Result<Loaded, &'static str> {
+    fn load_assets(&self, plan: &plan::Plan) -> Result<Loaded, LoadFailure> {
         let mut scene = Scene::default();
         let mut objects = Vec::new();
         let mut load_names = BTreeMap::new();
@@ -1055,9 +1095,14 @@ impl Dispatcher {
                 break;
             }
             let [A::Text(path), A::Asset(kind), ..] = step.args.as_slice() else {
-                return Err("bad_args");
+                return Err("bad_args".into());
             };
-            let one = self.load_asset(path, *kind, world)?;
+            let one = self
+                .load_asset(path, *kind, world)
+                .map_err(|e| LoadFailure {
+                    step: index + 1,
+                    ..e
+                })?;
             let root = one.store.snapshot();
             let handle = root
                 .state()
@@ -1082,7 +1127,7 @@ impl Dispatcher {
             load_names.insert(index, name);
         }
         if objects.is_empty() {
-            return Err("bad_args");
+            return Err("bad_args".into());
         }
         let store = SceneStore::new(scene, 0, usize::MAX, |id| Metadata {
             name: id.to_owned(),
@@ -1164,8 +1209,16 @@ impl Dispatcher {
             {
                 Format::MeshObj
             }
+            ("mesh-v1", Ok(Object::Mesh(_)))
+                if path.extension().and_then(|e| e.to_str()) == Some("glb") =>
+            {
+                Format::MeshGlb
+            }
             ("mesh-v1", Ok(Object::Mesh(_))) => Format::MeshPly,
             ("gs-v1", Ok(Object::Gaussians(_))) => {
+                if path.extension().and_then(|e| e.to_str()) == Some("glb") {
+                    return error_receipt("unsupported", 1);
+                }
                 let Some(document) = self.gaussian_docs.get(&id) else {
                     return error_receipt("bad_args", 1);
                 };

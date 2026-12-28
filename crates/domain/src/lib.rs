@@ -8,6 +8,7 @@ pub mod gaussian_floater_cleanup;
 pub mod gaussian_local_tint;
 pub mod gaussian_ply;
 mod gaussians;
+pub mod glb;
 mod mesh;
 pub mod mesh_diagnostics;
 pub mod obj;
@@ -53,6 +54,10 @@ pub use gaussian_ply::{
     write_gaussian_ply_document_writer, write_gaussian_ply_path, write_gaussian_ply_writer,
 };
 pub use gaussians::{GaussianColumns, Gaussians};
+pub use glb::{
+    GlbIoError, read_mesh_glb_bytes, read_mesh_glb_reader, write_mesh_glb_bytes,
+    write_mesh_glb_writer,
+};
 pub use mesh::{
     Material, MaterialLibrary, Mesh, MeshColumns, MeshNode, MeshNodes, NO_MATERIAL, TextureRef,
     WeldBlock, WeldIndex, clip as mesh_clip,
