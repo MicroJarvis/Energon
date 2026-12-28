@@ -6,7 +6,9 @@ use super::{Bounds, EDGES, Face, Node, build};
 use crate::{ContractError, Mesh};
 use std::{array::from_fn, cmp::Ordering};
 
+mod exact;
 mod ray;
+pub mod texels;
 
 type V = [f64; 3];
 
@@ -169,33 +171,58 @@ impl Surface {
     }
 
     // Visit the nearer subtree first, retaining equal lower bounds for ties.
-    fn visit<'a>(&'a self, i: usize, query: &Query, best: &mut Option<Hit<'a>>) {
+    fn visit<'a>(&'a self, i: usize, search: &mut impl Search<'a>) {
         let node = &self.nodes[i];
         if i + 1 == node.skip {
             for target in &self.faces[node.start..node.end] {
-                if let Some(hit) = query.hit(target)
-                    && best.as_ref().is_none_or(|old| hit.compare(old).is_lt())
-                {
-                    *best = Some(hit);
-                }
+                search.consider(target);
             }
             return;
         }
         let left = i + 1;
         let right = self.nodes[left].skip;
-        let child = |j: usize| (query.lower(self.nodes[j].bounds), j);
+        let child = |j: usize| (search.lower(self.nodes[j].bounds), j);
         let mut children = [child(left), child(right)];
         if children[1].0 < children[0].0 {
             children.swap(0, 1);
         }
         for (lower, j) in children {
-            if lower.is_finite()
-                && best
-                    .as_ref()
-                    .is_none_or(|b| lower <= b.distance * (1. + 64. * f64::EPSILON))
-            {
-                self.visit(j, query, best);
+            if lower <= search.limit() {
+                self.visit(j, search);
             }
+        }
+    }
+}
+
+// R5 only needs one witness. Chart correspondence needs every possible
+// minimizer, so it uses certified bounds in the same traversal.
+trait Search<'a> {
+    fn lower(&self, bounds: Bounds) -> f64;
+    fn limit(&self) -> f64;
+    fn consider(&mut self, target: &'a Face);
+}
+
+struct Nearest<'a> {
+    query: Query,
+    best: Option<Hit<'a>>,
+}
+impl<'a> Search<'a> for Nearest<'a> {
+    fn lower(&self, bounds: Bounds) -> f64 {
+        self.query.lower(bounds)
+    }
+    fn limit(&self) -> f64 {
+        self.best
+            .as_ref()
+            .map_or(f64::INFINITY, |b| b.distance * (1. + 64. * f64::EPSILON))
+    }
+    fn consider(&mut self, target: &'a Face) {
+        let hit = self.query.hit(target);
+        if self
+            .best
+            .as_ref()
+            .is_none_or(|old| hit.compare(old).is_lt())
+        {
+            self.best = Some(hit);
         }
     }
 }
@@ -262,7 +289,7 @@ impl Query {
         length(from_fn(|i| self.p[i] - self.p[i].clamp(lo[i], hi[i])))
     }
 
-    fn hit<'a>(&self, face: &'a Face) -> Option<Hit<'a>> {
+    fn hit<'a>(&self, face: &'a Face) -> Hit<'a> {
         let [a, b, c] = face.xyz();
         let normal = face.normal();
         let signed = dot(sub(self.p, a), normal);
@@ -288,11 +315,11 @@ impl Query {
                 }
             }
         }
-        Some(Hit {
+        Hit {
             face,
             point,
             distance: length(sub(point, self.p)),
-        })
+        }
     }
 }
 
@@ -410,6 +437,22 @@ pub fn wall(mesh: &Mesh) -> Result<Wall, ContractError> {
     Ok(r)
 }
 
+fn distribution(values: &mut [f64], max: f64) -> (f64, f64) {
+    values.sort_unstable_by(f64::total_cmp);
+    let mut sum = Sum::default();
+    // Scale before squaring to keep very small distances representable.
+
+    if max > 0. {
+        for &v in values.iter() {
+            sum.add((v / max).powi(2));
+        }
+    }
+    (
+        max * (sum.value / values.len() as f64).sqrt(),
+        values[values.len() - 1 - values.len() / 20],
+    )
+}
+
 fn summarize(
     live: usize,
     degenerate: usize,
@@ -417,20 +460,12 @@ fn summarize(
     maximum: Option<(Direction, Witness)>,
 ) -> Coverage {
     let statistics = maximum.map(|(direction, maximum)| {
-        values.sort_unstable_by(f64::total_cmp);
-        let mut sum = Sum::default();
-        // Scale before squaring to keep very small distances representable.
-        let max = maximum.distance_m;
-        if max > 0. {
-            for &v in values.iter() {
-                sum.add((v / max).powi(2));
-            }
-        }
+        let (rms_m, p95_m) = distribution(values, maximum.distance_m);
         Statistics {
             maximum,
             direction,
-            rms_m: max * (sum.value / values.len() as f64).sqrt(),
-            p95_m: values[values.len() - 1 - values.len() / 20],
+            rms_m,
+            p95_m,
         }
     });
     Coverage {
@@ -463,9 +498,9 @@ fn directed(
                     index: None,
                 });
             }
-            let mut best = None;
-            to.visit(0, &query, &mut best);
-            if let Some(hit) = best {
+            let mut nearest = Nearest { query, best: None };
+            to.visit(0, &mut nearest);
+            if let Some(hit) = nearest.best {
                 values.push(hit.distance);
                 if maximum.as_ref().is_none_or(|(old, h)| {
                     h.distance
@@ -493,6 +528,7 @@ fn directed(
 /// Equal weight per valid source face. Symmetric statistics pool both
 /// directions, with A to B winning an exact tie. P95 uses nearest rank.
 pub fn distance(a: &Mesh, b: &Mesh) -> Result<Distance, ContractError> {
+    Mesh::verify_inputs(&[a, b])?;
     let mut a = Surface::read(a)?;
     let mut b = Surface::read(b)?;
     a.index();

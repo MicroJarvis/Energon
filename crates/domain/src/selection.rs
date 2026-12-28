@@ -8,8 +8,11 @@
 //! No global "current selection", automatic re-query or domain conversion.
 
 pub(crate) mod geometry;
+mod lineage;
 mod query;
 mod rebind;
+pub use lineage::Lineage;
+pub(crate) use lineage::Transition;
 #[cfg(test)]
 mod tests;
 
@@ -105,6 +108,7 @@ pub struct Binding {
     pub domain: Domain,
     session: Option<u64>,
     data: u64,
+    splat_family: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +232,10 @@ impl<'a> SelectionIndex<'a> {
                 domain,
                 session: None,
                 data: stamp.data,
+                splat_family: match object {
+                    Object::Gaussians(g) => Some(g.family),
+                    _ => None,
+                },
             },
             screen: None,
             components: OnceCell::new(),
@@ -262,7 +270,23 @@ impl<'a> SelectionIndex<'a> {
         if !matches!(self.object, Object::Mesh(_)) {
             return Err(SelectionError::InvalidPredicate);
         }
-        let object = Object::Mesh(mesh.clone());
+        self.with_draft(Object::Mesh(mesh.clone()), query)
+    }
+    pub fn with_gaussian_draft<T>(
+        &self,
+        g: &Gaussians,
+        query: impl FnOnce(&mut SelectionIndex<'_>) -> Result<T>,
+    ) -> Result<T> {
+        if !matches!(self.object, Object::Gaussians(_)) {
+            return Err(SelectionError::InvalidPredicate);
+        }
+        self.with_draft(Object::Gaussians(g.clone()), query)
+    }
+    fn with_draft<T>(
+        &self,
+        object: Object<Mesh, Gaussians>,
+        query: impl FnOnce(&mut SelectionIndex<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut index = SelectionIndex::from_object(
             self.scene,
             self.binding.object,
@@ -409,7 +433,7 @@ impl<'a> SelectionIndex<'a> {
     }
 }
 
-fn components(mesh: &Mesh) -> Result<Vec<u32>> {
+fn components(mesh: &Mesh) -> std::result::Result<Vec<u32>, StorageError> {
     fn find(parent: &mut [u32], mut v: u32) -> u32 {
         while parent[v as usize] != v {
             parent[v as usize] = parent[parent[v as usize] as usize];

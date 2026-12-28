@@ -189,5 +189,6 @@ fn append(mesh: &Mesh, patches: &[Tri]) -> Result<Mesh, StorageError> {
         }
     }
     out.stamp.topology_changed();
+    out.record_edit(mesh, Vec::new(), [], [], [])?;
     Ok(out)
 }

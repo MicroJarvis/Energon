@@ -28,7 +28,19 @@ impl SelectionIndex<'_> {
     pub fn rebind(&self, s: &FrozenSelection) -> Result<Rebound> {
         self.check_scope(s)?;
         if self.binding.topology_rev != s.binding.topology_rev {
-            return Err(AmbiguousMapping);
+            if let Object::Mesh(mesh) = self.object {
+                let mut log = super::Lineage::default();
+                log.record(mesh);
+                return self.rebind_through(s, &log, &log);
+            }
+            if self.binding.splat_family != s.binding.splat_family {
+                return Err(AmbiguousMapping);
+            }
+            for id in s.members.iter() {
+                if !self.rows.is_active(id)? {
+                    return Err(AmbiguousMapping);
+                }
+            }
         }
         if s.screen.is_some() && s.binding != self.binding {
             return Err(StaleSelection);
@@ -106,7 +118,7 @@ impl SelectionIndex<'_> {
         Ok(self.rebound(s, members))
     }
 
-    fn rebound(&self, s: &FrozenSelection, members: Members) -> Rebound {
+    pub(super) fn rebound(&self, s: &FrozenSelection, members: Members) -> Rebound {
         Rebound {
             retained: members.len(),
             lost: 0,

@@ -223,6 +223,30 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
         Ok(mesh)
     }
 
+    /// Materialize selection inputs from the same scalar pages and deletion
+    /// masks that the transaction would publish, without changing the draft.
+    pub fn gaussians(&self) -> Result<G, Fault> {
+        let Object::Gaussians(base) = self.base.objects.get(self.id)? else {
+            return Err(Fault::InvalidField);
+        };
+        let mut g = base.clone();
+        for (&(id, field, _), patch) in &self.draft.changes.scalars {
+            if id == self.id && patch.changed() {
+                let mut patch = patch.snapshot();
+                patch.prepare(g.column(field).ok_or(Fault::InvalidField)?)?;
+                g.apply(field, patch);
+            }
+        }
+        for (&(id, _), patch) in &self.draft.changes.masks {
+            if id == self.id {
+                let mut patch = patch.snapshot();
+                patch.prepare(g.active_rows().words())?;
+                g.apply_deletions(patch);
+            }
+        }
+        Ok(g)
+    }
+
     /// Stage a topology result on the declared mesh. None preserves the
     /// current draft (including net-zero scalar edits). Reserve every new
     /// physical page before retaining it. Subsequent patches use the new IDs.

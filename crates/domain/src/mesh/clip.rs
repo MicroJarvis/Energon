@@ -49,6 +49,7 @@ impl Report {
 /// Returns no replacement for an unchanged mesh. A box retaining no
 /// triangles fails closed so an empty target cannot destroy an asset.
 pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>, Report), Fault> {
+    mesh.verify_pages()?;
     let inside = closed_box(lo, hi).map_err(|_| Fault::InvalidPlan)?;
     let shift = mesh.source_transform().origin_shift();
     let c = mesh.columns();
@@ -152,6 +153,7 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
     }
     topology::check_links(&result, &affected)?;
     output.report.vertices += output.report.new_vertices.len();
+    result.record_edit(mesh, output.report.face_sources.clone(), [], [], [])?;
     Ok((Some(result), output.report))
 }
 

@@ -267,23 +267,41 @@ impl Spill {
             // classification, verification and the final cancellation fence.
             let mut unused = Recovery::default();
             let report = history.map_or(&mut unused, |(_, report)| report);
+            // Finish the cold read set before returning an error. Both
+            // recovery counts and corruption priority must be independent
+            // of the hash iteration order, including hidden targets.
+            let mut errors = Vec::new();
             for id in verify {
                 let page = id.weak().upgrade().ok_or(StorageError::ColdIo)?;
                 if !page.hot() {
                     report.attempted += 1;
-                    page.verify()?;
-                    report.verified += 1;
+                    match page.verify() {
+                        Ok(()) => report.verified += 1,
+                        Err(e) => errors.push(e),
+                    }
                 }
             }
             let mut installs = Vec::with_capacity(cold.len());
             for page in &cold {
                 report.attempted += 1;
-                installs.push(page.stage()?);
+                match page.stage() {
+                    Ok(staged) => installs.push(staged),
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                }
                 report.verified += 1;
                 #[cfg(test)]
                 if let Some(hook) = &b.after_read {
                     hook(report.verified);
                 }
+            }
+            if let Some(error) = errors
+                .into_iter()
+                .min_by_key(|e| (*e != StorageError::ColdCorrupt, e.code()))
+            {
+                return Err(error.into());
             }
             // A failed read must not change even the disk high-water mark.
             // Once the whole batch verifies, reserve free blocks first.

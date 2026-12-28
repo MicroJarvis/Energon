@@ -48,6 +48,7 @@ pub(crate) struct MeshSource {
 
 #[derive(Clone)]
 pub struct Mesh {
+    pub(crate) transition: Option<Arc<crate::selection::Transition>>,
     pub(crate) stamp: crate::selection::Stamp,
     pub(crate) source: Arc<MeshSource>,
     columns: MeshColumns,
@@ -110,6 +111,9 @@ impl Asset for Mesh {
         self.extend_pages(pages);
     }
 
+    fn verify_pages(&self) -> Result<(), StorageError> {
+        Mesh::verify_pages(self)
+    }
     fn active_rows(&self) -> &ActiveRows {
         self.vertices()
     }
@@ -174,6 +178,7 @@ impl Mesh {
             }
         }
         Ok(Self {
+            transition: None,
             stamp: crate::selection::Stamp::new(),
             source: Arc::new(MeshSource {
                 transform: SourceTransform::identity(),
@@ -197,6 +202,25 @@ impl Mesh {
         })
     }
 
+    /// Verify all payloads (including masks and importer caches) before
+    /// topology work. Mixed faults must be independent of page hash order.
+    pub fn verify_pages(&self) -> Result<(), StorageError> {
+        Self::verify_inputs(&[self])
+    }
+    pub(crate) fn verify_inputs(inputs: &[&Mesh]) -> Result<(), StorageError> {
+        let mut pages = Vec::new();
+        for mesh in inputs {
+            mesh.extend_pages(&mut pages);
+        }
+        match pages
+            .into_iter()
+            .filter_map(|page| page.verify().err())
+            .min_by_key(|e| (*e != StorageError::ColdCorrupt, e.code()))
+        {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
     /// Positions are stored in canonical meters relative to this frame's origin shift.
     pub fn source_transform(&self) -> &SourceTransform {
         &self.source.transform

@@ -141,6 +141,8 @@ impl Patch {
             min_area: 2e-12 * diag * diag,
             marks: HashMap::new(),
             report: Report::default(),
+            merged: Vec::new(),
+            invalid_faces: HashSet::new(),
         })
     }
 
@@ -389,6 +391,13 @@ impl Patch {
         out.normals_edited |= c.corner_normals.is_some();
         out.source = Arc::new(self.source);
         out.stamp.topology_changed();
+        out.record_edit(
+            mesh,
+            self.faces.iter().map(|f| f.parent as u32).collect(),
+            self.merged,
+            self.invalid_faces,
+            [],
+        )?;
         Ok(out)
     }
 }

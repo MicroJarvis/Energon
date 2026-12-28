@@ -65,6 +65,7 @@ impl ImportedCenters {
 
 #[derive(Clone)]
 pub struct Gaussians {
+    pub(crate) family: u64,
     pub(crate) stamp: crate::selection::Stamp,
     // Unlike selection stamps, this identity survives edits and tombstones.
     pub(crate) import: Option<Arc<crate::gaussian_ply::GaussianImport>>,
@@ -152,8 +153,10 @@ impl Gaussians {
                 .chain(&columns.sh_rest),
             n,
         )?;
+        let stamp = crate::selection::Stamp::new();
         Ok(Self {
-            stamp: crate::selection::Stamp::new(),
+            family: stamp.revisions().0,
+            stamp,
             import: None,
             origin_shift: Some([0.; 3]),
             imported_centers: None,

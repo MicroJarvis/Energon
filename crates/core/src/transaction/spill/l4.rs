@@ -580,3 +580,39 @@ fn cleared_exchange_jobs_retain_failed_unlinks() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn mixed_reads_have_stable_priority_and_no_partial_install() -> Test {
+    let (s, id, dir) = fixture_with_quota(WATER + 2, 3 * PAGE_BYTES)?;
+    checked(visible(&s, id, false))?;
+    checked(s.flush_spills())?;
+    let root = s.snapshot();
+    let blocks = files(&dir)?
+        .into_iter()
+        .map(|p| fs::read(&p).map(|bytes| (p, bytes)))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(blocks.len(), 3);
+    for i in 0..3 {
+        fs::remove_file(&blocks[i].0)?;
+        fs::write(&blocks[(i + 1) % 3].0, [1])?;
+        for _ in 0..4 {
+            let error = s.undo(root.tx_id()).err().ok_or("unexpected restore")?;
+            assert_eq!(error.fault, Fault::Storage(StorageError::ColdCorrupt));
+            let recovery = s.history_stats().last;
+            assert_eq!((recovery.attempted, recovery.verified), (3, 1));
+            assert!(Arc::ptr_eq(&root, &s.snapshot()));
+            assert_eq!(s.cold_stats(), (3, 0));
+        }
+        for (path, data) in &blocks {
+            fs::write(path, data)?;
+        }
+    }
+    checked(s.undo(root.tx_id()))?;
+    println!(
+        "mixed=12 cold_corrupt attempts=3 verified=1 root=same retry={:?}",
+        s.history_stats().last
+    );
+    drop((s, root));
+    fs::remove_dir(dir)?;
+    Ok(())
+}

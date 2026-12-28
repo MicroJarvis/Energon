@@ -127,6 +127,7 @@ pub struct Dispatcher {
     gaussian_docs: HashMap<String, GaussianPlyDocument>,
     mesh_baselines: HashMap<String, energon_domain::Mesh>,
     selections: BTreeMap<String, SelectionState>,
+    lineage: energon_domain::selection::Lineage,
     views: BTreeMap<u64, u64>,
     receipts: HashMap<String, Receipt>,
     clip_maps: HashMap<String, String>,
@@ -323,6 +324,7 @@ impl Dispatcher {
             gaussian_docs: HashMap::new(),
             mesh_baselines: HashMap::new(),
             selections: BTreeMap::new(),
+            lineage: Default::default(),
             views: BTreeMap::new(),
             receipts: HashMap::new(),
             clip_maps: HashMap::new(),
@@ -546,7 +548,7 @@ impl Dispatcher {
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
             "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1, gs-spz-v1 or obj-bundle-v1"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
-            "errors" => r#"{"ok":true,"topic":"errors","codes":["target_conflict","bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","cold_quota","cancelled","roundtrip_mismatch","history_conflict"]}"#.into(),
+            "errors" => r#"{"ok":true,"topic":"errors","codes":["target_conflict","bad_args","unsupported","non_atomic","stale_rev","stale_selection","ambiguous_mapping","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","cold_quota","cancelled","roundtrip_mismatch","history_conflict"]}"#.into(),
             _ => format!("{{\"ok\":true,\"topic\":{:?},\"commands\":{}}}", topic, command_names(topic)),
         }
     }
@@ -730,6 +732,9 @@ impl Dispatcher {
         let mut selection: Option<FrozenSelection> = None;
         let mut preview = None;
         let mut pending = Vec::new();
+        let mut lineage = energon_domain::selection::Lineage::default();
+        let mut rebindings = Vec::new();
+        let mut last_write = HashMap::new();
         let mut skip = 0usize;
         let mut progress = Progress::default();
         let mut clips = mesh_clip::Receipts::default();
@@ -883,7 +888,14 @@ impl Dispatcher {
                 let result = if step.command.op == Op::Floaters {
                     floaters(&root, handle, step)
                 } else {
-                    make_selection(&root, handle, step, local.draft.as_ref()).map(|f| (f, 0))
+                    make_selection(
+                        &root,
+                        handle,
+                        step,
+                        local.draft.as_ref(),
+                        local.splats.as_ref(),
+                    )
+                    .map(|f| (f, 0))
                 };
                 let (frozen, protected) = match result {
                     Ok(result) => result,
@@ -928,7 +940,7 @@ impl Dispatcher {
                 if local.modified && local.draft.is_some() {
                     preview = None;
                 } else {
-                    pending.push((id, object_name.to_owned(), frozen));
+                    pending.push((id, object_name.to_owned(), frozen, step_number));
                 }
             } else if matches!(step.command.op, Op::Use | Op::Rebind) {
                 let [A::Selection(id)] = step.args.as_slice() else {
@@ -936,12 +948,22 @@ impl Dispatcher {
                     return body;
                 };
                 let Some(entry) = self.selections.get(id) else {
-                    let body = error_receipt("stale_selection", step_number);
-                    return body;
+                    return error_receipt_scene(
+                        Status::Rejected(batch.cancel())
+                            .scene()
+                            .unwrap_or("aborted"),
+                        "stale_selection",
+                        step_number,
+                    );
                 };
                 let Ok(mut indexer) = SelectionIndex::at(&root, handle, entry.domain) else {
-                    let body = error_receipt("stale_selection", step_number);
-                    return body;
+                    return error_receipt_scene(
+                        Status::Rejected(batch.cancel())
+                            .scene()
+                            .unwrap_or("aborted"),
+                        "stale_selection",
+                        step_number,
+                    );
                 };
                 if let Some(view) = entry.frozen.view() {
                     let Some(&view_rev) = self.views.get(&view.camera) else {
@@ -965,12 +987,23 @@ impl Dispatcher {
                     };
                 }
                 let rebind = step.command.op == Op::Rebind;
+                if rebind
+                    && let Ok(Object::Mesh(base)) = root.state().objects().get(handle)
+                    && let Err(error) = local.draft.as_ref().unwrap_or(base).verify_pages()
+                {
+                    return error_receipt_scene(
+                        Status::Rejected(batch.cancel())
+                            .scene()
+                            .unwrap_or("aborted"),
+                        error.code(),
+                        step_number,
+                    );
+                }
                 let resolve = |index: &mut SelectionIndex<'_>| {
                     if rebind {
-                        // A changed topology needs an explicit bijection. A
-                        // collapse map cannot prove one, even if the survivor
-                        // still has the same physical row.
-                        index.rebind(&entry.frozen).map(|r| r.selection)
+                        index
+                            .rebind_through(&entry.frozen, &self.lineage, &lineage)
+                            .map(|r| r.selection)
                     } else {
                         if entry.source_scene != root.state().rev() && entry.frozen.view().is_none()
                         {
@@ -982,10 +1015,21 @@ impl Dispatcher {
                 };
                 let result = match local.draft.as_ref() {
                     Some(mesh) => indexer.with_mesh_draft(mesh, resolve),
-                    None => resolve(&mut indexer),
+                    None => match local.splats.as_ref() {
+                        Some(g) => indexer.with_gaussian_draft(g, resolve),
+                        None => resolve(&mut indexer),
+                    },
                 };
                 selection = match result {
-                    Ok(frozen) => Some(frozen),
+                    Ok(frozen) => {
+                        if rebind {
+                            let sel = format!("s{}", self.next_selection + pending.len() as u64);
+                            let retained = frozen.members().len();
+                            rebindings.push(format!(r#"{{"step":{step_number},"source":"{id}","sel":"{sel}","retained":{retained},"lost":0,"added":0}}"#));
+                            pending.push((sel, entry.object.clone(), frozen.clone(), step_number));
+                        }
+                        Some(frozen)
+                    }
                     Err(error) => {
                         let code = match error {
                             SelectionError::Storage(e) => e.code(),
@@ -1125,12 +1169,10 @@ impl Dispatcher {
                                 }
                             }
                         }
-                        Ok(())
                     } else if let Some(rows) = &crop_rows {
                         for row in rows {
                             editor.delete_splat(*row)?;
                         }
-                        Ok(())
                     } else if let Some(preview) = &tint_preview {
                         for edit in preview.edits() {
                             for (axis, value) in
@@ -1152,7 +1194,6 @@ impl Dispatcher {
                                 )?;
                             }
                         }
-                        Ok(())
                     } else if matches!(step.command.op, Op::FillHoles | Op::FillById) {
                         use energon_domain::mesh_repair::{FillScope, fill_holes};
                         let scope = match (step.args.as_slice(), selection.as_ref()) {
@@ -1175,16 +1216,10 @@ impl Dispatcher {
                         }
                         mesh_changes = Some(report.added_faces as u64);
                         repairs.push_fill(step_number, report);
-                        Ok(())
                     } else if step.command.op == Op::Orient {
                         use energon_domain::mesh_repair::{OrientationScope, orient_mesh};
                         let scope = match &selection {
                             None => OrientationScope::Whole,
-                            // An entry-root selection cannot identify split or
-                            // renumbered rows in a new topology.
-                            Some(_) if local.mesh_counts.is_some() => {
-                                return Err(energon_domain::Fault::InvalidPlan);
-                            }
                             Some(s) => match s.binding().domain {
                                 SelectionDomain::Vertex => {
                                     OrientationScope::Vertices(s.members().iter().collect())
@@ -1201,7 +1236,6 @@ impl Dispatcher {
                         }
                         mesh_changes = Some(report.flipped_faces.len() as u64);
                         repairs.push_orientation(step_number, report);
-                        Ok(())
                     } else if step.command.op == Op::Remesh {
                         let [A::Metres(length)] = step.args.as_slice() else {
                             return Err(energon_domain::Fault::InvalidPlan);
@@ -1221,7 +1255,6 @@ impl Dispatcher {
                         local.remeshed |= report.changed() > 0;
                         remeshes.push(remesh_summary(step_number, report));
                         preview = None;
-                        Ok(())
                     } else if let (Op::Simplify, [A::Count(target)]) =
                         (step.command.op, step.args.as_slice())
                     {
@@ -1241,7 +1274,6 @@ impl Dispatcher {
                             return Err(energon_domain::Fault::AssertFailed);
                         }
                         local.update_mesh(editor.mesh()?)?;
-                        Ok(())
                     } else if step.command.op == Op::Repair {
                         let report = editor.edit_mesh(|mesh| {
                             energon_domain::mesh_repair::repair_mesh(
@@ -1254,19 +1286,30 @@ impl Dispatcher {
                         }
                         mesh_changes = Some(report.changed_count() as u64);
                         repairs.push(step_number, report);
-                        Ok(())
                     } else {
                         execute_real_step(editor, step, handle, selection.as_ref(), &root)?;
                         if matches!(step.command.op, Op::MoveX | Op::MoveSelectionX) {
                             local.draft = Some(editor.mesh()?);
                         }
-                        Ok(())
                     }
+                    if matches!(
+                        step.command.op,
+                        Op::Delete | Op::CropWorldBox | Op::SoftClip | Op::Tint | Op::Opacity
+                    ) && plan.steps()[index + 1..]
+                        .iter()
+                        .any(|s| matches!(s.command.op, Op::Select | Op::Rebind | Op::Use))
+                    {
+                        local.splats = Some(editor.gaussians()?);
+                    }
+                    Ok(())
                 })
             };
             match result {
                 Ok(next) => {
                     batch = next;
+                    if let Some(mesh) = local.draft.as_ref() {
+                        lineage.record(mesh);
+                    }
                     let count = if let Some(count) = mesh_changes {
                         count
                     } else if let Some(plan) = &soft_clip_plan {
@@ -1299,6 +1342,7 @@ impl Dispatcher {
                         local.deleted += count;
                     }
                     if crate::snapshot::consumes_selection(step) {
+                        last_write.insert(handle, step_number);
                         selection = None;
                     }
                 }
@@ -1338,7 +1382,24 @@ impl Dispatcher {
                 self.mesh_baselines.insert(name, mesh);
             }
         }
-        for (id, object, frozen) in pending {
+        self.lineage.publish(lineage);
+        let published = self.store.as_ref().map(SceneStore::snapshot);
+        for (id, object, mut frozen, step) in pending {
+            let binding = frozen.binding();
+            let mut source_scene = root.state().rev();
+            // Only a final draft selection may receive the published version.
+            // A later write consumes its proof, even if rows happen to match.
+            if let Some(after) = &published
+                && status.committed().is_some()
+                && last_write
+                    .get(&binding.object)
+                    .is_some_and(|&write| write < step)
+                && let Ok(index) = SelectionIndex::at(after, binding.object, binding.domain)
+                && let Ok(rebound) = index.rebind(&frozen)
+            {
+                source_scene = after.state().rev();
+                frozen = rebound.selection;
+            }
             self.selections.insert(
                 id,
                 SelectionState {
@@ -1346,7 +1407,7 @@ impl Dispatcher {
                     rev: frozen.binding().rev,
                     domain: frozen.binding().domain,
                     frozen,
-                    source_scene: root.state().rev(),
+                    source_scene,
                 },
             );
             self.next_selection += 1;
@@ -1374,6 +1435,10 @@ impl Dispatcher {
                     r#","measurements":[{}]}}"#,
                     measurements.join(",")
                 ));
+            }
+            if !rebindings.is_empty() {
+                body.pop();
+                body.push_str(&format!(r#","rebindings":[{}]}}"#, rebindings.join(",")));
             }
             body
         };
@@ -2221,6 +2286,7 @@ fn mesh_clip_no_overlap(
     hi: [f64; 3],
 ) -> Result<bool, energon_domain::StorageError> {
     let shift = mesh.source_transform().origin_shift();
+    mesh.verify_pages()?;
     let mut bounds = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for vertex in mesh.vertices().iter()? {
         let position = mesh.position(vertex)?;
@@ -2311,8 +2377,9 @@ fn make_selection(
     handle: energon_domain::selection::ObjectHandle,
     step: &plan::Step,
     draft: Option<&energon_domain::Mesh>,
+    splats: Option<&energon_domain::Gaussians>,
 ) -> Result<FrozenSelection, &'static str> {
-    let [A::Domain(domain), A::Predicate { field, cmp, value }] = step.args.as_slice() else {
+    let [A::Domain(domain), argument] = step.args.as_slice() else {
         return Err("bad_args");
     };
     let domain = match domain {
@@ -2322,6 +2389,22 @@ fn make_selection(
         registry::Domain::Edge => return Err("unsupported"),
     };
     let mut index = SelectionIndex::at(root, handle, domain).map_err(selection_error_code)?;
+    if let Ok(Object::Mesh(base)) = root.state().objects().get(handle) {
+        draft.unwrap_or(base).verify_pages().map_err(|e| e.code())?;
+    }
+    if let A::Rows(ids) = argument {
+        return match draft {
+            Some(mesh) => index.with_mesh_draft(mesh, |idx| idx.explicit(ids.iter().copied())),
+            None => match splats {
+                Some(g) => index.with_gaussian_draft(g, |idx| idx.explicit(ids.iter().copied())),
+                None => index.explicit(ids.iter().copied()),
+            },
+        }
+        .map_err(selection_error_code);
+    }
+    let A::Predicate { field, cmp, value } = argument else {
+        return Err("bad_args");
+    };
     let attribute = match (field.as_str(), domain) {
         ("row", SelectionDomain::Face) => Attribute::Row,
         ("opacity", SelectionDomain::Gaussian) => Attribute::Opacity,
@@ -2347,7 +2430,10 @@ fn make_selection(
     let predicate = Predicate::Compare(attribute, cmp, *value);
     match draft {
         Some(mesh) => index.preview_mesh_draft(mesh, &predicate),
-        None => index.preview(&predicate),
+        None => match splats {
+            Some(g) => index.with_gaussian_draft(g, |idx| idx.preview(&predicate)),
+            None => index.preview(&predicate),
+        },
     }
     .map_err(selection_error_code)
 }
@@ -2362,6 +2448,7 @@ struct Progress {
 
 #[derive(Default)]
 struct ObjectProgress {
+    splats: Option<energon_domain::Gaussians>,
     draft: Option<energon_domain::Mesh>,
     guarded: bool,
     remeshed: bool,
@@ -2725,7 +2812,7 @@ fn satisfies(
             )?;
             Reading::Ratio {
                 numerator: n as u64,
-                denominator: active as u64,
+                denominator: (active as u64).checked_sub(local.deleted).ok_or(BadArgs)?,
             }
         }
         _ => return Err(Unsupported),

@@ -105,6 +105,7 @@ pub enum Argument {
         value: f64,
     },
     Selection(String),
+    Rows(Vec<u32>),
     Scope(Scope),
     Metres(f64),
     Point([f64; 3]),
@@ -341,7 +342,15 @@ fn parameter(p: Parameter, v: &Value, prior: &[Argument]) -> Check<Argument> {
             let [A::Domain(d)] = prior else {
                 return Err(BadArgs);
             };
-            predicate(*d, v.text()?)?
+            if let Value::Array(rows) = v {
+                A::Rows(
+                    rows.iter()
+                        .map(|v| v.number()?.parse::<u32>().map_err(|_| BadArgs))
+                        .collect::<Check<_>>()?,
+                )
+            } else {
+                predicate(*d, v.text()?)?
+            }
         }
         Distance => A::Metres(metres(v)?),
         Point => {
@@ -568,7 +577,7 @@ impl<'a> Builder<'a> {
                 .ok_or(BadArgs)?;
             args.push(match param {
                 Parameter::Body => self.body(r.take_array()?),
-                Parameter::Point => r.value(0)?,
+                Parameter::Point | Parameter::Predicate => r.value(0)?,
                 _ if r.0.starts_with(['[', '{']) => return Err(BadArgs),
                 _ => r.value(0)?,
             });

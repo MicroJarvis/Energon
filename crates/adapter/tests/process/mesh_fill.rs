@@ -811,3 +811,56 @@ fn fill_holes_noop_clip_keeps_stable_rebind_after_a_move() {
         c.finish()
     });
 }
+
+#[test]
+fn fill_holes_rebinds_ordered_original_faces_but_caps_have_no_prior_face() {
+    compare_routes(|bin, pipe| {
+        let mut c = open(bin, pipe, GAP);
+        let on = ("on", r#""m1",1"#.into());
+        c.eval(
+            "pick",
+            &[on.clone(), ("select", r#""face",[2,0,1]"#.into())],
+            "",
+        );
+        let steps = [
+            on,
+            ("use", r#""s1""#.into()),
+            ("mesh.fill_holes", String::new()),
+            ("rebind", r#""s1""#.into()),
+            ("mesh.fill_holes", r#""list""#.into()),
+            ("measure", r#""deviation_max""#.into()),
+        ];
+        let result = c.eval("fill", &steps, "").object().unwrap();
+        assert_eq!(result["changed"], parse("1"));
+        assert_eq!(result["measurements"].array().unwrap().len(), 1);
+        assert_eq!(
+            result["rebindings"].array().unwrap()[0].object().unwrap()["sel"],
+            parse(r#""s2""#)
+        );
+        let ordered = c
+            .call("inspect", r#"{"topic":"select","id":"s2"}"#)
+            .object()
+            .unwrap();
+        assert_eq!(ordered["members"], parse("[2,0,1]"));
+        let next = ("on", r#""m1",2"#.into());
+        assert_eq!(
+            c.eval("use", &[next.clone(), ("use", r#""s2""#.into())], "")
+                .object()
+                .unwrap()["ok"],
+            Value::Bool(true)
+        );
+        c.eval("cap", &[next, ("select", r#""face",[3]"#.into())], "");
+        c.call("tx", r#"{"key":"undo","action":"undo","head":"t1"}"#);
+        reject(
+            c.eval(
+                "reverse",
+                &[("on", r#""m1",3"#.into()), ("rebind", r#""s3""#.into())],
+                "",
+            ),
+            "ambiguous_mapping",
+            2,
+            "aborted",
+        );
+        c.finish()
+    });
+}
