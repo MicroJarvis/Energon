@@ -8,7 +8,8 @@ use crate::{
     gaussian_ply::GaussianImport,
     mesh::frame::{affine_difference, length},
     parse_ply_header, read_gaussian_ply_bytes, read_mesh_obj_bytes, read_mesh_ply_bytes,
-    write_gaussian_ply_document_bytes, write_mesh_obj_bytes, write_mesh_ply_bytes,
+    spz::decode_spz,
+    write_gaussian_ply_document_bytes, write_mesh_obj_bytes, write_mesh_ply_bytes, write_spz_bytes,
 };
 use energon_core::{Handle, transaction::Root};
 use std::collections::HashMap;
@@ -17,6 +18,7 @@ enum Expected<'a> {
     MeshPly(&'a Mesh),
     MeshObj(&'a Mesh),
     GaussianPly(&'a Gaussians, &'a GaussianImport),
+    GaussianSpz(&'a Gaussians),
 }
 
 pub(super) struct Manifest<'a> {
@@ -70,6 +72,10 @@ impl<'a> Manifest<'a> {
                 }
                 (bytes, Expected::GaussianPly(g, import))
             }
+            (Object::Gaussians(g), Format::GaussianSpz) => (
+                write_spz_bytes(g).map_err(unsupported)?,
+                Expected::GaussianSpz(g),
+            ),
             _ => return Err(Cause::BadArgs),
         };
         Ok(Self { bytes, expected })
@@ -101,6 +107,22 @@ impl<'a> Manifest<'a> {
                     return Err(Mismatch("Gaussian frame"));
                 }
                 check_gaussians(g, &doc.gaussians, import.diagonal_m)?;
+            }
+            Expected::GaussianSpz(g) => {
+                let (header, live) = decode_spz(actual).map_err(|_| Mismatch("SPZ"))?;
+                if live.sh_degree() != g.sh_degree() || live.active_count() != g.active_count() {
+                    return Err(Mismatch("SPZ layout"));
+                }
+                for (old, new) in g.active().iter().zip(live.active().iter()) {
+                    let (a, sa) = g.world_parts(old).map_err(|_| Mismatch("SPZ center"))?;
+                    let (b, sb) = live.world_parts(new).map_err(|_| Mismatch("SPZ center"))?;
+                    for axis in 0..3 {
+                        let step = 1.0 / (1_u64 << header.fractional_bits) as f64;
+                        if (a[axis] + sa[axis] - b[axis] - sb[axis]).abs() > 0.5 * step + 1e-6 {
+                            return Err(Mismatch("SPZ center"));
+                        }
+                    }
+                }
             }
         }
         if actual != self.bytes {
