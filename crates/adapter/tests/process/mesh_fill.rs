@@ -422,8 +422,12 @@ fn fill_holes_empty_selection_rejects_dynamic_frozen_and_moved_drafts() {
 const TRIANGLE: &[u8] = b"v 0 0 0\nv 3 0 0\nv 0 3 0\nf 1 2 3\n";
 
 fn pair(bin: &str, pipe: bool, second: &[u8]) -> Client {
+    open_pair(bin, pipe, GAP, second)
+}
+
+fn open_pair(bin: &str, pipe: bool, first: &[u8], second: &[u8]) -> Client {
     let mut c = Client::new(bin, pipe);
-    fs::write(c.dir.join("a.obj"), GAP).unwrap();
+    fs::write(c.dir.join("a.obj"), first).unwrap();
     fs::write(c.dir.join("b.obj"), second).unwrap();
     let load = [
         ("load", r#""a.obj","mesh""#.into()),
@@ -605,6 +609,134 @@ fn fill_holes_returning_to_a_moved_mesh_after_clipping_another() {
         let r = c.eval("cut", &steps, "").object().unwrap();
         assert_eq!(r["scene"].text().unwrap(), "committed");
         check_pair(&mut c, [("m1@2", 4, 0), ("m2@2", 2, 4)]);
+        c.finish()
+    });
+}
+
+// Both cones reach x=[10,13]. Only the second entry box intersects the clip box.
+const OFFSET_GAP: &[u8] = b"v 8 0 0\nv 11 0 0\nv 8 3 0\nv 8 0 -3\nf 1 4 2\nf 2 4 3\nf 3 4 1\n";
+
+fn moved_clip(distance: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("on", r#""m1",1"#.into()),
+        ("move_x", distance.into()),
+        ("on", r#""m2",1"#.into()),
+        ("select", r#""vertex","z>-1m""#.into()),
+        ("mesh.fill_holes", String::new()),
+        ("on", r#""m1",1"#.into()),
+        ("mesh.clip_box", "[9,-1,-4],[12,4,1]".into()),
+        ("mesh.fill_holes", r#""list""#.into()),
+    ]
+}
+
+#[test]
+fn fill_holes_clip_rejects_rebound_entry_rows_after_either_translation() {
+    compare_routes(|bin, pipe| {
+        [(GAP, "10"), (OFFSET_GAP, "2")].map(|(src, distance)| {
+            let mut c = open_pair(bin, pipe, src, GAP);
+            let freeze = [
+                ("on", r#""m1",1"#.into()),
+                ("select", r#""vertex","z>-1m""#.into()),
+            ];
+            let s = c.eval("freeze", &freeze, "").object().unwrap();
+            assert_eq!(s["sel"].text().unwrap(), "s1");
+            assert_eq!(s["n"], parse("3"));
+            for (key, op) in [
+                ("cap", ("mesh.fill_holes", String::new())),
+                ("shift", ("move_x", r#""selection",1"#.into())),
+            ] {
+                let mut steps = moved_clip(distance);
+                steps.extend([("rebind", r#""s1""#.into()), op]);
+                reject(c.eval(key, &steps, ""), "bad_args", 10, "rolled_back");
+                check_pair(&mut c, [("m1@1", 3, 3), ("m2@1", 3, 3)]);
+                for topic in ["mesh.clip_box", "mesh.fill_holes"] {
+                    let args = format!(r#"{{"topic":"{topic}","id":"{key}"}}"#);
+                    reject(c.call("inspect", &args), "bad_args", 1, "aborted");
+                }
+            }
+            let h = c
+                .call("inspect", r#"{"topic":"history"}"#)
+                .object()
+                .unwrap();
+            assert_eq!(h["undo"], parse("0"));
+            c.finish()
+        })
+    });
+}
+
+#[test]
+fn fill_holes_clip_guard_sees_the_same_surface_after_either_translation() {
+    compare_routes(|bin, pipe| {
+        let runs = [(GAP, "10"), (OFFSET_GAP, "2")].map(|(src, distance)| {
+            let mut c = open_pair(bin, pipe, src, GAP);
+            let mut steps = moved_clip(distance);
+            steps.extend([
+                ("when", r#""faces","==",3,[{"op":"select","args":["vertex","x>9m"]},{"op":"mesh.fill_holes","args":[]}]"#.into()),
+                ("assert", r#""faces","==",5"#.into()),
+                ("assert", r#""vertices","==",6"#.into()),
+            ]);
+            let r = c.eval("guard", &steps, "").object().unwrap();
+            assert_eq!(r["changed"], parse("11"));
+            let clip = r["clips"].array().unwrap()[0].object().unwrap();
+            assert_eq!(clip["step"], parse("7"));
+            assert_eq!(clip["faces"], parse("5"));
+            assert_eq!(clip["vertices"], parse("6"));
+            let repairs = r["repairs"].array().unwrap();
+            assert_eq!(repairs.len(), 2);
+            let rim = repairs[1].object().unwrap()["boundaries"].array().unwrap()[0].object().unwrap();
+            assert_eq!(rim["edges"], parse("5"));
+            assert_eq!(rim["status"].text().unwrap(), "preserved");
+            check_pair(&mut c, [("m1@2", 5, 5), ("m2@2", 4, 0)]);
+            c.finish()
+        });
+        // Entry-relative deviation may differ, but the entire edit receipt agrees.
+        assert_eq!(runs[0][1], runs[1][1]);
+        runs
+    });
+}
+
+#[test]
+fn fill_holes_clip_moved_out_of_box_preserves_the_draft() {
+    compare_routes(|bin, pipe| {
+        let mut c = open(bin, pipe, GAP);
+        let steps = [
+            ("on", r#""m1",1"#.into()),
+            ("move_x", "10".into()),
+            ("mesh.clip_box", "[-1,-1,-4],[2,4,1]".into()),
+            ("assert", r#""faces","==",3"#.into()),
+            ("assert", r#""changed","==",4"#.into()),
+            ("select", r#""vertex","x>9m""#.into()),
+            ("mesh.fill_holes", String::new()),
+        ];
+        let r = c.eval("miss", &steps, "").object().unwrap();
+        assert!(!r.contains_key("clips"));
+        assert_eq!(r["changed"], parse("5"));
+        loops(&mut c, 0);
+        c.finish()
+    });
+}
+
+#[test]
+fn fill_holes_noop_clip_keeps_stable_rebind_after_a_move() {
+    compare_routes(|bin, pipe| {
+        let mut c = open(bin, pipe, GAP);
+        let on = ("on", r#""m1",1"#.into());
+        let freeze = [on.clone(), ("select", r#""vertex","z>-1m""#.into())];
+        assert_eq!(
+            c.eval("freeze", &freeze, "").object().unwrap()["n"],
+            parse("3")
+        );
+        let steps = [
+            on,
+            ("move_x", "10".into()),
+            ("mesh.clip_box", "[9,-1,-4],[14,4,1]".into()),
+            ("mesh.repair", String::new()),
+            ("rebind", r#""s1""#.into()),
+            ("mesh.fill_holes", String::new()),
+        ];
+        let r = c.eval("uncut", &steps, "").object().unwrap();
+        assert_eq!(r["changed"], parse("5"));
+        loops(&mut c, 0);
         c.finish()
     });
 }

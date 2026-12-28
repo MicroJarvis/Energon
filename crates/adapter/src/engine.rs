@@ -1019,30 +1019,43 @@ impl Dispatcher {
             } else {
                 None
             };
-            let no_overlap = if let [A::Point(lo), A::Point(hi)] = step.args.as_slice()
-                && step.command.op == Op::ClipBox
-            {
-                match mesh_clip_no_overlap(&root, handle, *lo, *hi) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return error_receipt_scene(
-                            Status::Rejected(batch.cancel()).scene().unwrap(),
-                            e.code(),
-                            step_number,
-                        );
-                    }
-                }
-            } else {
-                false
-            };
             let mut mesh_changes = None;
-            let result = if no_overlap {
-                // A closed box that misses the whole mesh is a valid read-only
-                // request.  Avoid passing it to the topology editor, whose
-                // empty output fault is reserved for an actually empty target.
-                batch.step(|_| Ok(()))
+            let result = if step.command.op == Op::ClipBox
+                && let [A::Point(lo), A::Point(hi)] = step.args.as_slice()
+            {
+                batch.step(|editor| {
+                    // Test and clip the same working surface, including scalar
+                    // edits since the last topology replacement on this target.
+                    let report = editor.edit_mesh(|mesh| {
+                        if mesh_clip_no_overlap(mesh, *lo, *hi)? {
+                            // A disjoint box is read-only. A touching box that
+                            // leaves no triangles must still fail in clip_box.
+                            return Ok((None, None));
+                        }
+                        let (replacement, report) =
+                            energon_domain::mesh_clip::clip_box(mesh, *lo, *hi)?;
+                        Ok((replacement, Some(report)))
+                    })?;
+                    if let Some(report) = report {
+                        mesh_changes = Some(report.changed() as u64);
+                        if report.changed() != 0 {
+                            local.mesh_counts =
+                                Some((report.vertices as u64, report.face_sources.len() as u64));
+                        }
+                        clips.push(step_number, report);
+                    }
+                    Ok(())
+                })
             } else {
                 batch.step(|editor| {
+                    // A proof against the entry root cannot address a new
+                    // topology. Only a fresh draft selection can supply rows.
+                    if matches!(step.command.op, Op::FillHoles | Op::MoveSelectionX)
+                        && local.mesh_counts.is_some()
+                        && !draft_selection
+                    {
+                        return Err(energon_domain::Fault::InvalidPlan);
+                    }
                     if let Some(plan) = &soft_clip_plan {
                         for row in plan.rows() {
                             if row.removed {
@@ -1098,20 +1111,15 @@ impl Dispatcher {
                         let scope = match (step.args.as_slice(), selection.as_ref()) {
                             _ if step.lists_boundaries() => FillScope::List,
                             ([A::Text(id)], None) => FillScope::Id(id.clone()),
-                            ([], Some(s)) => {
-                                if local.mesh_counts.is_some() && !draft_selection {
-                                    return Err(energon_domain::Fault::InvalidPlan);
+                            ([], Some(s)) => match s.binding().domain {
+                                SelectionDomain::Vertex => {
+                                    FillScope::Vertices(s.members().iter().collect())
                                 }
-                                match s.binding().domain {
-                                    SelectionDomain::Vertex => {
-                                        FillScope::Vertices(s.members().iter().collect())
-                                    }
-                                    SelectionDomain::Face => {
-                                        FillScope::Faces(s.members().iter().collect())
-                                    }
-                                    _ => return Err(energon_domain::Fault::InvalidPlan),
+                                SelectionDomain::Face => {
+                                    FillScope::Faces(s.members().iter().collect())
                                 }
-                            }
+                                _ => return Err(energon_domain::Fault::InvalidPlan),
+                            },
                             _ => return Err(energon_domain::Fault::InvalidPlan),
                         };
                         let report = editor.edit_mesh(|mesh| fill_holes(mesh, scope))?;
@@ -1155,22 +1163,15 @@ impl Dispatcher {
                                 energon_domain::mesh_repair::RepairOptions::default(),
                             )
                         })?;
-                        let draft = editor.mesh()?;
-                        local.mesh_counts = Some((
-                            draft.vertices().count()? as u64,
-                            draft.faces().count()? as u64,
-                        ));
+                        if report.changed_count() != 0 {
+                            let draft = editor.mesh()?;
+                            local.mesh_counts = Some((
+                                draft.vertices().count()? as u64,
+                                draft.faces().count()? as u64,
+                            ));
+                        }
                         mesh_changes = Some(report.changed_count() as u64);
                         repairs.push(step_number, report);
-                        Ok(())
-                    } else if let [A::Point(lo), A::Point(hi)] = step.args.as_slice() {
-                        let report = editor.edit_mesh(|mesh| {
-                            energon_domain::mesh_clip::clip_box(mesh, *lo, *hi)
-                        })?;
-                        mesh_changes = Some(report.changed() as u64);
-                        local.mesh_counts =
-                            Some((report.vertices as u64, report.face_sources.len() as u64));
-                        clips.push(step_number, report);
                         Ok(())
                     } else {
                         execute_real_step(editor, step, handle, selection.as_ref(), &root)
@@ -2113,14 +2114,11 @@ fn render_directory(key: &str) -> io::Result<RenderDirectory> {
 }
 
 fn mesh_clip_no_overlap(
-    root: &SceneRoot,
-    handle: energon_domain::selection::ObjectHandle,
+    mesh: &energon_domain::Mesh,
     lo: [f64; 3],
     hi: [f64; 3],
 ) -> Result<bool, energon_domain::StorageError> {
-    let Ok(Object::Mesh(mesh)) = root.state().objects().get(handle) else {
-        return Ok(false);
-    };
+    let shift = mesh.source_transform().origin_shift();
     let mut bounds = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for vertex in mesh.vertices().iter()? {
         let position = mesh.position(vertex)?;
@@ -2130,7 +2128,9 @@ fn mesh_clip_no_overlap(
             bounds.1[axis] = bounds.1[axis].max(value);
         }
     }
-    Ok((0..3).any(|axis| bounds.1[axis] < lo[axis] || bounds.0[axis] > hi[axis]))
+    Ok((0..3).any(|axis| {
+        bounds.1[axis] + shift[axis] < lo[axis] || bounds.0[axis] + shift[axis] > hi[axis]
+    }))
 }
 
 /// Keep the child in the receipt directory in full. On success only
