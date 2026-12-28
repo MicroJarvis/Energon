@@ -4,6 +4,12 @@ use super::Point;
 
 pub(super) type Vector = [f64; 3];
 
+pub(super) fn point_order(a: Point, b: Point) -> std::cmp::Ordering {
+    a[1].total_cmp(&b[1])
+        .then_with(|| a[0].total_cmp(&b[0]))
+        .then_with(|| a[2].total_cmp(&b[2]))
+}
+
 pub(super) fn diff(a: Point, b: Point) -> Vector {
     std::array::from_fn(|i| f64::from(a[i]) - f64::from(b[i]))
 }
@@ -91,6 +97,14 @@ impl Quadric {
     }
 
     pub fn best(self, a: Point, b: Point) -> (f64, Point) {
+        // Even the singular line search must start at the same point when
+        // the caller reverses the edge. Compare normalized finite positions.
+        let [a, b] = [a, b].map(|p| p.map(|x| x + 0.));
+        let (a, b) = if point_order(a, b).is_gt() {
+            (b, a)
+        } else {
+            (a, b)
+        };
         let v = diff(b, a);
         let start = a.map(f64::from);
         let along = |t: f64| std::array::from_fn(|i| start[i] + t * v[i]);
@@ -105,7 +119,7 @@ impl Quadric {
             }
         });
         // Compare after quantization. Prefer the minimizer on ties, then
-        // the midpoint and endpoints in canonical vertex order.
+        // the midpoint and endpoints in geometric order.
         let mut best = (f64::INFINITY, a);
         for q in [p, along(0.5), start, b.map(f64::from)] {
             let q = q.map(|x| x as f32 + 0.);
@@ -132,5 +146,9 @@ mod tests {
         assert_eq!(p.best([0.; 3], [4.; 3]), (0., [1.; 3]));
         assert_eq!(p.best([1., 0., 0.], [1., 2., 2.]), (0., [1.; 3]));
         assert_eq!(p.cost([3.; 3]), 4.);
+        // Starting at the large endpoint can lose the minimizer by cancellation.
+        for (a, b) in [([-0.; 3], [1e30; 3]), ([1e30; 3], [0.; 3])] {
+            assert_eq!(p.best(a, b), (0., [1.; 3]));
+        }
     }
 }

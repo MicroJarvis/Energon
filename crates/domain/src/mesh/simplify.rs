@@ -12,7 +12,7 @@ use crate::{
     selection::FrozenSelection,
 };
 use attributes::{Attributes, rows};
-use energon_core::transaction::Asset;
+use energon_core::StorageError;
 use quadric::{Quadric, dot, normal};
 use topology::slot;
 
@@ -75,6 +75,9 @@ struct Work {
     tri: Vec<Tri>,
     star: Vec<Vec<u32>>,
     locked: Vec<bool>,
+    // Immutable input ranks order arithmetic and ties. Rows only address storage.
+    rank: Vec<u32>,
+    entry: Vec<quadric::Vector>,
     q: Vec<Quadric>,
     attrs: Attributes,
     tree: EditTree,
@@ -90,8 +93,8 @@ fn first(t: Tri) -> usize {
         0
     }
 }
-fn canonical(mut t: Tri) -> Tri {
-    let i = first(t);
+fn canonical(mut t: Tri, rank: &[u32]) -> Tri {
+    let i = first(t.map(|v| rank[v as usize]));
     t.rotate_left(i);
     t
 }
@@ -116,7 +119,7 @@ impl Work {
         let mut star = vec![Vec::new(); pos.len()];
         let mut locked = vec![false; pos.len()];
         let mut faces = Vec::with_capacity(live.len());
-        let mut ordered = Vec::with_capacity(live.len());
+        let attrs = Attributes::load(mesh, live)?;
         for &f in live {
             let t = mesh.triangle(f)?;
             tri[f as usize] = t;
@@ -124,9 +127,7 @@ impl Work {
                 mesh.vertices.require_active(v)?;
                 star[v as usize].push(f);
             }
-            let mut key = t;
-            key.sort_unstable();
-            ordered.push(key);
+
             if let Some(face) = Face::new(f, t, t.map(|v| pos[v as usize])) {
                 faces.push(face);
             } else {
@@ -139,7 +140,17 @@ impl Work {
         }
         // Same accumulation order for any permutation of faces and corner
         // rotations, including global winding reversal.
-        ordered.sort_unstable();
+        let rank = attrs.ranks(&pos, &tri, &star, &mut locked);
+        let key = |v: u32| rank[v as usize];
+        let mut entry = vec![[0.; 3]; tri.len()];
+        let mut ordered = Vec::with_capacity(live.len());
+        for &f in live {
+            let mut t = tri[f as usize];
+            entry[f as usize] = normal(canonical(t, &rank).map(|v| pos[v as usize]));
+            t.sort_unstable_by_key(|&v| key(v));
+            ordered.push(t);
+        }
+        ordered.sort_unstable_by_key(|t| t.map(key));
         let mut q = vec![Quadric::default(); pos.len()];
         for key in ordered {
             if let Some(plane) = Quadric::plane(key.map(|v| pos[v as usize])) {
@@ -153,7 +164,9 @@ impl Work {
             pos,
             star,
             q,
-            attrs: Attributes::load(mesh, live)?,
+            attrs,
+            rank,
+            entry,
             tree: EditTree::new(faces, tri.len()),
             tri,
             min_cross: 2e-12 * dot(diagonal, diagonal),
@@ -170,13 +183,14 @@ impl Work {
             for &f in star {
                 let t = self.tri[f as usize];
                 let b = t[(slot(t, a as u32) + 1) % 3] as usize;
-                if a < b && !self.locked[b] {
+                if self.rank[a] < self.rank[b] && !self.locked[b] {
                     let (cost, p) = (self.q[a] + self.q[b]).best(self.pos[a], self.pos[b]);
                     edges.push((cost, [a as u32, b as u32], p));
                 }
             }
         }
-        edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let key = |edge: Edge| edge.map(|v| self.rank[v as usize]);
+        edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| key(a.1).cmp(&key(b.1))));
         edges
     }
 
@@ -200,7 +214,9 @@ impl Work {
             .copied()
             .filter(|f| !removed.contains(f))
             .collect();
-        ring.sort_unstable_by_key(|&f| canonical(self.tri[f as usize]));
+        ring.sort_unstable_by_key(|&f| {
+            canonical(self.tri[f as usize], &self.rank).map(|v| self.rank[v as usize])
+        });
         let mut patch = Vec::with_capacity(ring.len());
         for &f in &ring {
             let t = self.tri[f as usize];
@@ -209,18 +225,21 @@ impl Work {
             next[i] = a;
             let points = next.map(|x| if x == a { p } else { self.pos[x as usize] });
             let mut ordered = points;
-            ordered.rotate_left(first(t));
+            ordered.rotate_left(first(next.map(|v| self.rank[v as usize])));
             let n = normal(ordered);
-            let old = normal(canonical(t).map(|x| self.pos[x as usize]));
+            let old = normal(canonical(t, &self.rank).map(|x| self.pos[x as usize]));
             if dot(n, n) <= self.min_cross * self.min_cross {
                 blocked.degenerate += 1;
                 return false;
             }
-            if dot(old, n) <= 0. {
+            if dot(old, n) <= 0.
+                || dot(self.entry[f as usize], n) <= 0.
+                || !self.attrs.preserves_normals(f, t, i, &sample, n)
+            {
                 blocked.flip += 1;
                 return false;
             }
-            if !self.attrs.preserves_uv(f, t, i, &sample) {
+            if !self.attrs.preserves_uv(f, i, &sample) {
                 blocked.attributes += 1;
                 return false;
             }
@@ -298,10 +317,16 @@ pub fn simplify(
     if target == 0 {
         return Err(Fault::InvalidField);
     }
-    let mut pages = std::collections::HashSet::new();
-    mesh.collect_pages(&mut pages);
-    for page in pages {
-        page.verify()?;
+    let mut pages = Vec::new();
+    mesh.extend_pages(&mut pages);
+    // Verify in column order and prefer corruption over missing files,
+    // including on the already-at-target path.
+    if let Some(error) = pages
+        .into_iter()
+        .filter_map(|page| page.verify().err())
+        .min_by_key(|e| (*e != StorageError::ColdCorrupt, e.code()))
+    {
+        return Err(error.into());
     }
     let live: Vec<_> = mesh.faces.iter()?.collect();
     let mut report = Report {

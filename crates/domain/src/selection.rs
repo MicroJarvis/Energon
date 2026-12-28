@@ -130,6 +130,10 @@ pub struct FrozenSelection {
 }
 
 impl FrozenSelection {
+    pub(crate) fn matches_mesh(&self, mesh: &Mesh) -> bool {
+        (self.binding.data, self.binding.topology_rev) == mesh.stamp.revisions()
+    }
+
     pub fn binding(&self) -> Binding {
         self.binding
     }
@@ -177,7 +181,15 @@ pub struct SelectionIndex<'a> {
 
 impl<'a> SelectionIndex<'a> {
     pub fn new(scene: &'a Scene, id: ObjectHandle, domain: Domain) -> Result<Self> {
-        let object = scene.get(id)?;
+        Self::from_object(scene, id, domain, scene.get(id)?)
+    }
+
+    fn from_object(
+        scene: &'a Scene,
+        id: ObjectHandle,
+        domain: Domain,
+        object: &'a Object<Mesh, Gaussians>,
+    ) -> Result<Self> {
         let (stamp, rows, count) = match (object, domain) {
             (Object::Mesh(m), Domain::Vertex | Domain::Component) => {
                 (m.stamp, m.vertices(), m.columns().positions[0].len())
@@ -216,6 +228,29 @@ impl<'a> SelectionIndex<'a> {
         index.root = Some(root);
         index.binding.rev = index.revision(id)?;
         Ok(index)
+    }
+
+    /// Evaluate on a materialized transaction draft. The read dependency
+    /// is still the published object revision, but the membership proof
+    /// belongs only to this draft's data and topology tickets.
+    pub fn preview_mesh_draft(
+        &self,
+        mesh: &Mesh,
+        predicate: &Predicate,
+    ) -> Result<FrozenSelection> {
+        if self.screen.is_some() || !matches!(self.object, Object::Mesh(_)) {
+            return Err(SelectionError::InvalidPredicate);
+        }
+        let object = Object::Mesh(mesh.clone());
+        let mut index = SelectionIndex::from_object(
+            self.scene,
+            self.binding.object,
+            self.binding.domain,
+            &object,
+        )?;
+        index.binding.session = self.binding.session;
+        index.binding.rev = self.binding.rev;
+        index.preview(predicate)
     }
 
     pub fn binding(&self) -> Binding {

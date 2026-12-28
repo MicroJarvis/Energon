@@ -127,7 +127,7 @@ impl Work {
             if s.members().is_empty() {
                 return Err(Fault::EmptySelection);
             }
-            if s.binding().topology_rev != mesh.stamp.revisions().1 {
+            if !s.matches_mesh(mesh) {
                 return Err(Fault::StaleRev);
             }
             match s.binding().domain {
@@ -151,6 +151,7 @@ impl Work {
                 _ => return Err(Fault::InvalidField),
             }
         }
+        let windings = self.attrs.uv_windings(live, self.tri.len());
         let mut marks = vec![0; self.tri.len()];
         for &f in live {
             marks[f as usize] = mesh.seam_bits(f)?;
@@ -228,11 +229,22 @@ impl Work {
                     stats.normal += 1;
                     hard = true;
                 }
-                for (i, n) in stats.uv.iter_mut().enumerate() {
-                    if differs(&|a, b| self.attrs.uv_seam(i, a, b)) {
-                        *n += 1;
-                        hard = true;
-                    }
+            }
+            // Pin all three edges of zero-area UV faces and boundaries
+            // between oppositely oriented charts, independently per set.
+            for (i, n) in stats.uv.iter_mut().enumerate() {
+                let winding = |h: &Half| windings[i][(h.corner / 3) as usize];
+                let sign = winding(&ring[0]);
+                if sign == 0
+                    || ring[1..].iter().any(|h| {
+                        winding(h) != sign
+                            || key
+                                .iter()
+                                .any(|&v| self.attrs.uv_seam(i, ring[0].at(v), h.at(v)))
+                    })
+                {
+                    *n += 1;
+                    hard = true;
                 }
             }
             if hard {

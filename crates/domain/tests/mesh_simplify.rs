@@ -139,7 +139,8 @@ fn changing_only_one_corner_locks_both_ends_of_each_seam() {
     input.mark_seam(c + 6).unwrap();
     let (out, r) = simplify(&input, 108, None).unwrap();
     let out = out.unwrap();
-    assert_eq!(r.locks.uv, [0, 2]);
+    // The two discontinuities and the opposite edge of the inverted UV face.
+    assert_eq!(r.locks.uv, [0, 3]);
     assert_eq!(r.locks.material, 3);
     assert_eq!(r.locks.normal, 2);
     assert_eq!(r.locks.marked, 1);
@@ -164,6 +165,12 @@ fn selection_keeps_every_outside_corner_and_rejects_stale_or_empty() {
     let id = scene.insert(Object::Mesh(input.clone())).unwrap();
     let index = SelectionIndex::new(&scene, id, Domain::Face).unwrap();
     let selected = index.explicit(0..64).unwrap();
+    let mut moved = input.clone();
+    moved.set_position(0, [100., 0., 0.]).unwrap();
+    assert!(matches!(
+        simplify(&moved, 110, Some(&selected)),
+        Err(Fault::StaleRev)
+    ));
     let (out, r) = simplify(&input, 110, Some(&selected)).unwrap();
     assert!(r.locks.selection > 0);
     let out = out.unwrap();
@@ -348,4 +355,203 @@ fn curved_mesh_preserves_canonical_order_and_rejects_uv_folds() {
         (r.merged, sorted(&m), positions)
     };
     assert_eq!(reduce(false), reduce(true));
+}
+
+#[test]
+fn zero_area_uv_is_pinned_in_each_set_and_positive_control_still_reduces() {
+    let mut uv = [
+        [0., 0.],
+        [3., 0.],
+        [6., 0.],
+        [9., 0.],
+        [0., 3.],
+        [5., 3.],
+        [6., 4.],
+        [9., 3.],
+        [0., 6.],
+        [2., 3.],
+        [5., 5.],
+        [9., 6.],
+        [0., 9.],
+        [3., 9.],
+        [6., 9.],
+        [9., 9.],
+    ];
+    let det = |m: &Mesh, set, f| {
+        let [a, b, c] = [0u32, 1, 2].map(|i| m.corner_uv(set, 3 * f + i).unwrap());
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    for set in 0..2 {
+        for y in [3., 3.125] {
+            uv[9][1] = y;
+            let mut input = grid(4, false);
+            for c in 0..54 {
+                input
+                    .set_corner_uv(set, c, uv[input.corner_vertex(c).unwrap() as usize])
+                    .unwrap();
+            }
+            let (out, r) = simplify(&input, 16, None).unwrap();
+            assert!(r.blocked.attributes > 0);
+            if y == 3. {
+                assert_eq!(det(&input, set, 6u32), 0.);
+                assert_eq!(r.locks.uv[set], 3);
+                assert!(out.is_none() && r.conflict());
+                assert_eq!(r.reachable_faces, 18);
+                assert!(r.merged.is_empty() && r.removed_faces.is_empty());
+                assert_eq!(input.triangle(6).unwrap(), [4, 5, 9]);
+            } else {
+                assert_eq!(det(&input, set, 6u32), 0.625);
+                assert_eq!(r.locks.uv, [0, 0]);
+                let out = out.unwrap();
+                assert_eq!(out.faces().count().unwrap(), 16);
+                for f in out.faces().iter().unwrap() {
+                    assert!((0..2).all(|i| det(&out, i, f) > 0.));
+                }
+            }
+        }
+    }
+}
+
+fn face_normal(m: &Mesh, f: u32) -> [f64; 3] {
+    let [a, b, c] = m
+        .triangle(f)
+        .unwrap()
+        .map(|v| m.position(v).unwrap().map(f64::from));
+    std::array::from_fn(|i| {
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        (b[j] - a[j]) * (c[k] - a[k]) - (b[k] - a[k]) * (c[j] - a[j])
+    })
+}
+
+#[test]
+fn cumulative_turn_checked_against_entry_and_shading_normals() {
+    for (n, z, target, face) in [
+        (
+            4,
+            vec![
+                19, 22, 15, 29, 31, 10, 23, 18, 27, 30, 0, 18, 32, 11, 34, 17,
+            ],
+            12,
+            16,
+        ),
+        (
+            5,
+            vec![
+                35, 15, 30, 11, 6, 29, 1, 2, 1, 20, 22, 38, 17, 2, 11, 20, 8, 20, 23, 39, 16, 12,
+                24, 33, 15,
+            ],
+            24,
+            13,
+        ),
+    ] {
+        let mut input = grid(n, false);
+        for (i, h) in z.into_iter().enumerate() {
+            let [x, y, _] = input.position(i as u32).unwrap();
+            input.set_position(i as u32, [x, y, h as f32]).unwrap();
+        }
+        if n == 4 {
+            let mut c = input.columns().clone();
+            c.uv_sets.clear();
+            c.vertex_normals = None;
+            c.corner_normals = None;
+            input = Mesh::new(c).unwrap();
+        }
+        let (out, r) = simplify(&input, target, None).unwrap();
+        assert!(r.blocked.flip > 0);
+        let out = if n == 4 {
+            // The third collapse used to turn face 16 by about 156 degrees.
+            assert!(out.is_none() && r.conflict() && r.merged.is_empty());
+            assert_eq!(r.reachable_faces, 14);
+            simplify(&input, 14, None).unwrap().0.unwrap()
+        } else {
+            out.unwrap()
+        };
+        assert_eq!(out.faces().count().unwrap(), r.reachable_faces);
+        assert!(out.faces().is_active(face).unwrap());
+        for f in out.faces().iter().unwrap() {
+            let a = face_normal(&input, f);
+            let b = face_normal(&out, f);
+            assert!(a.into_iter().zip(b).map(|(x, y)| x * y).sum::<f64>() > 0.);
+            if n == 5 {
+                assert!(b[2] > 0.);
+                for i in 3 * f..3 * f + 3 {
+                    assert_eq!(out.corner_normal(i).unwrap(), Some([0., 0., 1.]));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vertex_numbering_preserves_actual_oriented_geometry_and_attributes() {
+    for (n, target, curved) in [(4, 16, false), (10, 36, false), (10, 90, true)] {
+        let mut input = grid(n, false);
+        for v in 0..n * n {
+            let [x, y, _] = input.position(v).unwrap();
+            let z = if curved {
+                (x * 0.35).sin() + (y * 0.6).cos()
+            } else {
+                0.
+            };
+            input.set_position(v, [x, y, z]).unwrap();
+        }
+        let mut c = input.columns().clone();
+        c.vertex_rgb = Some(Column::from_slice(
+            &(0..n * n).map(|v| v * 0x010101).collect::<Vec<_>>(),
+        ));
+        let input = Mesh::new(c.clone()).unwrap();
+        let remap = |v| match (n, v) {
+            (4, _) => 15 - v,
+            (_, 15) => 46,
+            (_, 46) => 15,
+            _ => v,
+        };
+        for v in 0..n * n {
+            let j = remap(v);
+            let [x, y, z] = input.position(v).unwrap();
+            for (col, p) in c
+                .positions
+                .iter_mut()
+                .zip([x, y, if z == 0. { -0. } else { z }])
+            {
+                col.set(j as usize, p).unwrap();
+            }
+            c.vertex_rgb
+                .as_mut()
+                .unwrap()
+                .set(j as usize, v * 0x010101)
+                .unwrap();
+        }
+        for i in 0..c.corner_vertices.len() {
+            c.corner_vertices
+                .set(i, remap(input.corner_vertex(i as u32).unwrap()))
+                .unwrap();
+        }
+        let reduce = |m: &Mesh| {
+            let (out, r) = simplify(m, target, None).unwrap();
+            let out = out.unwrap();
+            assert_eq!(out.faces().count().unwrap(), target as usize);
+            assert!(!r.conflict() && r.changed() > 0);
+            out
+        };
+        let a = reduce(&input);
+        let b = reduce(&Mesh::new(c).unwrap());
+        for f in a.faces().iter().unwrap() {
+            assert_eq!(a.face_material(f).unwrap(), b.face_material(f).unwrap());
+            assert_eq!(a.triangle(f).unwrap().map(remap), b.triangle(f).unwrap());
+            for i in 3 * f..3 * f + 3 {
+                let v = a.corner_vertex(i).unwrap();
+                assert_eq!(a.position(v).unwrap(), b.position(remap(v)).unwrap());
+                assert_eq!(a.vertex_rgb(v).unwrap(), b.vertex_rgb(remap(v)).unwrap());
+                assert_eq!(
+                    a.vertex_normal(v).unwrap(),
+                    b.vertex_normal(remap(v)).unwrap()
+                );
+                assert_eq!(a.corner_normal(i).unwrap(), b.corner_normal(i).unwrap());
+                for set in 0..2 {
+                    assert_eq!(a.corner_uv(set, i).unwrap(), b.corner_uv(set, i).unwrap());
+                }
+            }
+        }
+    }
 }

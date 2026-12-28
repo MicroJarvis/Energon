@@ -714,7 +714,7 @@ impl Dispatcher {
                 let result = if step.command.op == Op::Floaters {
                     floaters(&root, handle, step)
                 } else {
-                    make_selection(&root, handle, step).map(|f| (f, 0))
+                    make_selection(&root, handle, step, drafts.get(&handle)).map(|f| (f, 0))
                 };
                 let (frozen, protected) = match result {
                     Ok(result) => result,
@@ -733,10 +733,13 @@ impl Dispatcher {
                     .expect("resolved target");
                 let id = format!("s{}", self.next_selection + pending.len() as u64);
                 let n = frozen.members().len();
-                let population = if frozen.binding().domain == SelectionDomain::Face {
-                    face_count(&root, handle)
-                } else {
-                    live_count(&root, handle)
+                let population = match (drafts.get(&handle), frozen.binding().domain) {
+                    (Some(mesh), SelectionDomain::Face) => {
+                        mesh.faces().count().map_err(|e| e.code())
+                    }
+                    (Some(mesh), _) => mesh.vertices().count().map_err(|e| e.code()),
+                    (None, SelectionDomain::Face) => face_count(&root, handle),
+                    _ => live_count(&root, handle),
                 };
                 let active = match population {
                     Ok(n) => n,
@@ -970,8 +973,10 @@ impl Dispatcher {
                         (step.command.op, step.args.as_slice())
                     {
                         let report = editor.edit_mesh(|mesh| {
+                            // Applying scalar patches again creates a fresh data ticket.
+                            // Use the exact materialization that select inspected.
                             energon_domain::mesh_simplify::simplify(
-                                mesh,
+                                drafts.get(&handle).unwrap_or(mesh),
                                 *target as u32,
                                 selection.as_ref(),
                             )
@@ -1017,10 +1022,8 @@ impl Dispatcher {
                         Ok(())
                     } else {
                         execute_real_step(editor, step, handle, selection.as_ref(), &root)?;
-                        if matches!(step.command.op, Op::MoveX | Op::MoveSelectionX)
-                            && let Some(draft) = drafts.get_mut(&handle)
-                        {
-                            *draft = editor.mesh()?;
+                        if matches!(step.command.op, Op::MoveX | Op::MoveSelectionX) {
+                            drafts.insert(handle, editor.mesh()?);
                         }
                         Ok(())
                     }
@@ -2042,6 +2045,7 @@ fn make_selection(
     root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
     step: &plan::Step,
+    draft: Option<&energon_domain::Mesh>,
 ) -> Result<FrozenSelection, &'static str> {
     let [A::Domain(domain), A::Predicate { field, cmp, value }] = step.args.as_slice() else {
         return Err("bad_args");
@@ -2069,9 +2073,12 @@ fn make_selection(
         Comparison::Gt => SelectionComparison::Gt,
         Comparison::Ge => SelectionComparison::Ge,
     };
-    index
-        .preview(&Predicate::Compare(attribute, cmp, *value))
-        .map_err(selection_error_code)
+    let predicate = Predicate::Compare(attribute, cmp, *value);
+    match draft {
+        Some(mesh) => index.preview_mesh_draft(mesh, &predicate),
+        None => index.preview(&predicate),
+    }
+    .map_err(selection_error_code)
 }
 
 // D4 has one loaded object. A deletion counts only after every frozen
@@ -2400,8 +2407,17 @@ fn satisfies(
                 Object::Mesh(mesh)
                     if selection.ok_or(BadArgs)?.binding().domain == SelectionDomain::Face =>
                 {
-                    mesh.faces().count().map_err(plan::Code::Storage)? as u64
+                    draft
+                        .unwrap_or(mesh)
+                        .faces()
+                        .count()
+                        .map_err(plan::Code::Storage)? as u64
                 }
+                Object::Mesh(mesh) => draft
+                    .unwrap_or(mesh)
+                    .vertices()
+                    .count()
+                    .map_err(plan::Code::Storage)? as u64,
                 _ => count,
             },
         },

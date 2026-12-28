@@ -156,3 +156,72 @@ fn simplify_transaction_selection_conflict_and_roundtrip() {
         (c.finish(), bytes)
     });
 }
+
+#[test]
+fn selection_uses_moved_draft_and_active_population_across_routes() {
+    compare_routes(|bin, pipe| {
+        let mut transcript = Vec::new();
+        let mut outputs = Vec::new();
+        for split in [false, true] {
+            let mut c = Client::new(bin, pipe);
+            fs::write(c.dir.join("in.obj"), input()).unwrap();
+            c.eval("load", &[("load", r#""in.obj","mesh""#.into())], "");
+            let on = ("on", r#""m1",1"#.into());
+            let translate = ("move_x", "100".into());
+            let cut = ("mesh.simplify", "66".into());
+            let prefix = if split {
+                c.eval("move", &[on.clone(), translate.clone()], "");
+                vec![("on", r#""m1",2"#.into())]
+            } else {
+                vec![on, translate]
+            };
+            let original = c.transcript.len();
+            c.call("inspect", "{}");
+            let mut steps = prefix.clone();
+            steps.extend([("select", r#""vertex","x<10m""#.into()), cut.clone()]);
+            let child = r#","output":{"key":"save","kind":"export","q":{"path":"out.obj","verify":"mesh-v1"}}"#;
+            reject(
+                c.eval("empty", &steps, child),
+                "empty_selection",
+                steps.len(),
+                if split { "aborted" } else { "rolled_back" },
+            );
+            c.call("inspect", "{}");
+            assert_eq!(c.transcript[original], *c.transcript.last().unwrap());
+            c.files(&["in.obj"]);
+            let mut steps = prefix;
+            steps.extend([
+                ("select", r#""vertex","x<104m""#.into()),
+                ("assert", r#""fraction","<",0.58"#.into()),
+                ("assert", r#""fraction",">",0.57"#.into()),
+                cut,
+                ("select", r#""face","row<72""#.into()),
+                ("assert", r#""fraction","==",1"#.into()),
+                ("select", r#""vertex","x<110m""#.into()),
+                ("assert", r#""fraction","==",1"#.into()),
+            ]);
+            let r = c.eval("reduce", &steps, child).object().unwrap();
+            assert_eq!(r["ok"], Value::Bool(true), "{r:?}");
+            assert_eq!(r["changed"], parse(if split { "3" } else { "52" }));
+            let d = c
+                .call("inspect", r#"{"topic":"mesh.simplify","id":"reduce"}"#)
+                .object()
+                .unwrap();
+            let map = d["maps"].array().unwrap()[0].object().unwrap();
+            for pair in map["merged"].array().unwrap() {
+                for v in pair.array().unwrap() {
+                    let Value::Number(v) = v else { panic!() };
+                    assert!(v.parse::<u32>().unwrap() % 7 < 3);
+                }
+            }
+            for f in map["removed_faces"].array().unwrap() {
+                let Value::Number(f) = f else { panic!() };
+                assert!(f.parse::<u32>().unwrap() / 2 % 6 < 3);
+            }
+            outputs.push(fs::read(c.dir.join("out.obj")).unwrap());
+            transcript.extend(c.finish());
+        }
+        assert_eq!(outputs[0], outputs[1]);
+        (transcript, outputs.remove(0))
+    });
+}

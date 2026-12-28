@@ -523,6 +523,24 @@ fn cold_mesh_diagnostics_and_both_exporters_retain_page_errors() {
         .map(|entry| entry.unwrap().path())
         .collect();
     assert_eq!(files.len(), 6);
+    let root = store.snapshot();
+    let usage = store.usage();
+    for pair in files.as_chunks::<2>().0 {
+        let first = fs::read(&pair[0]).unwrap();
+        let second = fs::read(&pair[1]).unwrap();
+        fs::write(&pair[0], &first[..12]).unwrap();
+        fs::remove_file(&pair[1]).unwrap();
+        for target in [1, 2].into_iter().cycle().take(16) {
+            assert!(matches!(
+                energon_domain::mesh_simplify::simplify(&mesh, target, None),
+                Err(Fault::Storage(StorageError::ColdCorrupt))
+            ));
+        }
+        assert!(Arc::ptr_eq(&root, &store.snapshot()));
+        assert_eq!(store.usage(), usage);
+        fs::write(&pair[0], first).unwrap();
+        fs::write(&pair[1], second).unwrap();
+    }
     for file in files {
         let original = fs::read(&file).unwrap();
         for error in [StorageError::ColdCorrupt, StorageError::ColdIo] {
@@ -579,4 +597,24 @@ fn cold_mesh_diagnostics_and_both_exporters_retain_page_errors() {
     println!(
         "mesh pages=6 corrupt=6 missing=6 diagnostics=Storage OBJ=Storage PLY=Storage publish=Encode/Storage restored=6 identical=true files=0"
     );
+}
+
+#[test]
+fn mixed_cold_page_priority_across_processes() {
+    for _ in 0..3 {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cold_mesh_diagnostics_and_both_exporters_retain_page_errors",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains("mesh pages=6"),
+            "{log} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

@@ -1,7 +1,9 @@
 use super::{
     Edge, Fault, Mesh, Point, Tri,
-    quadric::{diff, dot},
+    quadric::{Vector, diff, dot, point_order},
+    topology::slot,
 };
+use crate::mesh_diagnostics::intersection::uv_orientation;
 use energon_core::Column;
 
 type Uv = [f32; 2];
@@ -70,6 +72,63 @@ impl Attributes {
             refs,
         })
     }
+    // Only coincident positions need a secondary key. Include the entire
+    // incident multiset, independent of physical face/vertex and OBJ indices.
+    fn signature(&self, v: usize, pos: &[Point], tri: &[Tri], star: &[u32]) -> Vec<Vec<u32>> {
+        let mut rows = Vec::with_capacity(star.len());
+        for &f in star {
+            let t = tri[f as usize];
+            let i = slot(t, v as u32);
+            let c = f as usize * 3 + i;
+            let mut adjacent = [1, 2].map(|j| pos[t[(i + j) % 3] as usize].map(f32::to_bits));
+            adjacent.sort_unstable();
+            let mut row = adjacent.as_flattened().to_vec();
+            row.extend(self.uv.iter().flat_map(|s| s[c].map(f32::to_bits)));
+            row.extend(self.normals.iter().flat_map(|s| s[c].map(f32::to_bits)));
+            row.extend(
+                self.vertex_normals
+                    .iter()
+                    .flat_map(|s| s[v].map(f32::to_bits)),
+            );
+            row.extend(self.rgb.iter().map(|s| s[v]));
+            rows.push(row);
+        }
+        rows.sort_unstable();
+        rows
+    }
+    pub fn ranks(
+        &self,
+        pos: &[Point],
+        tri: &[Tri],
+        star: &[Vec<u32>],
+        locked: &mut [bool],
+    ) -> Vec<u32> {
+        let mut vertices: Vec<_> = (0..pos.len()).filter(|&v| !star[v].is_empty()).collect();
+        vertices.sort_unstable_by(|&a, &b| point_order(pos[a], pos[b]));
+        let mut rank = vec![0; pos.len()];
+        let mut next = 0;
+        for group in vertices.chunk_by(|&a, &b| pos[a] == pos[b]) {
+            if let [v] = group {
+                rank[*v] = next;
+                next += 1;
+                continue;
+            }
+            let mut keys: Vec<_> = group
+                .iter()
+                .map(|&v| (self.signature(v, pos, tri, &star[v]), v))
+                .collect();
+            keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for same in keys.chunk_by(|a, b| a.0 == b.0) {
+                for &(_, v) in same {
+                    rank[v] = next;
+                    // No invariant tie-break remains for these coincident fans.
+                    locked[v] |= same.len() > 1;
+                }
+                next += 1;
+            }
+        }
+        rank
+    }
     pub fn valid(&self, v: usize, c: usize) -> bool {
         self.uv
             .iter()
@@ -119,14 +178,48 @@ impl Attributes {
             rgb,
         })
     }
-    pub fn preserves_uv(&self, face: u32, tri: Tri, slot: usize, sample: &Sample) -> bool {
-        let i = super::first(tri);
+    pub fn uv_windings(&self, live: &[u32], faces: usize) -> Vec<Vec<i8>> {
+        self.uv
+            .iter()
+            .map(|set| {
+                let mut winding = vec![0; faces];
+                for &f in live {
+                    winding[f as usize] =
+                        uv_orientation([0, 1, 2].map(|i| set[f as usize * 3 + i]));
+                }
+                winding
+            })
+            .collect()
+    }
+    pub fn preserves_uv(&self, face: u32, slot: usize, sample: &Sample) -> bool {
         self.uv.iter().zip(&sample.uv).all(|(set, &uv)| {
-            let mut points = [0, 1, 2].map(|j| set[face as usize * 3 + (i + j) % 3]);
-            let before = crate::mesh_diagnostics::intersection::uv_orientation(points);
-            points[(slot + 3 - i) % 3] = uv;
-            let after = crate::mesh_diagnostics::intersection::uv_orientation(points);
-            before == 0 || before == after
+            let mut points = [0, 1, 2].map(|i| set[face as usize * 3 + i]);
+            let before = uv_orientation(points);
+            points[slot] = uv;
+            before != 0 && before == uv_orientation(points)
+        })
+    }
+    pub fn preserves_normals(
+        &self,
+        face: u32,
+        tri: Tri,
+        slot: usize,
+        sample: &Sample,
+        n: Vector,
+    ) -> bool {
+        let aligned = |p: Point| dot(n, p.map(f64::from)) > 0.;
+        (0..3).all(|i| {
+            if i == slot {
+                sample.normal.is_none_or(aligned) && sample.vertex_normal.is_none_or(aligned)
+            } else {
+                self.normals
+                    .as_ref()
+                    .is_none_or(|s| aligned(s[face as usize * 3 + i]))
+                    && self
+                        .vertex_normals
+                        .as_ref()
+                        .is_none_or(|s| aligned(s[tri[i] as usize]))
+            }
         })
     }
     pub fn update(&mut self, vertex: usize, corner: usize, source: usize, sample: &Sample) {

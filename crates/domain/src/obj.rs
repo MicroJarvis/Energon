@@ -16,7 +16,7 @@ pub use write::{write_mesh_obj_bytes, write_mesh_obj_writer};
 
 use crate::{ContractError, Mesh};
 use energon_core::{Column, PageId, StorageError};
-use std::{collections::HashSet, fmt, io, sync::Arc};
+use std::{fmt, io, sync::Arc};
 
 /// Input line numbers are one-based. Face, corner and attribute rows are
 /// zero-based. Index errors retain the signed OBJ index and that table's
@@ -215,7 +215,7 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    pub(crate) fn collect_pages<'a>(&'a self, pages: &mut HashSet<PageId<'a>>) {
+    pub(crate) fn collect_pages<'a>(&'a self, pages: &mut impl Extend<PageId<'a>>) {
         for column in self
             .positions
             .axes
