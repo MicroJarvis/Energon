@@ -24,7 +24,7 @@ impl Bounds {
     }
 }
 
-pub(super) struct Face {
+pub(crate) struct Face {
     row: u32,
     ids: [u32; 3],
     points: Triangle,
@@ -33,7 +33,11 @@ pub(super) struct Face {
 }
 
 impl Face {
-    pub(super) fn new(row: u32, ids: [u32; 3], points: Triangle) -> Option<Self> {
+    pub(crate) fn hits(&self, other: &Self) -> bool {
+        self.bounds.overlaps(other.bounds) && intersects(self, other)
+    }
+
+    pub(crate) fn new(row: u32, ids: [u32; 3], points: Triangle) -> Option<Self> {
         let [a, b, c] = points;
         let plane = PLANES.into_iter().find(|plane| plane.side(a, b, c) != 0)?;
         let mut bounds = Bounds {
@@ -94,6 +98,44 @@ fn build(nodes: &mut Vec<Node>, faces: &mut [Face], start: usize) {
         build(nodes, right, start + mid);
     }
     nodes[index].skip = nodes.len();
+}
+
+/// Query only new patch triangles against an immutable input. Existing
+/// intersections elsewhere do not preclude a local repair.
+pub(crate) struct Index {
+    faces: Vec<Face>,
+    nodes: Vec<Node>,
+}
+
+impl Index {
+    pub(crate) fn new(mut faces: Vec<Face>) -> Self {
+        let mut nodes = Vec::new();
+        if !faces.is_empty() {
+            build(&mut nodes, &mut faces, 0);
+        }
+        Self { faces, nodes }
+    }
+
+    pub(crate) fn hits(&self, face: &Face) -> bool {
+        let mut cursor = 0;
+        while let Some(node) = self.nodes.get(cursor) {
+            cursor += 1;
+            if !node.bounds.overlaps(face.bounds) {
+                cursor = node.skip;
+            } else if cursor == node.skip
+                && self.faces[node.start..node.end]
+                    .iter()
+                    .any(|other| face.hits(other))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn side([a, b, c]: Triangle) -> i8 {
+    Projection(0, 1).side(a, b, c)
 }
 
 pub(super) fn pairs(mut faces: Vec<Face>) -> Vec<[u32; 2]> {

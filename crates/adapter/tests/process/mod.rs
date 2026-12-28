@@ -5,6 +5,7 @@ mod glb;
 #[path = "../../src/json.rs"]
 mod json;
 mod mesh_clip;
+mod mesh_fill;
 mod mesh_health;
 mod mesh_orientation;
 mod obj_bundle;

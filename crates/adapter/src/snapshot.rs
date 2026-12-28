@@ -89,6 +89,8 @@ pub(crate) fn consumes_selection(op: Op) -> bool {
             | Op::ClipBox
             | Op::Repair
             | Op::Orient
+            | Op::FillHoles
+            | Op::FillById
             | Op::CropWorldBox
             | Op::SoftClip
             | Op::Simplify
@@ -239,8 +241,10 @@ impl State {
             (Op::Assert, _) => (),
             (op, _) if consumes_selection(op) => {
                 // A whole-surface operation never silently widens a selection.
-                if matches!(command.op, Op::ClipBox | Op::SoftClip | Op::Repair)
-                    && self.selection.is_some()
+                if matches!(
+                    command.op,
+                    Op::ClipBox | Op::SoftClip | Op::Repair | Op::FillById
+                ) && self.selection.is_some()
                 {
                     return Err(if self.selection == Some(true) {
                         EmptySelection

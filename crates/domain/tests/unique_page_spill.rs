@@ -788,3 +788,120 @@ fn orientation_cold_faults_poison_the_entire_batch_including_late_corner_swaps()
     drop(pins);
     Ok(())
 }
+
+#[test]
+fn fill_holes_cold_pages_and_mixed_faults_are_atomic() {
+    use energon_domain::{
+        Mesh, MeshColumns,
+        mesh_repair::{FillScope, fill_holes},
+    };
+    let dir = directory("cold-fill");
+    let points = [
+        [1., 2., 2., 1., 0., 3., 3., 0.],
+        [1., 1., 2., 2., 0., 0., 3., 3.],
+        [0.; 8],
+    ];
+    let corners = [
+        4, 5, 1, 4, 1, 0, 5, 6, 2, 5, 2, 1, 6, 7, 3, 6, 3, 2, 7, 4, 0, 7, 0, 3,
+    ];
+    let mesh = Mesh::new(MeshColumns {
+        positions: points.map(|p| Column::from_slice(&p)),
+        corner_vertices: Column::from_slice(&corners),
+        uv_sets: (1..=2)
+            .map(|scale| {
+                std::array::from_fn(|axis| {
+                    Column::from_slice(&corners.map(|i| points[axis][i as usize] * scale as f32))
+                })
+            })
+            .collect(),
+        corner_normals: Some([0., 0., 1.].map(|v| Column::filled(24, v))),
+        face_groups: Some(Column::filled(8, 74)),
+        face_materials: Some(Column::filled(8, 65)),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut scene = Scene::default();
+    let filler = scene.insert(Object::Gaussians(ballast(8935))).unwrap();
+    let pins = SceneStore::new(scene.clone(), 1, usize::MAX, metadata).unwrap();
+    let id = scene.insert(Object::Mesh(mesh.clone())).unwrap();
+    let store =
+        SceneStore::new_with_spill_dir(scene, 1, usize::MAX, metadata, Some(dir.clone())).unwrap();
+    let mut tx = store
+        .begin(OPTIONS, &[Step::On(filler, 1), Step::On(id, 1)])
+        .unwrap();
+    for _ in 0..2 {
+        tx.step(|e| {
+            e.set_visible(false);
+            Ok(())
+        })
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    store.flush_spills().unwrap();
+    let root = store.snapshot();
+    let usage = store.usage();
+    let pages: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| {
+            let path = e.unwrap().path();
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect();
+    assert_eq!(pages.len(), 15);
+    let fill = |m: &Mesh| fill_holes(m, FillScope::Vertices((0..4).collect()));
+    let check = |expected| {
+        let mut tx = store
+            .begin(OPTIONS, &[Step::On(id, 2), Step::Action])
+            .unwrap();
+        tx.step(|e| {
+            e.rename("discard");
+            Ok(())
+        })
+        .unwrap();
+        let failure = tx.step(|e| e.edit_mesh(fill)).unwrap_err();
+        assert_eq!(failure.fault, Fault::Storage(expected));
+        assert_eq!(
+            failure.disposition,
+            energon_core::transaction::Disposition::RolledBack
+        );
+        assert_eq!(tx.commit().err(), Some(failure));
+        assert!(Arc::ptr_eq(&root, &store.snapshot()));
+        assert_eq!(store.usage(), usage);
+        assert_eq!(store.cold_stats(), (15, 0));
+    };
+    for (path, bytes) in &pages {
+        fs::write(path, &bytes[..PAGE_BYTES - 1]).unwrap();
+        check(StorageError::ColdCorrupt);
+        fs::remove_file(path).unwrap();
+        check(StorageError::ColdIo);
+        fs::write(path, bytes).unwrap();
+    }
+    let page = |tag: u32| {
+        pages
+            .iter()
+            .find(|(_, bytes)| bytes[..4] == tag.to_ne_bytes())
+            .unwrap()
+    };
+    let (group, groups) = page(74);
+    let (mat, mats) = page(65);
+    for swap in [false, true] {
+        let (first, second) = if swap { (mat, group) } else { (group, mat) };
+        fs::remove_file(first).unwrap();
+        fs::write(second, [0]).unwrap();
+        for _ in 0..8 {
+            check(if swap {
+                StorageError::ColdIo
+            } else {
+                StorageError::ColdCorrupt
+            });
+        }
+        fs::write(group, groups).unwrap();
+        fs::write(mat, mats).unwrap();
+    }
+    assert_eq!(fill(&mesh).unwrap().1.added_faces, 2);
+    store.undo(root.tx_id()).unwrap();
+    fs::remove_dir(dir).unwrap();
+    drop(pins);
+    println!("15 cold pages x 2 failures + 16 mixed, root and usage unchanged");
+}

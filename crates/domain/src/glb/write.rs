@@ -47,30 +47,24 @@ pub fn write_mesh_glb_writer(mesh: &Mesh, mut writer: impl Write) -> Result<()> 
     } else {
         &identity
     };
-    // Preserve face order even when material IDs repeat in disjoint runs.
-    let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
-    for f in mesh.faces().iter()? {
-        let mat = mesh.face_material(f)?.unwrap_or(NO_MATERIAL);
-        if groups.last().is_none_or(|(prev, _)| *prev != mat) {
-            groups.push((mat, vec![]))
-        }
-        let Some((_, faces)) = groups.last_mut() else {
-            return Err(GlbIoError::Malformed("material group allocation"));
-        };
-        faces.push(f);
-    }
-    if groups.is_empty() {
-        return Err(GlbIoError::Unsupported("empty mesh"));
-    }
-    for (mat, faces) in groups {
+    // A cap may append material A after a run of B. Share the accessor
+    // across runs so reopening a GLB does not detach the newly sewn rim.
+    let mut runs: Vec<(u32, Vec<u32>)> = Vec::new();
+    let (attrs, count) = {
         let mut map: HashMap<VertexKey, u32> = HashMap::new();
         let mut pos = Vec::new();
         let mut min = [f32::INFINITY; 3];
         let mut max = [f32::NEG_INFINITY; 3];
         let mut uv = Vec::new();
         let mut nor = Vec::new();
-        let mut idx = Vec::new();
-        for f in faces {
+        for f in mesh.faces().iter()? {
+            let mat = mesh.face_material(f)?.unwrap_or(NO_MATERIAL);
+            if runs.last().is_none_or(|(prev, _)| *prev != mat) {
+                runs.push((mat, vec![]))
+            }
+            let Some((_, idx)) = runs.last_mut() else {
+                return Err(GlbIoError::Malformed("material group allocation"));
+            };
             for i in tx.transform_triangle_winding([0, 1, 2]) {
                 let corner = f * 3 + i;
                 if mesh.seam_marked(corner)? {
@@ -78,14 +72,14 @@ pub fn write_mesh_glb_writer(mesh: &Mesh, mut writer: impl Write) -> Result<()> 
                 }
                 let v = mesh.corner_vertex(corner)?;
                 let u = if has_uv {
-                    Some(mesh.corner_uv(0, corner)?.map(f32::to_bits))
+                    Some(crate::obj::value_key(mesh.corner_uv(0, corner)?))
                 } else {
                     None
                 };
                 let n = if has_n {
                     match mesh.corner_normal(corner)? {
-                        Some(x) => Some(x.map(f32::to_bits)),
-                        None => mesh.vertex_normal(v)?.map(|x| x.map(f32::to_bits)),
+                        Some(x) => Some(crate::obj::value_key(x)),
+                        None => mesh.vertex_normal(v)?.map(crate::obj::value_key),
                     }
                 } else {
                     None
@@ -143,6 +137,9 @@ pub fn write_mesh_glb_writer(mesh: &Mesh, mut writer: impl Write) -> Result<()> 
                 idx.push(id);
             }
         }
+        if runs.is_empty() {
+            return Err(GlbIoError::Unsupported("empty mesh"));
+        }
         let pv = bin.add(&pos, 34962);
         let pa = bin.accessors.len();
         bin.accessors.push(format!(
@@ -171,7 +168,10 @@ pub fn write_mesh_glb_writer(mesh: &Mesh, mut writer: impl Write) -> Result<()> 
             ));
             attrs.push_str(&format!(",\"NORMAL\":{}", a));
         }
-        let ib = if map.len() <= u16::MAX as usize {
+        (attrs, map.len())
+    };
+    for (mat, idx) in runs {
+        let ib = if count <= u16::MAX as usize {
             let d = idx
                 .iter()
                 .flat_map(|x| (*x as u16).to_le_bytes())

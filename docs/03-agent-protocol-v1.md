@@ -241,6 +241,25 @@ CLI 与 MCP 共用 `eval` 计划。整网格清理 `mesh.repair()` 去退化面�
 
 `changed` 按实际翻面数累加。仅定向且无翻面时返回 `unchanged`、零变化，不增加版本或历史。成功回执的 `repairs` 按步骤列出变化数，以及 `unrepaired` 中的 `non_orientable`（方向冲突）和 `insufficient_evidence`（含退化、非流形边界、可能的外壳未确认或包含边界有歧义）面数。未修复区域保留原始绕序及属性。调用 `inspect({"topic":"mesh.orient","id":"orient"})` 或以相同键查询 `mesh.repair` 可取得逐步映射。定向的 `regions` 列出零基物理面号和 `closed`（含嵌套深度）、`open` 或 `unrepaired` 与原因。面和顶点映射为恒等，`flipped_faces` 中的面按 `flipped_corner_sources=[0,2,1]` 追溯原角。失败批次不发布映射。冷页读取失败保留 `cold_corrupt` 或 `cold_io`，断言失败按整批回滚。撤销、重做和提交后导出沿用 `tx` 与 `output`。
 
+### 定向补洞（M1-R3）
+
+CLI 和 MCP 共用以下 `eval`。先用 `mesh.fill_holes("list")` 只读列出当前边界。把返回的一个 `id` 作为唯一字符串参数传回同版网格即可精确指定缺陷孔。无参数调用必须先显式选择，顶点选区要覆盖整环所有点，面选区要覆盖每条边界半边的来源面。未覆盖或仅部分覆盖的环都保留。禁止叠加 ID 与选区，禁止裸调用。未知或不唯一的 ID 返回 `bad_args`。以下两种写法等价。
+
+```jsonl
+{"key":"cap","p":"m1@1 | select(\"vertex\",\"x>1m\") | mesh.fill_holes()"}
+{"key":"cap","p":[{"op":"on","args":["m1",1]},{"op":"select","args":["vertex","x>1m"]},{"op":"mesh.fill_holes","args":[]}]}
+```
+
+版本锁定后，批内 `move_x` 等编辑之后的顶点或面 `select` 在私有工作网格上重新求值，只供本批使用。补洞消费选区。每步 `changed` 为追加面数，无新增面时不写历史。成功回执的 `repairs` 和 `inspect({"topic":"mesh.fill_holes","id":"cap"})` 都按步骤返回 `boundaries`。每项有几何摘要 `id`、边数 `edges` 和局部米制包围盒 `bounds_bits`（最小、最大坐标各三个 binary32 无符号位串，零统一为正零）。
+
+| status | 含义与追踪 |
+| --- | --- |
+| preserved | 只读列举或未选中，保留所有原边 |
+| closed | `faces` 是零基物理新增面区间，左闭右开。`corner_sources` 每面列三个输入角号。输入面号为角号整除 3，余数为局部角，随原始行置换而对应变化。原顶点和面均为恒等映射 |
+| unrepaired | 整环不动，`reason` 给出原因。含 ambiguous_boundary、non_manifold、non_simple、winding_conflict、too_long、no_safe_triangulation、degenerate、degenerate_source、intersection、material_conflict、uv_seam、uv_orientation_or_overlap、normal_conflict、obj_scope_conflict |
+
+当前上限 256 条边。不会推断某个设计开口应被填充。ID 基于本步局部几何，移动后请重新列举。冷页故障沿用 `cold_corrupt`、`cold_io`，同批断言失败或读写失败整批回滚，不发布补片映射。撤销、重做和提交后导出沿用 `tx`、`output`。
+
 ### 静态 GLB 文件交换（M1-I2）
 
 CLI 使用逐行 JSON。下面在新会话载入网格，沿世界 X 轴平移 1 米并导出，随后撤销和重做。第一条的 `p` 也可以写成 `"load(\"in.glb\",\"mesh\")"`，第二条也可用 `[{"op":"on","args":["m1",1]},{"op":"move_x","args":[1]}]`。MCP 通过 `tools/call` 传同一组参数，读取 `result.structuredContent` 和 `result.isError`。

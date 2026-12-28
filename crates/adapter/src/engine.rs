@@ -468,8 +468,12 @@ impl Dispatcher {
                     .unwrap_or_else(|| error_receipt("bad_args", 1)),
             };
         }
-        if matches!(topic, Some("mesh.repair" | "mesh.orient")) {
+        if matches!(
+            topic,
+            Some("mesh.repair" | "mesh.orient" | "mesh.fill_holes")
+        ) {
             return match id {
+                None if topic == Some("mesh.fill_holes") => mesh_repair::FILL_HELP.into(),
                 None if topic == Some("mesh.orient") => mesh_repair::ORIENT_HELP.into(),
                 None => mesh_repair::HELP.into(),
                 Some(key) => self
@@ -688,6 +692,7 @@ impl Dispatcher {
         };
         let mut current = None;
         let mut selection: Option<FrozenSelection> = None;
+        let mut draft_selection = false;
         let mut preview = None;
         let mut pending = Vec::new();
         let mut skip = 0usize;
@@ -758,6 +763,49 @@ impl Dispatcher {
                     };
                     return error_receipt_scene(scene, code.as_str(), step_number);
                 }
+            }
+            // Re-evaluate spatial predicates on the materialized working mesh.
+            // This selection is local to the draft, never publish it as a
+            // frozen selection of the entry revision.
+            if step.command.op == Op::Select
+                && (progress.changed != 0 || progress.mesh_counts.is_some())
+                && matches!(
+                    step.args.first(),
+                    Some(A::Domain(registry::Domain::Vertex | registry::Domain::Face))
+                )
+            {
+                batch = match batch.step(|editor| {
+                    let mut scene = root.state().objects().clone();
+                    let Object::Mesh(mesh) = scene.get_mut(handle)? else {
+                        return Err(energon_domain::Fault::InvalidPlan);
+                    };
+                    draft_selection = true;
+                    *mesh = editor.mesh()?;
+                    let (domain, predicate) = selection_predicate(step)
+                        .map_err(|_| energon_domain::Fault::InvalidPlan)?;
+                    let frozen = SelectionIndex::new(&scene, handle, domain)
+                        .and_then(|mut idx| idx.preview(&predicate))
+                        .map_err(|e| match e {
+                            energon_domain::selection::SelectionError::Storage(e) => {
+                                energon_domain::Fault::Storage(e)
+                            }
+                            _ => energon_domain::Fault::InvalidPlan,
+                        })?;
+                    selection = Some(frozen);
+                    Ok(())
+                }) {
+                    Ok(next) => next,
+                    Err(failure) => {
+                        return self.status_body(Status::Rejected(failure), step_number);
+                    }
+                };
+                continue;
+            }
+            if matches!(
+                step.command.op,
+                Op::Select | Op::Floaters | Op::Use | Op::Rebind
+            ) {
+                draft_selection = false;
             }
             if matches!(step.command.op, Op::Select | Op::Floaters) {
                 let result = if step.command.op == Op::Floaters {
@@ -879,7 +927,7 @@ impl Dispatcher {
             if let Some(active) = &selection
                 && (matches!(
                     step.command.op,
-                    Op::ClipBox | Op::CropWorldBox | Op::SoftClip | Op::Repair
+                    Op::ClipBox | Op::CropWorldBox | Op::SoftClip | Op::Repair | Op::FillById
                 ) || (step.command.op == Op::Delete && active.members().is_empty()))
             {
                 let code = if active.members().is_empty() {
@@ -1007,6 +1055,38 @@ impl Dispatcher {
                                 )?;
                             }
                         }
+                        Ok(())
+                    } else if matches!(step.command.op, Op::FillHoles | Op::FillById) {
+                        use energon_domain::mesh_repair::{FillScope, fill_holes};
+                        let scope = match (step.args.as_slice(), selection.as_ref()) {
+                            ([A::Text(id)], None) if id == "list" => FillScope::List,
+                            ([A::Text(id)], None) => FillScope::Id(id.clone()),
+                            ([], Some(s)) => {
+                                if progress.mesh_counts.is_some() && !draft_selection {
+                                    return Err(energon_domain::Fault::InvalidPlan);
+                                }
+                                match s.binding().domain {
+                                    SelectionDomain::Vertex => {
+                                        FillScope::Vertices(s.members().iter().collect())
+                                    }
+                                    SelectionDomain::Face => {
+                                        FillScope::Faces(s.members().iter().collect())
+                                    }
+                                    _ => return Err(energon_domain::Fault::InvalidPlan),
+                                }
+                            }
+                            _ => return Err(energon_domain::Fault::InvalidPlan),
+                        };
+                        let report = editor.edit_mesh(|mesh| fill_holes(mesh, scope))?;
+                        if report.added_faces > 0 {
+                            let draft = editor.mesh()?;
+                            progress.mesh_counts = Some((
+                                draft.vertices().count()? as u64,
+                                draft.faces().count()? as u64,
+                            ));
+                        }
+                        progress.changed += report.added_faces as u64;
+                        repairs.push_fill(step_number, report);
                         Ok(())
                     } else if step.command.op == Op::Orient {
                         use energon_domain::mesh_repair::{OrientationScope, orient_mesh};
@@ -2082,6 +2162,13 @@ fn make_selection(
     handle: energon_domain::selection::ObjectHandle,
     step: &plan::Step,
 ) -> Result<FrozenSelection, &'static str> {
+    let (domain, predicate) = selection_predicate(step)?;
+    SelectionIndex::at(root, handle, domain)
+        .and_then(|mut index| index.preview(&predicate))
+        .map_err(selection_error_code)
+}
+
+fn selection_predicate(step: &plan::Step) -> Result<(SelectionDomain, Predicate), &'static str> {
     let [A::Domain(domain), A::Predicate { field, cmp, value }] = step.args.as_slice() else {
         return Err("bad_args");
     };
@@ -2091,7 +2178,6 @@ fn make_selection(
         registry::Domain::Splat => SelectionDomain::Gaussian,
         registry::Domain::Edge => return Err("unsupported"),
     };
-    let mut index = SelectionIndex::at(root, handle, domain).map_err(|_| "bad_args")?;
     let attribute = match (field.as_str(), domain) {
         ("opacity", SelectionDomain::Gaussian) => Attribute::Opacity,
         ("x", SelectionDomain::Vertex | SelectionDomain::Component | SelectionDomain::Face) => {
@@ -2113,9 +2199,7 @@ fn make_selection(
         Comparison::Gt => SelectionComparison::Gt,
         Comparison::Ge => SelectionComparison::Ge,
     };
-    index
-        .preview(&Predicate::Compare(attribute, cmp, *value))
-        .map_err(selection_error_code)
+    Ok((domain, Predicate::Compare(attribute, cmp, *value)))
 }
 
 // D4 has one loaded object. A deletion counts only after every frozen
@@ -2233,6 +2317,8 @@ fn execute_real_step(
         Op::ClipBox
         | Op::Repair
         | Op::Orient
+        | Op::FillHoles
+        | Op::FillById
         | Op::CropWorldBox
         | Op::SoftClip
         | Op::Simplify
