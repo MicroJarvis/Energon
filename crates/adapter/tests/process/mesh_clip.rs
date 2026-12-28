@@ -6,6 +6,61 @@ const INPUT: &str =
     "v -1 0 0\nv 1 0 0\nv 1 2 0\nvt 0 0\nvt 1 0\nvt 1 1\nvn 0 0 1\ng wall\nf 1/1/1 2/2/1 3/3/1\n";
 
 #[test]
+fn shared_cut_vertex_has_two_face_local_attribute_sources() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        let input = "v -1 0 0\nv 1 0 0\nv 1 2 0\nv -1 2 0\n\
+            vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvt 2 0\nvt 3 1\nvn 0 0 1\nvn 0 1 0\n\
+            g a\nf 1/1/1 2/2/1 3/3/1\ng b\nf 1/5/2 3/6/2 4/4/2\n";
+        fs::write(c.dir.join("in.obj"), input).unwrap();
+        c.eval("open", &[("load", r#""in.obj","mesh""#.into())], "");
+        let child =
+            r#","output":{"key":"save","kind":"export","q":{"path":"out.obj","verify":"mesh-v1"}}"#;
+        let ops = [
+            ("on", r#""m1",1"#.into()),
+            ("mesh.clip_box", "[0,-1,-1],[2,3,1]".into()),
+        ];
+        assert_eq!(
+            c.eval("cut", &ops, child).object().unwrap()["output"]
+                .object()
+                .unwrap()["readback"]
+                .text()
+                .unwrap(),
+            "passed"
+        );
+        assert_eq!(
+            c.call("inspect", HEALTH).object().unwrap()["area_m2"],
+            parse("2")
+        );
+        let map = c.call("inspect", MAP).object().unwrap()["clips"]
+            .array()
+            .unwrap()[0]
+            .object()
+            .unwrap();
+        assert_eq!(map["face_sources"], parse("[0,0,1]"));
+        assert_eq!(map["new_vertices"].array().unwrap().len(), 3);
+        let mut sides = [false; 2];
+        for corner in map["new_corners"].array().unwrap() {
+            let row = corner.object().unwrap();
+            let Value::Number(id) = &row["id"] else {
+                panic!()
+            };
+            let side = usize::from(id.parse::<u32>().unwrap() >= 6);
+            let weights = if side == 0 {
+                "[0.5,0.0,0.5]"
+            } else {
+                "[0.5,0.5,0.0]"
+            };
+            sides[side] |= row["weights"] == parse(weights);
+        }
+        assert_eq!(sides, [true, true]);
+        let output = fs::read_to_string(c.dir.join("out.obj")).unwrap();
+        assert!(output.contains("vt 0.5 0.5\n") && output.contains("vt 2.5 0.5\n"));
+        (c.finish(), output)
+    });
+}
+
+#[test]
 fn mesh_clip_transaction_mapping_export_and_keyed_history() {
     compare_routes(|bin, pipe| {
         let mut c = Client::new(bin, pipe);

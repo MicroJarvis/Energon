@@ -155,6 +155,15 @@ cargo test --locked --offline --workspace --release --doc
 - 成功回执中 `clips` 逐步列出步号、局部裁切和完全移除的原面数、新增和移除的顶点数以及结果面数和顶点数。一次裁切的 `changed` 是前四项计数之和。使用原 eval 键查询同会话的完整映射。各步相对于该步输入，物理 ID 均从 0 开始。`face_sources[结果面]` 给出原面，重复项表示拆分。`removed_faces`、`removed_vertices` 记录消失成员，保留顶点 ID 不变。`new_vertices` 给出新 ID、来源三角形的三个顶点和对应重心权重（f64 近似值）。拓扑改变后原选区失效。映射与回执一样可在撤销重做后按原键回读。
 - 同批的 `move_x`、连续裁切和面数、顶点数断言读取私有工作版本。提交只推进一次版本，后续断言失败丢弃整个草稿。发布到新文件时按 C5 规则用 `mesh-v1` 校验源格式。测试使用上节的语料与四入口环境，单独运行可用 `cargo test --locked --offline -p energon-domain --test mesh_clip -- --include-ignored --test-threads=1`。
 
+## M1-I1 面角、材质与节点
+
+- `inspect` 的 `mesh.clip_box` 映射增加 `new_corners`。对含 UV 或角法线的输入，每个插值角记录结果角行号 `id` 和三个 `weights`。取 `f = face_sources[id / 3]`（整数除法），按原面角 `3*f + [0,1,2]` 顺序插值，法线再归一化。相同几何交点两侧可有不同来源面。已有角由保留的物理顶点和来源面确定。默认回执与工具表不变。
+- Rust 调用方可在 `Editor::edit_mesh` 内使用 `Mesh::edited_corner` 同时写一套 UV 和角法线。位置与面 ID 保持不变。OBJ 的 `obj_corner_indices` 保留导入索引，导出按原索引和当前值分拆。未绑定材质表时，旧 `MeshColumns::face_materials` 仍是任意 u32 分区标签。绑定 `MaterialLibrary` 后，面 ID 列取材质表下标或 `NO_MATERIAL`，基础色引用指定纹理表下标和 UV 套号。资源标识仅供引用，不打开文件。
+- `Mesh::weld_index` 借用当前快照。候选顶点调用 `check_vertices`，反向半边以各自起始角调用 `check_edges`。检查所有相邻活面、每套 UV、法线、颜色、OBJ 独立索引和 `mark_seam` 标记。任一冲突均拒绝。无来源索引且值相同的缝须显式标记。标记按有向半边保存并传给该边的裁切残段。距离、流形验证与实际焊接属于 R1。
+- 每个 Mesh 实例以 `MeshNodes::mesh_node` 绑定节点森林中的一个节点。局部矩阵按父乘子合成，根坐标为规范米制。先用 `MeshNodes::source_transform` 解码，再用 `bind_nodes` 核对变换并保留层级。精度平移独立处理。OBJ 和本项目的网格 PLY 都没有节点字段，裸写入器遇到绑定节点、材质表或显式缝会在写前拒绝。调用方可用 `split_nodes` 分离几何和外部节点表，保存两者并按同一流程重读。只传几何文件不能恢复节点。OBJ 仍限单 UV、角法线和组，拒绝 MTL；PLY 仍限位置、顶点法线、RGB 和三角面。GLB 与材质包属于 I2、I3。
+
+回归见 `crates/domain/tests/mesh_attributes.rs`、`crates/domain/tests/output.rs` 和 `crates/adapter/tests/process/mesh_clip.rs`。使用上节的双端构建与测试命令。
+
 ## G02 显式 soft clip
 
 `gs.soft_clip` 通过同一 SceneStore 事务接入 CLI JSON、CLI pipe、MCP JSON 和 MCP pipe。它接收世界空间闭盒、`sigma` 和绝对容限，参数形式为 `min_xyz,max_xyz,sigma,tolerance`。输入必须先以 `load(path,"gs","world")` 解析，默认的 `crop_world_box` 中心成员语义保持不变。

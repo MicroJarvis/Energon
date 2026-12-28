@@ -163,10 +163,12 @@ fn check_mesh(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
             return Err(Mismatch("vertex normal"));
         }
     }
-    // A shared vt may split on edit. Prove a one-to-one mapping of the
-    // surviving (original index, edited value) pairs to decoded UV indices.
+    // Shared vt and vn rows may split on edit. Prove a one-to-one mapping
+    // of surviving (original index, edited value) pairs to decoded indices.
     let mut forward = HashMap::new();
     let mut reverse = HashMap::new();
+    let mut normal_forward = HashMap::new();
+    let mut normal_reverse = HashMap::new();
     for (old, new) in src.faces().iter().zip(live.faces().iter()) {
         if src.triangle(old).unwrap().map(|v| remap[v as usize]) != live.triangle(new).unwrap() {
             return Err(Mismatch("triangle"));
@@ -176,24 +178,31 @@ fn check_mesh(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
         }
         for i in 0..3 {
             let (p, q) = (old * 3 + i, new * 3 + i);
-            if !normal_matches(
-                src.corner_normal(p).unwrap(),
-                live.corner_normal(q).unwrap(),
-            ) {
+            let normal = src.corner_normal(p).unwrap();
+            if !normal_matches(normal, live.corner_normal(q).unwrap()) {
                 return Err(Mismatch("corner normal"));
             }
             let (uv, n) = src.obj_corner_indices(p).unwrap();
             let (new_uv, new_n) = live.obj_corner_indices(q).unwrap();
-            if src.source.obj.is_some() && n != new_n {
-                return Err(Mismatch("normal seam"));
+            if src.source.obj.is_some() && !src.normals_edited {
+                if n != new_n {
+                    return Err(Mismatch("normal seam"));
+                }
+            } else if let Some(value) = normal {
+                let key = (n.unwrap_or(p), crate::obj::value_key(value));
+                let index = new_n.ok_or(Mismatch("normal index"))?;
+                if normal_forward
+                    .insert(key, index)
+                    .is_some_and(|v| v != index)
+                    || normal_reverse.insert(index, key).is_some_and(|v| v != key)
+                {
+                    return Err(Mismatch("normal seam"));
+                }
             }
             if !a.uv_sets.is_empty() {
                 let xy = src.corner_uv(0, p).unwrap();
                 let other = live.corner_uv(0, q).unwrap();
-                let key = (
-                    uv.unwrap_or(p),
-                    xy.map(|x| if x == 0. { 0 } else { x.to_bits() }),
-                );
+                let key = (uv.unwrap_or(p), crate::obj::value_key(xy));
                 let index = new_uv.ok_or(Mismatch("UV index"))?;
                 if xy
                     .into_iter()

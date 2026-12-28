@@ -483,6 +483,11 @@ pub fn write_mesh_ply_bytes(mesh: &Mesh) -> Result<Vec<u8>> {
 
 /// Stream to a caller-owned destination. Discard any partial output on error.
 pub fn write_mesh_ply_writer(mesh: &Mesh, writer: impl Write) -> Result<()> {
+    if mesh.has_protected_metadata() {
+        return Err(Unsupported(
+            "cannot preserve mesh nodes, materials or marked seams",
+        ));
+    }
     let columns = mesh.columns();
     if mesh.source.obj.is_some() {
         return Err(Unsupported("OBJ source requires OBJ export"));

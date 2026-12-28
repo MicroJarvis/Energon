@@ -1,5 +1,10 @@
+mod attributes;
 pub mod clip;
 pub(crate) mod frame;
+mod weld;
+
+pub use attributes::{Material, MaterialLibrary, MeshNode, MeshNodes, NO_MATERIAL, TextureRef};
+pub use weld::{WeldBlock, WeldIndex};
 
 use crate::{Field, SourceTransform};
 use crate::{LayoutError, row_count, set_components, validate_lengths, xyz};
@@ -45,6 +50,12 @@ pub struct Mesh {
     columns: MeshColumns,
     vertices: ActiveRows,
     faces: ActiveRows,
+    materials: Option<Arc<MaterialLibrary>>,
+    nodes: Option<Arc<MeshNodes>>,
+    // Bit i protects the half-edge from corner i to (i + 1) % 3.
+    marked: Option<Column<u32>>,
+    // M0 OBJ can reuse normal IDs without transforming or hashing each row.
+    pub(crate) normals_edited: bool,
 }
 
 impl Asset for Mesh {
@@ -75,6 +86,7 @@ impl Asset for Mesh {
         .chain(&c.vertex_rgb)
         .chain(&c.face_materials)
         .chain(&c.face_groups)
+        .chain(&self.marked)
         {
             pages.extend(col.page_ids());
         }
@@ -157,6 +169,10 @@ impl Mesh {
             columns,
             vertices: ActiveRows::new(vertex_count),
             faces: ActiveRows::new(faces as u32),
+            materials: None,
+            nodes: None,
+            marked: None,
+            normals_edited: false,
         })
     }
 
@@ -216,6 +232,12 @@ impl Mesh {
         Ok(triangle)
     }
 
+    /// A physical corner is 3 * face + local slot in canonical winding.
+    pub fn corner_vertex(&self, corner: u32) -> Result<u32, StorageError> {
+        self.faces.require_active(corner / 3)?;
+        self.columns.corner_vertices.get(corner as usize)
+    }
+
     pub fn corner_uv(&self, set: usize, corner: u32) -> Result<[f32; 2], StorageError> {
         self.faces.require_active(corner / 3)?;
         let [u, v] = self
@@ -226,6 +248,8 @@ impl Mesh {
         Ok([u.get(corner as usize)?, v.get(corner as usize)?])
     }
 
+    /// Raw M0 column write (including non-finite test data). For a checked
+    /// transaction use edited_corner, which validates the whole edit first.
     pub fn set_corner_uv(
         &mut self,
         set: usize,

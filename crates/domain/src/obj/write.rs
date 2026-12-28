@@ -92,8 +92,8 @@ fn write_tables(out: &mut impl Write, obj: &Source) -> io::Result<()> {
         let [u, v] = obj.uv.get(i);
         writeln!(out, "vt {u} {v}")?;
     }
-    // Mesh has no normal mutator. The immutable source direction avoids
-    // amplifying f32 error through an ill-conditioned inverse normal map.
+    // Reuse immutable source directions for unchanged corners. Round-tripping
+    // them through f32 can amplify error under an ill-conditioned inverse.
     for i in 0..obj.normals.len() {
         let [x, y, z] = obj.normals.get(i);
         writeln!(out, "vn {x} {y} {z}")?;
@@ -156,10 +156,7 @@ impl UvTable {
         }
         // Never merge distinct vt IDs, even when numerically equal. Split
         // a shared ID only for corners whose current values have changed.
-        let key = (
-            original.unwrap_or(corner),
-            values.map(|x| if x == 0. { 0 } else { x.to_bits() }),
-        );
+        let key = (original.unwrap_or(corner), super::value_key(values));
         if let Some(id) = self.edits.get(&key) {
             return Ok(Some(*id));
         }
@@ -176,6 +173,68 @@ impl UvTable {
             });
         }
         writeln!(out, "vt {u} {v}")?;
+        if original.is_some() {
+            self.edits.insert(key, self.count);
+        }
+        Ok(Some(self.count))
+    }
+}
+
+struct NormalTable {
+    count: u32,
+    edits: HashMap<(u32, [u32; 3]), u32>,
+}
+
+impl NormalTable {
+    fn reference(
+        &mut self,
+        out: &mut impl Write,
+        mesh: &Mesh,
+        corner: u32,
+        original: Option<u32>,
+    ) -> Result<Option<u32>> {
+        if !mesh.normals_edited && mesh.source.obj.is_some() {
+            return Ok(original.map(|id| id + 1));
+        }
+        let Some(n) = mesh.corner_normal(corner).expect("active corner") else {
+            return Ok(None);
+        };
+        let invalid = |_| Export {
+            field: "vn",
+            row: corner as usize,
+            detail: "invalid normal",
+        };
+        let frame = mesh.source_transform();
+        if let (Some(obj), Some(id)) = (&mesh.source.obj, original) {
+            let before = frame
+                .source_to_world_normal(obj.normals.get(id as usize))
+                .map_err(invalid)?;
+            if before.map(|x| x as f32) == n {
+                return Ok(Some(id + 1));
+            }
+        }
+        let key = (original.unwrap_or(corner), super::value_key(n));
+        if let Some(id) = self.edits.get(&key) {
+            return Ok(Some(*id));
+        }
+        let source = frame
+            .world_to_source_normal(n.map(f64::from))
+            .map_err(invalid)?;
+        let restored = frame.source_to_world_normal(source).map_err(invalid)?;
+        let unit = crate::coord::normalize3(n.map(f64::from)).map_err(invalid)?;
+        if crate::coord::dot3(unit, restored) < 0.1_f64.to_radians().cos() {
+            return Err(Export {
+                field: "vn",
+                row: corner as usize,
+                detail: "normal exceeds source precision",
+            });
+        }
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or(Unsupported("too many normals"))?;
+        let [x, y, z] = source;
+        writeln!(out, "vn {x} {y} {z}")?;
         if original.is_some() {
             self.edits.insert(key, self.count);
         }
@@ -269,6 +328,11 @@ pub fn write_mesh_obj_writer(mesh: &Mesh, mut writer: impl Write) -> Result<()> 
 }
 
 fn emit(mesh: &Mesh, writer: impl Write) -> Result<(usize, f64)> {
+    if mesh.has_protected_metadata() {
+        return Err(Unsupported(
+            "cannot preserve mesh nodes, materials or marked seams",
+        ));
+    }
     let columns = mesh.columns();
     let source = mesh.source.obj.as_ref();
     if mesh.source.ply_layout.is_some()
@@ -306,7 +370,10 @@ fn emit(mesh: &Mesh, writer: impl Write) -> Result<(usize, f64)> {
         count: source.map_or(0, |obj| obj.uv.len() as u32),
         edits: HashMap::new(),
     };
-    let mut normal_count = 0u32;
+    let mut normals = NormalTable {
+        count: source.map_or(0, |obj| obj.normals.len() as u32),
+        edits: HashMap::new(),
+    };
     let order = mesh
         .source_transform()
         .transform_triangle_winding([0, 1, 2]);
@@ -334,22 +401,7 @@ fn emit(mesh: &Mesh, writer: impl Write) -> Result<(usize, f64)> {
             }
             let (vt, vn) = mesh.obj_corner_indices(corner).expect("active corner");
             let uv = uvs.reference(&mut out, mesh, corner, vt)?;
-            let mut normal = vn.map(|id| id + 1);
-            if source.is_none()
-                && let Some(n) = mesh.corner_normal(corner).unwrap()
-            {
-                let [x, y, z] = mesh
-                    .source_transform()
-                    .world_to_source_normal(n.map(f64::from))
-                    .map_err(|_| Export {
-                        field: "vn",
-                        row: corner as usize,
-                        detail: "invalid normal",
-                    })?;
-                writeln!(out, "vn {x} {y} {z}")?;
-                normal_count += 1;
-                normal = Some(normal_count);
-            }
+            let normal = normals.reference(&mut out, mesh, corner, vn)?;
             *slot = (vertex, uv, normal);
         }
         write!(out, "f")?;

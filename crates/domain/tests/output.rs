@@ -129,6 +129,7 @@ fn obj_preserves_group_normal_and_split_uv_in_the_edited_snapshot() {
     let input = b"v 0 0 0\nv 100 0 0\nv 0 100 0\nvt 0 0\nvt 1 0\nvt 0 1\nvn 0 0 1\ng a\nf 1/1/1 2/2/1 3/3/1\ng b\nf 1/1/1 3/3/1 2/2/1\n";
     let mut mesh = read_mesh_obj_bytes(input, &frame()).unwrap();
     mesh.set_corner_uv(0, 3, [0.5, 0.25]).unwrap();
+    mesh.set_corner_normal(3, [1., 0., 0.]).unwrap();
     let mut case = Case::new(Object::Mesh(mesh));
     case.edit(false);
     let wrong = case.export(Format::MeshPly, "lossy.ply");
@@ -141,6 +142,11 @@ fn obj_preserves_group_normal_and_split_uv_in_the_edited_snapshot() {
     assert_eq!(result.position(0), Ok([0.25, 0., 0.]));
     assert_eq!(result.obj_names(1).unwrap().unwrap().groups.as_ref(), "b");
     assert_eq!(result.corner_normal(0), Ok(Some([0., 1., 0.])));
+    assert_eq!(result.corner_normal(3), Ok(Some([1., 0., 0.])));
+    assert_ne!(
+        result.obj_corner_indices(0).unwrap().1,
+        result.obj_corner_indices(3).unwrap().1
+    );
     assert_eq!(result.corner_uv(0, 3), Ok([0.5, 0.25]));
     assert_ne!(result.obj_corner_indices(0), result.obj_corner_indices(3));
 }

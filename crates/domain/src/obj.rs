@@ -91,6 +91,10 @@ impl std::error::Error for MeshObjError {
 
 type Result<T> = std::result::Result<T, MeshObjError>;
 
+pub(crate) fn value_key<const N: usize>(value: [f32; N]) -> [u32; N] {
+    value.map(|v| if v == 0. { 0 } else { v.to_bits() })
+}
+
 /// Active names at a face. Empty groups means no group. Multiple group
 /// names share a declaration and can be enumerated with split_whitespace.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -129,8 +133,8 @@ impl Mesh {
     }
 
     /// Original zero-based (vt, vn) IDs in canonical corner order. Equal
-    /// values can still denote separate islands. UV edits leave this source
-    /// mapping intact and may split a shared vt on export.
+    /// values can still denote separate islands. Edits leave this source
+    /// mapping intact and may split shared vt and vn rows on export.
     pub fn obj_corner_indices(
         &self,
         corner: u32,

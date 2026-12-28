@@ -37,6 +37,18 @@ impl Receipts {
             )
             .unwrap();
         }
+        map.push_str(r#"],"new_corners":["#);
+        for (i, corner) in r.new_corners.iter().enumerate() {
+            if i > 0 {
+                map.push(',');
+            }
+            write!(
+                map,
+                r#"{{"id":{},"weights":{:?}}}"#,
+                corner.id, corner.weights
+            )
+            .unwrap();
+        }
         map.push_str("]}");
         self.maps.push(map);
     }

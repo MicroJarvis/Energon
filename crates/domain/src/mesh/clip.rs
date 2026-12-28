@@ -17,6 +17,14 @@ pub struct NewVertex {
     pub weights: [f64; 3],
 }
 
+/// An interpolated attribute row. Weights are in the input corner order
+/// of face_sources[id / 3], even on the second side of a shared edge.
+#[derive(Debug, PartialEq)]
+pub struct NewCorner {
+    pub id: u32,
+    pub weights: [f64; 3],
+}
+
 #[derive(Default, Debug, PartialEq)]
 pub struct Report {
     /// Output row to physical input row, including repeated split parents.
@@ -25,6 +33,7 @@ pub struct Report {
     pub clipped_faces: usize,
     pub removed_vertices: Vec<u32>,
     pub new_vertices: Vec<NewVertex>,
+    pub new_corners: Vec<NewCorner>,
     pub vertices: usize,
 }
 
@@ -83,13 +92,14 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
         edges: HashMap::new(),
         uv_ids: HashMap::new(),
         normal_ids: HashMap::new(),
+        marked: mesh.marked.as_ref().map(|_| Column::default()),
     };
     let mut intervals = topology::Intervals::default();
     let mut affected = vec![false; keep.len()];
     for face in mesh.faces().iter() {
         let ids = mesh.triangle(face)?;
         if ids.iter().all(|&i| keep[i as usize]) {
-            output.face(face)?;
+            output.face(face, None)?;
             for (i, id) in ids.into_iter().enumerate() {
                 output.copy_corner(face * 3 + i as u32, id)?;
             }
@@ -103,7 +113,7 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
         let before = output.report.face_sources.len();
         for i in 1..poly.len().saturating_sub(1) {
             let tri = [&poly[0], &poly[i], &poly[i + 1]];
-            output.face(face)?;
+            output.face(face, Some(tri))?;
             for sample in tri {
                 if let Some(k) = sample.original() {
                     output.copy_corner(face * 3 + k as u32, ids[k])?;
@@ -125,6 +135,12 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
     drop(intervals);
     let mut result = Mesh::new(output.columns).map_err(|_| Fault::ResourceLimit)?;
     result.source = Arc::new(output.source);
+    result.materials = mesh.materials.clone();
+    result.nodes = mesh.nodes.clone();
+    result.normals_edited = mesh.normals_edited;
+    result.marked = output
+        .marked
+        .filter(|m| m.chunks().flatten().any(|&bits| bits != 0));
     for (i, active) in keep.into_iter().enumerate() {
         if !active {
             result.vertices.delete(i as u32)?;
@@ -135,6 +151,10 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
     Ok((Some(result), output.report))
 }
 
+// The values at *both source endpoints* matter, even if two edited
+// islands interpolate to exactly the same value at the cut.
+type AttributeKey<const N: usize> = (u32, [Option<(u32, [u32; N])>; 3]);
+
 struct Builder<'a> {
     mesh: &'a Mesh,
     columns: MeshColumns,
@@ -142,8 +162,9 @@ struct Builder<'a> {
     report: Report,
     // Original support IDs keep disconnected but coincident surfaces apart.
     edges: HashMap<([u32; 3], [u32; 3]), u32>,
-    uv_ids: HashMap<(u32, [u32; 3], [u32; 2]), u32>,
-    normal_ids: HashMap<(u32, [u32; 3]), u32>,
+    uv_ids: HashMap<AttributeKey<2>, u32>,
+    normal_ids: HashMap<AttributeKey<3>, u32>,
+    marked: Option<Column<u32>>,
 }
 
 fn append<const N: usize>(columns: &mut [Column<f32>; N], value: [f32; N]) {
@@ -174,11 +195,32 @@ fn normal(sample: &Sample, src: &[Column<f32>; 3], rows: [u32; 3]) -> Result<[f3
 }
 
 impl Builder<'_> {
-    fn face(&mut self, face: u32) -> Result<(), Fault> {
+    fn face(&mut self, face: u32, tri: Option<[&Sample; 3]>) -> Result<(), Fault> {
         if self.report.face_sources.len() >= u32::MAX as usize / 3 {
             return Err(Fault::ResourceLimit);
         }
         self.report.face_sources.push(face);
+        if let (Some(out), Some(src)) = (&mut self.marked, &self.mesh.marked) {
+            let old = src.get(face as usize)?;
+            // Both samples must lie on the same protected input edge.
+            // Never transfer a mark onto a fan diagonal or a new box cut.
+            let mut marks = old;
+            if let Some(t) = tri {
+                marks = 0;
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let opposite = (j + 2) % 3;
+                        if old & (1 << j) != 0
+                            && !t[i].contributes(opposite)
+                            && !t[(i + 1) % 3].contributes(opposite)
+                        {
+                            marks |= 1 << i;
+                        }
+                    }
+                }
+            }
+            out.extend_from_slice(&[marks]);
+        }
         let src = self.mesh.columns();
         for (dst, from) in [
             (&mut self.columns.face_groups, &src.face_groups),
@@ -266,6 +308,12 @@ impl Builder<'_> {
     }
 
     fn corner(&mut self, face: u32, id: u32, s: &Sample, ids: [u32; 3]) -> Result<(), Fault> {
+        if !self.columns.uv_sets.is_empty() || self.columns.corner_normals.is_some() {
+            self.report.new_corners.push(NewCorner {
+                id: self.columns.corner_vertices.len() as u32,
+                weights: s.barycentric(),
+            });
+        }
         self.columns.corner_vertices.extend_from_slice(&[id]);
         let rows = [face * 3, face * 3 + 1, face * 3 + 2];
         let c = self.mesh.columns();
@@ -275,20 +323,23 @@ impl Builder<'_> {
         // numerically equal seams and independent UV edits.
         let mut order = [0, 1, 2];
         order.sort_unstable_by_key(|&i| (!s.contributes(i), ids[i]));
-        let source_ids = |uv: bool| {
-            order.map(|i| {
-                if !s.contributes(i) {
-                    return u32::MAX;
-                }
-                let (vt, vn) = self.mesh.obj_corner_indices(rows[i]).unwrap();
-                if uv { vt.unwrap() } else { vn.unwrap() }
-            })
-        };
+        let support = order.map(|i| s.contributes(i).then_some(rows[i]));
         for (dst, src) in self.columns.uv_sets.iter_mut().zip(&c.uv_sets) {
             let value = blend(s, src, rows)?.map(|x| x as f32);
             append(dst, value);
             if let Some(obj) = &mut self.source.obj {
-                let key = (id, source_ids(true), value.map(f32::to_bits));
+                let key = (
+                    id,
+                    support.map(|row| {
+                        row.map(|r| {
+                            let vt = self.mesh.obj_corner_indices(r).unwrap().0.unwrap();
+                            (
+                                vt,
+                                crate::obj::value_key(self.mesh.corner_uv(0, r).unwrap()),
+                            )
+                        })
+                    }),
+                );
                 refs.0 = Some(if let Some(&vt) = self.uv_ids.get(&key) {
                     vt
                 } else {
@@ -302,7 +353,18 @@ impl Builder<'_> {
             let value = normal(s, c.corner_normals.as_ref().unwrap(), rows)?;
             append(n, value);
             if let Some(obj) = &mut self.source.obj {
-                let key = (id, source_ids(false));
+                let key = (
+                    id,
+                    support.map(|row| {
+                        row.map(|r| {
+                            let vn = self.mesh.obj_corner_indices(r).unwrap().1.unwrap();
+                            (
+                                vn,
+                                crate::obj::value_key(self.mesh.corner_normal(r).unwrap().unwrap()),
+                            )
+                        })
+                    }),
+                );
                 refs.1 = Some(if let Some(&vn) = self.normal_ids.get(&key) {
                     vn
                 } else {
