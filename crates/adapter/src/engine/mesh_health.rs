@@ -29,6 +29,27 @@ fn metric<T: std::fmt::Display>(metric: Metric<T>) -> String {
     }
 }
 
+pub(super) fn deviation_json((evidence, source): (super::Evidence, &str)) -> String {
+    match evidence {
+        super::Evidence::Bounded {
+            lower: super::Reading::Metres(lower),
+            upper: super::Reading::Metres(upper),
+        } => format!(
+            r#"{{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"bounded","bounds":[{lower},{upper}],"witness":"{source}"}}"#
+        ),
+        _ => {
+            let quality = if matches!(evidence, super::Evidence::Undefined) {
+                "undefined"
+            } else {
+                "unchecked"
+            };
+            format!(
+                r#"{{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"{quality}","value":null,"witness":"none","reason":"{source}"}}"#
+            )
+        }
+    }
+}
+
 pub(super) fn inspect(
     store: Option<&SceneStore>,
     id: Option<&str>,
@@ -76,28 +97,11 @@ pub(super) fn inspect(
         }
         Err(_) => return error_receipt("bad_args", 1),
     };
-    let (evidence, source) = match super::mesh_samples::deviation(mesh, baseline) {
+    let evidence = match super::mesh_samples::deviation(mesh, baseline) {
         Ok(value) => value,
         Err(e) => return error_receipt(e.as_str(), 1),
     };
-    let deviation = match evidence {
-        super::Evidence::Bounded {
-            lower: super::Reading::Metres(lower),
-            upper: super::Reading::Metres(upper),
-        } => format!(
-            r#"{{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"bounded","bounds":[{lower},{upper}],"witness":"{source}"}}"#
-        ),
-        _ => {
-            let quality = if matches!(evidence, super::Evidence::Undefined) {
-                "undefined"
-            } else {
-                "unchecked"
-            };
-            format!(
-                r#"{{"method":"vertex_bidirectional_v1","version":1,"unit":"m","quality":"{quality}","value":null,"witness":"none","reason":"{source}"}}"#
-            )
-        }
-    };
+    let deviation = deviation_json(evidence);
     json_obj(&[
         ("ok", "true"),
         ("topic", &quote(MESH_HEALTH)),
@@ -149,6 +153,44 @@ pub(super) fn inspect(
 mod tests {
     use super::*;
     use energon_domain::{Metadata, Scene, SourceTransform, read_mesh_obj_bytes};
+
+    #[test]
+    fn equal_vertex_columns_do_not_certify_deleted_or_rewired_faces() -> Result<(), String> {
+        use super::super::{Evidence, Reading, mesh_samples::deviation};
+        let read = |faces: &str| {
+            let obj = format!("v 0 0 0\nv 3 0 0\nv 0 3 0\nv 0 0 -3\n{faces}");
+            read_mesh_obj_bytes(obj.as_bytes(), &SourceTransform::identity())
+                .map_err(|e| format!("{e:?}"))
+        };
+        let source = read("f 1 2 3\nf 2 4 3\n")?;
+        let rewired = read("f 1 2 4\nf 2 4 3\n")?;
+        let mut deleted = source.clone();
+        deleted.delete_face(0).map_err(|e| format!("{e:?}"))?;
+        for current in [&deleted, &rewired] {
+            let (evidence, witness) = deviation(current, Some(&source)).map_err(|e| e.as_str())?;
+            assert_eq!(witness, "axis_extrema_cross_box_l1_v1");
+            assert!(matches!(
+                evidence,
+                Evidence::Bounded { upper: Reading::Metres(hi), .. } if hi >= 3.
+            ));
+        }
+        deleted.delete_face(1).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(
+            deviation(&deleted, Some(&source)),
+            Ok((Evidence::Undefined, "empty_or_degenerate"))
+        );
+        assert_eq!(
+            deviation(&source, Some(&source)),
+            Ok((
+                Evidence::Bounded {
+                    lower: Reading::Metres(0.),
+                    upper: Reading::Metres(0.)
+                },
+                "axis_extrema_barycentric_l1_v1"
+            ))
+        );
+        Ok(())
+    }
 
     #[test]
     fn non_finite_positions_block_even_single_face_inspection() -> Result<(), String> {

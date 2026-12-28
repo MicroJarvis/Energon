@@ -8,6 +8,8 @@ pub(super) const HELP: &str = r#"{"ok":true,"topic":"mesh.repair","args":[],"sco
 
 pub(super) const ORIENT_HELP: &str = r#"{"ok":true,"topic":"mesh.orient","args":[],"scope":"whole mesh or selected faces or all three vertices selected","changed":"flipped faces","mapping":"inspect mesh.orient with eval key as id"}"#;
 
+pub(super) const FILL_HELP: &str = r#"{"ok":true,"topic":"mesh.fill_holes","args":"list preserves selection. To fill, select all loop vertices or boundary faces, or pass one boundary id without a selection","changed":"appended faces","mapping":"inspect mesh.fill_holes with eval key as id"}"#;
+
 #[derive(Default)]
 pub(super) struct Receipts {
     summaries: Vec<String>,
@@ -78,6 +80,37 @@ impl Receipts {
             report.output_vertices,
         ));
         self.maps.push(map);
+    }
+
+    pub fn push_fill(&mut self, step: usize, report: energon_domain::mesh_repair::FillReport) {
+        use energon_domain::mesh_repair::FillStatus;
+        let mut records = Vec::new();
+        for boundary in report.boundaries {
+            let status = match boundary.status {
+                FillStatus::Preserved => r#""status":"preserved""#.to_owned(),
+                FillStatus::Unrepaired(reason) => {
+                    format!(r#""status":"unrepaired","reason":"{reason}""#)
+                }
+                FillStatus::Closed {
+                    first_face,
+                    corner_sources,
+                } => format!(
+                    r#""status":"closed","faces":[{first_face},{}],"corner_sources":{corner_sources:?}"#,
+                    first_face as usize + corner_sources.len()
+                ),
+            };
+            records.push(format!(
+                r#"{{"id":"{}","edges":{},"bounds_bits":{:?},{status}}}"#,
+                boundary.id, boundary.edges, boundary.bounds
+            ));
+        }
+        let record = format!(
+            r#"{{"step":{step},"changed":{},"boundaries":[{}]}}"#,
+            report.added_faces,
+            records.join(",")
+        );
+        self.summaries.push(record.clone());
+        self.maps.push(record);
     }
 
     pub fn push_orientation(&mut self, step: usize, report: OrientationReport) {

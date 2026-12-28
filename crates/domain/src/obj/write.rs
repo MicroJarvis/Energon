@@ -109,6 +109,20 @@ fn write_names(
     previous: &mut usize,
     next: usize,
 ) -> io::Result<()> {
+    // Appended faces can return to an earlier declaration. Replay the
+    // complete effective state, since the last declaration may be only a
+    // group change under a different object and smoothing scope.
+    if next < *previous {
+        let state = &obj.names[next].state;
+        if let Some(name) = &state.object {
+            writeln!(out, "o {name}")?;
+        }
+        if let Some(smoothing) = &state.smoothing {
+            writeln!(out, "s {smoothing}")?;
+        }
+        writeln!(out, "g {}", state.groups)?;
+        *previous = next;
+    }
     while *previous < next {
         *previous += 1;
         if let Some((tag, value)) = &obj.names[*previous].declaration {

@@ -31,7 +31,7 @@ struct ProductTerm {
 /// The integer bins use a fixed binary point so values spanning the full f32
 /// range remain exact without a dependency on a big-integer crate.
 #[derive(Clone, Copy)]
-pub(super) struct ExactAreaSquared {
+pub(crate) struct ExactAreaSquared {
     bins: [i128; AREA_LIMBS],
 }
 
@@ -197,7 +197,7 @@ fn digits_to_f64(digits: &[u64; AREA_LIMBS]) -> f64 {
 }
 
 impl ExactAreaSquared {
-    pub(super) fn is_zero(self) -> bool {
+    pub(crate) fn is_zero(self) -> bool {
         let (digits, _) = absolute_area_digits(self.bins);
         digits.iter().all(|digit| *digit == 0)
     }
@@ -207,7 +207,7 @@ impl ExactAreaSquared {
         0.5 * digits_to_f64(&digits).sqrt()
     }
 
-    pub(super) fn below_threshold(self, diagonal_fourth: Self) -> bool {
+    pub(crate) fn below_threshold(self, diagonal_fourth: Self) -> bool {
         let (area, _) = absolute_area_digits(self.bins);
         let (diagonal, _) = absolute_area_digits(diagonal_fourth.bins);
         let area = multiply_small(area, 1_000_000_000_000_000_000_000_000_u128);
@@ -216,7 +216,7 @@ impl ExactAreaSquared {
     }
 }
 
-pub(super) fn face_area_squared(points: [[f32; 3]; 3]) -> ExactAreaSquared {
+pub(crate) fn face_area_squared(points: [[f32; 3]; 3]) -> ExactAreaSquared {
     let [a, b, c] = points.map(|p| p.map(area_part));
     let u = [
         [
@@ -308,7 +308,7 @@ pub(super) fn face_area_squared(points: [[f32; 3]; 3]) -> ExactAreaSquared {
     ExactAreaSquared { bins }
 }
 
-pub(super) fn bounding_diagonal_fourth(
+pub(crate) fn bounding_diagonal_fourth(
     mesh: &Mesh,
 ) -> Result<ExactAreaSquared, crate::ContractError> {
     let mut lo = [f32::INFINITY; 3];
@@ -413,6 +413,17 @@ pub(super) fn orient_exact(points: [[f32; 3]; 4]) -> i8 {
     } else {
         i8::from(bins.iter().any(|&n| n != 0))
     }
+}
+
+/// Exact sign of ((b-a) cross (c-a)) dot n, without rounding b-a or c-a.
+pub(crate) fn faces_normal([a, b, c]: [[f32; 3]; 3], n: [f32; 3]) -> bool {
+    let [a, b, c, n] = [a, b, c, n].map(|p| p.map(split));
+    let mut bins = [0_i128; BINS];
+    add_det(&mut bins, [a, b, n], 1);
+    add_det(&mut bins, [b, c, n], 1);
+    add_det(&mut bins, [c, a, n], 1);
+    normalize(&mut bins);
+    bins[BINS - 1] >= 0 && bins.iter().any(|&v| v != 0)
 }
 
 pub(super) fn signed(mesh: &Mesh) -> Result<f64, crate::ContractError> {

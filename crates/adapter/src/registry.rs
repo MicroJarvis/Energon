@@ -8,7 +8,7 @@ pub const TOOLS: [&str; 4] = ["inspect", "eval", "tx", "output"];
 pub const MESH_HEALTH: &str = "mesh.health";
 pub const MESH_WALL: &str = "mesh.wall";
 pub const MESH_DISTANCE: &str = "mesh.distance";
-pub const CAPABILITIES: [&str; 14] = [
+pub const CAPABILITIES: [&str; 15] = [
     "eval.output",
     "gs.floaters",
     "gs.crop_world_box",
@@ -23,6 +23,7 @@ pub const CAPABILITIES: [&str; 14] = [
     "mesh.orient",
     "mesh.remesh",
     "mesh.simplify",
+    "mesh.fill_holes",
 ];
 
 /// Read-only inspection topics do not add operations to the edit grammar.
@@ -175,6 +176,8 @@ commands! {
     MoveX, "move_x", Object, Mesh, "deform", true, [Distance];
     MoveSelectionX, "move_x", Selection, Mesh, "deform", true, [SelectionLiteral, Distance];
     ClipBox, "mesh.clip_box", Object, Mesh, "mesh.clip_box", true, [Point, Point];
+    FillHoles, "mesh.fill_holes", Selection, Mesh, "mesh.fill_holes", true, [];
+    FillById, "mesh.fill_holes", Object, Mesh, "mesh.fill_holes", true, [NonemptyName];
     Orient, "mesh.orient", Object, Mesh, "mesh.orient", true, [];
     Remesh, "mesh.remesh", Selection, Mesh, "mesh.remesh", true, [Distance];
     Repair, "mesh.repair", Object, Mesh, "mesh.repair", true, [];
@@ -183,6 +186,7 @@ commands! {
     Simplify, "mesh.simplify", Object, Mesh, "mesh.simplify", true, [PositiveU32];
     Opacity, "gs.opacity", Object, Gaussian, "gs", true, [EditScope, NormalizedOpacity];
     Tint, "tint", Object, Gaussian, "gs", true, [Distance, Distance, NonnegativeGain, NonnegativeGain];
+    Measure, "measure", Object, Mesh, "metrics", true, [Metric];
     Assert, "assert", Object, Mixed, "metrics", true, [Metric, Comparator, MetricLimit];
     When, "when", Object, Mixed, "metrics", true, [Metric, Comparator, MetricLimit, Body];
     PublishFile, "publish_file", Scene, Mixed, "export", false, [];

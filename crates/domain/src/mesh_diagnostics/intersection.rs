@@ -34,6 +34,10 @@ pub(crate) struct Face {
 }
 
 impl Face {
+    pub(crate) fn hits(&self, other: &Self) -> bool {
+        self.bounds.overlaps(other.bounds) && intersects(self, other)
+    }
+
     pub(crate) fn new(row: u32, ids: [u32; 3], points: Triangle) -> Option<Self> {
         let [a, b, c] = points;
         let plane = PLANES.into_iter().find(|plane| plane.side(a, b, c) != 0)?;
@@ -108,6 +112,10 @@ fn build(nodes: &mut Vec<Node>, faces: &mut [Face], start: usize) {
     nodes[index].skip = nodes.len();
 }
 
+pub(crate) fn side([a, b, c]: Triangle) -> i8 {
+    Projection(0, 1).side(a, b, c)
+}
+
 pub(super) fn pairs(faces: Vec<Face>) -> Vec<[u32; 2]> {
     let mut hits = Vec::new();
     Tree::new(faces).visit_pairs(|a, b| {
@@ -132,6 +140,24 @@ impl Tree {
             build(&mut nodes, &mut faces, 0);
         }
         Self { faces, nodes }
+    }
+
+    // Check only patch triangles against the immutable input.
+    pub(crate) fn hits(&self, face: &Face) -> bool {
+        let mut cursor = 0;
+        while let Some(node) = self.nodes.get(cursor) {
+            cursor += 1;
+            if !node.bounds.overlaps(face.bounds) {
+                cursor = node.skip;
+            } else if cursor == node.skip
+                && self.faces[node.start..node.end]
+                    .iter()
+                    .any(|other| face.hits(other))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn visit_pairs(&self, mut visit: impl FnMut(u32, u32) -> bool) -> bool {

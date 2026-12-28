@@ -1,5 +1,7 @@
 //! Conservative, deterministic M1 mesh repair.
 
+mod fill;
+pub use fill::{Boundary, FillReport, FillScope, FillStatus, fill_holes};
 mod orient;
 pub use orient::{OrientationReport, OrientationScope, Region, Verdict, orient_mesh};
 

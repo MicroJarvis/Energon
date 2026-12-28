@@ -3,7 +3,7 @@
 //! Topology uses vertex IDs, without welding or silently repairing the mesh.
 
 pub(crate) mod intersection;
-mod volume;
+pub(crate) mod volume;
 
 use crate::{ContractError, Mesh};
 use std::collections::HashMap;

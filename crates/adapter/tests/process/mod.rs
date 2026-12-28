@@ -5,6 +5,7 @@ mod glb;
 #[path = "../../src/json.rs"]
 mod json;
 mod mesh_clip;
+mod mesh_fill;
 mod mesh_health;
 mod mesh_orientation;
 mod mesh_remesh;
@@ -790,6 +791,51 @@ fn mixed_shaded_and_flat_check_both_pins_before_render() {
             );
             reject(c.call("output", &args), "stale_rev", 1, "unchanged");
         }
+        c.finish()
+    });
+}
+
+#[test]
+fn deleted_splats_and_fractions_follow_each_target_on_return() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        fixture(&c.dir.join("source.ply"));
+        let load = ("load", r#""source.ply","gs","world""#.into());
+        assert_eq!(
+            c.eval("load", &[load.clone(), load], "").object().unwrap()["ok"],
+            Value::Bool(true)
+        );
+        let pick = [
+            ("on", r#""g1",1"#.into()),
+            ("gs.floaters", "15,17,0.05".into()),
+        ];
+        assert_eq!(c.eval("pick", &pick, "").object().unwrap()["n"], parse("2"));
+        let pick = [
+            ("on", r#""g2",1"#.into()),
+            ("gs.floaters", "7,17,0.05".into()),
+        ];
+        assert_eq!(
+            c.eval("pick2", &pick, "").object().unwrap()["n"],
+            parse("1")
+        );
+        let ops = [
+            ("on", r#""g1",1"#.into()),
+            ("use", r#""s1""#.into()),
+            ("delete", String::new()),
+            ("on", r#""g2",1"#.into()),
+            ("assert", r#""splats","==",40"#.into()),
+            ("assert", r#""deleted_fraction","==",0"#.into()),
+            ("use", r#""s2""#.into()),
+            ("delete", String::new()),
+            ("assert", r#""splats","==",39"#.into()),
+            ("on", r#""g1",1"#.into()),
+            ("assert", r#""splats","==",38"#.into()),
+            ("assert", r#""deleted_fraction","==",0.05"#.into()),
+            ("assert", r#""changed","==",3"#.into()),
+        ];
+        let r = c.eval("delete", &ops, "").object().unwrap();
+        assert_eq!(r["changed"], parse("3"), "{r:?}");
+        assert_eq!(r["revisions"], parse(r#"{"g1":2,"g2":2}"#));
         c.finish()
     });
 }

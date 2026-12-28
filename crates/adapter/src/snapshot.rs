@@ -79,23 +79,26 @@ fn kind(name: &str) -> Kind {
 
 // Preflight and the executed branch must agree about when a write
 // consumes the current selection proof.
-pub(crate) fn consumes_selection(op: Op) -> bool {
-    matches!(
-        op,
-        Op::MoveX
-            | Op::MoveSelectionX
-            | Op::Delete
-            | Op::Rename
-            | Op::ClipBox
-            | Op::Remesh
-            | Op::Repair
-            | Op::Orient
-            | Op::CropWorldBox
-            | Op::SoftClip
-            | Op::Simplify
-            | Op::Tint
-            | Op::Opacity
-    )
+pub(crate) fn consumes_selection(step: &Step) -> bool {
+    !step.lists_boundaries()
+        && matches!(
+            step.command.op,
+            Op::MoveX
+                | Op::MoveSelectionX
+                | Op::Delete
+                | Op::Rename
+                | Op::ClipBox
+                | Op::Remesh
+                | Op::Repair
+                | Op::Orient
+                | Op::FillHoles
+                | Op::FillById
+                | Op::CropWorldBox
+                | Op::SoftClip
+                | Op::Simplify
+                | Op::Tint
+                | Op::Opacity
+        )
 }
 
 #[derive(Default)]
@@ -240,10 +243,15 @@ impl State {
             }
             (Op::When, [.., A::Body(len)]) => self.branch = Some((index + len, self.selection)),
             (Op::Assert, _) => (),
-            (op, _) if consumes_selection(op) => {
+            (Op::Measure, [A::Metric(metric)]) if metric.name == "deviation_max" => (),
+            (Op::Measure, _) => return Err(Unsupported),
+            (Op::FillById, _) if op.lists_boundaries() => (),
+            _ if consumes_selection(op) => {
                 // A whole-surface operation never silently widens a selection.
-                if matches!(command.op, Op::ClipBox | Op::SoftClip | Op::Repair)
-                    && self.selection.is_some()
+                if matches!(
+                    command.op,
+                    Op::ClipBox | Op::SoftClip | Op::Repair | Op::FillById
+                ) && self.selection.is_some()
                 {
                     return Err(if self.selection == Some(true) {
                         EmptySelection
