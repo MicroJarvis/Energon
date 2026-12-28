@@ -606,6 +606,42 @@ fn candidates(mesh: &Mesh, tolerance: f64) -> Result<Vec<(u32, u32, f64)>, Fault
     Ok(pairs)
 }
 
+// Keep the exhaustive scan's ordering (including which fault wins), but skip
+// pairs of untouched faces. A single local weld must not scan the whole F² grid.
+fn affected_pairs(
+    n: usize,
+    affected: impl Fn(usize) -> bool,
+) -> impl Iterator<Item = (usize, usize)> {
+    let rows: Vec<_> = (0..n).filter(|&i| affected(i)).collect();
+    let count = rows.len();
+    let mut cursor = 0;
+    (0..n)
+        .flat_map(move |left| {
+            let touched = affected(left);
+            cursor += usize::from(touched);
+            let range = if touched { left + 1..n } else { cursor..count };
+            range.map(move |i| (left, i, touched))
+        })
+        .map(move |(left, i, touched)| (left, if touched { i } else { rows[i] }))
+}
+
+#[test]
+fn affected_pairs_match_exhaustive_scan() {
+    for mask in 0..256 {
+        let touched = |i: usize| mask & (1 << i) != 0;
+        let mut pairs = affected_pairs(8, touched);
+        for i in 0..8 {
+            for j in i + 1..8 {
+                if touched(i) || touched(j) {
+                    assert_eq!(pairs.next(), Some((i, j)));
+                }
+            }
+        }
+        assert_eq!(pairs.next(), None);
+    }
+    assert_eq!(affected_pairs(300_000, |i| i == 150_000).count(), 299_999);
+}
+
 fn edge_attribute_gate(
     index: &super::WeldIndex<'_>,
     original: &[Face],
@@ -623,32 +659,35 @@ fn edge_attribute_gate(
             || (left == b && right == a)
             || candidate_links.contains(&(left.min(right), left.max(right)))
     };
-    for left in 0..original.len() {
-        for right in left + 1..original.len() {
-            for i in 0..3 {
-                for j in 0..3 {
-                    let old_left = [original[left].tri[i], original[left].tri[(i + 1) % 3]];
-                    let old_right = [original[right].tri[j], original[right].tri[(j + 1) % 3]];
-                    let changed = old_left.iter().chain(old_right.iter()).any(|&v| {
-                        let r = union.root_const(v);
-                        r == a || r == b
-                    });
-                    let potential = (matches(old_left[0], old_right[1])
-                        && matches(old_left[1], old_right[0]))
-                        || (matches(old_left[0], old_right[0])
-                            && matches(old_left[1], old_right[1]));
-                    if changed
-                        && potential
-                        && let Err(reason) = index.check_edges(
-                            original[left].id * 3 + i as u32,
-                            original[right].id * 3 + j as u32,
-                        )
-                    {
-                        if let WeldBlock::Storage(e) = reason {
-                            return Err(e.into());
-                        }
-                        return Ok(false);
+    let affected = |i: usize| {
+        original[i].tri.iter().any(|&v| {
+            let r = union.root_const(v);
+            r == a || r == b
+        })
+    };
+    for (left, right) in affected_pairs(original.len(), affected) {
+        for i in 0..3 {
+            for j in 0..3 {
+                let old_left = [original[left].tri[i], original[left].tri[(i + 1) % 3]];
+                let old_right = [original[right].tri[j], original[right].tri[(j + 1) % 3]];
+                let changed = old_left.iter().chain(old_right.iter()).any(|&v| {
+                    let r = union.root_const(v);
+                    r == a || r == b
+                });
+                let potential = (matches(old_left[0], old_right[1])
+                    && matches(old_left[1], old_right[0]))
+                    || (matches(old_left[0], old_right[0]) && matches(old_left[1], old_right[1]));
+                if changed
+                    && potential
+                    && let Err(reason) = index.check_edges(
+                        original[left].id * 3 + i as u32,
+                        original[right].id * 3 + j as u32,
+                    )
+                {
+                    if let WeldBlock::Storage(e) = reason {
+                        return Err(e.into());
                     }
+                    return Ok(false);
                 }
             }
         }
@@ -691,20 +730,19 @@ fn duplicate_faces_equivalent(mesh: &Mesh, faces: &[Face]) -> Result<bool, Fault
 
 fn creates_shared_edge(original: &[Face], mapped: &[Face]) -> bool {
     let edge = |tri: [u32; 3], local: usize| [tri[local], tri[(local + 1) % 3]];
-    for left in 0..mapped.len() {
-        for right in left + 1..mapped.len() {
-            for i in 0..3 {
-                for j in 0..3 {
-                    let before_left = edge(original[left].tri, i);
-                    let before_right = edge(original[right].tri, j);
-                    let after_left = edge(mapped[left].tri, i);
-                    let after_right = edge(mapped[right].tri, j);
-                    if after_left == [after_right[1], after_right[0]]
-                        && before_left.iter().copied().collect::<HashSet<_>>()
-                            != before_right.iter().copied().collect::<HashSet<_>>()
-                    {
-                        return true;
-                    }
+    // An edge shared only after mapping must have changed on at least one side.
+    for (left, right) in affected_pairs(mapped.len(), |i| original[i].tri != mapped[i].tri) {
+        for i in 0..3 {
+            for j in 0..3 {
+                let before_left = edge(original[left].tri, i);
+                let before_right = edge(original[right].tri, j);
+                let after_left = edge(mapped[left].tri, i);
+                let after_right = edge(mapped[right].tri, j);
+                if after_left == [after_right[1], after_right[0]]
+                    && before_left.iter().copied().collect::<HashSet<_>>()
+                        != before_right.iter().copied().collect::<HashSet<_>>()
+                {
+                    return true;
                 }
             }
         }

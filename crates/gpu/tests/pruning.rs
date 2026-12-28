@@ -147,6 +147,10 @@ fn g04_million() -> Result<(), String> {
     let start = Instant::now();
     let result = prune_g04_with_frames(&s, id, bytes, &cameras, |v, a, b, c| {
         for (label, f) in [("original", a), ("pruned", b), ("decoded", c)] {
+            println!(
+                "frame {} {label} {} {} {}",
+                v.id, f.active_rows, f.tile_references, f.upload_bytes
+            );
             assert_eq!(f.camera, a.camera);
             assert_eq!(f.backend, a.backend);
             #[cfg(target_vendor = "apple")]
@@ -230,9 +234,11 @@ fn g04_million() -> Result<(), String> {
         (Ok(800_000), 3)
     );
     assert_eq!(result.holdouts.len(), 6);
-    for (v, expected) in result.holdouts.iter().zip(cameras.holdout) {
+    for (v, expected) in result.holdouts.iter().zip(&cameras.holdout) {
         assert_eq!(v.id, expected.id);
-        assert!(v.end_to_end.psnr_db >= 32. && v.end_to_end.ssim >= 0.97);
+        for q in [v.pruning, v.encoding, v.end_to_end] {
+            assert!(q.psnr_db >= 32. && q.ssim >= 0.97);
+        }
     }
     assert_eq!(s.snapshot().undo_len(), 1);
     assert_eq!(count(&s, id)?, 800_000);
@@ -250,6 +256,54 @@ fn g04_million() -> Result<(), String> {
     assert_eq!(count(&s, id)?, 1_000_000);
     s.redo(s.snapshot().tx_id()).map_err(debug)?;
     assert_eq!(count(&s, id)?, 800_000);
+    if env::var_os("ENERGON_L5").is_some() {
+        energon_domain::write_gaussian_ply_path(
+            &dir.join("decoded.ply"),
+            &decoded,
+            &energon_domain::SourceTransform::identity(),
+            &Default::default(),
+        )
+        .map_err(debug)?;
+        // Re-run the entire search from the original root with six unseen rays.
+        s.undo(s.snapshot().tx_id()).map_err(debug)?;
+        let mut rotated = cameras.clone();
+        let (sin, cos) = 0.37_f64.sin_cos();
+        let d = (1. - cos) / 3.;
+        let t = sin / 3_f64.sqrt();
+        let r = energon_domain::Mat3::from_rows([
+            [d + cos, d - t, d + t],
+            [d + t, d + cos, d - t],
+            [d - t, d + t, d + cos],
+        ]);
+        for v in &mut rotated.holdout {
+            let basis = v.camera.world_to_view.linear().mul_mat(&r);
+            let mut shift = basis.mul_vec3([-0.4, -0.4, -0.5]);
+            shift[2] -= 9.;
+            v.camera.world_to_view = energon_domain::Mat4::from_linear_translation(basis, shift);
+        }
+        assert_eq!(rotated.statistical, cameras.statistical);
+        fs::write(dir.join("rotated.json"), rotated.to_json().map_err(debug)?).map_err(debug)?;
+        let again = prune_g04(&s, id, bytes, &rotated).map_err(debug)?;
+        assert_eq!(again.batches, result.batches);
+        assert!(again.spz == result.spz);
+        let after = s.snapshot();
+        let Object::Gaussians(other) = after.state().objects().get(id).map_err(debug)? else {
+            return Err("missing rotated result".into());
+        };
+        assert!(
+            other
+                .active()
+                .iter()
+                .map_err(debug)?
+                .eq(committed.active().iter().map_err(debug)?)
+        );
+        for v in again.holdouts {
+            println!(
+                "rotated {} {} {}",
+                v.id, v.end_to_end.psnr_db, v.end_to_end.ssim
+            );
+        }
+    }
     Ok(())
 }
 

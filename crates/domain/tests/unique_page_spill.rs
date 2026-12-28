@@ -90,6 +90,9 @@ fn check(s: &SceneStore, main: Handle, other: Handle, cursor: usize, rev: u64) {
 #[test]
 #[ignore = "1000 real commits across the production 144 MiB trigger"]
 fn async_thousand_gaussian_edits_with_visibility_undo_redo() {
+    assert_eq!(energon_core::transaction::HISTORY_SPILL_TRIGGER, 144 << 20);
+    assert_eq!(HISTORY_SPILL_LIMIT, 192 << 20);
+    assert_eq!(energon_core::SPILL_QUOTA, 2 << 30);
     let dir = directory("history");
     let mut objects = Scene::default();
     let main = objects
@@ -159,13 +162,20 @@ fn async_thousand_gaussian_edits_with_visibility_undo_redo() {
     let mut rev = 1001;
     for redo in [false, true] {
         let start = Instant::now();
+        let mut latency = [Vec::new(), Vec::new()];
         for i in 1..=N {
             let head = s.snapshot().tx_id();
+            let before = s.history_stats();
+            let timer = Instant::now();
             if redo {
                 s.redo(head).unwrap();
             } else {
                 s.undo(head).unwrap();
             }
+            let elapsed = timer.elapsed().as_nanos();
+            let after = s.history_stats();
+            let cold = after.cold_undo + after.cold_redo > before.cold_undo + before.cold_redo;
+            latency[usize::from(cold)].push(elapsed);
             rev += 1;
             check(&s, main, other, if redo { i } else { N - i }, rev);
         }
@@ -176,6 +186,17 @@ fn async_thousand_gaussian_edits_with_visibility_undo_redo() {
             start.elapsed().as_millis()
         );
         let history = s.history_stats();
+        for (source, mut times) in ["hot", "cold"].into_iter().zip(latency) {
+            times.sort_unstable();
+            let n = times.len();
+            if n > 0 {
+                println!(
+                    "latency redo={redo} {source} n={n} p95_ns={} max_ns={}",
+                    times[(95 * n).div_ceil(100) - 1],
+                    times[n - 1]
+                );
+            }
+        }
         let count = if redo {
             history.hot_redo + history.cold_redo
         } else {
