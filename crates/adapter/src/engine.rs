@@ -27,6 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use energon_domain::obj::{ObjBundle, read_obj_bundle};
 use energon_domain::output::{At, FileState, Format, Readback};
 use energon_domain::selection::{
     Attribute, Comparison as SelectionComparison, Domain as SelectionDomain, FrozenSelection,
@@ -40,7 +41,7 @@ use energon_domain::{
 
 use std::sync::atomic::AtomicU64;
 
-const TOOLS_JSON: &str = r#"{"tools":[{"name":"inspect","description":"Start at topic=core.","inputSchema":{"type":"object","properties":{"topic":{"type":"string"},"id":{"type":"string"},"q":{"type":"object"}},"additionalProperties":false}},{"name":"eval","description":"Atomic ops or pipe.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"p":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":64}]},"strict":{"const":true},"output":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"const":"export"},"q":{"type":"object","properties":{"path":{"type":"string","minLength":1},"verify":{"enum":["mesh-v1","gs-v1"]}},"required":["path","verify"],"additionalProperties":false}},"required":["key","kind","q"],"additionalProperties":false}},"required":["key","p"],"additionalProperties":false}},{"name":"tx","description":"Undo/redo head.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"action":{"enum":["undo","redo"]},"head":{"type":"string","minLength":1}},"required":["key","action","head"],"additionalProperties":false}},{"name":"output","description":"Pinned export.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"enum":["render","export"]},"at":{"type":"object"},"q":{"type":"object"},"scene_rev":{"type":"integer","minimum":0}},"required":["key","kind","at","q"],"additionalProperties":false}}]}"#;
+const TOOLS_JSON: &str = r#"{"tools":[{"name":"inspect","description":"Start at topic=core.","inputSchema":{"type":"object","properties":{"topic":{"type":"string"},"id":{"type":"string"},"q":{"type":"object"}},"additionalProperties":false}},{"name":"eval","description":"Atomic ops or pipe.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"p":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":64}]},"strict":{"const":true},"output":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"const":"export"},"q":{"type":"object","properties":{"path":{"type":"string","minLength":1},"verify":{"enum":["mesh-v1","gs-v1","obj-bundle-v1"]}},"required":["path","verify"],"additionalProperties":false}},"required":["key","kind","q"],"additionalProperties":false}},"required":["key","p"],"additionalProperties":false}},{"name":"tx","description":"Undo/redo head.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"action":{"enum":["undo","redo"]},"head":{"type":"string","minLength":1}},"required":["key","action","head"],"additionalProperties":false}},{"name":"output","description":"Pinned export.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"enum":["render","export"]},"at":{"type":"object"},"q":{"type":"object"},"scene_rev":{"type":"integer","minimum":0}},"required":["key","kind","at","q"],"additionalProperties":false}}]}"#;
 
 #[derive(Clone)]
 struct SelectionState {
@@ -56,12 +57,52 @@ struct Receipt {
     body: String,
 }
 
+enum LoadError {
+    Code(&'static str),
+    Bundle(energon_domain::MeshObjError),
+}
+
+impl From<&'static str> for LoadError {
+    fn from(code: &'static str) -> Self {
+        Self::Code(code)
+    }
+}
+
+impl LoadError {
+    fn receipt(self, step: usize) -> String {
+        use energon_domain::{MeshObjError, ObjProblem};
+        // Keep existing protocol codes. Only expose static diagnostics,
+        // never raw OBJ tokens, texture paths or host-specific IO messages.
+        let (code, detail) = match self {
+            Self::Code(code) => return error_receipt(code, step),
+            Self::Bundle(MeshObjError::Io(_)) => ("io_failed", "cannot read OBJ, MTL or texture"),
+            Self::Bundle(
+                MeshObjError::Input {
+                    problem: ObjProblem::InvalidRecord(reason),
+                    ..
+                }
+                | MeshObjError::Unsupported(reason),
+            ) => ("bad_args", reason),
+            Self::Bundle(MeshObjError::Input {
+                problem: ObjProblem::Index { .. },
+                ..
+            }) => ("bad_args", "invalid OBJ corner index"),
+            Self::Bundle(_) => ("bad_args", "invalid OBJ or MTL data"),
+        };
+        let mut body = error_receipt(code, step);
+        body.pop();
+        body.push_str(&format!(r#","detail":{}}}"#, quote(detail)));
+        body
+    }
+}
+
 struct Loaded {
     store: SceneStore,
     object: String,
     load_names: BTreeMap<usize, String>,
     gaussian_doc: Option<GaussianPlyDocument>,
     mesh_baseline: Option<energon_domain::Mesh>,
+    obj_bundles: HashMap<String, ObjBundle>,
     gaussian_docs: Vec<(String, GaussianPlyDocument)>,
     mesh_baselines: Vec<(String, energon_domain::Mesh)>,
 }
@@ -69,6 +110,7 @@ struct Loaded {
 pub struct Dispatcher {
     session: String,
     store: Option<SceneStore>,
+    obj_bundles: HashMap<String, ObjBundle>,
     gaussian_docs: HashMap<String, GaussianPlyDocument>,
     mesh_baselines: HashMap<String, energon_domain::Mesh>,
     selections: BTreeMap<String, SelectionState>,
@@ -240,6 +282,7 @@ impl Dispatcher {
         Self {
             session: session.into(),
             store: None,
+            obj_bundles: HashMap::new(),
             gaussian_docs: HashMap::new(),
             mesh_baselines: HashMap::new(),
             selections: BTreeMap::new(),
@@ -414,7 +457,7 @@ impl Dispatcher {
         match topic {
             "core" => self.core_json(),
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
-            "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1 or gs-v1"}},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
+            "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1 or obj-bundle-v1"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
             "errors" => r#"{"ok":true,"topic":"errors","codes":["bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","undefined_metric","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","roundtrip_mismatch","history_conflict"]}"#.into(),
             _ => format!("{{\"ok\":true,\"topic\":{:?},\"commands\":{}}}", topic, command_names(topic)),
@@ -479,17 +522,17 @@ impl Dispatcher {
         for (i, step) in plan.steps().iter().enumerate() {
             match step.command.op {
                 Op::Simplify => return error_receipt("unsupported", i + 1),
-                Op::Load | Op::LoadWorld if saw_operation || self.store.is_some() => {
+                Op::Load | Op::LoadProfile if saw_operation || self.store.is_some() => {
                     return error_receipt("unsupported", i + 1);
                 }
-                Op::Load | Op::LoadWorld => (),
+                Op::Load | Op::LoadProfile => (),
                 _ => saw_operation = true,
             }
         }
         let loaded = if self.store.is_none() {
             match self.load_assets(&plan) {
                 Ok(loaded) => Some(loaded),
-                Err(code) => return error_receipt(code, 1),
+                Err((step, error)) => return error.receipt(step),
             }
         } else {
             None
@@ -902,6 +945,7 @@ impl Dispatcher {
         }
         if let Some(loaded) = loaded {
             self.store = Some(loaded.store);
+            self.obj_bundles = loaded.obj_bundles;
             for (name, document) in loaded.gaussian_docs {
                 self.gaussian_docs.insert(name, document);
             }
@@ -974,20 +1018,29 @@ impl Dispatcher {
         clips.attach(combine(self.status_body(status, 1), result))
     }
 
-    fn load_asset(&self, path: &str, kind: Kind, world: bool) -> Result<Loaded, &'static str> {
+    fn load_asset(&self, path: &str, kind: Kind, profiled: bool) -> Result<Loaded, LoadError> {
         let path = Path::new(path);
         let mut scene = Scene::default();
         let mut gaussian_doc = None;
         let mut mesh_baseline = None;
+        let mut bundle = None;
         let handle = match kind {
             Kind::Mesh => {
-                let bytes = fs::read(path).map_err(|_| "io_failed")?;
-                let mesh = if path.extension().and_then(|ext| ext.to_str()) == Some("obj") {
-                    energon_domain::read_mesh_obj_bytes(&bytes, &SourceTransform::identity())
-                        .map_err(|_| "bad_args")?
+                let frame = SourceTransform::identity();
+                let mesh = if profiled {
+                    let (mesh, sidecar) =
+                        read_obj_bundle(path, &frame).map_err(LoadError::Bundle)?;
+                    bundle = Some(sidecar);
+                    mesh
                 } else {
-                    energon_domain::read_mesh_ply_bytes(&bytes, &SourceTransform::identity())
-                        .map_err(|_| "bad_args")?
+                    let bytes = fs::read(path).map_err(|_| "io_failed")?;
+                    if path.extension().and_then(|ext| ext.to_str()) == Some("obj") {
+                        energon_domain::read_mesh_obj_bytes(&bytes, &frame)
+                            .map_err(|_| "bad_args")?
+                    } else {
+                        energon_domain::read_mesh_ply_bytes(&bytes, &frame)
+                            .map_err(|_| "bad_args")?
+                    }
                 };
                 mesh_baseline = Some(mesh.clone());
                 scene
@@ -996,7 +1049,7 @@ impl Dispatcher {
             }
             Kind::Gaussian => {
                 let mut options = GaussianPlyImportOptions::default();
-                if world {
+                if profiled {
                     options = options.with_frame(energon_domain::FrameMetadata::canonical_world());
                 }
                 let document = energon_domain::read_gaussian_ply_path(path, &options).map_err(
@@ -1024,40 +1077,52 @@ impl Dispatcher {
             load_names: BTreeMap::from([(0, object.clone())]),
             gaussian_doc,
             mesh_baseline,
+            obj_bundles: bundle.into_iter().map(|b| (object.clone(), b)).collect(),
             gaussian_docs: Vec::new(),
             mesh_baselines: Vec::new(),
         })
     }
 
-    fn load_assets(&self, plan: &plan::Plan) -> Result<Loaded, &'static str> {
+    fn load_assets(&self, plan: &plan::Plan) -> Result<Loaded, (usize, LoadError)> {
         let mut scene = Scene::default();
         let mut objects = Vec::new();
         let mut load_names = BTreeMap::new();
+        let mut obj_bundles = HashMap::new();
         let mut gaussian_docs = Vec::new();
         let mut mesh_baselines = Vec::new();
         for (index, step) in plan.steps().iter().enumerate() {
-            let world = step.command.op == Op::LoadWorld;
-            if !matches!(step.command.op, Op::Load | Op::LoadWorld) {
+            let profiled = step.command.op == Op::LoadProfile;
+            if !matches!(step.command.op, Op::Load | Op::LoadProfile) {
                 break;
             }
             let [A::Text(path), A::Asset(kind), ..] = step.args.as_slice() else {
-                return Err("bad_args");
+                return Err((index + 1, "bad_args".into()));
             };
-            let one = self.load_asset(path, *kind, world)?;
+            let mut one = self
+                .load_asset(path, *kind, profiled)
+                .map_err(|e| (index + 1, e))?;
             let root = one.store.snapshot();
             let handle = root
                 .state()
                 .objects()
                 .resolve(one.object.as_str())
-                .map_err(|_| "bad_args")?;
+                .map_err(|_| (index + 1, "bad_args".into()))?;
             let object = root
                 .state()
                 .objects()
                 .get(handle)
-                .map_err(|_| "bad_args")?
+                .map_err(|_| (index + 1, "bad_args".into()))?
                 .clone();
-            let handle = scene.insert(object).map_err(|_| "resource_limit")?;
-            let name = scene.short_id(handle).map_err(|_| "bad_args")?.to_owned();
+            let handle = scene
+                .insert(object)
+                .map_err(|_| (index + 1, "resource_limit".into()))?;
+            let name = scene
+                .short_id(handle)
+                .map_err(|_| (index + 1, "bad_args".into()))?
+                .to_owned();
+            if let Some(bundle) = one.obj_bundles.remove(&one.object) {
+                obj_bundles.insert(name.clone(), bundle);
+            }
             if let Some(document) = one.gaussian_doc {
                 gaussian_docs.push((name.clone(), document));
             }
@@ -1068,13 +1133,13 @@ impl Dispatcher {
             load_names.insert(index, name);
         }
         if objects.is_empty() {
-            return Err("bad_args");
+            return Err((1, "bad_args".into()));
         }
         let store = SceneStore::new(scene, 0, usize::MAX, |id| Metadata {
             name: id.to_owned(),
             rev: 1,
         })
-        .map_err(|_| "resource_limit")?;
+        .map_err(|_| (1, "resource_limit".into()))?;
         let object = objects[0].clone();
         let gaussian_doc = gaussian_docs
             .iter()
@@ -1090,6 +1155,7 @@ impl Dispatcher {
             load_names,
             gaussian_doc,
             mesh_baseline,
+            obj_bundles,
             gaussian_docs,
             mesh_baselines,
         })
@@ -1145,6 +1211,12 @@ impl Dispatcher {
             return error_receipt("bad_args", 1);
         };
         let format = match (verify, root.state().objects().get(handle)) {
+            ("obj-bundle-v1", Ok(Object::Mesh(_))) => {
+                let Some(bundle) = self.obj_bundles.get(&id) else {
+                    return error_receipt("bad_args", 1);
+                };
+                Format::ObjBundle(bundle)
+            }
             ("mesh-v1", Ok(Object::Mesh(_)))
                 if path.extension().and_then(|e| e.to_str()) == Some("obj") =>
             {
@@ -1816,7 +1888,7 @@ fn execute_real_step(
     match step.command.op {
         Op::On
         | Op::Load
-        | Op::LoadWorld
+        | Op::LoadProfile
         | Op::Floaters
         | Op::Select
         | Op::Use

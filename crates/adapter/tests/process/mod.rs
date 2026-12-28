@@ -5,6 +5,7 @@
 mod json;
 mod mesh_clip;
 mod mesh_health;
+mod obj_bundle;
 mod soft_clip;
 
 use json::{Reader, Value};

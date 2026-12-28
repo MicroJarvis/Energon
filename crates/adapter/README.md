@@ -160,7 +160,7 @@ cargo test --locked --offline --workspace --release --doc
 - `inspect` 的 `mesh.clip_box` 映射增加 `new_corners`。对含 UV 或角法线的输入，每个插值角记录结果角行号 `id` 和三个 `weights`。取 `f = face_sources[id / 3]`（整数除法），按原面角 `3*f + [0,1,2]` 顺序插值，法线再归一化。相同几何交点两侧可有不同来源面。已有角由保留的物理顶点和来源面确定。默认回执与工具表不变。
 - Rust 调用方可在 `Editor::edit_mesh` 内使用 `Mesh::edited_corner` 同时写一套 UV 和角法线。位置与面 ID 保持不变。OBJ 的 `obj_corner_indices` 保留导入索引，导出按原索引和当前值分拆。未绑定材质表时，旧 `MeshColumns::face_materials` 仍是任意 u32 分区标签。绑定 `MaterialLibrary` 后，面 ID 列取材质表下标或 `NO_MATERIAL`，基础色引用指定纹理表下标和 UV 套号。资源标识仅供引用，不打开文件。
 - `Mesh::weld_index` 借用当前快照。候选顶点调用 `check_vertices`，反向半边以各自起始角调用 `check_edges`。检查所有相邻活面、每套 UV、法线、颜色、OBJ 独立索引和 `mark_seam` 标记。任一冲突均拒绝。无来源索引且值相同的缝须显式标记。标记按有向半边保存并传给该边的裁切残段。距离、流形验证与实际焊接属于 R1。
-- 每个 Mesh 实例以 `MeshNodes::mesh_node` 绑定节点森林中的一个节点。局部矩阵按父乘子合成，根坐标为规范米制。先用 `MeshNodes::source_transform` 解码，再用 `bind_nodes` 核对变换并保留层级。精度平移独立处理。OBJ 和本项目的网格 PLY 都没有节点字段，裸写入器遇到绑定节点、材质表或显式缝会在写前拒绝。调用方可用 `split_nodes` 分离几何和外部节点表，保存两者并按同一流程重读。只传几何文件不能恢复节点。OBJ 仍限单 UV、角法线和组，拒绝 MTL；PLY 仍限位置、顶点法线、RGB 和三角面。GLB 与材质包属于 I2、I3。
+- 每个 Mesh 实例以 `MeshNodes::mesh_node` 绑定节点森林中的一个节点。局部矩阵按父乘子合成，根坐标为规范米制。先用 `MeshNodes::source_transform` 解码，再用 `bind_nodes` 核对变换并保留层级。精度平移独立处理。OBJ 和本项目的网格 PLY 都没有节点字段，裸写入器遇到绑定节点、材质表或显式缝会在写前拒绝。调用方可用 `split_nodes` 分离几何和外部节点表，保存两者并按同一流程重读。只传几何文件不能恢复节点。OBJ 仍限单 UV、角法线和组，拒绝 MTL；PLY 仍限位置、顶点法线、RGB 和三角面。材质包使用下文的显式 I3 模式。
 
 回归见 `crates/domain/tests/mesh_attributes.rs`、`crates/domain/tests/output.rs` 和 `crates/adapter/tests/process/mesh_clip.rs`。使用上节的双端构建与测试命令。
 
@@ -173,3 +173,20 @@ cargo test --locked --offline --workspace --release --doc
 ```
 
 预览在入口快照上验证有限中心、尺度、旋转和最终支持域。提交只写入发生变化的 log-scale 页面和 active mask 页面，外部中心被删除，跨界内部中心收缩，未触边行和所有非尺度属性保持不变。零变化返回 `unchanged`，不会增加场景版本、对象版本或历史头。失败会丢弃同批暂存，重复 key 仍按整请求指纹回放。
+
+## M1-I3 可迁移 OBJ 材质包
+
+CLI 与 MCP 共用 `obj-bundle-v1`，可用 `inspect` 的 `export` 主题发现。两参数 `load(path,"mesh")` 和单文件 `mesh-v1` 保留原有行为。需要读取外部资源时，给 `load` 加第三个参数。以下两次调用在同一新会话中完成导入和导出。
+
+```jsonl
+{"tool":"eval","args":{"key":"open","p":[{"op":"load","args":["src/panel.obj","mesh","obj-bundle-v1"]}]}}
+{"tool":"output","args":{"key":"save","kind":"export","at":{"m1":1},"q":{"path":"panel","verify":"obj-bundle-v1"}}}
+```
+
+也可将 `p` 写为管道 `load("src/panel.obj","mesh","obj-bundle-v1")`。有实际提交的批次可以使用同一 `q` 配置 `eval.output`。移动整个 `panel` 目录后，在新会话加载新位置的 `panel/model.obj`。资源和数值约定如下。
+
+- 延用三角形、单套面角 UV 和可选角法线。每行 `mtllib` 指定一份库，先声明库，再用 `usemtl` 为每个面选定其中的具名材质。材质名为单个非路径词。重复定义、悬空引用、缺失 UV 的纹理绑定、非法索引或非有限数值均拒绝。
+- 支持 RGB 形式的 Ka、Kd、Ks、Ke、Tf，Ns、Ni、d、Tr、illum 等数值属性，map_Kd、map_Ks、map_d、bump 等贴图和常用选项（-s、-o、-t、-mm、-bm、-boost、-clamp、-blendu、-blendv）。不认识的记录和选项会报错。map_Kd 绑定基础色，其余属性与纹理由材质包保存。纹理按原始字节处理。
+- OBJ 相对自身解析 MTL，MTL 相对自身解析纹理。引用由 ASCII 字母、数字、点、下划线和连字符组成，以 / 分隔。拒绝空段、点段、尾点、前导连字符、绝对路径和符号链接。相同源路径复用同一文件，不同路径的文件名忽略大小写后冲突则拒绝。输出为 `model.obj`、`materials.mtl` 和 `textures/<文件名>`。
+- Rust 接口 `obj::read_obj_bundle` 返回网格与不可变的 `ObjBundle`。直接使用 I1 绑定的网格可用 `ObjBundle::from_materials` 指定纹理根目录。用 `output::Format::ObjBundle(&bundle)` 发布同一材质表的当前网格快照。加载时在场景外保留纹理字节，导出前重新核对源文件，丢失或变更即拒绝。
+- 输入树和目标父目录须受信且稳定。目标为新目录，已有文件、空目录、非空目录和链接均拒绝。隐藏同级目录内逐文件同步、独立回读并比对，复核对象版本后一次重命名，随后再次回读。重命名成功后的回读或父目录同步错误沿用已发布回执。安全标准库未提供独占目录重命名，直接调用域接口时须串行化场景提交与目标名变更。适配器串行处理同一会话请求。

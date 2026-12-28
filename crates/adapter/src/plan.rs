@@ -295,12 +295,11 @@ fn parameter(p: Parameter, v: &Value, prior: &[Argument]) -> Check<Argument> {
             A::Selection(v.text()?.into())
         }
         RowBoundary => A::Count(u64::from(v.number()?.parse::<u32>().map_err(|_| BadArgs)?)),
-        WorldFrame => {
-            if !matches!(prior, [_, A::Asset(Kind::Gaussian)]) || v.text()? != "world" {
-                return Err(BadArgs);
-            }
-            A::Text("world".into())
-        }
+        LoadProfile => match (prior, v.text()?) {
+            ([_, A::Asset(Kind::Gaussian)], "world") => A::Text("world".into()),
+            ([_, A::Asset(Kind::Mesh)], "obj-bundle-v1") => A::Text("obj-bundle-v1".into()),
+            _ => return Err(BadArgs),
+        },
         PositiveRevision => A::Revision(v.positive()?),
         Path | NonemptyName => A::Text(v.text()?.into()),
         AssetKind => A::Asset(match v.text()? {

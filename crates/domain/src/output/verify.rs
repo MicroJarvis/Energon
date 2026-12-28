@@ -16,6 +16,7 @@ use std::collections::HashMap;
 enum Expected<'a> {
     MeshPly(&'a Mesh),
     MeshObj(&'a Mesh),
+    ObjBundle(&'a Mesh, &'a crate::obj::ObjBundle),
     GaussianPly(&'a Gaussians, &'a GaussianImport),
 }
 
@@ -48,6 +49,13 @@ impl<'a> Manifest<'a> {
                 write_mesh_obj_bytes(m).map_err(unsupported)?,
                 Expected::MeshObj(m),
             ),
+            (Object::Mesh(m), Format::ObjBundle(bundle)) => (
+                bundle.encode(m).map_err(|e| match e {
+                    crate::MeshObjError::Io(e) => Cause::from(e),
+                    other => unsupported(other),
+                })?,
+                Expected::ObjBundle(m, bundle),
+            ),
             (Object::Gaussians(g), Format::GaussianPly(source)) => {
                 let import = source.import_for(g).ok_or(Cause::BadArgs)?;
                 if import.transform.is_none() || !import.diagonal_m.is_finite() {
@@ -75,6 +83,18 @@ impl<'a> Manifest<'a> {
         Ok(Self { bytes, expected })
     }
 
+    pub fn bundle(&self) -> Option<super::bundle::Prepared<'_>> {
+        if let Expected::ObjBundle(mesh, source) = self.expected {
+            Some(super::bundle::Prepared {
+                mesh,
+                source,
+                obj: &self.bytes,
+            })
+        } else {
+            None
+        }
+    }
+
     pub fn verify(&self, actual: &[u8]) -> Result<(), Cause> {
         use Cause::Mismatch;
         if actual.len() != self.bytes.len() {
@@ -91,6 +111,7 @@ impl<'a> Manifest<'a> {
                     .map_err(|_| Mismatch("OBJ"))?;
                 check_mesh(mesh, &live)?;
             }
+            Expected::ObjBundle(..) => return Err(Mismatch("expected directory")),
             Expected::GaussianPly(g, import) => {
                 // No frame override: require the exported header to stand on its own.
                 let doc = read_gaussian_ply_bytes(actual, &Default::default())
@@ -121,7 +142,7 @@ fn normal_matches(a: Option<[f32; 3]>, b: Option<[f32; 3]>) -> bool {
     }
 }
 
-fn check_mesh(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
+pub(super) fn check_mesh(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
     use Cause::Mismatch;
     let a = src.columns();
     let b = live.columns();

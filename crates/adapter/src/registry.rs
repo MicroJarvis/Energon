@@ -6,13 +6,14 @@ pub const MAX_STEPS: usize = 64;
 pub const RATIO_PLACES: u32 = 18;
 pub const TOOLS: [&str; 4] = ["inspect", "eval", "tx", "output"];
 pub const MESH_HEALTH: &str = "mesh.health";
-pub const CAPABILITIES: [&str; 6] = [
+pub const CAPABILITIES: [&str; 7] = [
     "eval.output",
     "gs.floaters",
     "gs.crop_world_box",
     "gs.soft_clip",
     MESH_HEALTH,
     "mesh.clip_box",
+    "obj-bundle-v1",
 ];
 
 /// Read-only inspection topics do not add operations to the edit grammar.
@@ -74,7 +75,7 @@ pub enum Parameter {
     PositiveRevision,
     Path,
     AssetKind,
-    WorldFrame,
+    LoadProfile,
     RowBoundary,
     Domain,
     Predicate,
@@ -151,7 +152,7 @@ macro_rules! commands {
 commands! {
     On, "on", Scene, Mixed, "core", true, [ObjectId, PositiveRevision];
     Load, "load", Scene, Mixed, "core", true, [Path, AssetKind];
-    LoadWorld, "load", Scene, Gaussian, "gs", true, [Path, AssetKind, WorldFrame];
+    LoadProfile, "load", Scene, Mixed, "gs", true, [Path, AssetKind, LoadProfile];
     Floaters, "gs.floaters", Object, Gaussian, "gs", true, [RowBoundary, RowBoundary, NormalizedOpacity];
     Rename, "rename", Object, Mixed, "core", true, [NonemptyName];
     Select, "select", Object, Mixed, "select", true, [Domain, Predicate];

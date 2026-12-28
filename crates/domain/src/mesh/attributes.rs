@@ -227,3 +227,18 @@ impl Mesh {
         Ok((changed.then_some(next), ()))
     }
 }
+
+// Only the bundle codec may separate the material data for the bare OBJ
+// writer. Keep the other guards (nodes and explicit seams) intact.
+impl Mesh {
+    pub(crate) fn obj_geometry(&self) -> Self {
+        let mut geometry = self.clone();
+        geometry.materials = None;
+        geometry.columns.face_materials = None;
+        geometry
+    }
+
+    pub(crate) fn material_table(&self) -> Option<&Arc<MaterialLibrary>> {
+        self.materials.as_ref()
+    }
+}

@@ -1,6 +1,8 @@
-//! Single-file export to a trusted, stable local Unix directory.
+//! Single-file and OBJ bundle export to a trusted, stable local Unix directory.
 //! The caller supplies an authorized directory and one leaf name. Only the
-//! creation of the final directory entry is serialized with scene commits.
+//! single-file link uses the core commit lock. Directory exports require
+//! a stable parent and serialized edits (as provided by the dispatcher).
+mod bundle;
 #[cfg(test)]
 mod tests;
 mod verify;
@@ -26,6 +28,8 @@ pub struct At {
 pub enum Format<'a> {
     MeshPly,
     MeshObj,
+    /// Publish a whole directory at a fresh leaf.
+    ObjBundle(&'a crate::obj::ObjBundle),
     /// Original import supplies the source frame and affine sidecar.
     /// Live rows and all editable values come from the pinned scene.
     GaussianPly(&'a GaussianPlyDocument),
@@ -113,6 +117,7 @@ impl Receipt {
 struct Stage {
     path: PathBuf,
     owns_file: bool,
+    owns_bundle: bool,
     owns_dir: bool,
 }
 
@@ -132,6 +137,7 @@ impl Stage {
                     return Ok(Self {
                         path: subdir.join("payload"),
                         owns_file: false,
+                        owns_bundle: false,
                         owns_dir: true,
                     });
                 }
@@ -152,6 +158,9 @@ impl Stage {
 
     fn cleanup(&mut self) -> io::Result<()> {
         self.owns_dir = false;
+        if self.owns_bundle {
+            return fs::remove_dir_all(self.path.parent().unwrap());
+        }
         if self.owns_file {
             fs::remove_file(&self.path)?;
             self.owns_file = false;
@@ -170,7 +179,9 @@ impl Drop for Stage {
 
 /// Publish without replacing an existing entry, including dangling symlinks.
 /// The authorized directory and its ancestors must stay under trusted control.
-/// A published file is never rolled back on a later failure.
+/// A published file is never rolled back on a later failure. Bundle callers
+/// must also serialize commits and external mutations of the target name
+/// during publication. Safe std has no exclusive directory rename.
 pub fn publish(
     store: &SceneStore,
     at: At,
@@ -232,6 +243,9 @@ fn run(
         }
         parent = Some(handle);
         let temp = stage.insert(Stage::create(&dir, &target)?);
+        if let Some(bundle) = manifest.bundle() {
+            return bundle.publish(store, temp, &target, &mut phase, &mut receipt, &mut before);
+        }
         let mut file = temp.open()?;
         phase = Phase::Write;
         if let Err(e) = before(phase, &temp.path).and_then(|_| file.write_all(&manifest.bytes)) {
@@ -271,6 +285,7 @@ fn run(
     })();
     receipt.error = result.err().map(|error| (phase, error));
     if let Some(mut temp) = stage
+        && temp.owns_dir
         && let Err(error) = temp.cleanup()
     {
         receipt.cleanup_error = Some((temp.path.parent().unwrap().to_owned(), error.kind()));

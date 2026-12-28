@@ -1,6 +1,8 @@
-//! Static triangle OBJ in a caller-specified source frame. No material or
-//! texture files are opened. Numeric source tables and corner references
+//! Static triangle OBJ in a caller-specified source frame. Only the explicit
+//! bundle API opens material and texture files. Numeric source tables and corner references
 //! travel with Mesh through snapshots, edits and tombstone deletion.
+pub(crate) mod bundle;
+pub use bundle::{ObjBundle, read_obj_bundle};
 mod decimal;
 mod geometry;
 mod read;
