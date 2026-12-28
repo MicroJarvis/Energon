@@ -23,10 +23,66 @@ from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 
 sys.dont_write_bytecode = True
-BASE = '9606823b8afe1d6247d2963f247c61cb42e2652f'
+BASE = '1990252c6f156573a57214510ca3d1622fb8e963'
 PY = [sys.executable, '-B']
 CARGO = ['--locked', '--offline']
 COLORS = [(128, 32, 8), (8, 32, 128)]
+
+
+# Fixed synthetic fixtures and frozen M0. These SHA-256 commitments supplement
+# semantic checks, covering otherwise invisible byte changes (including unused
+# attributes) and all deterministic receipt fields. See the report for scope.
+PANEL_STAMP = 'b5010d5cf30eb0ee1e785e6e10b21779c19573540b3af6c69455ea7a1355e5d7'
+RECEIPTS = {
+    'M02-glb': '889b9692ea83c3665470d0c67a6b17ac9bbe6336d32ba249f7d8c4aa3bf4a89c',
+    'M02-obj': '015c3642c0859e5e5dbabb1c3951d7fa67dfcbd186f72c21b5518b0a08a697b8',
+    'M03-1-obj': '5d9dea14c8e61d7dc88fe41f2c8cc7f8588dc5a4e7d03dcef7434adad5206efe',
+    'M03-2-obj': '10ccc02949f56c505209f80948817a5114c0872630ec07a310df03ae62741f25',
+    'M03-3-obj': '716fd909ea8937636cfb66201c7e351588e1ba0806071aab5be3a23b2f694973',
+    'M03-4-obj': 'afd4058e1e32f30832bd8b04b6a48b23f501e27e8d1a07a0b1ad72bb69d56e2c',
+    'M03-5-obj': 'a2a4eacf05236c998eb42fd8f041efad003b1f26c4299583950964294cded994',
+    'bad-magic': '66ae895b598b59744cbf70d2ef6e2a2db45d5c231c9f5068416ce31f905fbb4b',
+    'bad-short': '66ae895b598b59744cbf70d2ef6e2a2db45d5c231c9f5068416ce31f905fbb4b',
+    'conflict': '3759c57ae2c2bc5ccf647c756d54e97bef36d9350f665625204083ad29311b30',
+    'deviation_max': '441e675122c8b07c7e17dc5636cf9a5572c9e66d27b2bf125be541a53baf2b75',
+    'hausdorff_max': 'e7066911462d7a6cf2816d3b3cace4120e036e79ead5e3ab268f5921612afe0c',
+    'missing': '65529ab6d5e1b7628449fc8e39d47155d506b21f721bbe0aa7e16875879c07f2',
+    'wall_min_m': 'e7066911462d7a6cf2816d3b3cace4120e036e79ead5e3ab268f5921612afe0c',
+}
+TOPOLOGY = {
+    'M02': '26feae376790e48526263c8cb9b06084b715da5fbb67d45325c34a2556f60011',
+    'M03-1': '976c01bdc03365037dc19ba9fbfbaa8411d8afdaeee7efd3c7c107915bfdddc4',
+    'M03-2': '126862373e36c5829987036867654834000b3219a413e756cdd3f16192c04579',
+    'M03-3': 'db3b1c61b6419f51a063df360f72b4e8087f7bfaee402eb4e3efa340e6811724',
+    'M03-4': 'a80be14dad697a06a0a109bdcfbb9c5029cf70a9405b3330399142dce3b9d619',
+    'M03-5': '44fff91e5485c69dab359e70d161f025c65cad22c4b95781a6355da61c4c5599',
+}
+FRESH_OBJ = {
+    'M01': '85412c242c67eca4000d77bc1a2b73d058e9b766001b175b718109cb5d4fe6b4',
+    'M02': '88d9b19701abd6348a29e2f3a88baabbf872dfedc552c25499878682f9256b96',
+}
+DELIVERIES = {
+    'M01': '12fb96ccc61eb670c2d80f243b9edf42ef95f3d5fff89ddf02276400e095770f',
+    'M02': '755146c7e3c459b0a08957051abb4c1a290d83cb77e31ae25ab4dff9813b062e',
+    'M03-1': '2b97c69e2aef91e56795fc693092dcd31e7fd0d367bda93de7053accf7d7ce7a',
+    'M03-2': '1fcc46a4dd8a454687f86733ec8ec71a999410ee633bd445ad15fac2e8dcfc79',
+    'M03-3': '7339b99c6094e229882bef0e4e7b4c234d96222613604018eb532e7ad3a312bb',
+    'M03-4': '5dd1432fcdf41b3667d795b33b8ccbb59680e374321ed5838c8733a4b4aa340b',
+    'M03-5': 'b2c4d265667fabd329cb846d1384fba6abfebf419c21bb5b1f19c3b7e24286e4',
+    'g04': '5b696312f9decb0418b8f2d3457241b87344168e9cafb7ea3e0e4644a1a97e57',
+}
+GPU_RECEIPT = '7ac0fdc0eb58860426733c32104007b7d57395c1410c8f132c1e9fe029246487'
+MAPPING = '99f34f7e0ec0551c0d9afe4b5dc230353a4898e043689b6fec7f0343c9807763'
+JUDGE = '2c900a0ce0c79db3eb31bc86871bf08e5493460fad6535785a0b534db5091ef2'
+# M0 digest groups by family to localize failures.
+M0_PROOFS = {
+    'G01': 'aabc6ba82ea30c4c03906c022c2c04a3ba5574d6c618c93b8ad2b1bf54c95311',
+    'G02': 'd3af419dc94a5000cefb2121ba91a2150d40dd79c5932ef0d22394866e77fbf9',
+    'G03': '02f36ce1735b3355474e26c1b8156bf48b6dd07561c44c261e8d954bba0d6b27',
+    'M03': '4e76ffc42bb3e888366e59519d5450c8e216a36c4cf157d4925c4b0af16b9ea6',
+    'X02': 'c8027c985e0d85ae4de3629f35f54b4043a79c9918c7bb5252413f66bec9f393',
+}
+PLY_SHA = 'd6956862b07f35f59cac0af2a30b2d21162b37d58b8212f619ff14528966e3d3'
 
 
 def require(ok, detail):
@@ -43,6 +99,37 @@ def module(path):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def stamp(data):
+    return digest(json.dumps(data, sort_keys=True, allow_nan=False, separators=(',', ':')).encode())
+
+
+def file_sha(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def file_set(root, files):
+    return stamp({str(p.relative_to(root)): file_sha(p) for p in files if p.is_file()})
+
+
+def exact_json(line):
+    def unique(pairs):
+        values = dict(pairs)
+        require(len(values) == len(pairs), 'duplicate receipt field')
+        return values
+    return json.loads(line, object_pairs_hook=unique)
+
+
+def check_export(row, args):
+    require(row.get('key') == args['key'], 'output key')
+    require(type(row['scene_rev']) is int and row['scene_rev'] == args['scene_rev'], 'output scene_rev')
+    M0.check_output(row)
+    expected = dict(ok=True, scene='unchanged', changed=0, at=args['at'], file='published',
+                    staged_readback='passed', readback='passed', path=args['q']['path'],
+                    verify=args['q']['verify'], key=args['key'], scene_rev=args['scene_rev'])
+    require(stamp(row) == stamp(expected), 'output receipt')
 
 
 def dump(path, data):
@@ -244,6 +331,7 @@ def glb_faces(blob, pictures):
         normal = accessor(doc, binary, attrs['NORMAL'], 'VEC3')
         require(len(pos) == len(normal) == len(uv)*3//2 and p.get('mode', 4) == 4, 'GLB attributes')
         for tri in struct.iter_unpack('<III', accessor(doc, binary, p['indices'], 'SCALAR')):
+            require(len(set(tri)) == 3 and max(tri) < len(pos)//3, 'GLB face index')
             yield [(pos[3*i], pos[3*i+1], pos[3*i+2], uv[2*i], uv[2*i+1],
                     normal[3*i], normal[3*i+1], normal[3*i+2], p['material']) for i in tri]
 
@@ -275,9 +363,12 @@ def obj_faces(path, pictures):
             else:
                 require(op == 'f' and len(args) == 3, 'OBJ face')
                 face = []
+                positions = set()
                 for ref in args:
                     i, j, k = map(int, ref.split('/'))
-                    require(min(i, j, k) > 0, 'OBJ index')
+                    require(0 < i <= len(tables['v'])//3 and 0 < j <= len(tables['vt'])//2
+                            and 0 < k <= len(tables['vn'])//3 and i not in positions, 'OBJ index')
+                    positions.add(i)
                     face.append((*tables['v'][3*i-3:3*i], *tables['vt'][2*j-2:2*j],
                                  *tables['vn'][3*k-3:3*k], mat))
                 yield face
@@ -289,19 +380,108 @@ def aligned(a, b):
     require(math.dist(a[5:8], b[5:8]) <= 2e-7, 'normal')
 
 
+def regular_panel_face(row):
+    # Physical rows 99998 and 99999 were removed, then six caps appended.
+    if row < 299994:
+        layer, local = divmod(row, 99998)
+        first = ((0, 100000, 199998)[layer]+local)*3
+        return tuple(source_vertex(layer, first+i) for i in range(3))
+    if row < 299998:
+        a, b, c, d = (2, 0, 0), (3, 0, 0), (2, 1, 0), (2, 0, 1)
+        return ((a, c, b), (a, b, d), (a, d, c), (b, c, d))[row-299994]
+    layer, half = divmod(row-299998, 2)
+    return patch_vertices(layer)[half]
+
+
+class Surface:
+    """Oriented triangles on geometric vertices, welding only exact chart copies."""
+
+    def __init__(self):
+        self.vertices = {}
+        self.integer = []
+        self.triangles = set()
+        self.edges = {}
+        self.hash = hashlib.sha256()
+
+    def add(self, xyz, panel=False):
+        row = len(self.triangles)
+        if panel:
+            require(xyz == regular_panel_face(row), 'M01 face geometry')
+        ids = []
+        for point in xyz:
+            i = self.vertices.setdefault(point, len(self.vertices))
+            if i == len(self.integer):
+                # Every finite binary32 coordinate is an integer multiple of 2^-149.
+                self.integer.append(tuple(int(v * (1 << 149)) for v in point))
+            ids.append(i)
+        a, b, c = ids
+        require(a != b and b != c and c != a, 'coincident face vertices')
+        (x, y, z), (u, v, w), (r, s, t) = (self.integer[i] for i in ids)
+        u, v, w, r, s, t = u-x, v-y, w-z, r-x, s-y, t-z
+        normal = (v*t-w*s, w*r-u*t, u*s-v*r)
+        require(any(normal), 'zero area')
+        face = tuple(sorted(ids))
+        require(face not in self.triangles, 'duplicate face')
+        self.triangles.add(face)
+        # Every interior edge must occur exactly twice in opposite directions.
+        for i, j, k in ((a, b, c), (b, c, a), (c, a, b)):
+            require((i, j) not in self.edges, 'nonmanifold or winding')
+            self.edges[i, j] = k
+        self.hash.update(struct.pack('<9f', *xyz[0], *xyz[1], *xyz[2]))
+        return normal
+
+    def finish(self, faces, rings, panel=False):
+        require(len(self.triangles) == faces, 'surface face count')
+        boundary = {}
+        starts = {}
+        degree = Counter()
+        for i, j in self.edges:
+            degree[i] += 1
+            starts[i] = j
+            if (j, i) not in self.edges:
+                require(i not in boundary, 'branched boundary')
+                boundary[i] = j
+        require(set(boundary) == set(boundary.values()), 'open boundary chain')
+        # A vertex link must be one path (rim) or one cycle (interior).
+        for i, count in degree.items():
+            j = start = boundary.get(i, starts[i])
+            for step in range(count):
+                j = self.edges.get((i, j))
+                require(j is not None and (j != start or step == count-1), 'disconnected fan')
+            require(((i, j) not in self.edges) if i in boundary else j == start, 'vertex link')
+        loops = []
+        while boundary:
+            i = next(iter(boundary))
+            size = 0
+            while i in boundary:
+                i = boundary.pop(i)
+                size += 1
+            loops.append(size)
+        require(sorted(loops) == rings, 'boundary cycles')
+        if panel:
+            # The ordered face oracle fixes each rim and the four outward tetrahedron faces.
+            require(len(self.vertices) == 151357, 'M01 vertex count')
+            tetra = [i for p, i in self.vertices.items() if p[0] >= 2]
+            require(len(tetra) == 4 and all(degree[i] == 3 for i in tetra)
+                    and all((i, j) in self.edges for i in tetra for j in tetra if i != j),
+                    'closed tetrahedron')
+        return dict(vertices=len(self.vertices), faces=faces, boundary_edges=sum(loops),
+                    rings=sorted(loops), geometry_sha=self.hash.hexdigest())
+
+
 def validate_mesh(path, pictures, rgb, oracle=None):
     glb = glb_faces((path/'out.glb').read_bytes(), pictures)
     obj = obj_faces(path/'pkg', pictures)
     expected = struct.iter_unpack('<8fI', oracle.read_bytes()) if oracle else None
     counts, hits = Counter(), Counter()
+    surface = Surface()
     total = 0
     max_normal = 0.
     for face, other in zip(glb, obj, strict=True):
         total += 1
-        if not oracle and total > 299998:
-            layer, half = divmod(total-299999, 2)
-            require(tuple(point[:3] for point in face) == patch_vertices(layer)[half],
-                    'GLB/OBJ patch geometry')
+        # aligned() below compares every OBJ position to this GLB triangle
+        # in the same order, so the common graph proves both serializations.
+        surface.add(tuple(point[:3] for point in face), panel=not oracle)
         a, b, c = face
         counts[a[-1]] += 1
         if oracle:
@@ -335,7 +515,8 @@ def validate_mesh(path, pictures, rgb, oracle=None):
             hits[2*mat+color] += 1
     require(total == (250000 if oracle else 300004) and len(hits) == 4, 'face count')
     require(expected is None or next(expected, None) is None, 'short output')
-    return dict(faces=total, materials=counts, corners=3*total, texels=hits,
+    topology = surface.finish(total, [3000] if oracle else [900]*3, panel=not oracle)
+    return dict(topology=topology, faces=total, materials=counts, corners=3*total, texels=hits,
                 max_normal_delta=max_normal, glb=digest((path/'out.glb').read_bytes()),
                 obj=digest((path/'pkg/model.obj').read_bytes()))
 
@@ -412,7 +593,7 @@ def execute(label, command, cwd=None, requests=None, **env):
     log = OUT/(label+'.log')
     print(json.dumps([label, str(cwd or ROOT), list(map(str, command)), env]),
           file=COMMANDS, flush=True)
-    with log.open('wb') as capture, tempfile.TemporaryFile() as source:
+    with tempfile.TemporaryFile() as capture, tempfile.TemporaryFile() as source:
         if requests:
             for request in requests:
                 source.write((json.dumps(request)+'\n').encode())
@@ -438,6 +619,10 @@ def execute(label, command, cwd=None, requests=None, **env):
             finally:
                 done.set()
                 probe.join()
+        capture.seek(0)
+        raw = capture.read()
+        CAPTURES[log] = digest(raw)
+        log.write_bytes(raw)
     METRICS[label] = dict(elapsed_ms=elapsed, tree_kib=peak, wait4_bytes=usage.ru_maxrss)
     require(child.returncode == 0, (label, child.returncode, log.read_text()[-1000:]))
     return log.read_text()
@@ -471,7 +656,7 @@ def cli(label, path, calls, rejects=None):
     requests = [dict(session='beta', **r) for r in calls]
     dump(OUT/(label+'.requests.json'), requests)
     lines = execute(label, [BIN/'energon'], path, requests).splitlines()
-    rows = [json.loads(line) for line in lines]
+    rows = [exact_json(line) for line in lines]
     require(len(rows) == len(calls), 'missing or extra receipt')
     for i, (row, call) in enumerate(zip(rows, calls)):
         if rejects and i in rejects:
@@ -483,21 +668,19 @@ def cli(label, path, calls, rejects=None):
         require(row['ok'] is True and 'code' not in row, row)
         args = call['args']
         if call['tool'] == 'output':
-            require(type(row['scene_rev']) is int and row['scene_rev'] == args['scene_rev'],
-                    'output scene_rev')
-            M0.check_output(row)
-            require(row['file'] == 'published' and row['at'] == args['at']
-                    and row['path'] == args['q']['path'] and row['verify'] == args['q']['verify'], row)
+            check_export(row, args)
         elif call['tool'] == 'eval':
             if args['key'] == 'load':
-                require(row['scene'] == 'unchanged' and row['changed'] == 0, row)
+                require(stamp(row) == stamp(dict(ok=True, scene='unchanged', changed=0)), 'load receipt')
             else:
-                rev = args['p'][0]['args'][1]
+                rev = 1 if args['key'] == 'cut' else args['p'][0]['args'][1]
                 require(row['scene'] == 'committed' and row['changed'] > 0
                         and row['rev'] == rev and row['tx'] == f't{rev}'
                         and row['revisions'] == {'m1': rev+1}, row)
-        elif 'topic' in args:
-            require(row['topic'] == args['topic'], row)
+        elif args.get('topic') != 'mesh.remesh':
+            require(row['topic'] == args.get('topic', 'core'), row)
+    if label in RECEIPTS:
+        require(stamp(rows) == RECEIPTS[label], label+' complete receipts')
     return rows
 
 
@@ -540,6 +723,7 @@ def panel_checks(rows):
     _, initial, first, fill, health, wall, distance, output = rows
     for row, rev in [(initial, 0), (health, 2), (wall, 2), (distance, 2), (output, 2)]:
         require(type(row['scene_rev']) is int and row['scene_rev'] == rev, 'M01 scene_rev')
+    require(output.get('key') == 'out', 'output key')
     require(initial['src'] == 'm1@1' and initial['faces'] == 300000
             and initial['duplicate_faces'] == initial['degenerate_faces'] == 1, initial)
     check_steps(first, [
@@ -564,19 +748,38 @@ def panel_checks(rows):
     M0.check_health(health, 'm1@3', 300004, 2700, 3, 3*250*200/256**2+1.5+math.sqrt(3)/2)
     require(health['self_intersections'] == dict(quality='measured', value=0)
             and health['self_intersection_pairs'] == [] and health['volume_m3']['reason'] == 'open', health)
-    for r in (wall, distance):
-        require(r['quality'] == 'sampled' and r['bounds'] is None and r['src'] == 'm1@3', r)
+    for r, topic, method in [(wall, 'wall', 'centroid_inward_first_exit_v1'),
+                             (distance, 'distance', 'centroid_to_surface_v1')]:
+        require(r['topic'] == 'mesh.'+topic and r['method'] == method and r['version'] == 1
+                and r['unit'] == 'm' and r['frame'] == 'world RH +Y'
+                and r['coverage'] == 'live faces, zero-based physical rows'
+                and r['quality'] == 'sampled' and r['bounds'] is None and r['src'] == 'm1@3',
+                'M01 sampling identity')
     w = wall['value']
-    require(w['hits'] == w['rays'] == 4 and w['open'] == 300000
-            and w['minimum']['distance_m'] == 1/3, w)
+    require(w['live'] == health['faces'] == 300004, 'M01 wall live')
+    require(w['live'] == sum(w[k] for k in ('degenerate', 'open', 'unoriented', 'rays'))
+            and w['rays'] == sum(w[k] for k in ('hits', 'misses', 'ambiguous'))
+            and w['open'] == 300000 and w['hits'] == w['rays'] == 4
+            and w['degenerate'] == w['unoriented'] == w['misses'] == w['ambiguous'] == 0,
+            'M01 wall buckets')
+    require(w['minimum']['distance_m'] == 1/3 and w['minimum']['source_face'] == 299998
+            and w['minimum']['target_face'] == 299999 and w['direction'] == [1, 0, 0],
+            'M01 wall minimum')
     d = distance['value']
-    require(d['reference'] == 'm1@1', d)
+    require(d['target'] == distance['src'] == 'm1@3' and d['reference'] == initial['src'] == 'm1@1',
+            'M01 distance identity')
     for key, n in [('a_to_b', 299999), ('b_to_a', 300004), ('symmetric', 600003)]:
         v = d[key]
         s = v['statistics']
-        require(v['samples'] == n and v['uncovered'] == 0 and s['p95_m'] == 0
-                and 0 <= s['rms_m'] <= s['max_m'] and
-                abs(s['max_m']-(0 if key == 'a_to_b' else 1/768)) < 1e-12, v)
+        require(v['samples'] == n and v['uncovered'] == 0 and v['degenerate'] == int(key != 'b_to_a')
+                and v['live'] == n+v['degenerate']+v['uncovered'], 'M01 distance samples')
+        require(s['direction'] == ('a_to_b' if key == 'a_to_b' else 'b_to_a')
+                and s['witness']['distance_m'] == s['max_m'] and s['p95_m'] == 0
+                and 0 <= s['rms_m'] <= s['max_m']
+                and abs(s['max_m']-(0 if key == 'a_to_b' else 1/768)) < 1e-12, 'M01 distance stats')
+    for k in ('live', 'degenerate', 'samples', 'uncovered'):
+        require(d['symmetric'][k] == d['a_to_b'][k]+d['b_to_a'][k], 'M01 distance pool')
+    require(stamp(rows[:-1]) == PANEL_STAMP, 'M01 complete diagnostic receipts')
     return dict(boundaries=after, distance=d, wall=w, repair=first['repairs'][:2],
                 steps=[[{k: v for k, v in step.items() if k != 'boundaries'} for step in tx['repairs']]
                        for tx in (first, fill)], changed=[first['changed'], fill['changed']])
@@ -599,13 +802,15 @@ def check_ply(raw, points):
             and len(payload) == n*12+300004*13
             and set(struct.iter_unpack('<fff', payload[:n*12])) == points, 'PLY position drift')
     faces = struct.iter_unpack('<Biii', memoryview(payload)[n*12:])
-    for row, (arity, a, b, c) in enumerate(faces):
+    xyz = list(struct.iter_unpack('<fff', payload[:n*12]))
+    surface = Surface()
+    for arity, a, b, c in faces:
         require(arity == 3 and 0 <= a < n and 0 <= b < n and 0 <= c < n, 'PLY face index')
-        if row >= 299998:
-            layer, half = divmod(row-299998, 2)
-            xyz = tuple(struct.unpack_from('<fff', payload, 12*i) for i in (a, b, c))
-            require(xyz == patch_vertices(layer)[half], 'PLY patch geometry')
-    return dict(vertices=n, max_drift=0, payload_sha=digest(payload))
+        require(a != b and b != c and c != a, 'PLY repeated vertex')
+        surface.add((xyz[a], xyz[b], xyz[c]), panel=True)
+    topology = surface.finish(300004, [900]*3, panel=True)
+    require(digest(raw) == PLY_SHA, 'PLY bytes')
+    return dict(vertices=n, max_drift=0, payload_sha=digest(payload), topology=topology)
 
 
 def ply_repair(blob):
@@ -620,6 +825,13 @@ def ply_repair(blob):
     rows = cli('M01-ply', WORK, repair_plan(eval_plan('load', ('load', 'in.ply', 'mesh')), output))
     proof = panel_checks(rows)
     proof.update(check_ply((WORK/'out.ply').read_bytes(), set(struct.iter_unpack('<fff', pos))))
+    fresh = cli('M01-ply-fresh', WORK, [eval_plan('load', ('load', 'out.ply', 'mesh')),
+                                         inspect('mesh.health')])
+    expected = dict(rows[4], src='m1@1', scene_rev=0, deviation_max=dict(
+        method='vertex_bidirectional_v1', version=1, unit='m', quality='bounded',
+        bounds=[0, 0], witness='axis_extrema_barycentric_l1_v1'))
+    require(fresh[1] == expected, 'PLY fresh health')
+    proof['fresh_health'] = fresh[1]
     return proof
 
 
@@ -637,6 +849,8 @@ def mesh_run(name, blob, pictures, rgb, oracle=None):
                                      export(obj, 2)])
             q, = rows[1]['simplifications']
             locks = q['locked_edges']
+            require(q['step'] == 2 and q['input_faces']-2*q['changed'] == q['reachable_faces']
+                    and sum(q['blocked'].values()) == 0 and locks['total'] == 4500, 'QEM accounting')
             require(q['input_faces'] == 1000000 and q['reachable_faces'] == q['target'] == 250000
                     and rows[1]['changed'] == q['changed'] == 375000 and q['conflict'] is False
                     and locks['uv'] == [1500] and locks['material'] == 500, q)
@@ -652,11 +866,15 @@ def mesh_run(name, blob, pictures, rgb, oracle=None):
         for x, y in zip(a, b, strict=True):
             aligned(x, y)
     result['fresh_obj'] = digest((path/'copy/model.obj').read_bytes())
+    require(result['fresh_obj'] == FRESH_OBJ[name], name+' fresh OBJ bytes')
+    for item in ('materials.mtl', 'textures/0.png', 'textures/1.png'):
+        require((path/'pkg'/item).read_bytes() == (path/'copy'/item).read_bytes(), 'fresh OBJ companion')
     if oracle:
         result['controls'] = mesh_controls(path)
     else:
         result['ply'] = ply_repair(blob)
-        for key in ('boundaries', 'steps', 'changed'):
+        require(result['ply']['topology'] == result['topology'], 'M01 cross-format surface')
+        for key in ('boundaries', 'steps', 'changed', 'distance', 'wall'):
             require(result['ply'][key] == result['M01-glb'][key], 'PLY repair '+key)
     return result
 
@@ -732,6 +950,93 @@ def number(text, field):
     return float(re.search(r'\b'+field+r'([0-9.eE+-]+)', text)[1])
 
 
+def tube_file(file, faces, final):
+    # OBJ output compacts the physical ids. Compare the dereferenced binary32
+    # corner attributes and face group, preserving orientation and multiplicity.
+    tables = {k: [] for k in ('v', 'vt', 'vn')}
+    exterior, groups = Counter(), set()
+    graph = Surface()
+    count = 0
+    with file.open() as stream:
+        for line in stream:
+            op, *args = line.split()
+            if op in tables:
+                fmt = '<2f' if op == 'vt' else '<3f'
+                tables[op].append(struct.unpack(fmt, struct.pack(fmt, *map(float, args))))
+            elif op == 'g':
+                group, = args
+                groups.add(group)
+            else:
+                require(op == 'f' and len(args) == 3, 'M03 triangle')
+                corners = []
+                for ref in args:
+                    ids = list(map(int, ref.split('/')))
+                    require(len(ids) == 3 and min(ids) > 0, 'M03 index')
+                    corners.append(tuple(t[i-1] for t, i in zip(tables.values(), ids)))
+                xyz, uv, normals = zip(*corners)
+                if any(abs(p[0]) > .5 for p in xyz):
+                    exterior[group, b''.join(struct.pack('<3f2f3f', *p, *u, *n)
+                                             for p, u, n in corners)] += 1
+                if final:
+                    normal = graph.add(xyz)
+                    a, b, c = uv
+                    require((b[0]-a[0])*(c[1]-a[1]) > (b[1]-a[1])*(c[0]-a[0])
+                            and all(sum(x*y for x, y in zip(n, normal)) > 0 for n in normals),
+                            'M03 face orientation')
+                count += 1
+    require(count == faces and groups == {f'wall_{k}' for k in range(4)}
+            and len(exterior) == exterior.total() == 6000, 'M03 exterior')
+    return exterior, graph.finish(faces, [2000, 2000]) if final else None
+
+
+def remesh_delivery(name, asset, result, log):
+    path = WORK/name
+    path.mkdir()
+    shutil.copyfile(asset, path/'in.obj')
+    with asset.open() as stream:
+        selected = [i for i, line in enumerate(x for x in stream if x.startswith('v '))
+                    if abs(float(line.split()[1])) <= .5]
+
+    def output(key, rev):
+        call = export(False, rev)
+        call['args']['key'] = key
+        call['args']['q']['path'] = key+'.obj'
+        return call
+
+    calls = [eval_plan('cut', ('load', 'in.obj', 'mesh'), ('mesh.clip_box', [-1, -2, -2], [1, 2, 2])),
+             output('cutfile', 2),
+             eval_plan('local', ('on', 'm1', 2), ('select', 'vertex', selected),
+                       ('mesh.remesh', result['D']*.005)),
+             dict(tool='inspect', args=dict(topic='mesh.remesh', id='local')),
+             inspect('mesh.health'), output('remesh', 3)]
+    cut, _, edit, report, health, _ = cli(name+'-obj', path, calls)
+    check_cut(cut)
+    r, = report['remeshes']
+    require(r['status'] == 'round_limit' and r['step'] == 3 and r['rounds'] == 12
+            and r['editable'] == result['total'] and r['in_range'] == result['good']
+            and edit['changed'] == sum(r[k] for k in ('splits', 'collapses', 'flips', 'moves')),
+            'M03 edit counts')
+    for key, value in r.items():
+        if key not in ('step', 'status'):
+            require(re.search(r'\b'+key+r': (\d+)\b', log)[1] == str(value), 'M03 report '+key)
+    faces = r['selected_faces']+6000
+    require(faces == result['BA']['samples'] == 202000+2*(r['splits']-r['collapses'])
+            and health['scene_rev'] == 2 and health['self_intersections'] == dict(quality='measured', value=0),
+            'M03 face counts')
+    M0.check_health(health, 'm1@3', faces, 4000, 2, 12+int(name[-1]))
+    before, _ = tube_file(path/'cutfile.obj', 202000, False)
+    after, surface = tube_file(path/'remesh.obj', faces, True)
+    require(before == after, 'M03 exterior attributes')
+    result.update(topology=surface, exterior=len(after), remesh=r,
+                  obj=digest((path/'remesh.obj').read_bytes()))
+
+
+def check_cut(edit):
+    require(edit['clips'] == [dict(step=2, clipped_faces=4000, removed_faces=0, new_vertices=4000,
+                                  removed_vertices=2000, faces=202000, vertices=103000)]
+            and edit['changed'] == 10000, 'M03 clip counts')
+
+
 def topology(name, asset, **env):
     log = execute(name, [BIN/'examples/topology_evidence', asset], **env)
     d = number(log, 'D=')
@@ -760,6 +1065,13 @@ def topology(name, asset, **env):
         result.update(good=good, total=total, ratio=good/total, drift=number(log, 'drift_pct='),
                       clip_ms=number(log, 'clip_ns=')/1e6, remesh_ms=number(log, 'clip_remesh_ns=')/1e6)
         require(name+' h=' in log and 0.9 <= good/total <= 1 and 0 <= result['drift'] <= .05, result)
+        remesh_delivery(name, asset, result, log)
+    require(result['pool']['samples'] == result['AB']['samples']+result['BA']['samples']
+            and result['AB']['samples'] == (1000000 if name == 'M02' else 202000)
+            and (name != 'M02' or result['BA']['samples'] == 250000), 'sample totals')
+    # Keep every witness, lock, direction and bucket. Only timing varies by run.
+    stable = re.sub(r'^(simplify|clip|clip_remesh)_ns=[0-9]+$', r'\1_ns=*', log, flags=re.M)
+    require(digest(stable.encode()) == TOPOLOGY[name], name+' complete topology receipt')
     return result
 
 
@@ -894,13 +1206,21 @@ def inject_fault(case, out, work, repo):
             scores, _ = read_view((Path(tmp), 'nz'))
             print(scores, flush=True)
             check_scores(view, scores)
-    elif case == 'index':
+    elif case in ('index', 'zero', 'middle', 'cap'):
         raw = bytearray((work/'out.ply').read_bytes())
         start = raw.index(b'end_header\n') + len(b'end_header\n')
         n = 151357
         points = set(struct.iter_unpack('<fff', raw[start:start+12*n]))
-        check_ply(raw, points)
-        struct.pack_into('<i', raw, start+12*n+1, n)
+        first = start+12*n+1
+        require(digest(raw) == PLY_SHA, 'pristine PLY')
+        if case == 'index':
+            struct.pack_into('<i', raw, first, n)
+        else:
+            row, offset = {'zero': (0, 4), 'middle': (150002, 8), 'cap': (300003, 8)}[case]
+            base = first+13*row
+            require(raw[base] != raw[base+offset]
+                    and raw[base+1:base+4] == raw[base+offset+1:base+offset+4], 'PLY fault setup')
+            raw[base+offset] = raw[base]
         check_ply(raw, points)
     else:
         global M0
@@ -913,12 +1233,36 @@ def inject_fault(case, out, work, repo):
             rows[-1]['scene_rev'] = 99
         elif case == 'source':
             rows[3]['repairs'][0]['boundaries'][3]['corner_sources'][0][0] = 0
+        elif case == 'identity':
+            rows[6]['value']['target'] = 'm1@1'
+        elif case == 'reference':
+            rows[6]['value']['reference'] = 'm1@3'
+        elif case == 'samples':
+            rows[6]['value']['symmetric']['samples'] -= 1
+        elif case == 'direction':
+            rows[6]['value']['a_to_b']['statistics']['direction'] = 'a_to_a'
+        elif case == 'live':
+            rows[5]['value']['live'] = 300001
+        elif case == 'bucket':
+            rows[5]['value']['open'] += 1
+        elif case in ('key', 'absent'):
+            args = json.loads((out/'M01-ply.requests.json').read_text())[-1]['args']
+            check_export(rows[-1], args)
+            if case == 'absent':
+                del rows[-1]['key']
+            else:
+                rows[-1]['key'] = 'oux'
+            check_export(rows[-1], args)
         panel_checks(rows)
 
 
 def delivery_controls():
     faults = dict(count='M01 changed sum', scene='M01 scene_rev', source='M01 corner geometry',
-                  index='PLY face index', black='nz spz_psnr pixels')
+                  index='PLY face index', black='nz spz_psnr pixels',
+                  zero='PLY repeated vertex', middle='PLY repeated vertex', cap='PLY repeated vertex',
+                  identity='M01 distance identity', reference='M01 distance identity',
+                  samples='M01 distance samples', direction='M01 distance stats',
+                  live='M01 wall live', bucket='M01 wall buckets', key='output key', absent='output key')
     exits = {}
     for case, message in faults.items():
         cmd = [*PY, '-c', 'import runpy,sys; runpy.run_path(sys.argv[1])["inject_fault"](*sys.argv[2:])',
@@ -971,9 +1315,15 @@ def gpu():
         frames[view_id+'-'+stage] = dict(upload=upload, buffers=buffers, refs=refs)
     require(set(frames) == {i+'-'+s for i in ids for s in STAGES}, 'frames')
     independent = verify_frames(path, views, frames)
+    require((path/'views.csv').read_text() == log[log.index('view,backend'):log.index('\n\nPLY ')]+'\n',
+            'G04 CSV vs process')
+    stable = re.sub(r'prune elapsed [0-9.]+s', 'prune elapsed *', log)
+    stable = re.sub(r'finished in [0-9.]+s', 'finished in *', stable)
+    require(digest(stable.encode()) == GPU_RECEIPT, 'G04 complete receipt')
     codec = spz(path)
     size = src.stat().st_size
-    require(codec['bytes']*10 <= size*3 and codec['rows'] <= 800000, codec)
+    require(codec['bytes']*10 <= size*3 and codec['rows'] == 1000000-int(batches[-1][0])
+            and f"PLY {size} SPZ {codec['bytes']} batches" in log, codec)
     return dict(views=views, independent=independent, batches=batches, rotated=audit, frames=frames,
                 seconds=number(log, 'prune elapsed '), codec=codec, ply_bytes=size,
                 source_sha=digest(src.read_bytes()), ratio=codec['bytes']/size)
@@ -1006,6 +1356,21 @@ def history():
            execute('eof', [*PY, ROOT/'tools/test_cold_eof.py', BIN]).splitlines()]
     require(len(eof) == 8 and all(x['exit'] == 1 if x['mode'] in ('blocked', 'broken_multi')
                                   else x['exit'] == 0 and not x['remaining'] for x in eof), 'EOF')
+    check_cold(routes)
+    for row in eof:
+        check_history_row(row['before'], 9218 if row['mode'] == 'repaired' else 9216)
+        require(row['sessions'] == row['cleared']+len(row['remaining'])
+                and row['exit'] == len(row['remaining']), 'EOF counts')
+    require({(r['binary'], r['mode']) for r in eof} == {
+        (b, m) for b in ('energon', 'energon-mcp') for m in ('normal', 'blocked', 'repaired', 'broken_multi')},
+        'EOF coverage')
+    require('base_bytes=573440 unique_history_pages=10000 unique_history_bytes=163840000' in log
+            and 'fork_live=573440 redo=0 files=[]' in log and log.count('expected=1000 actual=1000') == 2
+            and all(0 < v['p95_ms'] <= v['max_ms'] for v in latency.values())
+            and 0 < number(log, 'cold_files=')*16384 == number(log, 'live: ')
+            and max(map(int, re.findall(r'peak_with_reservations: (\d+)', log))) <= 192*2**20,
+            'L3 page accounting')
+    require('contenders=32 wins=1 rejected=31' in quota, 'L4 contenders')
     return dict(latency=latency, eof=eof, cold_files=number(log, 'cold_files='),
                 peak=max(map(int, re.findall(r'peak_with_reservations: (\d+)', log))),
                 quota=number(quota, 'limit: '), routes=routes)
@@ -1019,6 +1384,7 @@ def mappings():
     require(all(negative[key] for key in ('weld', 'fan', 'delete', 'split', 'clip', 'qem'))
             and log.count(f'{len(matrix)} cases') == 4 and
             any(x[0] == 'split' and x[3:6] == [[3, 2], [5, 4], 'ok'] for x in matrix), negative)
+    require(file_set(out, out.iterdir()) == MAPPING, 'mapping transcripts')
     return dict(per_route=len(matrix), ambiguous=negative)
 
 
@@ -1044,7 +1410,7 @@ def frozen(corpus):
         check(corpus, name)
     require('42 inputs verified' in execute('verify', [*PY, home/'verify.py', corpus]), 'verification')
     judge = json.loads(execute('judge', [*PY, 'judge.py', 'example.json', '--inputs', corpus], protocol))
-    require(judge['verdict'] == 'pass' and judge['inputs_checked'] == 42 and len(judge['cases']) == 57,
+    require(stamp(judge) == JUDGE and judge['verdict'] == 'pass' and judge['inputs_checked'] == 42 and len(judge['cases']) == 57,
             'judge')
     tests = execute('protocol', [*PY, '-m', 'unittest', '-v'], protocol)
     require('Ran 14 tests' in tests and tests.rstrip().endswith('OK'), 'protocol tests')
@@ -1067,11 +1433,107 @@ def frozen(corpus):
                 controls=controls)
 
 
+def check_deliveries():
+    proofs = {}
+    for name, expected in DELIVERIES.items():
+        root = WORK/name
+        if name.startswith('M03'):
+            files = root.glob('*.obj')
+        elif name == 'g04':
+            files = root.iterdir()
+        else:
+            files = [root/'out.glb', *(root/'pkg').rglob('*')]
+        proofs[name] = file_set(root, files)
+        require(proofs[name] == expected, name+' complete delivery bytes')
+    for item in ('cameras.json', 'rotated.json', 'views.csv'):
+        require((OUT/item).read_bytes() == (WORK/'g04'/item).read_bytes(), 'G04 receipt '+item)
+    require(file_sha(WORK/'out.ply') == PLY_SHA, 'PLY bytes')
+    return proofs
+
+
+def check_wire(sample, calls, route):
+    n = len(calls)
+    require(sample['rounds'] == sample['tool_calls'] == len(sample['call_ms']) == n
+            and all(0 < ms <= sample['elapsed_ms'] for ms in sample['call_ms']), 'M0 calls')
+    for i, ((tool, args), req, response, row) in enumerate(zip(
+            calls, sample['requests'], sample['responses'], sample['receipts'], strict=True), 1):
+        require(req == M0.wire(route, i, tool, args), 'M0 request')
+        raw = exact_json(response)
+        if route.startswith('mcp'):
+            require(set(raw) == {'jsonrpc', 'id', 'result'} and type(raw['id']) is int
+                    and raw['jsonrpc'] == '2.0' and raw['id'] == i, 'M0 RPC identity')
+            msg, = raw['result']['content']
+            require(msg['type'] == 'text' and raw['result']['isError'] is False
+                    and stamp(exact_json(msg['text'])) == stamp(row), 'M0 RPC content')
+            raw = raw['result']['structuredContent']
+        require(stamp(raw) == stamp(row) and row['ok'] is True, 'M0 receipt')
+        if tool == 'inspect':
+            require(row['topic'] == args['topic'], 'M0 topic')
+        if tool == 'output':
+            require(row['at'] == args['at'], 'M0 output revision')
+            if args['kind'] == 'export':
+                # Frozen H2 standalone exports omit scene_rev and its key echo.
+                expected = dict(ok=True, scene='unchanged', changed=0, file='published',
+                                at=args['at'], staged_readback='passed', readback='passed', **args['q'])
+                require(stamp(row) == stamp(expected), 'M0 export')
+            else:
+                path = Path(row['path'])
+                require(path.parent.parent == WORK and re.fullmatch(
+                    r'energon-render-\d+-0-render', path.parent.name), 'M0 render path')
+
+
+def check_history_row(row, depth=9216):
+    disk = row['disk']
+    require(row['ok'] is True and row['topic'] == 'history' and row['loaded'] is True
+            and row['tx'] == 't'+str(row['rev']) and row['undo']+row['redo'] == depth
+            and row['failed'] == row['cold_failed'] and row['pending_pages'] == disk['reserved'] == 0
+            and row['error'] is row['recovery'] is row['cleanup_error'] is None
+            and 0 <= disk['live'] <= disk['peak'] <= disk['limit'] == 2147483648, 'cold history')
+
+
+def check_cold(routes):
+    require([r['route'] for r in routes] == [binary+'-'+fmt for binary in ('energon', 'energon-mcp')
+                                            for fmt in ('json', 'pipe')], 'cold routes')
+    for r in routes:
+        before, restored, final, end = (r[k] for k in ('before', 'restored', 'final', 'end'))
+        for row in (before, final, end):
+            check_history_row(row)
+        require(before['undo'] == end['undo'] == r['target']+1 == final['undo']+1
+                and before['failed'] == 0 and final['failed'] == end['failed'] == 3
+                and before['rev']+1 == final['rev'] == end['rev']-1
+                and final['restores'] == final['cold_undo'] == 1 and not r['files_after_exit'],
+                'cold conservation')
+        rev = final['rev']
+        require(restored == dict(ok=True, scene='committed', tx=f't{rev}', rev=rev, changed=1,
+                                 revisions=dict(m1=rev+1), source='cold', cold_pages=1, verified_pages=1),
+                'cold restore')
+        faults = Counter()
+        with gzip.open(OUT/'cold'/(r['route']+'.jsonl.gz')) as stream:
+            for i, line in enumerate(stream, 1):
+                request, row = exact_json(line)
+                if 'mcp' in r['route']:
+                    require(request['id'] == row['id'] == i and request['jsonrpc'] == row['jsonrpc'] == '2.0',
+                            'cold RPC')
+                    payload = row['result']
+                    row = payload['structuredContent']
+                    require(payload['isError'] is (not row['ok'])
+                            and exact_json(payload['content'][0]['text']) == row, 'cold RPC content')
+                if row['ok'] is False:
+                    faults[row['code']] += 1
+                    require(row['changed'] == row['verified_pages'] == 0
+                            and row['source'] == 'cold' and row['cold_pages'] == 1, 'cold refusal')
+                elif row.get('scene') == 'committed':
+                    require(row['tx'] == 't'+str(row['rev']) and row['revisions'] == {'m1': row['rev']+1}
+                            and row['changed'] > 0, 'cold revision')
+        require(i == r['calls'] and faults == Counter(cold_io=3, cold_corrupt=6), 'cold fault count')
+
+
 def regression(corpus):
     # Exercise each H2 plan and its original independent readback on every route.
     # Keep full wire transcripts. No Node tokenizer or PV9 cost measurement.
     (WORK/'prepared').mkdir()
     summary, tools, instances = {}, None, set()
+    proofs = {}
     with gzip.open(OUT/'m0.jsonl.gz', 'wt') as stream:
         for name in sorted(M0.MANIFEST['cases'], key=lambda k: (not k.startswith('X02'), k)):
             asset = M0.prepare_asset(name, corpus, WORK)
@@ -1085,6 +1547,7 @@ def regression(corpus):
                     calls = M0.requests(name, asset, mode, route)
                     with tempfile.TemporaryDirectory(dir=WORK) as tmp:
                         sample = M0.measure_session(binary, route, calls, Path(tmp))
+                        check_wire(sample, calls, route)
                         checked = M0.check_run(name, mode, sample, Path(tmp), corpus)
                         raw = M0.definitions(sample, route)
                         if tools is None:
@@ -1102,6 +1565,16 @@ def regression(corpus):
                             instances.add(instance)
                             checked.update(instance=instance, metadata=meta)
                             comparable.update(metadata=meta)
+                        rows = sample['receipts'].copy()
+                        if name.startswith('X02'):
+                            rows[-1] = dict(rows[-1], path='render.png')
+                        else:
+                            if name.startswith('M03'):
+                                check_cut(rows[1])
+                            target = Path(tmp)/('export.obj' if name.startswith('M03') else 'export.ply')
+                            checked['file_sha'] = comparable['file_sha'] = file_sha(target)
+                        fingerprint = stamp([rows, comparable])
+                        require(proofs.setdefault(key, fingerprint) == fingerprint, 'M0 receipts '+route)
                         if proof is None:
                             proof = comparable
                         require(tools == raw and proof == comparable, ('four routes', key, route))
@@ -1112,6 +1585,10 @@ def regression(corpus):
                                            upload=checked.get('upload_bytes', 0))
     require(len(summary) == 35 and len(instances) == 40
             and all(len(v) == 4 for v in summary.values()), 'M0 coverage')
+    for family, expected in M0_PROOFS.items():
+        require(stamp({k: v for k, v in proofs.items() if k.startswith(family)}) == expected,
+                family+' M0 receipts and files')
+    CAPTURES[OUT/'m0.jsonl.gz'] = file_sha(OUT/'m0.jsonl.gz')
     return summary
 
 
@@ -1127,11 +1604,6 @@ def run(corpus, generate):
                                                   ('cpu', ['sysctl', '-n', 'machdep.cpu.brand_string']),
                                                   ('memory', ['sysctl', '-n', 'hw.memsize'])]}
     execute('build', ['cargo', 'build', *CARGO, '--release', '--workspace', '--bins', '--examples'])
-    report['strict'] = strict_controls()
-    report['mapping'] = mappings()
-    report['history'] = history()
-    report['G04'] = gpu()
-    dump(OUT/'partial.json', report)
     generator = module(ROOT/'tools/generate_m02.py')
     pictures = [generator.checker(color) for color in COLORS]
     rgb = [pixels(data, i) for i, data in enumerate(pictures)]
@@ -1139,7 +1611,12 @@ def run(corpus, generate):
     one = m01(pictures)
     require(digest(one) == 'dc4533dd40b5927d375ead06bee463df58b436fd8bacc522153470f35ed74d26', 'M01 fixture')
     report['M01'] = mesh_run('M01', one, pictures, rgb)
+    report['strict'] = strict_controls()
+    report['mapping'] = mappings()
+    report['history'] = history()
+    report['G04'] = gpu()
     report['delivery_controls'] = delivery_controls()
+    dump(OUT/'partial.json', report)
     two = m02(generator)
     require(digest(two) == '8c91bea650ff3c13c44d69694ad83a54907f7974f821a2bdce9e253a4f1ff1c8', 'M02 fixture')
     (WORK/'qem.glb').write_bytes(two)
@@ -1149,13 +1626,17 @@ def run(corpus, generate):
     report['swap'] = island_control(WORK/'M02', pictures)
     report['M03'] = {f'M03-{i}': topology(f'M03-{i}', corpus/f'M03-{i}.obj') for i in range(1, 6)}
     dump(OUT/'partial.json', report)
+    report['deliveries'] = check_deliveries()
     report['routes'] = regression(corpus)
+    require(report['deliveries'] == check_deliveries(), 'late delivery change')
+    for path, sha in CAPTURES.items():
+        require(file_sha(path) == sha, 'changed subprocess log '+path.name)
     dump(OUT/'results.json', report)
     (OUT/'partial.json').unlink()
 
 
 def main():
-    global ROOT, OUT, WORK, M0, BIN, METRICS, COMMANDS
+    global ROOT, OUT, WORK, M0, BIN, METRICS, COMMANDS, CAPTURES
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[2])
     parser.add_argument('--out', type=Path, required=True, help='new or empty directory outside repo')
@@ -1173,7 +1654,7 @@ def main():
     for key in list(os.environ):
         if key.startswith('ENERGON_') or key in ['PYTHONOPTIMIZE', 'PYTHONPATH', 'CARGO_BUILD_TARGET']:
             del os.environ[key]
-    METRICS = {}
+    METRICS, CAPTURES = {}, {}
     with tempfile.TemporaryDirectory(dir=OUT, prefix='scratch-') as scratch, \
             (OUT/'commands.jsonl').open('x') as COMMANDS:
         WORK = Path(scratch)
