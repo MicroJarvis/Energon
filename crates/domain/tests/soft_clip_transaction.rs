@@ -48,7 +48,12 @@ fn params() -> SoftClipParams {
 }
 
 fn active_words(source: &Gaussians) -> Vec<u32> {
-    source.active().words().chunks().flatten().collect()
+    source
+        .active()
+        .words()
+        .chunks()
+        .flat_map(Result::unwrap)
+        .collect()
 }
 
 fn constant_rows(n: usize) -> Gaussians {
@@ -89,9 +94,9 @@ fn assert_shared(a: &Gaussians, b: &Gaussians, scales: bool) {
         assert!(x.page_ids().eq(y.page_ids()));
         assert!(
             x.chunks()
-                .flatten()
+                .flat_map(Result::unwrap)
                 .map(|v| v.to_bits())
-                .eq(y.chunks().flatten().map(|v| v.to_bits()))
+                .eq(y.chunks().flat_map(Result::unwrap).map(|v| v.to_bits()))
         );
     }
 }

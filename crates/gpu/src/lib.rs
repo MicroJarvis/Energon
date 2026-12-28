@@ -222,6 +222,15 @@ impl Headless {
         chunks: impl Iterator<Item = impl AsRef<[T]>>,
         usage: BufferUsages,
     ) -> Result<Buffer, Failure> {
+        self.upload_checked(len, chunks.map(Ok), usage)
+    }
+
+    fn upload_checked<T: bytemuck::Pod>(
+        &self,
+        len: usize,
+        chunks: impl Iterator<Item = Result<impl AsRef<[T]>, energon_core::StorageError>>,
+        usage: BufferUsages,
+    ) -> Result<Buffer, Failure> {
         let buffer = self.device.create_buffer(&BufferDescriptor {
             label: Some("read-only CPU data"),
             size: (len * size_of::<T>()) as u64,
@@ -236,6 +245,7 @@ impl Headless {
                 .map_err(|_| Failure::ResourceLimit)?;
             let mut offset = 0;
             for chunk in chunks {
+                let chunk = chunk.map_err(|e| Failure::InvalidMesh(format!("{e:?}")))?;
                 let bytes = bytemuck::cast_slice(chunk.as_ref());
                 view.slice(offset..offset + bytes.len())
                     .copy_from_slice(bytes);
@@ -289,10 +299,10 @@ impl Headless {
         for p in columns(scene) {
             let [x, y, z] = p.xyz;
             let buffers = [
-                self.upload(x.len(), x.chunks())?,
-                self.upload(y.len(), y.chunks())?,
-                self.upload(z.len(), z.chunks())?,
-                self.upload(p.mask.len(), p.mask.chunks())?,
+                self.upload_checked(x.len(), x.chunks(), BufferUsages::STORAGE)?,
+                self.upload_checked(y.len(), y.chunks(), BufferUsages::STORAGE)?,
+                self.upload_checked(z.len(), z.chunks(), BufferUsages::STORAGE)?,
+                self.upload_checked(p.mask.len(), p.mask.chunks(), BufferUsages::STORAGE)?,
             ];
             let entries = [0, 1, 2, 3].map(|binding| BindGroupEntry {
                 binding,

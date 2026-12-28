@@ -55,7 +55,7 @@ impl ActiveRows {
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
         self.words
             .chunks()
-            .flatten()
+            .flat_map(|page| page.expect("active mask must be readable"))
             .enumerate()
             .flat_map(live_bits)
     }

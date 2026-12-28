@@ -1,11 +1,9 @@
 //! Immutable edit edges, with a separate publication head. Traversing an
 //! edge consumes a fresh head even when it restores the same page identities.
 use super::{
-    Asset, Failure, Fault, Handle, HashMap, Live, Object, PAGE_BYTES, State, StorageError, Store,
-    Ticket, aborted,
+    Asset, Failure, Fault, Handle, HashMap, Live, State, StorageError, Store, Ticket, aborted,
 };
 use std::{
-    collections::HashSet,
     fmt,
     sync::{
         Arc,
@@ -191,48 +189,6 @@ impl<M, G> History<M, G> {
 }
 
 impl<M, G> Live<M, G> {
-    pub(super) fn spill_history_for(&mut self, candidate: &State<M, G>) -> Result<(), StorageError>
-    where
-        M: Asset,
-        G: Asset<Field = M::Field>,
-    {
-        let Some(directory) = self.spill_dir.clone() else {
-            return Ok(());
-        };
-        let mut active = HashSet::new();
-        collect_state_pages(candidate, &mut active);
-        let mut seen = HashSet::new();
-        let mut hot_extra = 0usize;
-        let mut states = Vec::with_capacity(self.history.edits.len() * 2 + 1);
-        states.push(self.root.state.clone());
-        for edit in &self.history.edits {
-            states.push(edit.before.clone());
-            states.push(edit.after.clone());
-        }
-        for state in states {
-            let mut pages = HashSet::new();
-            for (_, object) in state.objects().iter() {
-                match object {
-                    Object::Mesh(mesh) => mesh.collect_pages(&mut pages),
-                    Object::Gaussians(gaussians) => gaussians.collect_pages(&mut pages),
-                }
-            }
-            for page in pages {
-                let key = page.key();
-                if active.contains(&key) || !seen.insert(key) || !page.resident() {
-                    continue;
-                }
-                hot_extra = hot_extra.saturating_add(PAGE_BYTES);
-                if hot_extra > super::HISTORY_SPILL_TRIGGER && page.spill(&directory, key)? {
-                    self.cold_written += 1;
-                    hot_extra -= PAGE_BYTES;
-                }
-            }
-        }
-        self.history_hot = hot_extra;
-        Ok(())
-    }
-
     pub(super) fn publish(
         &mut self,
         state: Arc<State<M, G>>,
@@ -313,8 +269,20 @@ impl<M, G> Live<M, G> {
         let state = Arc::new(State {
             rev,
             objects: target.objects.clone(),
+            hidden: target.hidden.clone(),
             versions,
         });
+        // Pages staying hidden need validation too when traversing an
+        // older version. Visible targets are staged by switch below.
+        for &id in &edit.touched {
+            if state.hidden.contains(&id) {
+                match state.objects.get(id).unwrap() {
+                    super::Object::Mesh(m) => m.verify_pages(),
+                    super::Object::Gaussians(g) => g.verify_pages(),
+                }
+                .map_err(|error| aborted(error.into(), 1, Some(id)))?;
+            }
+        }
         let receipt = HistoryReceipt {
             tx_id,
             edit: edit.tx_id,
@@ -324,11 +292,12 @@ impl<M, G> Live<M, G> {
         let session = root.session;
         let root_len = root.len;
         drop(root);
-        self.spill_history_for(&state)
-            .map_err(|error| aborted(Fault::Storage(error), 1, None))?;
         let publication = ticket
             .map(|t| t.prepare(tx_id, &receipt.revisions, edit.touched.len() as u64))
             .transpose()?;
+        self.spill
+            .switch(&state, self.reserved)
+            .map_err(|fault| aborted(fault, 1, None))?;
         self.root = Arc::new(Root {
             state,
             session,
@@ -341,20 +310,6 @@ impl<M, G> Live<M, G> {
             publication.finish();
         }
         Ok(receipt)
-    }
-}
-
-fn collect_state_pages<M: Asset, G: Asset<Field = M::Field>>(
-    state: &State<M, G>,
-    keys: &mut HashSet<usize>,
-) {
-    for (_, object) in state.objects().iter() {
-        let mut pages = HashSet::new();
-        match object {
-            Object::Mesh(mesh) => mesh.collect_pages(&mut pages),
-            Object::Gaussians(gaussians) => gaussians.collect_pages(&mut pages),
-        }
-        keys.extend(pages.into_iter().map(|page| page.key()));
     }
 }
 

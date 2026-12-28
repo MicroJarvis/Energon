@@ -311,11 +311,18 @@ fn axes(
 
 // Resolve the column pages once per page, not once per active scalar.
 // Gaussians validates equal column lengths at construction.
-fn next_page<const N: usize, I: Iterator<Item = Vec<f32>>>(
+fn next_page<const N: usize, I: Iterator<Item = Result<Vec<f32>, energon_core::StorageError>>>(
     columns: &mut [I; N],
     len: usize,
 ) -> Result<[Vec<f32>; N], Failure> {
-    let page = columns.each_mut().map(|c| c.next().unwrap_or_default());
+    let mut page = std::array::from_fn(|_| Vec::new());
+    for (out, c) in page.iter_mut().zip(columns) {
+        *out = c
+            .next()
+            .transpose()
+            .map_err(|e| Failure::InvalidGaussian(format!("{e:?}")))?
+            .unwrap_or_default();
+    }
     if page.iter().any(|c| c.len() != len) {
         return Err(Failure::InvalidGaussian(
             "unaligned attribute columns".into(),
@@ -364,6 +371,7 @@ fn prepare(
     let mut rotations = columns.rotations_wxyz.each_ref().map(|c| c.chunks());
     let mut colors = columns.sh_dc.each_ref().map(|c| c.chunks());
     for (page, logits) in columns.opacity_logits.chunks().enumerate() {
+        let logits = logits.map_err(|e| Failure::InvalidGaussian(format!("{e:?}")))?;
         let logs = next_page(&mut logs, logits.len())?;
         let rotations = next_page(&mut rotations, logits.len())?;
         let colors = next_page(&mut colors, logits.len())?;

@@ -251,7 +251,7 @@ impl Gaussians {
         self.active
             .words()
             .chunks()
-            .flatten()
+            .flat_map(Result::unwrap)
             .map(|w| w.count_ones() as usize)
             .sum()
     }

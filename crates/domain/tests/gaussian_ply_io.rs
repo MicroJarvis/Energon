@@ -352,7 +352,7 @@ fn roundtrip_m0_sh0_room_and_sh3_multipage_with_golden_c1_probes() {
     assert_eq!(
         doc.gaussians.columns().centers[0]
             .chunks()
-            .map(|chunk| chunk.len())
+            .map(|chunk| chunk.unwrap().len())
             .collect::<Vec<_>>(),
         vec![PAGE_LEN, 5000 - PAGE_LEN]
     );
@@ -487,7 +487,7 @@ fn roundtrip_m0_sh0_room_and_sh3_multipage_with_golden_c1_probes() {
         assert_eq!(
             doc.gaussians.columns().sh_rest[44]
                 .chunks()
-                .map(|chunk| chunk.len())
+                .map(|chunk| chunk.unwrap().len())
                 .collect::<Vec<_>>(),
             vec![PAGE_LEN, 5000 - PAGE_LEN]
         );

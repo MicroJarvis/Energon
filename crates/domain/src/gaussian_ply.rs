@@ -2201,6 +2201,12 @@ impl ColumnBatchBuilder {
     }
 }
 
+fn unreadable_page(error: StorageError) -> ContractError {
+    ContractError::MalformedHeader {
+        detail: format!("unreadable Gaussian storage: {error:?}"),
+    }
+}
+
 fn build_gaussian_export_plan(
     gaussians: &Gaussians,
     source_transform: &SourceTransform,
@@ -2235,6 +2241,7 @@ fn build_gaussian_export_plan(
                 detail: "export record byte stride overflow".to_string(),
             })?;
 
+    energon_core::transaction::Asset::verify_pages(gaussians).map_err(unreadable_page)?;
     let active_count = gaussians.active_count();
     Ok(GaussianExportPlan {
         active_count,
@@ -2305,6 +2312,7 @@ struct ActiveRowView<'a> {
 
 fn for_each_active_row<E, F>(gaussians: &Gaussians, mut f: F) -> Result<(), E>
 where
+    E: From<ContractError>,
     F: FnMut(usize, ActiveRowView<'_>) -> Result<(), E>,
 {
     let cols = gaussians.columns();
@@ -2329,31 +2337,37 @@ where
     let mut rest_iters: Vec<_> = cols.sh_rest.iter().map(Column::chunks).collect();
     let mut rest_page_slices: Vec<Vec<f32>> = Vec::with_capacity(cols.sh_rest.len());
 
+    fn next_chunk(
+        iter: &mut impl Iterator<Item = Result<Vec<f32>, StorageError>>,
+    ) -> Result<Vec<f32>, ContractError> {
+        iter.next()
+            .expect("aligned column pages")
+            .map_err(unreadable_page)
+    }
     let num_pages = op_pages.len();
     for page_idx in 0..num_pages {
-        let cx = cx_pages.next().expect("aligned column pages");
-        let cy = cy_pages.next().expect("aligned column pages");
-        let cz = cz_pages.next().expect("aligned column pages");
-        let sx = sx_pages.next().expect("aligned column pages");
-        let sy = sy_pages.next().expect("aligned column pages");
-        let sz = sz_pages.next().expect("aligned column pages");
-        let rw = rw_pages.next().expect("aligned column pages");
-        let rx = rx_pages.next().expect("aligned column pages");
-        let ry = ry_pages.next().expect("aligned column pages");
-        let rz = rz_pages.next().expect("aligned column pages");
-        let op = op_pages.next().expect("aligned column pages");
-        let dc0 = dc0_pages.next().expect("aligned column pages");
-        let dc1 = dc1_pages.next().expect("aligned column pages");
-        let dc2 = dc2_pages.next().expect("aligned column pages");
+        let cx = next_chunk(&mut cx_pages)?;
+        let cy = next_chunk(&mut cy_pages)?;
+        let cz = next_chunk(&mut cz_pages)?;
+        let sx = next_chunk(&mut sx_pages)?;
+        let sy = next_chunk(&mut sy_pages)?;
+        let sz = next_chunk(&mut sz_pages)?;
+        let rw = next_chunk(&mut rw_pages)?;
+        let rx = next_chunk(&mut rx_pages)?;
+        let ry = next_chunk(&mut ry_pages)?;
+        let rz = next_chunk(&mut rz_pages)?;
+        let op = next_chunk(&mut op_pages)?;
+        let dc0 = next_chunk(&mut dc0_pages)?;
+        let dc1 = next_chunk(&mut dc1_pages)?;
+        let dc2 = next_chunk(&mut dc2_pages)?;
         rest_page_slices.clear();
         for iter in &mut rest_iters {
-            rest_page_slices.push(iter.next().expect("aligned rest column pages"));
+            rest_page_slices.push(next_chunk(iter)?);
         }
-
         let word_start = page_idx * words_per_page;
         let word_end = (word_start + words_per_page).min(total_words);
         for word_idx in word_start..word_end {
-            let mut bits = active_words.get(word_idx).expect("active word in bounds");
+            let mut bits = active_words.get(word_idx).map_err(unreadable_page)?;
             let local_base = (word_idx - word_start) * 32;
             while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;

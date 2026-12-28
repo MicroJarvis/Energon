@@ -43,9 +43,9 @@ fn check_fixed_columns(original: &Gaussians, result: &Gaussians) {
         assert!(a.page_ids().eq(b.page_ids()));
         assert!(
             a.chunks()
-                .flatten()
+                .flat_map(Result::unwrap)
                 .map(|x| x.to_bits())
-                .eq(b.chunks().flatten().map(|x| x.to_bits()))
+                .eq(b.chunks().flat_map(Result::unwrap).map(|x| x.to_bits()))
         );
     }
 }

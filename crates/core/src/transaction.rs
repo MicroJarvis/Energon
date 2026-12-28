@@ -9,12 +9,11 @@
 //! Use [Root::undo_len] and [Root::redo_len] for constant-time depths.
 //! [Root::history] builds an owned list of earlier states on request.
 //!
-//! A hot move switches one shared object table and updates only the bounded
-//! write set (at most 64 handles, each with a machine-word slot path).
-//! No column, object table or history scan is needed. Only a net edit
-//! truncates redo. Its retired pages stay charged until their last reader
-//! releases them. A new edit must fit before reclamation.
+//! Publication indexes the incoming scene by physical page identity without
+//! walking history. Discarded branches stay charged through their last reader.
 
+mod spill;
+pub use spill::SpillStats;
 mod edit;
 mod history;
 mod versions;
@@ -30,10 +29,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::Hash,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 use versions::Versions;
 
@@ -43,6 +39,13 @@ use versions::Versions;
 pub trait Asset: Clone {
     type Field: Copy + Eq + Hash;
     fn collect_pages<'a>(&'a self, pages: &mut HashSet<PageId<'a>>);
+    /// Validate every cold input, including immutable source data and masks,
+    /// before an export starts writing to its destination.
+    fn verify_pages(&self) -> Result<(), StorageError> {
+        let mut pages = HashSet::new();
+        self.collect_pages(&mut pages);
+        pages.into_iter().try_for_each(PageId::verify)
+    }
     fn active_rows(&self) -> &ActiveRows;
     fn column(&self, field: Self::Field) -> Option<&Column<f32>>;
     fn apply(&mut self, field: Self::Field, patch: PagePatch<f32>);
@@ -143,9 +146,14 @@ pub struct State<M, G> {
     rev: u64,
     objects: Arc<ObjectTable<M, G>>,
     versions: Versions,
+    hidden: Arc<HashSet<Handle>>,
 }
 
 impl<M, G> State<M, G> {
+    pub fn is_visible(&self, id: Handle) -> Result<bool, StorageError> {
+        self.objects.resolve(id)?;
+        Ok(!self.hidden.contains(&id))
+    }
     pub fn rev(&self) -> u64 {
         self.rev
     }
@@ -155,20 +163,16 @@ impl<M, G> State<M, G> {
 }
 
 struct Live<M, G> {
+    // Stop and join the worker before releasing any active root.
+    spill: spill::Spill,
     root: Arc<Root<M, G>>,
     history: History<M, G>,
-    resident: Arc<AtomicUsize>,
     reserved: usize,
-    spill_dir: Option<PathBuf>,
-    cold_written: usize,
-    cold_read: usize,
-    history_hot: usize,
 }
 
 pub struct Store<M, G> {
     live: Mutex<Live<M, G>>,
     pub(crate) requests: Registry,
-    limit: usize,
 }
 
 impl<M, G> Store<M, G> {
@@ -198,48 +202,28 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
         mut metadata: impl FnMut(&str) -> Metadata,
         spill_dir: Option<PathBuf>,
     ) -> Result<Self, Fault> {
-        let mut pages = HashSet::new();
         let mut versions = Versions::default();
-        for (id, object) in objects.iter() {
-            match object {
-                Object::Mesh(m) => m.collect_pages(&mut pages),
-                Object::Gaussians(g) => g.collect_pages(&mut pages),
-            }
+        for (id, _) in objects.iter() {
             let info = metadata(id);
             versions.set(objects.resolve(id)?, info.rev, info.name.into());
         }
-        let resident = pages
-            .len()
-            .checked_mul(PAGE_BYTES)
-            .ok_or(Fault::ResourceLimit)?;
-        if resident > limit {
-            return Err(Fault::ResourceLimit);
-        }
-        let resident_counter = Arc::new(AtomicUsize::new(0));
-        for page in &pages {
-            page.track(&resident_counter);
-        }
+        let mut spill = spill::Spill::new(spill_dir, limit);
         let state = Arc::new(State {
             rev,
             objects: Arc::new(objects),
             versions,
+            hidden: Arc::default(),
         });
+        spill.switch(&state, 0)?;
         let root = Arc::new(Root::new(state)?);
         Ok(Self {
             requests: Registry::default(),
             live: Mutex::new(Live {
                 root,
                 history: History::new(),
-                // The base pages are always reachable through the first
-                // pre-state. New pages carry their own last-owner refund.
-                resident: resident_counter,
+                spill,
                 reserved: 0,
-                spill_dir,
-                cold_written: 0,
-                cold_read: 0,
-                history_hot: 0,
             }),
-            limit,
         })
     }
 
@@ -270,12 +254,23 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
     /// reserved for all open batches. Metadata/allocator overhead is separate.
     pub fn usage(&self) -> (usize, usize) {
         let live = self.lock();
-        (live.resident.load(Ordering::Acquire), live.reserved)
+        (live.spill.resident(), live.reserved)
     }
 
+    pub fn spill_stats(&self) -> SpillStats {
+        self.lock().spill.stats()
+    }
     pub fn cold_stats(&self) -> (usize, usize) {
-        let live = self.lock();
-        (live.cold_written, live.cold_read)
+        let stats = self.spill_stats();
+        (stats.writes, stats.restores)
+    }
+    /// Wait for the current queue. Errors stay visible until explicit retry.
+    pub fn flush_spills(&self) -> Result<(), StorageError> {
+        let queue = self.lock().spill.queue();
+        queue.drain()
+    }
+    pub fn retry_spills(&self) {
+        self.lock().spill.retry();
     }
 
     pub fn begin(&self, options: Options, plan: &[Step]) -> Result<Batch<'_, M, G>, Failure> {
@@ -337,21 +332,23 @@ impl<M, G> Lease<'_, M, G> {
         if bytes <= self.bytes {
             return Ok(());
         }
-        let mut live = self.store.lock();
         let extra = bytes - self.bytes;
-        let resident = live.resident.load(Ordering::Acquire);
-        if bytes > self.limit
-            || live.history_hot.saturating_add(extra) > HISTORY_SPILL_LIMIT
-            || extra
-                > self
-                    .store
-                    .limit
-                    .saturating_sub(resident)
-                    .saturating_sub(live.reserved)
-        {
+        if bytes > self.limit {
             return Err(Fault::ResourceLimit);
         }
-        live.reserved += extra;
+        loop {
+            let mut live = self.store.lock();
+            let reserved = live
+                .reserved
+                .checked_add(extra)
+                .ok_or(Fault::ResourceLimit)?;
+            let Some(queue) = live.spill.admit(reserved)? else {
+                live.reserved = reserved;
+                break;
+            };
+            drop(live);
+            queue.drain()?;
+        }
         self.bytes = bytes;
         Ok(())
     }
@@ -498,9 +495,8 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
         // and history entries from intervening commits must survive.
         let mut state = (*root.state).clone();
         state.rev = rev;
-        draft.changes.apply(&mut state, &revisions, &live.resident);
-        live.spill_history_for(&state).map_err(|error| Failure {
-            fault: Fault::Storage(error),
+        let rollback = |fault| Failure {
+            fault,
             step: 1,
             object: None,
             disposition: if staged {
@@ -508,11 +504,11 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
             } else {
                 Disposition::Aborted
             },
-        })?;
-        // All destination pages are now charged individually, even if the
-        // last cancellation check below discards this private state.
-        live.reserved -= draft.lease.bytes;
-        draft.lease.bytes = 0;
+        };
+        draft
+            .changes
+            .apply(&mut state, &revisions)
+            .map_err(rollback)?;
         let publication = if let Some((ticket, changed)) = request {
             match ticket.prepare(tx_id, &revisions, changed) {
                 Ok(publication) => Some(publication),
@@ -524,6 +520,10 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
         } else {
             None
         };
+        let reserved = live.reserved - draft.lease.bytes;
+        live.spill.switch(&state, reserved).map_err(rollback)?;
+        live.reserved = reserved;
+        draft.lease.bytes = 0;
         let retired = live.publish(
             Arc::new(state),
             tx_id,

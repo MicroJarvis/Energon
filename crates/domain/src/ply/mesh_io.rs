@@ -483,6 +483,8 @@ pub fn write_mesh_ply_bytes(mesh: &Mesh) -> Result<Vec<u8>> {
 
 /// Stream to a caller-owned destination. Discard any partial output on error.
 pub fn write_mesh_ply_writer(mesh: &Mesh, writer: impl Write) -> Result<()> {
+    energon_core::transaction::Asset::verify_pages(mesh)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
     let columns = mesh.columns();
     if mesh.source.obj.is_some() {
         return Err(Unsupported("OBJ source requires OBJ export"));

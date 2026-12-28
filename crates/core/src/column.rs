@@ -8,8 +8,8 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -26,7 +26,7 @@ mod sealed {
 }
 
 /// Only the two 32-bit storage types have the required page layout.
-pub trait Scalar: sealed::Scalar + Copy + Default + Send + Sync {
+pub trait Scalar: sealed::Scalar + Copy + Default + Send + Sync + 'static {
     fn encode(self) -> [u8; 4];
     fn decode(bytes: [u8; 4]) -> Self;
 }
@@ -51,17 +51,13 @@ impl Scalar for u32 {
 #[repr(align(64))]
 struct Page<T>([T; PAGE_LEN]);
 
-// Drop the allocation *before* refunding its charge. Attaching this to a
-// state or a history index would miss outstanding clones of individual columns.
-struct Allocation<T> {
-    data: Mutex<PageData<T>>,
-    charge: OnceLock<Charge>,
-}
+// Allocation is the stable identity. Neither the background queue nor the
+// accounting index owns it. Refund only after the payload has been dropped.
+struct Allocation<T>(Mutex<Slot<T>>);
 
-impl<T> std::fmt::Debug for Allocation<T> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("Allocation").finish_non_exhaustive()
-    }
+struct Slot<T> {
+    data: PageData<T>,
+    charge: Charge,
 }
 
 enum PageData<T> {
@@ -69,7 +65,70 @@ enum PageData<T> {
     Cold(Arc<ColdPage>),
 }
 
-struct ColdPage {
+#[derive(Default)]
+struct Charge(Vec<Weak<AtomicUsize>>);
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        for counter in self.0.iter().filter_map(Weak::upgrade) {
+            counter.fetch_sub(PAGE_BYTES, Ordering::Release);
+        }
+    }
+}
+
+impl<T: Clone> Clone for Allocation<T> {
+    fn clone(&self) -> Self {
+        let data = match &self.0.lock().unwrap().data {
+            PageData::Hot(page) => PageData::Hot(page.clone()),
+            PageData::Cold(page) => PageData::Cold(page.clone()),
+        };
+        Self(Mutex::new(Slot {
+            data,
+            charge: Charge::default(),
+        }))
+    }
+}
+
+impl<T: Scalar> Allocation<T> {
+    fn filled(value: T) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Slot {
+            data: PageData::Hot(Box::new(Page([value; PAGE_LEN]))),
+            charge: Charge::default(),
+        })))
+    }
+
+    // Snapshot reads stream cold data into caller scratch. Only Store can
+    // install a resident copy, after admission under both limits.
+    fn read<R>(&self, f: impl FnOnce(&[T]) -> R) -> Result<R, StorageError> {
+        let slot = self.0.lock().unwrap();
+        match &slot.data {
+            PageData::Hot(page) => Ok(f(&page.0)),
+            PageData::Cold(cold) => {
+                let cold = cold.clone();
+                drop(slot);
+                Ok(f(&cold.decode::<T>()?.0))
+            }
+        }
+    }
+
+    fn get(&self, offset: usize) -> Result<T, StorageError> {
+        self.read(|values| values[offset])
+    }
+
+    fn write(&mut self, offset: usize, values: &[T]) -> Result<(), StorageError> {
+        let slot = self.0.get_mut().unwrap();
+        if let PageData::Cold(cold) = &slot.data {
+            slot.data = PageData::Hot(cold.decode()?);
+        }
+        let PageData::Hot(page) = &mut slot.data else {
+            unreachable!()
+        };
+        page.0[offset..offset + values.len()].copy_from_slice(values);
+        Ok(())
+    }
+}
+
+pub(crate) struct ColdPage {
     path: PathBuf,
     checksum: u64,
 }
@@ -80,247 +139,206 @@ impl Drop for ColdPage {
     }
 }
 
-#[derive(Debug)]
-struct Charge(Arc<ChargeState>);
-
-#[derive(Debug)]
-struct ChargeState {
-    counters: Mutex<Vec<Weak<AtomicUsize>>>,
-    resident: AtomicBool,
-}
-
-impl Drop for Charge {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-impl Charge {
-    fn release(&self) {
-        if self.0.resident.swap(false, Ordering::AcqRel) {
-            let mut counters = self.0.counters.lock().unwrap();
-            counters.retain(|counter| {
-                if let Some(counter) = counter.upgrade() {
-                    counter.fetch_sub(PAGE_BYTES, Ordering::Release);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-    }
-    fn track(&self) {
-        if !self.0.resident.swap(true, Ordering::AcqRel) {
-            let mut counters = self.0.counters.lock().unwrap();
-            counters.retain(|counter| {
-                if let Some(counter) = counter.upgrade() {
-                    counter.fetch_add(PAGE_BYTES, Ordering::Relaxed);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-    }
-    fn register(&self, resident: &Arc<AtomicUsize>) {
-        let mut counters = self.0.counters.lock().unwrap();
-        let already = counters.iter().any(|counter| {
-            counter
-                .upgrade()
-                .is_some_and(|counter| Arc::ptr_eq(&counter, resident))
-        });
-        if !already {
-            counters.push(Arc::downgrade(resident));
-            if self.0.resident.load(Ordering::Acquire) {
-                resident.fetch_add(PAGE_BYTES, Ordering::Relaxed);
-            }
-        }
-    }
-}
-
-impl<T: Clone> Clone for Allocation<T> {
-    fn clone(&self) -> Self {
-        let data = match &*self.data.lock().unwrap() {
-            PageData::Hot(page) => PageData::Hot(page.clone()),
-            PageData::Cold(page) => PageData::Cold(page.clone()),
-        };
-        Self {
-            data: Mutex::new(data),
-            charge: OnceLock::new(),
-        }
-    }
-}
-
-impl<T: Scalar> Allocation<T> {
-    fn filled(value: T) -> Arc<Self> {
-        Arc::new(Self {
-            data: Mutex::new(PageData::Hot(Box::new(Page([value; PAGE_LEN])))),
-            charge: OnceLock::new(),
-        })
-    }
-
-    fn page(&self) -> Result<Box<Page<T>>, StorageError> {
-        let mut data = self.data.lock().unwrap();
-        let page = match &*data {
-            PageData::Hot(page) => page.clone(),
-            PageData::Cold(cold) => read_cold::<T>(cold)?,
-        };
-        if matches!(&*data, PageData::Cold(_)) {
-            *data = PageData::Hot(page.clone());
-            if let Some(charge) = self.charge.get() {
-                charge.track();
-            }
-        }
-        Ok(page)
-    }
-
-    fn get(&self, offset: usize) -> Result<T, StorageError> {
-        Ok(self.page()?.0[offset])
-    }
-
-    fn write(&self, offset: usize, values: &[T]) -> Result<(), StorageError> {
-        let mut data = self.data.lock().unwrap();
-        if let PageData::Cold(cold) = &*data {
-            let page = read_cold::<T>(cold)?;
-            *data = PageData::Hot(page);
-            if let Some(charge) = self.charge.get() {
-                charge.track();
-            }
-        }
-        let PageData::Hot(page) = &mut *data else {
-            unreachable!()
-        };
-        page.0[offset..offset + values.len()].copy_from_slice(values);
-        Ok(())
-    }
-
-    fn spill(&self, directory: &Path, key: usize) -> Result<bool, StorageError> {
-        let mut data = self.data.lock().unwrap();
-        let PageData::Hot(page) = &*data else {
-            return Ok(false);
-        };
-        fs::create_dir_all(directory).map_err(|_| StorageError::ColdIo)?;
-        static FILE_ID: AtomicU64 = AtomicU64::new(0);
-        let path = directory.join(format!(
-            "page-{key:x}-{:x}.cold",
-            FILE_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        let temp = path.with_extension("tmp");
-        let mut bytes = Vec::with_capacity(PAGE_BYTES);
-        for value in page.0 {
-            bytes.extend_from_slice(&value.encode());
-        }
-        let digest = checksum(&bytes);
-        let result = (|| {
-            let mut file = File::create(&temp).map_err(|_| StorageError::ColdIo)?;
-            file.write_all(&bytes).map_err(|_| StorageError::ColdIo)?;
-            file.sync_all().map_err(|_| StorageError::ColdIo)?;
-            let mut verify = Vec::new();
-            File::open(&temp)
-                .map_err(|_| StorageError::ColdIo)?
-                .read_to_end(&mut verify)
-                .map_err(|_| StorageError::ColdIo)?;
-            if verify.len() != PAGE_BYTES || checksum(&verify) != digest {
-                return Err(StorageError::ColdCorrupt);
-            }
-            fs::rename(&temp, &path).map_err(|_| StorageError::ColdIo)
-        })();
-        if let Err(error) = result {
-            let _ = fs::remove_file(&temp);
-            return Err(error);
-        }
-        *data = PageData::Cold(Arc::new(ColdPage {
-            path,
-            checksum: digest,
-        }));
-        if let Some(charge) = self.charge.get() {
-            charge.release();
-        }
-        Ok(true)
-    }
-}
-
 fn checksum(bytes: &[u8]) -> u64 {
     bytes.iter().fold(14695981039346656037u64, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(1099511628211)
     })
 }
 
-fn read_cold<T: Scalar>(cold: &ColdPage) -> Result<Box<Page<T>>, StorageError> {
-    let bytes = fs::read(&cold.path).map_err(|_| StorageError::ColdIo)?;
-    if bytes.len() != PAGE_BYTES || checksum(&bytes) != cold.checksum {
-        return Err(StorageError::ColdCorrupt);
-    }
-    let mut values = [T::default(); PAGE_LEN];
-    for (index, value) in values.iter_mut().enumerate() {
-        let start = index * 4;
-        *value = T::decode(bytes[start..start + 4].try_into().unwrap());
-    }
-    Ok(Box::new(Page(values)))
-}
-
-/// A physical allocation, comparable across columns, including active masks.
-/// Only meaningful while the borrowed roots are live. Never serialize this key.
-#[derive(Clone, Copy, Debug)]
-pub struct PageId<'a>(&'a dyn PageCharge);
-
-trait PageCharge: std::fmt::Debug + Send + Sync {
-    fn track(&self, resident: &Arc<AtomicUsize>);
-    fn resident(&self) -> bool;
-    fn spill(&self, directory: &Path, key: usize) -> Result<bool, StorageError>;
-}
-
-impl<T: Scalar> PageCharge for Allocation<T> {
-    fn track(&self, resident: &Arc<AtomicUsize>) {
-        self.charge.get_or_init(|| {
-            resident.fetch_add(PAGE_BYTES, Ordering::Relaxed);
-            Charge(Arc::new(ChargeState {
-                counters: Mutex::new(vec![Arc::downgrade(resident)]),
-                resident: AtomicBool::new(true),
-            }))
-        });
-        if let Some(charge) = self.charge.get() {
-            charge.register(resident);
+impl ColdPage {
+    // The file is private until installed into a Slot. Exclusive creation
+    // avoids both truncating a stranger's file and rename-overwrite races.
+    pub(crate) fn write(
+        directory: &Path,
+        bytes: &[u8],
+        #[cfg(test)] hook: &dyn Fn(&Path, bool) -> Result<(), StorageError>,
+    ) -> Result<Self, StorageError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        fs::create_dir_all(directory).map_err(|_| StorageError::ColdIo)?;
+        let (path, mut file) = loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = directory.join(format!("energon-{}-{id}.cold", std::process::id()));
+            match File::create_new(&path) {
+                Ok(file) => break (path, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(StorageError::ColdIo),
+            }
+        };
+        let cold = Self {
+            path,
+            checksum: checksum(bytes),
+        };
+        #[cfg(test)]
+        hook(&cold.path, false)?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|_| StorageError::ColdIo)?;
+        drop(file);
+        #[cfg(test)]
+        hook(&cold.path, true)?;
+        if cold.bytes()? != bytes {
+            return Err(StorageError::ColdCorrupt);
         }
+        Ok(cold)
     }
-    fn resident(&self) -> bool {
-        self.charge
-            .get()
-            .is_some_and(|charge| charge.0.resident.load(Ordering::Acquire))
+
+    fn bytes(&self) -> Result<Vec<u8>, StorageError> {
+        let mut bytes = Vec::with_capacity(PAGE_BYTES + 1);
+        File::open(&self.path)
+            .and_then(|f| f.take(PAGE_BYTES as u64 + 1).read_to_end(&mut bytes))
+            .map_err(|_| StorageError::ColdIo)?;
+        if bytes.len() != PAGE_BYTES || checksum(&bytes) != self.checksum {
+            return Err(StorageError::ColdCorrupt);
+        }
+        Ok(bytes)
     }
-    fn spill(&self, directory: &Path, key: usize) -> Result<bool, StorageError> {
-        self.spill(directory, key)
+
+    fn decode<T: Scalar>(&self) -> Result<Box<Page<T>>, StorageError> {
+        let bytes = self.bytes()?;
+        let mut page = Box::new(Page([T::default(); PAGE_LEN]));
+        for (value, chunk) in page.0.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *value = T::decode(*chunk);
+        }
+        Ok(page)
     }
 }
 
+pub(crate) type WeakPage = Weak<dyn Frame>;
+pub(crate) type Install = Box<dyn FnOnce()>;
+
+pub(crate) trait Frame: Send + Sync {
+    fn hot(&self) -> bool;
+    fn eligible(&self) -> bool;
+    fn encode(&self) -> Option<Vec<u8>>;
+    fn evict(&self, cold: ColdPage) -> bool;
+    fn verify(&self) -> Result<(), StorageError>;
+    fn stage(self: Arc<Self>, counter: &Arc<AtomicUsize>) -> Result<Install, StorageError>;
+    fn register(&self, counter: &Arc<AtomicUsize>) -> bool;
+    fn unregister(&self, counter: &Arc<AtomicUsize>);
+}
+
+impl<T: Scalar> Frame for Allocation<T> {
+    fn eligible(&self) -> bool {
+        let s = self.0.lock().unwrap();
+        matches!(s.data, PageData::Hot(_))
+            && s.charge.0.iter().filter(|w| w.strong_count() > 0).count() == 1
+    }
+    fn hot(&self) -> bool {
+        matches!(self.0.lock().unwrap().data, PageData::Hot(_))
+    }
+    fn encode(&self) -> Option<Vec<u8>> {
+        let slot = self.0.lock().unwrap();
+        let PageData::Hot(page) = &slot.data else {
+            return None;
+        };
+        let mut bytes = Vec::with_capacity(PAGE_BYTES);
+        for value in &page.0 {
+            bytes.extend_from_slice(&value.encode());
+        }
+        Some(bytes)
+    }
+    fn evict(&self, cold: ColdPage) -> bool {
+        let mut slot = self.0.lock().unwrap();
+        // A different session may have registered this page during I/O.
+        slot.charge.0.retain(|w| w.strong_count() != 0);
+        if slot.charge.0.len() != 1 || !matches!(slot.data, PageData::Hot(_)) {
+            return false;
+        }
+        slot.data = PageData::Cold(Arc::new(cold));
+        slot.charge = Charge::default();
+        true
+    }
+    fn verify(&self) -> Result<(), StorageError> {
+        if let PageData::Cold(cold) = &self.0.lock().unwrap().data {
+            cold.bytes()?;
+        }
+        Ok(())
+    }
+    fn stage(self: Arc<Self>, counter: &Arc<AtomicUsize>) -> Result<Install, StorageError> {
+        let page = {
+            let slot = self.0.lock().unwrap();
+            let PageData::Cold(cold) = &slot.data else {
+                unreachable!()
+            };
+            cold.decode::<T>()?
+        };
+        let counter = counter.clone();
+        Ok(Box::new(move || {
+            let mut slot = self.0.lock().unwrap();
+            slot.data = PageData::Hot(page);
+            counter.fetch_add(PAGE_BYTES, Ordering::Relaxed);
+            slot.charge.0.push(Arc::downgrade(&counter));
+        }))
+    }
+    fn register(&self, counter: &Arc<AtomicUsize>) -> bool {
+        let mut slot = self.0.lock().unwrap();
+        if !matches!(slot.data, PageData::Hot(_)) {
+            return false;
+        }
+        let weak = Arc::downgrade(counter);
+        slot.charge.0.retain(|w| w.strong_count() != 0);
+        if !slot.charge.0.iter().any(|w| w.ptr_eq(&weak)) {
+            counter.fetch_add(PAGE_BYTES, Ordering::Relaxed);
+            slot.charge.0.push(weak);
+        }
+        true
+    }
+    fn unregister(&self, counter: &Arc<AtomicUsize>) {
+        let mut slot = self.0.lock().unwrap();
+        let weak = Arc::downgrade(counter);
+        slot.charge.0.retain(|w| {
+            if w.ptr_eq(&weak) {
+                counter.fetch_sub(PAGE_BYTES, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+trait Identity: Send + Sync {
+    fn key(&self) -> usize;
+    fn weak(&self) -> WeakPage;
+}
+impl<T: Scalar> Identity for Arc<Allocation<T>> {
+    fn key(&self) -> usize {
+        Arc::as_ptr(self).addr()
+    }
+    fn weak(&self) -> WeakPage {
+        let weak: Weak<Allocation<T>> = Arc::downgrade(self);
+        weak
+    }
+}
+
+/// A physical allocation, comparable across columns and masks.
+#[derive(Clone, Copy)]
+pub struct PageId<'a>(&'a dyn Identity);
+impl std::fmt::Debug for PageId<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PageId").field(&self.key()).finish()
+    }
+}
 impl PartialEq for PageId<'_> {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::addr_eq(self.0, other.0)
+        self.key() == other.key()
     }
 }
 impl Eq for PageId<'_> {}
 impl Hash for PageId<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        std::ptr::from_ref(self.0).addr().hash(state);
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.key().hash(h)
     }
 }
-
 impl PageId<'_> {
-    // Track a new topology page even if the operation shared it between columns.
-    pub(crate) fn track(self, resident: &Arc<AtomicUsize>) {
-        self.0.track(resident);
-    }
-
-    pub(crate) fn resident(self) -> bool {
-        self.0.resident()
-    }
-
-    pub(crate) fn spill(self, directory: &Path, key: usize) -> Result<bool, StorageError> {
-        self.0.spill(directory, key)
-    }
-
     pub(crate) fn key(self) -> usize {
-        std::ptr::from_ref(self.0).addr()
+        self.0.key()
+    }
+    pub(crate) fn weak(self) -> WeakPage {
+        self.0.weak()
+    }
+    pub fn verify(self) -> Result<(), StorageError> {
+        self.weak().upgrade().unwrap().verify()
     }
 }
 
@@ -356,28 +374,37 @@ impl<T: Scalar> Column<T> {
     }
 
     /// Contiguous, read-only chunks for upload, in row order.
-    pub fn chunks(&self) -> impl ExactSizeIterator<Item = Vec<T>> {
+    pub fn chunks(&self) -> impl ExactSizeIterator<Item = Result<Vec<T>, StorageError>> {
         self.pages.iter().enumerate().map(|(i, page)| {
             let len = (self.len - i * PAGE_LEN).min(PAGE_LEN);
-            page.page().expect("cold page read failed").0[..len].to_vec()
+            page.read(|v| v[..len].to_vec())
         })
     }
 
-    /// Fallible form used by recovery paths where a damaged cold page must be
-    /// returned to the caller instead of being treated as a programming error.
+    /// Iterate scalars without silently flattening a failed page into zero rows.
+    pub fn values(&self) -> impl Iterator<Item = Result<T, StorageError>> {
+        let mut chunks = self.chunks();
+        let mut current = Vec::new().into_iter();
+        std::iter::from_fn(move || {
+            loop {
+                if let Some(v) = current.next() {
+                    return Some(Ok(v));
+                }
+                match chunks.next()? {
+                    Ok(values) => current = values.into_iter(),
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+        })
+    }
+
+    /// Collect into caller-owned output. Prefer chunks() to bound scratch.
     pub fn try_chunks(&self) -> Result<Vec<Vec<T>>, StorageError> {
-        self.pages
-            .iter()
-            .enumerate()
-            .map(|(i, page)| {
-                let len = (self.len - i * PAGE_LEN).min(PAGE_LEN);
-                Ok(page.page()?.0[..len].to_vec())
-            })
-            .collect()
+        self.chunks().collect()
     }
 
     pub fn page_ids(&self) -> impl ExactSizeIterator<Item = PageId<'_>> {
-        self.pages.iter().map(|p| PageId(p.as_ref()))
+        self.pages.iter().map(|p| PageId(p))
     }
 
     pub fn get(&self, row: usize) -> Result<T, StorageError> {
@@ -404,8 +431,8 @@ impl<T: Scalar> Column<T> {
         while !out.is_empty() {
             let offset = start % PAGE_LEN;
             let n = out.len().min(PAGE_LEN - offset);
-            let page = self.pages[start / PAGE_LEN].page()?;
-            out[..n].copy_from_slice(&page.0[offset..offset + n]);
+            self.pages[start / PAGE_LEN]
+                .read(|page| out[..n].copy_from_slice(&page[offset..offset + n]))?;
             out = &mut out[n..];
             start += n;
         }
@@ -414,8 +441,7 @@ impl<T: Scalar> Column<T> {
 
     pub fn write(&mut self, start: usize, values: &[T]) -> Result<(), StorageError> {
         self.check(start, values.len())?;
-        self.copy_in(start, values);
-        Ok(())
+        self.copy_in(start, values)
     }
 
     /// Grow at the tail. Like Vec, capacity overflow is a programming error.
@@ -424,13 +450,14 @@ impl<T: Scalar> Column<T> {
             .len
             .checked_add(values.len())
             .expect("column length overflow");
-        self.copy_in(self.len, values);
+        self.copy_in(self.len, values)
+            .expect("append to readable tail");
         self.len = len;
     }
 
-    fn copy_in(&mut self, mut start: usize, mut values: &[T]) {
+    fn copy_in(&mut self, mut start: usize, mut values: &[T]) -> Result<(), StorageError> {
         if values.is_empty() {
-            return;
+            return Ok(());
         }
         let pages = Arc::make_mut(&mut self.pages);
         while !values.is_empty() {
@@ -440,12 +467,11 @@ impl<T: Scalar> Column<T> {
             }
             let offset = start % PAGE_LEN;
             let n = values.len().min(PAGE_LEN - offset);
-            Arc::make_mut(&mut pages[i])
-                .write(offset, &values[..n])
-                .expect("cold page write failed");
+            Arc::make_mut(&mut pages[i]).write(offset, &values[..n])?;
             values = &values[n..];
             start += n;
         }
+        Ok(())
     }
 }
 
@@ -485,7 +511,7 @@ mod tests {
         assert_eq!(size_of::<Page<u32>>(), PAGE_BYTES);
         let mut c = Column::filled(PAGE_LEN, 1.0f32);
         assert_eq!(c.chunks().len(), 1);
-        assert_eq!(c.chunks().next().unwrap().len(), PAGE_LEN);
+        assert_eq!(c.chunks().next().unwrap().unwrap().len(), PAGE_LEN);
         c.set(PAGE_LEN - 1, 2.0).unwrap();
         assert_eq!(c.get(PAGE_LEN), Err(OutOfBounds));
         let full = c.clone();
@@ -493,10 +519,15 @@ mod tests {
         assert_eq!(full.page_ids().next(), c.page_ids().next());
         assert_eq!(c.len(), PAGE_LEN * 3 + 7);
         assert_eq!(
-            c.chunks().map(|chunk| chunk.len()).collect::<Vec<_>>(),
+            c.chunks()
+                .map(|chunk| chunk.unwrap().len())
+                .collect::<Vec<_>>(),
             [4096, 4096, 4096, 7]
         );
-        assert!(c.chunks().all(|s| s.as_ptr().align_offset(4) == 0));
+        assert!(c.chunks().all(|s| {
+            let page = s.unwrap();
+            page.as_ptr().align_offset(4) == 0
+        }));
         let tail = c.clone();
         c.extend_from_slice(&[4.0; 3]);
         assert_eq!(tail.get(c.len() - 1), Err(OutOfBounds));
@@ -536,7 +567,7 @@ mod tests {
         assert_eq!(out, values);
         assert_eq!(c.get(start - 1), Ok(0));
         assert_eq!(c.get(start + values.len()), Ok(0));
-        assert!(snapshot.chunks().flatten().all(|v| v == 0));
+        assert!(snapshot.chunks().flat_map(Result::unwrap).all(|v| v == 0));
         assert_eq!(
             c.page_ids()
                 .zip(snapshot.page_ids())
@@ -549,36 +580,5 @@ mod tests {
         let ptr = Arc::as_ptr(&c.pages[1]);
         c.set(PAGE_LEN, 99).unwrap();
         assert_eq!(Arc::as_ptr(&c.pages[1]), ptr);
-    }
-
-    #[test]
-    fn cold_page_writes_verify_before_release_and_reload_with_checksum() {
-        let directory =
-            std::env::temp_dir().join(format!("energon-core-cold-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
-        let resident = Arc::new(AtomicUsize::new(0));
-        let column = Column::filled(PAGE_LEN, 7u32);
-        let page = column.page_ids().next().unwrap();
-        page.track(&resident);
-        assert_eq!(resident.load(Ordering::Acquire), PAGE_BYTES);
-        assert!(page.spill(&directory, page.key()).unwrap());
-        assert_eq!(resident.load(Ordering::Acquire), 0);
-        let files: Vec<_> = std::fs::read_dir(&directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        assert_eq!(files.len(), 1);
-        assert_eq!(column.get(3), Ok(7));
-        assert_eq!(resident.load(Ordering::Acquire), PAGE_BYTES);
-        assert!(page.spill(&directory, page.key()).unwrap());
-        let files: Vec<_> = std::fs::read_dir(&directory)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        let latest = files.into_iter().max().unwrap();
-        std::fs::write(latest, [0u8; PAGE_BYTES - 1]).unwrap();
-        let _page = column.page_ids().next().unwrap();
-        assert_eq!(column.get(3), Err(StorageError::ColdCorrupt));
-        let _ = std::fs::remove_dir_all(directory);
     }
 }

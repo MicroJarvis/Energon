@@ -108,11 +108,10 @@ impl Mesh {
         let vertex_count = row_count(vertices)?;
         row_count(corners)?;
         if !corners.is_multiple_of(3)
-            || columns
+            || !columns
                 .corner_vertices
-                .chunks()
-                .flatten()
-                .any(|v| v >= vertex_count)
+                .values()
+                .all(|v| v.is_ok_and(|v| v < vertex_count))
         {
             return Err(LayoutError::InvalidTriangle);
         }
@@ -122,7 +121,10 @@ impl Mesh {
             if rgb.len() != vertices {
                 return Err(LayoutError::LengthMismatch);
             }
-            if rgb.chunks().flatten().any(|color| color > 0x00ff_ffff) {
+            if !rgb
+                .values()
+                .all(|v| v.is_ok_and(|color| color <= 0x00ff_ffff))
+            {
                 return Err(LayoutError::InvalidVertexColor);
             }
         }
@@ -258,8 +260,8 @@ impl Mesh {
             return Ok(false);
         }
         self.stamp.topology_changed();
-        for (corner, index) in self.columns.corner_vertices.chunks().flatten().enumerate() {
-            if index == vertex {
+        for (corner, index) in self.columns.corner_vertices.values().enumerate() {
+            if index? == vertex {
                 self.faces.delete(corner as u32 / 3)?;
             }
         }

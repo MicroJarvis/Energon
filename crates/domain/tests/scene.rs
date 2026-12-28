@@ -217,7 +217,11 @@ fn versioned_upload_borrows_exact_slices_and_reuses_clean_pages() {
     };
     assert_eq!(old_mesh.position(0), Ok([0.; 3]));
     assert_eq!(
-        new_mesh.columns().positions[0].chunks().next().unwrap(),
+        new_mesh.columns().positions[0]
+            .chunks()
+            .next()
+            .unwrap()
+            .unwrap(),
         &[2., 1., 1., 0.]
     );
     let Object::Gaussians(old) = a.get(g).unwrap() else {
@@ -228,10 +232,13 @@ fn versioned_upload_borrows_exact_slices_and_reuses_clean_pages() {
     };
     assert_eq!(old.center(PAGE_LEN as u32), Ok([0., 1., 2.]));
     let mut xs = new.columns().centers[0].chunks();
-    let first = xs.next().unwrap();
+    let first = xs.next().unwrap().unwrap();
     assert_eq!(first.len(), PAGE_LEN);
-    assert_eq!(first, old.columns().centers[0].chunks().next().unwrap());
-    assert_eq!(xs.next(), Some(vec![3., 0.]));
+    assert_eq!(
+        first,
+        old.columns().centers[0].chunks().next().unwrap().unwrap()
+    );
+    assert_eq!(xs.next(), Some(Ok(vec![3., 0.])));
     assert_eq!(xs.next(), None);
     assert!(
         old.columns()

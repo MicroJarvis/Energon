@@ -124,7 +124,9 @@ pub fn diagnose(gaussians: &Gaussians) -> GaussianDiagnostics {
             !dense
                 || col.chunks().any(|page| {
                     // A non-short-circuit reduction allows vectorization within each page.
-                    page.iter().fold(false, |bad, v| bad | !v.is_finite())
+                    page.expect("readable diagnostic column")
+                        .iter()
+                        .fold(false, |bad, v| bad | !v.is_finite())
                 })
         })
         .collect();

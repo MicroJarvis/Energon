@@ -185,6 +185,8 @@ impl UvTable {
 
 /// Return a complete source-frame OBJ for the live triangles.
 pub fn write_mesh_obj_bytes(mesh: &Mesh) -> Result<Vec<u8>> {
+    energon_core::transaction::Asset::verify_pages(mesh)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
     let mut bytes = Vec::new();
     let (row, error) = emit(mesh, &mut bytes)?;
     // Validate the actual decimal tokens, live box and new anchor using

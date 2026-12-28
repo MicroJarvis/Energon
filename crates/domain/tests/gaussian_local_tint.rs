@@ -71,9 +71,9 @@ fn same_bits(a: &Gaussians, b: &Gaussians) {
         let bits = |x: f32| x.to_bits();
         assert!(
             left.chunks()
-                .flatten()
+                .flat_map(Result::unwrap)
                 .map(bits)
-                .eq(right.chunks().flatten().map(bits))
+                .eq(right.chunks().flat_map(Result::unwrap).map(bits))
         );
     }
 }
