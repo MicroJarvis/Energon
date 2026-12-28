@@ -9,7 +9,12 @@ fn metric<T: std::fmt::Display>(metric: Metric<T>) -> String {
     match metric {
         Metric::Measured(value) => format!(r#"{{"quality":"measured","value":{value}}}"#),
         Metric::Unchecked => r#"{"quality":"unchecked"}"#.into(),
-        Metric::Undefined(reason) => {
+        Metric::Undefined(reason) | Metric::Indeterminate(reason) => {
+            let quality = if matches!(metric, Metric::Indeterminate(_)) {
+                "indeterminate"
+            } else {
+                "undefined"
+            };
             let reason = match reason {
                 Reason::Empty => "empty",
                 Reason::Open => "open",
@@ -19,7 +24,7 @@ fn metric<T: std::fmt::Display>(metric: Metric<T>) -> String {
                 Reason::Duplicate => "duplicate",
                 Reason::BranchedBoundary => "branched_boundary",
             };
-            format!(r#"{{"quality":"undefined","reason":"{reason}"}}"#)
+            format!(r#"{{"quality":"{quality}","reason":"{reason}"}}"#)
         }
     }
 }
@@ -38,6 +43,10 @@ pub(super) fn inspect(
                 "rows",
                 r#""zero-based physical IDs, duplicate pairs [first, repeat]""#,
             ),
+            (
+                "self_intersections",
+                r#""unique closed triangle contacts beyond shared topology, self_intersection_pairs = [lower, higher], indeterminate on empty or degenerate input""#,
+            ),
             ("units", r#""canonical m, m2, m3""#),
             (
                 "volume",
@@ -55,10 +64,16 @@ pub(super) fn inspect(
     let Ok(Object::Mesh(mesh)) = state.objects().get(handle) else {
         return error_receipt("bad_args", 1);
     };
-    let rev = state.metadata(handle).expect("live mesh").rev;
+    let Some(metadata) = state.metadata(handle) else {
+        return error_receipt("stale_rev", 1);
+    };
+    let rev = metadata.rev;
     let report = match diagnose(mesh) {
         Ok(value) => value,
         Err(energon_domain::ContractError::Storage(e)) => return error_receipt(e.code(), 1),
+        Err(energon_domain::ContractError::NonFiniteValue { .. }) => {
+            return error_receipt("indeterminate", 1);
+        }
         Err(_) => return error_receipt("bad_args", 1),
     };
     let evidence = match super::mesh_deviation_evidence(mesh, baseline) {
@@ -117,6 +132,43 @@ pub(super) fn inspect(
         ("signed_volume_m3", &metric(report.signed_volume_m3)),
         ("volume_m3", &metric(report.volume_m3)),
         ("self_intersections", &metric(report.self_intersections)),
+        (
+            "self_intersection_pairs",
+            &format!("{:?}", report.self_intersection_pairs),
+        ),
         ("wall_min_m", &metric(report.wall_min_m)),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use energon_domain::{Metadata, Scene, SourceTransform, read_mesh_obj_bytes};
+
+    #[test]
+    fn non_finite_positions_block_even_single_face_inspection() -> Result<(), String> {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut mesh = read_mesh_obj_bytes(
+                b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+                &SourceTransform::identity(),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            mesh.set_position(0, [value, 0., 0.])
+                .map_err(|e| format!("{e:?}"))?;
+            let mut scene = Scene::default();
+            scene
+                .insert(Object::Mesh(mesh))
+                .map_err(|e| format!("{e:?}"))?;
+            let store = SceneStore::new(scene, 0, usize::MAX, |id| Metadata {
+                name: id.to_owned(),
+                rev: 1,
+            })
+            .map_err(|e| format!("{e:?}"))?;
+            assert_eq!(
+                inspect(Some(&store), Some("m1"), None),
+                error_receipt("indeterminate", 1)
+            );
+        }
+        Ok(())
+    }
 }

@@ -484,12 +484,18 @@ fn cold_mesh_diagnostics_and_both_exporters_retain_page_errors() {
     };
     let dir = directory("cold-mesh");
     let mesh = Mesh::new(MeshColumns {
-        positions: [[0., 1., 0.], [0., 0., 1.], [0., 0., 0.]].map(|axis| Column::from_slice(&axis)),
-        corner_vertices: Column::from_slice(&[0, 1, 2]),
+        positions: [
+            [0., 6., 0., 1., 1., 2.],
+            [0., 0., 6., 1., 1., 1.],
+            [0., 0., 0., -1., 1., 1.],
+        ]
+        .map(|axis| Column::from_slice(&axis)),
+        corner_vertices: Column::from_slice(&[0, 1, 2, 3, 4, 5]),
         ..Default::default()
     })
     .unwrap();
     let expected = diagnose(&mesh).unwrap();
+    assert_eq!(expected.self_intersection_pairs, [[0, 1]]);
     let obj = write_mesh_obj_bytes(&mesh).unwrap();
     let ply = write_mesh_ply_bytes(&mesh).unwrap();
     // 8935 columns pages + 280 mask pages remain shared.

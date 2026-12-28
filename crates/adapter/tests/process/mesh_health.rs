@@ -53,9 +53,12 @@ fn mesh_health_is_discoverable_read_only_and_preserves_undefined_evidence() {
         for name in ["volume_m3", "signed_volume_m3"] {
             assert_eq!(r[name], parse(r#"{"quality":"undefined","reason":"open"}"#));
         }
-        for name in ["wall_min_m", "self_intersections"] {
-            assert_eq!(r[name], parse(r#"{"quality":"unchecked"}"#));
-        }
+        assert_eq!(r["wall_min_m"], parse(r#"{"quality":"unchecked"}"#));
+        assert_eq!(
+            r["self_intersections"],
+            parse(r#"{"quality":"measured","value":0}"#)
+        );
+        assert_eq!(r["self_intersection_pairs"], parse("[]"));
         let on = ("on", r#""m1",1"#.into());
         let guard = ("assert", r#""volume_loss","<=",0.2"#.into());
         reject(
@@ -146,6 +149,11 @@ fn mesh_health_ply_defects_have_exact_witnesses() {
         assert_eq!(r["faces"], parse("4"));
         assert_eq!(r["degenerate_faces"], parse("1"));
         assert_eq!(r["degenerate_face_ids"], parse("[1]"));
+        assert_eq!(
+            r["self_intersections"],
+            parse(r#"{"quality":"indeterminate","reason":"degenerate"}"#)
+        );
+        assert_eq!(r["self_intersection_pairs"], parse("[[0,2],[0,3],[2,3]]"));
         assert_eq!(r["duplicate_faces"], parse("2"));
         assert_eq!(r["duplicate_face_pairs"], parse("[[0,2],[0,3]]"));
         assert_eq!(r["non_manifold_edges"], parse("3"));
@@ -197,4 +205,47 @@ fn volume_loss_guards_use_exact_degeneracy_in_all_four_routes() {
             c.finish();
         }
     });
+}
+
+#[test]
+fn crossing_and_isolated_degeneracy_are_read_only_in_all_routes() {
+    for (input, metric, pairs) in [
+        (
+            "v 0 0 0\nv 6 0 0\nv 0 6 0\nv 1 1 -1\nv 1 1 1\nv 2 1 1\nf 1 2 3\nf 4 5 6\n",
+            r#"{"quality":"measured","value":1}"#,
+            "[[0,1]]",
+        ),
+        (
+            "v 0 0 0\nv 1 0 0\nv 2 0 0\nf 1 2 3\n",
+            r#"{"quality":"indeterminate","reason":"degenerate"}"#,
+            "[]",
+        ),
+    ] {
+        compare_routes(|bin, pipe| {
+            let mut client = Client::new(bin, pipe);
+            assert!(fs::write(client.dir.join("in.obj"), input).is_ok());
+            client.eval("load", &[("load", r#""in.obj","mesh""#.into())], "");
+            client.call("inspect", "{}");
+            let report = client.call("inspect", QUERY);
+            assert_eq!(
+                report.object().map(|o| &o["self_intersections"]),
+                Ok(&parse(metric))
+            );
+            assert_eq!(
+                report.object().map(|o| &o["self_intersection_pairs"]),
+                Ok(&parse(pairs))
+            );
+            client.call("inspect", QUERY);
+            let ops = [
+                ("on", r#""m1",1"#.into()),
+                ("assert", r#""self_intersections","==",0"#.into()),
+            ];
+            reject(client.eval("guard", &ops, ""), "unsupported", 2, "aborted");
+            client.call("inspect", "{}");
+            let transcript = client.finish();
+            assert_eq!(transcript[1], transcript[5]);
+            assert_eq!(transcript[2], transcript[3]);
+            transcript
+        });
+    }
 }

@@ -1,7 +1,8 @@
-"""Black-box F1 regression. Run with a path to the debug or release energon CLI."""
+"""Black-box F1/R4 regression. Run with a path to the debug or release energon CLI."""
 
 from collections import Counter, defaultdict
 from fractions import Fraction
+from itertools import combinations
 import json
 import math
 from pathlib import Path
@@ -29,6 +30,57 @@ def components(edges):
     return count
 
 
+def subtract(a, b):
+    return tuple(x - y for x, y in zip(a, b))
+
+
+def cross(a, b):
+    return (a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0])
+
+
+def constraints(points, face):
+    """Intersection of two opposing plane halfspaces and three inward edge halfspaces."""
+    a, b, c = (points[i] for i in face)
+    n = cross(subtract(b, a), subtract(c, a))
+    yield a, n
+    yield a, tuple(-x for x in n)
+    for p, q in ((a, b), (b, c), (c, a)):
+        yield p, cross(n, subtract(q, p))
+
+
+def penetrates(points, face, other, planes):
+    # Independently clip the entire parameter interval of each edge using
+    # rational arithmetic. Remove exactly the shared topological sub-simplex.
+    for i, j in zip(face, (*face[1:], face[0])):
+        if i in other and j in other:
+            continue
+        low, high = 0, 1
+        for origin, normal in planes:
+            a, b = (sum((x - y)*z for x, y, z in zip(points[v], origin, normal))
+                    for v in (i, j))
+            if a < 0 and b < 0:
+                break
+            if a < 0:
+                low = max(low, Fraction(a, a - b))
+            if b < 0:
+                high = min(high, Fraction(a, a - b))
+            if low > high:
+                break
+        else:
+            if (high > 0 or i not in other) and (low < 1 or j not in other):
+                return True
+    return False
+
+
+def intersection_pairs(points, faces, degenerate):
+    planes = {i: list(constraints(points, face))
+              for i, face in enumerate(faces) if i not in degenerate}
+    return [[i, j] for i, j in combinations(planes, 2)
+            if set(faces[i]) == set(faces[j])
+            or penetrates(points, faces[i], faces[j], planes[j])
+            or penetrates(points, faces[j], faces[i], planes[i])]
+
+
 def reference(points, faces, shift):
     """Integer coordinates in units of 2**shift. Use vertex links, not corner unions."""
     incidence = defaultdict(list)
@@ -44,7 +96,7 @@ def reference(points, faces, shift):
         six += sum(x*y for x, y in zip(a, normal))
         area = math.hypot(*normal) / 2
         areas.append(area)
-        if area == 0 or area < 1e-12 * diagonal2:
+        if not any(normal) or sum(x*x for x in normal) * 10**24 < 4 * diagonal2**2:
             degenerate.append(row)
         first = originals.setdefault(tuple(sorted(face)), row)
         if first != row:
@@ -76,6 +128,9 @@ def reference(points, faces, shift):
         if fault:
             signed = solid = undefined(reason)
             break
+    pairs = intersection_pairs(points, faces, degenerate)
+    intersections = ({"quality": "indeterminate", "reason": "degenerate"} if degenerate
+                     else {"quality": "measured", "value": len(pairs)})
     return dict(faces=len(faces), boundary_edges=len(boundary), boundary_loops=loops,
                 non_manifold_edges=len(overfull), non_manifold_vertices=len(bad),
                 non_manifold_vertex_ids=sorted(bad), inconsistent_winding_edges=conflicts,
@@ -83,7 +138,8 @@ def reference(points, faces, shift):
                 duplicate_faces=len(duplicates), duplicate_face_pairs=duplicates,
                 area_m2=math.ldexp(math.fsum(areas), 2 * shift),
                 signed_volume_m3=signed, volume_m3=solid,
-                self_intersections={"quality": "unchecked"}, wall_min_m={"quality": "unchecked"})
+                self_intersections=intersections, self_intersection_pairs=pairs,
+                wall_min_m={"quality": "unchecked"})
 
 
 def cases():
@@ -147,7 +203,8 @@ end_header
     load, result = map(json.loads, subprocess.check_output([binary], cwd=directory, input=query).splitlines())
     if not load["ok"] or not result["ok"]:
         raise AssertionError((load, result))
-    for key, expected in reference(points, faces, shift).items():
+    expected_report = reference(points, faces, shift)
+    for key, expected in expected_report.items():
         actual = result[key]
         # Rust can emit an f64 as a long decimal with no decimal point.
         # Decode the measurement as binary64 even if json.loads chose int.
@@ -157,10 +214,16 @@ end_header
             continue
         if actual != expected:
             raise AssertionError((key, expected, actual, points, faces, shift))
+    return (len(expected_report["self_intersection_pairs"]),
+            int(expected_report["self_intersections"]["quality"] == "indeterminate"))
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
+        pairs = ambiguous = 0
         for count, case in enumerate(cases(), 1):
-            check(Path(sys.argv[1]).resolve(), Path(tmp), *case)
+            hits, uncertain = check(Path(sys.argv[1]).resolve(), Path(tmp), *case)
+            pairs += hits
+            ambiguous += uncertain
     print(f"seed=19: {count} passed (512 soups, 128 tetrahedra, 128 thin, 128 scaled, 4 extremes)")
+    print(f"exact pair matches={pairs}, indeterminate cases={ambiguous}")
