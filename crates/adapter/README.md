@@ -77,7 +77,7 @@ CLI JSONL 与 MCP tools/call 逐行应答，保持同一进程与 session。下�
 - `gs.floaters(start,end,max_ratio)` 只允许作为上述两步预览的末步。前两参为零基保护行号半开区间，必须在范围内且全部活跃。等端点表示无保护。候选由 F4 的 `preview_floating_cleanup_at` 按默认配置计算，实际 α 阈值 0.005。删除率上限为 [0,0.05] 精确十进制，分母为入口活跃数。回执给出选区、来源、候选数、分母、保护数和显示比例。有序成员保留在 D3，可另查 `inspect({"topic":"select","id":"s1"})`。
 - 第 2 轮检查场景、对象和原选区绑定，精确比较比例，B4 批次只删除冻结的有序活跃行。任何成员已失活都会拒绝，禁止重新筛选。编辑提交后由 C5 暂存、同步、回读、无覆盖发布并重开核对。父回执含 tx、场景 rev、对象 revisions、changed 和子键及三项独立状态。按需查询不计入上述两轮，交付无需先查询。
 
-可选 `output` 仅接受独立非空 key、kind=export 及 q 的 path 和 verify（mesh-v1 或 gs-v1）。当前仅支持 D4 单对象。禁止在子请求提供 at 或 scene_rev。封闭结构、配置与键冲突在编辑前检查，文件系统操作只发生在 committed 后。失败、预览、净无变化都不执行子请求，也不占用子键。子请求的 scene_rev 和 at 来自同一笔提交。父键绑定规范计划和完整输出参数。会话内各工具共享键空间，重放先查原回执，异参或新父复用已执行的子键报 key_conflict。进程退出不保留键。
+可选 `output` 仅接受独立非空 key、kind=export 及 q 的 path 和 verify（mesh-v1、gs-v1 或 gs-spz-v1）。当前仅支持 D4 单对象。禁止在子请求提供 at 或 scene_rev。封闭结构、配置与键冲突在编辑前检查，文件系统操作只发生在 committed 后。失败、预览、净无变化都不执行子请求，也不占用子键。子请求的 scene_rev 和 at 来自同一笔提交。父键绑定规范计划和完整输出参数。会话内各工具共享键空间，重放先查原回执，异参或新父复用已执行的子键报 key_conflict。进程退出不保留键。
 
 若 clean.ply 已存在，父回执 ok=false、scene=committed，保留新版本与历史。output 内独立记录 code、first_error_step、recovery、键、固定版本和各阶段状态。`inspect({"topic":"receipt","id":"edit"})` 与 `inspect({"topic":"receipt","id":"file"})` 分别查询父、子。核实目标后只用新键调用一次独立 output，以下示例沿用子回执中的两个版本。旧版仅提供 at 的 output 仍可用。单独输出不改场景与事务头。过期版本拒绝导出。
 

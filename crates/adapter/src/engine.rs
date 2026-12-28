@@ -40,7 +40,7 @@ use energon_domain::{
 
 use std::sync::atomic::AtomicU64;
 
-const TOOLS_JSON: &str = r#"{"tools":[{"name":"inspect","description":"Start at topic=core.","inputSchema":{"type":"object","properties":{"topic":{"type":"string"},"id":{"type":"string"},"q":{"type":"object"}},"additionalProperties":false}},{"name":"eval","description":"Atomic ops or pipe.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"p":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":64}]},"strict":{"const":true},"output":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"const":"export"},"q":{"type":"object","properties":{"path":{"type":"string","minLength":1},"verify":{"enum":["mesh-v1","gs-v1"]}},"required":["path","verify"],"additionalProperties":false}},"required":["key","kind","q"],"additionalProperties":false}},"required":["key","p"],"additionalProperties":false}},{"name":"tx","description":"Undo/redo head.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"action":{"enum":["undo","redo"]},"head":{"type":"string","minLength":1}},"required":["key","action","head"],"additionalProperties":false}},{"name":"output","description":"Pinned export.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"enum":["render","export"]},"at":{"type":"object"},"q":{"type":"object"},"scene_rev":{"type":"integer","minimum":0}},"required":["key","kind","at","q"],"additionalProperties":false}}]}"#;
+const TOOLS_JSON: &str = r#"{"tools":[{"name":"inspect","description":"Start at topic=core.","inputSchema":{"type":"object","properties":{"topic":{"type":"string"},"id":{"type":"string"},"q":{"type":"object"}},"additionalProperties":false}},{"name":"eval","description":"Atomic ops or pipe.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"p":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":64}]},"strict":{"const":true},"output":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"const":"export"},"q":{"type":"object","properties":{"path":{"type":"string","minLength":1},"verify":{"enum":["mesh-v1","gs-v1","gs-spz-v1"]}},"required":["path","verify"],"additionalProperties":false}},"required":["key","kind","q"],"additionalProperties":false}},"required":["key","p"],"additionalProperties":false}},{"name":"tx","description":"Undo/redo head.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"action":{"enum":["undo","redo"]},"head":{"type":"string","minLength":1}},"required":["key","action","head"],"additionalProperties":false}},{"name":"output","description":"Pinned export.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"enum":["render","export"]},"at":{"type":"object"},"q":{"type":"object"},"scene_rev":{"type":"integer","minimum":0}},"required":["key","kind","at","q"],"additionalProperties":false}}]}"#;
 
 #[derive(Clone)]
 struct SelectionState {
@@ -995,21 +995,32 @@ impl Dispatcher {
                     .map_err(|_| "resource_limit")?
             }
             Kind::Gaussian => {
-                let mut options = GaussianPlyImportOptions::default();
-                if world {
-                    options = options.with_frame(energon_domain::FrameMetadata::canonical_world());
+                if path.extension().and_then(|ext| ext.to_str()) == Some("spz") {
+                    let gaussians = energon_domain::read_spz_path(path).map_err(|e| match e {
+                        energon_domain::SpzError::Io(_) => "io_failed",
+                        _ => "bad_args",
+                    })?;
+                    scene
+                        .insert(Object::Gaussians(gaussians))
+                        .map_err(|_| "resource_limit")?
+                } else {
+                    let mut options = GaussianPlyImportOptions::default();
+                    if world {
+                        options =
+                            options.with_frame(energon_domain::FrameMetadata::canonical_world());
+                    }
+                    let document = energon_domain::read_gaussian_ply_path(path, &options).map_err(
+                        |e| match e {
+                            energon_domain::GaussianPlyIoError::Contract(_) => "bad_args",
+                            energon_domain::GaussianPlyIoError::Io(_) => "io_failed",
+                        },
+                    )?;
+                    let handle = scene
+                        .insert(Object::Gaussians(document.gaussians.clone()))
+                        .map_err(|_| "resource_limit")?;
+                    gaussian_doc = Some(document);
+                    handle
                 }
-                let document = energon_domain::read_gaussian_ply_path(path, &options).map_err(
-                    |e| match e {
-                        energon_domain::GaussianPlyIoError::Contract(_) => "bad_args",
-                        energon_domain::GaussianPlyIoError::Io(_) => "io_failed",
-                    },
-                )?;
-                let handle = scene
-                    .insert(Object::Gaussians(document.gaussians.clone()))
-                    .map_err(|_| "resource_limit")?;
-                gaussian_doc = Some(document);
-                handle
             }
         };
         let object = scene.short_id(handle).map_err(|_| "bad_args")?.to_owned();
@@ -1157,6 +1168,7 @@ impl Dispatcher {
                 };
                 Format::GaussianPly(document)
             }
+            ("gs-spz-v1", Ok(Object::Gaussians(_))) => Format::GaussianSpz,
             _ => return error_receipt("bad_args", 1),
         };
         let receipt = energon_domain::output::publish(

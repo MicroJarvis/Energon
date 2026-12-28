@@ -16,6 +16,7 @@ pub mod output;
 pub mod ply;
 pub mod selection;
 pub mod soft_clip;
+pub mod spz;
 
 use energon_core::{ActiveRows, Column, ObjectTable, StorageError};
 
@@ -69,6 +70,11 @@ pub use ply::{
 pub use soft_clip::{
     SoftClipClass, SoftClipError, SoftClipExternalRelation, SoftClipHistory, SoftClipParams,
     SoftClipPlan, SoftClipReport, SoftClipRow,
+};
+pub use spz::{
+    SPZ_COLOR_SCALE, SPZ_FRACTIONAL_BITS, SPZ_MAGIC, SPZ_MAX_POINTS, SPZ_VERSION, SpzError,
+    SpzHeader, SpzWriteSummary, read_spz_bytes, read_spz_header, read_spz_path, read_spz_reader,
+    write_spz_bytes, write_spz_path, write_spz_writer,
 };
 
 pub type Scene = ObjectTable<Mesh, Gaussians>;

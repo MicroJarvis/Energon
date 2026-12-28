@@ -29,6 +29,7 @@ pub enum Format<'a> {
     /// Original import supplies the source frame and affine sidecar.
     /// Live rows and all editable values come from the pinned scene.
     GaussianPly(&'a GaussianPlyDocument),
+    GaussianSpz,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
