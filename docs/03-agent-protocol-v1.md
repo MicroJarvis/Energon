@@ -300,6 +300,32 @@ m1@4 | mesh.simplify(50000)
 
 度量记录包括 method、version、unit、quality、value、bounds 和 witness。精确值直接比较，区间必须整体满足才能通过，整体违反即失败，跨越阈值报 indeterminate。未支持、超时、未测以及无法证明均不能变成通过。断言沿用未舍入数值。
 
+### M1-R5　只读网格采样与硬断言
+
+以下是同一会话的 CLI JSONL 输入。MCP `tools/call` 使用相同工具名和 arguments。eval 的 p 也可写成 `load("a.obj","mesh")|load("b.obj","mesh")`。两个查询固定单个已发布根。省略 id 查看方法说明。
+
+```jsonl
+{"session":"r5","tool":"eval","args":{"key":"load","p":[{"op":"load","args":["a.obj","mesh"]},{"op":"load","args":["b.obj","mesh"]}]}}
+{"session":"r5","tool":"inspect","args":{"topic":"mesh.wall","id":"m2"}}
+{"session":"r5","tool":"inspect","args":{"topic":"mesh.distance","id":"m2","q":{"reference":"m1"}}}
+{"session":"r5","tool":"eval","args":{"key":"guard","p":"m2@1|move_x(0.001)|assert(\"wall_min_m\",\">=\",\"1mm\")"}}
+```
+
+- `src` 和 `scene_rev` 标识目标与场景。距离查询的 B 是 id 当前对象，A 是 `q.reference` 当前网格。省略 reference 时使用 B 在载入时的不可变网格。两端均须已归一化为右手系、+Y 向上、米，使用各自 origin_shift 的差值对齐。返回世界坐标和零基物理面行号，删除留空号。单位未知报 `unit_unknown`。严格距离断言相对该对象自身的载入版，inspect 的 reference 不会修改契约。
+- 两种方法均取活面重心。按 F1 排除零面积和面积小于 10⁻¹² D² 的面，D 为活顶点包围盒对角线。规范化 ±0，循环旋转到字典序最小角点开始，保留绕序。等值按三角形有序坐标、顶点 ID、面行号依次取小，先源后目标。采样在存储的 f32 几何上用 f64 计算，误差没有经过认证的界。有效观测标 `quality=sampled`，`bounds=null`。`ok=true` 仅指查询完成。
+- `centroid_inward_first_exit_v1` 假设法线朝材料外部，包括空腔内壁。每个闭合、绕序一致的有效面沿负单位法线发一条射线，跳过源面，取首次正距离出射。用存储的 binary32 坐标、未舍入重心和未归一化法向精确判定投影边与射线参数次序。共享棱或顶点同距接触合并为一个事件，按符号微偏移 (ε, ε², ε³)（ε 趋近正零）下覆盖面的有向穿越数分类。净出射一次才命中，按几何序选正向代表面，净穿越为零的切触跳过并继续。微偏移只用于边界归属，不移动测点或合并近邻层。首次出射前或同距遇到零距离、共面重叠、非同一拓扑特征重合、无可靠朝向或异常穿越数时计 ambiguous，不贡献厚度。无出射且无歧义计 misses。开放连通片计 open，过满边、分裂顶点扇或绕序冲突优先计 unoriented。没有额外推断实际内外，也不保证无自交。live = degenerate + open + unoriented + rays，rays = hits + misses + ambiguous。`value.minimum` 给出最薄观测的 source_face、target_face、source_m、target_m 和局部 distance_m，direction 是该射线。无命中时两者为 null，质量 undefined。
+- `centroid_to_surface_v1` 求源重心到目标有效闭三角形并集的最近点，包括边与角点。a_to_b、b_to_a 和 symmetric 各有 live、degenerate、samples、uncovered，后者等于 live 减去退化和成功采样数。每个成功样本权重 1，不按面积加权。对称统计合并两方向样本，最大值平局取 A→B。statistics 给出 max_m、rms_m、p95_m、最大样本的 direction 和 witness。P95 取升序第 ⌈0.95 N⌉ 项，RMS 取平方均值的平方根。任一端无有效面时两向均无样本，statistics 为 null，质量 undefined。最大观测不能给出全局 Hausdorff 上界。
+- `assert` 和 `when` 对 `wall_min_m`、`hausdorff_max` 按长度解析，读取实时私有草稿。没有有效观测报 `undefined_metric`，即便全覆盖也仅有采样时为 `indeterminate`。获取可靠界后才能重试严格任务。旧 `wall_min` 和 `self_intersections` 硬断言仍按 M0 报 `unsupported`，mesh.health 的 wall_min_m 保持 unchecked。冷页损坏和缺失分别报 `cold_corrupt` 与 `cold_io`，须先恢复并校验存储。失败回执带 step、recovery 和 changed=0，有暂存写入为 rolled_back，否则为 aborted。失败不会发布子输出。
+
+#### deviation_max 的独立表面界
+
+`mesh.health.deviation_max` 对载入版和已发布版求界。生产 `assert` 和 `when` 使用同一算法，把当前私有草稿作为结果表面。通过证明后再写入同一对象的几何会使证明失效，整批以 `indeterminate` 拒绝。旧字段保留 `method=vertex_bidirectional_v1`、`version=1` 和 `unit=m`，由 `witness` 标识实际算法。两端只取活三角形的角点，按各自 origin_shift 对齐。仅有顶点集合、孤立点或已缓存的重心样本均不能证明表面相等。
+
+- `quality=bounded` 给出闭区间 `bounds=[L,U]`。沿三个世界坐标轴分别比较两表面的最小值和最大值，六个对应差的绝对值取最大为 L。每个轴投影均为 1-Lipschitz，故 L 不超过双向 Hausdorff 距离。
+- `axis_extrema_barycentric_l1_v1` 核对活面三个顶点 ID 的无序三元组多重集，忽略面序和绕序。匹配时，在对应三角形上取相同重心坐标，任意点的位移是三个角点位移的凸组合。两向都受最大角点位移的 L1 范数上界 U 约束。沿单轴精确平移 1 m 可得 [1,1]。方形内部扇心在平面内沿单轴滑动 1 m 可得 [0,1]，此时真实表面距离为零。
+- `axis_extrema_cross_box_l1_v1` 用于无法匹配的连接。每轴取两个包围盒相对端点的最大绝对差，三个轴相加得到任意跨表面点对的距离上界 U。该界可能很松。两种算法均按存储的 f32 几何和 f64 原点计算，用 FastTwoSum 的加法余项向外包围每次加减，精确结果保持原值。
+- 依 PV6 比较整个区间。整体为真通过，整体为假时 assert 报 `assert_failed`、when 跳过，不能确定报 `indeterminate`。空面或任一 F1 退化面为 `undefined`，reason 为 `empty_or_degenerate`，硬断言报 `undefined_metric`。缺基线或区间计算溢出为 `unchecked`，reason 分别为 `missing_baseline` 或 `bound_overflow`，硬断言报 `unsupported`。这两类无界体检均保留 `value=null`、`witness=none`。存储错误保持原码。以上证明不赋予 `wall_min_m`、`hausdorff_max` 或两个只读采样主题任何全局保证。
+
 ## 05　严格事务、重试与增量回执
 
 解析整批 → 核对能力和读集 → 在隔离快照执行 → 校验断言 → 再核对版本 → 一次发布全部变化。

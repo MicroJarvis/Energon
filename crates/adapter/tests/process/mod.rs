@@ -8,6 +8,7 @@ mod mesh_clip;
 mod mesh_health;
 mod mesh_orientation;
 mod mesh_remesh;
+mod mesh_samples;
 mod obj_bundle;
 mod soft_clip;
 mod spz;
