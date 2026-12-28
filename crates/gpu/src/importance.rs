@@ -9,7 +9,7 @@ use crate::{Camera, Failure, Projection};
 use energon_domain::{Gaussians, Mat4};
 
 mod accumulation;
-mod verification;
+pub(crate) mod verification;
 use std::fmt::Write as _;
 pub use verification::{
     SpzPsnrReport, SpzPsnrView, verify_spz_psnr, verify_spz_psnr_14_view,
@@ -119,7 +119,8 @@ impl ImportanceCameraSet {
     pub fn to_json(&self) -> Result<String, ImportanceError> {
         self.validate()?;
         let mut out = String::new();
-        write!(out, "{{\"version\":{MANIFEST_VERSION},\"statistical\":[").unwrap();
+        write!(out, "{{\"version\":{MANIFEST_VERSION},\"statistical\":[")
+            .map_err(|_| ImportanceError::Serialization("manifest formatting failed"))?;
         for (index, view) in self.statistical.iter().enumerate() {
             if index != 0 {
                 out.push(',');
@@ -252,6 +253,15 @@ impl std::error::Error for ImportanceError {}
 impl From<energon_domain::StorageError> for ImportanceError {
     fn from(error: energon_domain::StorageError) -> Self {
         Self::Storage(error)
+    }
+}
+
+impl From<energon_domain::SpzError> for ImportanceError {
+    fn from(error: energon_domain::SpzError) -> Self {
+        match error {
+            energon_domain::SpzError::Storage(e) => Self::Storage(e),
+            other => Self::Spz(other.to_string()),
+        }
     }
 }
 
@@ -410,7 +420,8 @@ fn invalid_row(row: u32, detail: impl Into<String>) -> ImportanceError {
 
 fn write_view(out: &mut String, view: &ImportanceView) -> Result<(), ImportanceError> {
     validate_view_id(&view.id)?;
-    write!(out, "{{\"id\":\"{}\",\"camera\":", view.id).unwrap();
+    write!(out, "{{\"id\":\"{}\",\"camera\":", view.id)
+        .map_err(|_| ImportanceError::Serialization("manifest formatting failed"))?;
     write_camera(out, view.camera)?;
     out.push('}');
     Ok(())
@@ -418,7 +429,8 @@ fn write_view(out: &mut String, view: &ImportanceView) -> Result<(), ImportanceE
 
 fn write_camera(out: &mut String, camera: Camera) -> Result<(), ImportanceError> {
     validate_camera(&camera, ImportanceSet::Statistical, 0)?;
-    write!(out, "{{\"world_to_view\":[").unwrap();
+    write!(out, "{{\"world_to_view\":[")
+        .map_err(|_| ImportanceError::Serialization("manifest formatting failed"))?;
     for (index, column) in camera.world_to_view.cols.iter().enumerate() {
         if index != 0 {
             out.push(',');
@@ -428,19 +440,20 @@ fn write_camera(out: &mut String, camera: Camera) -> Result<(), ImportanceError>
             "[{}, {}, {}, {}]",
             column[0], column[1], column[2], column[3]
         )
-        .unwrap();
+        .map_err(|_| ImportanceError::Serialization("manifest formatting failed"))?;
     }
     out.push_str("],\"projection\":{");
     match camera.projection {
         Projection::Orthographic { height_m } => {
-            write!(out, "\"kind\":\"orthographic\",\"height_m\":{height_m}").unwrap();
+            write!(out, "\"kind\":\"orthographic\",\"height_m\":{height_m}")
+                .map_err(|_| ImportanceError::Serialization("manifest formatting failed"))?;
         }
         Projection::Perspective { fov_y_radians } => {
             write!(
                 out,
                 "\"kind\":\"perspective\",\"fov_y_radians\":{fov_y_radians}"
             )
-            .unwrap();
+            .map_err(|_| ImportanceError::Serialization("manifest formatting failed"))?;
         }
     }
     write!(
@@ -448,7 +461,7 @@ fn write_camera(out: &mut String, camera: Camera) -> Result<(), ImportanceError>
         "}},\"near_m\":{},\"far_m\":{},\"width\":{},\"height\":{}}}",
         camera.near_m, camera.far_m, camera.width, camera.height
     )
-    .unwrap();
+    .map_err(|_| ImportanceError::Serialization("manifest formatting failed"))?;
     Ok(())
 }
 

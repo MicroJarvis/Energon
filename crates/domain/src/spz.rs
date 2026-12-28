@@ -223,9 +223,7 @@ fn encode_payload(g: &Gaussians) -> Result<(SpzHeader, Vec<u8>), SpzError> {
     let rest = sh_rest_per_channel(degree);
     let mut positions = Vec::with_capacity(active_count);
     for row in g.active().iter()? {
-        let (p, shift) = g
-            .world_parts(row)
-            .map_err(|_| malformed("invalid Gaussian row"))?;
+        let (p, shift) = g.world_parts(row)?;
         positions.push([p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]]);
     }
     let fractional_bits = choose_fractional_bits(&positions)?;
@@ -236,17 +234,16 @@ fn encode_payload(g: &Gaussians) -> Result<(SpzHeader, Vec<u8>), SpzError> {
     out[12] = degree;
     out[13] = fractional_bits;
     let scale = (1_u64 << fractional_bits) as f64;
-    let bad_row = |_| malformed("invalid Gaussian row");
     for (i, (row, p)) in g.active().iter()?.zip(positions).enumerate() {
         for (axis, v) in p.into_iter().enumerate() {
             let fixed = (v * scale).round() as i32;
             let at = LEGACY_HEADER_BYTES + i * 9 + axis * 3;
             out[at..at + 3].copy_from_slice(&fixed.to_le_bytes()[..3]);
         }
-        let alpha = sigmoid(f64::from(g.opacity_logit(row).map_err(bad_row)?))?;
+        let alpha = sigmoid(f64::from(g.opacity_logit(row)?))?;
         out[layout.alpha + i] = round_u8(alpha * 255.);
-        let dc = g.sh_dc(row).map_err(bad_row)?;
-        let scales = g.log_scale(row).map_err(bad_row)?;
+        let dc = g.sh_dc(row)?;
+        let scales = g.log_scale(row)?;
         for axis in 0..3 {
             out[layout.dc + 3 * i + axis] =
                 round_u8(finite(dc[axis], "sh_dc")? * (SPZ_COLOR_SCALE * 255.) + 127.5);
@@ -254,11 +251,10 @@ fn encode_payload(g: &Gaussians) -> Result<(SpzHeader, Vec<u8>), SpzError> {
                 round_u8((finite(scales[axis], "log_scale")? + 10.) * 16.);
         }
         let at = layout.rotations + 3 * i;
-        out[at..at + 3]
-            .copy_from_slice(&encode_quaternion(g.rotation_wxyz(row).map_err(bad_row)?)?);
+        out[at..at + 3].copy_from_slice(&encode_quaternion(g.rotation_wxyz(row)?)?);
         for k in 0..rest {
             for channel in 0..3 {
-                let value = g.sh_rest(row, channel * rest + k).map_err(bad_row)?;
+                let value = g.sh_rest(row, channel * rest + k)?;
                 out[layout.sh + (i * rest + k) * 3 + channel] =
                     quantize_sh(value, if k < 3 { 8 } else { 16 })?;
             }
@@ -304,19 +300,25 @@ pub fn write_spz_path(path: &Path, g: &Gaussians) -> Result<SpzWriteSummary, Spz
     write_encoded(File::create(path)?, encoded)
 }
 
+fn field<const N: usize>(bytes: &[u8]) -> Result<[u8; N], SpzError> {
+    bytes
+        .try_into()
+        .map_err(|_| malformed("truncated SPZ field"))
+}
+
 fn parse_header(payload: &[u8]) -> Result<(SpzHeader, Layout), SpzError> {
     if payload.len() < LEGACY_HEADER_BYTES {
         return Err(malformed("truncated header"));
     }
-    let magic = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+    let magic = u32::from_le_bytes(field(&payload[0..4])?);
     if magic != SPZ_MAGIC {
         return Err(SpzError::InvalidMagic);
     }
-    let version = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+    let version = u32::from_le_bytes(field(&payload[4..8])?);
     if version != SPZ_VERSION {
         return Err(SpzError::UnsupportedVersion { version });
     }
-    let num_points = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+    let num_points = u32::from_le_bytes(field(&payload[8..12])?);
     let degree = payload[12];
     let layout = Layout::new(num_points as usize, degree)?;
     let fractional_bits = payload[13];
@@ -397,7 +399,7 @@ pub(crate) fn decode_spz(bytes: &[u8]) -> Result<(SpzHeader, Gaussians), SpzErro
             scales[axis].push(f32::from(payload[layout.scales + 3 * row + axis]) / 16. - 10.);
         }
         let start = layout.rotations + 3 * row;
-        let q = decode_quaternion(payload[start..start + 3].try_into().unwrap())?;
+        let q = decode_quaternion(field(&payload[start..start + 3])?)?;
         for axis in 0..4 {
             rotations[axis].push(q[axis]);
         }
@@ -724,7 +726,7 @@ fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, SpzError> {
         if at + 2 > bytes.len() {
             return Err(malformed("truncated gzip extra length"));
         }
-        let n = u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()) as usize;
+        let n = u16::from_le_bytes(field(&bytes[at..at + 2])?) as usize;
         at = checked_add(at, 2 + n)?;
     }
     for mask in [8_u8, 16] {
@@ -745,7 +747,7 @@ fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, SpzError> {
         return Err(malformed("truncated gzip payload"));
     }
     let end = bytes.len() - 8;
-    let size = u32::from_le_bytes(bytes[end + 4..].try_into().unwrap());
+    let size = u32::from_le_bytes(field(&bytes[end + 4..])?);
     if size as usize > MAX_DEFLATE_OUTPUT {
         return Err(malformed("gzip output limit"));
     }
@@ -753,7 +755,7 @@ fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, SpzError> {
     if at + consumed != end {
         return Err(malformed("trailing gzip deflate data"));
     }
-    let crc = u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap());
+    let crc = u32::from_le_bytes(field(&bytes[end..end + 4])?);
     if crc32(&payload) != crc || size != payload.len() as u32 {
         return Err(malformed("gzip checksum mismatch"));
     }

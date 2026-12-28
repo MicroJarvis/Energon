@@ -1,68 +1,17 @@
 //! L1 proposal, not a frozen G04 corpus. See ../IMPORTANCE.md.
-use energon_core::coord::{cross3, normalize3};
-use energon_domain::{FrameMetadata, GaussianPlyImportOptions, Mat3, Mat4, read_gaussian_ply_path};
+use energon_domain::{FrameMetadata, GaussianPlyImportOptions, read_gaussian_ply_path};
+use energon_gpu::pruning::reference_cameras;
 use energon_gpu::{
-    Camera, GaussianFrame, ImportanceCameraSet, ImportanceView, Projection, compute_importance,
-    verify_spz_psnr_14_view_with_frames,
+    GaussianFrame, ImportanceCameraSet, compute_importance, verify_spz_psnr_14_view_with_frames,
 };
 use std::{env, fmt::Write, fs, path::PathBuf};
 
 const SIDE: u32 = 768;
 
-fn camera(id: &str, direction: [i32; 3]) -> ImportanceView {
-    let back = normalize3(direction.map(f64::from)).unwrap();
-    let up = if back[1].abs() == 1. {
-        [0., 0., 1.]
-    } else {
-        [0., 1., 0.]
-    };
-    let right = normalize3(cross3(up, back)).unwrap();
-    let rotation = Mat3::from_rows([right, cross3(back, right), back]);
-    let mut translation = rotation.mul_vec3([-0.4, -0.4, -0.5]);
-    translation[2] -= 9.;
-    ImportanceView::new(
-        id,
-        Camera {
-            world_to_view: Mat4::from_linear_translation(rotation, translation),
-            projection: Projection::Orthographic { height_m: 1.8 },
-            near_m: 1.,
-            far_m: 17.,
-            width: SIDE,
-            height: SIDE,
-        },
-    )
-    .unwrap()
-}
-
-fn proposal() -> ImportanceCameraSet {
-    let statistical = [
-        ("ppp", [1, 1, 1]),
-        ("ppn", [1, 1, -1]),
-        ("pnp", [1, -1, 1]),
-        ("pnn", [1, -1, -1]),
-        ("npp", [-1, 1, 1]),
-        ("npn", [-1, 1, -1]),
-        ("nnp", [-1, -1, 1]),
-        ("nnn", [-1, -1, -1]),
-    ];
-    let holdout = [
-        ("px", [1, 0, 0]),
-        ("nx", [-1, 0, 0]),
-        ("py", [0, 1, 0]),
-        ("ny", [0, -1, 0]),
-        ("pz", [0, 0, 1]),
-        ("nz", [0, 0, -1]),
-    ];
-    ImportanceCameraSet::new(
-        statistical.map(|(id, dir)| camera(id, dir)).into(),
-        holdout.map(|(id, dir)| camera(id, dir)).into(),
-    )
-    .unwrap()
-}
-
 #[test]
-fn fourteen_distinct_axes_and_octants_replay_without_overlap() {
-    let set = proposal();
+fn fourteen_distinct_axes_and_octants_replay_without_overlap()
+-> Result<(), energon_gpu::ImportanceError> {
+    let set = reference_cameras()?;
     assert_eq!(
         ImportanceCameraSet::from_json(&set.to_json().unwrap()).unwrap(),
         set
@@ -89,6 +38,7 @@ fn fourteen_distinct_axes_and_octants_replay_without_overlap() {
             );
         }
     }
+    Ok(())
 }
 
 fn validate_image(frame: &GaussianFrame) -> usize {
@@ -145,7 +95,7 @@ fn foliage() -> Result<energon_domain::Gaussians, String> {
 #[test]
 #[ignore = "requires frozen G01-1 via ENERGON_M0_CORPUS_DIR"]
 fn full_scene_reduction_accounts_for_every_active_row() -> Result<(), String> {
-    let set = proposal();
+    let set = reference_cameras().map_err(|e| e.to_string())?;
     let g = foliage()?;
     let report = compute_importance(&g, &set).map_err(|error| format!("{error:?}"))?;
     assert_eq!(report.gaussians.len(), 1_000_000);
@@ -173,7 +123,10 @@ fn full_scene_reduction_accounts_for_every_active_row() -> Result<(), String> {
 #[ignore = "requires frozen G01-1 via ENERGON_M0_CORPUS_DIR and hardware Metal or Vulkan"]
 fn pure_spz_v2_every_view_at_least_42_db() -> Result<(), String> {
     let g = foliage()?;
-    let manifest = proposal().to_json().unwrap();
+    let manifest = reference_cameras()
+        .map_err(|e| e.to_string())?
+        .to_json()
+        .map_err(|e| e.to_string())?;
     let set = ImportanceCameraSet::from_json(&manifest).unwrap();
     let evidence = env::var_os("ENERGON_L1_EVIDENCE_DIR").map(PathBuf::from);
     if let Some(dir) = &evidence {

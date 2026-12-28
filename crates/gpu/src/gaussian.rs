@@ -142,7 +142,8 @@ impl Headless {
         let scene = snapshot
             .read_at(request.revision)
             .ok_or(Failure::StaleRev)?;
-        self.gaussian_scene(scene, None, request, None).map(|v| v.0)
+        self.gaussian_scene(scene, None, request, None, false)
+            .map(|v| v.0)
     }
 
     pub fn render_gaussians_root(
@@ -153,7 +154,7 @@ impl Headless {
         if root.state().rev() != request.revision {
             return Err(Failure::StaleRev);
         }
-        self.gaussian_scene(root.state().objects(), Some(root), request, None)
+        self.gaussian_scene(root.state().objects(), Some(root), request, None, false)
             .map(|v| v.0)
     }
 
@@ -179,8 +180,30 @@ impl Headless {
             Some(root),
             request,
             Some(&mesh.pixels),
+            false,
         )?;
         Ok((layer, mixed.ok_or(Failure::Readback)?))
+    }
+
+    /// G04 uses the same G3 projection, sort and blend as the preview, with
+    /// directional SH radiance in place of the preview's DC approximation.
+    pub(crate) fn render_quality(
+        &self,
+        scene: &Scene,
+        camera: Camera,
+    ) -> Result<GaussianFrame, Failure> {
+        let request = GaussianRequest {
+            revision: 1,
+            object: "g1",
+            camera,
+            mode: GaussianMode::Color,
+            selection: None,
+            heatmap: None,
+            upload_budget: 256 * 1024 * 1024,
+            max_tile_references: 32_000_000,
+        };
+        self.gaussian_scene(scene, None, request, None, true)
+            .map(|v| v.0)
     }
 
     fn gaussian_scene(
@@ -189,6 +212,7 @@ impl Headless {
         root: Option<&Root<Mesh, Gaussians>>,
         request: GaussianRequest<'_>,
         mesh: Option<&Readback>,
+        full_sh: bool,
     ) -> Result<(GaussianFrame, Option<Composite>), Failure> {
         let start = Instant::now();
         self.check()?;
@@ -217,7 +241,10 @@ impl Headless {
             return Err(Failure::InvalidGaussian("no active rows".into()));
         }
         let plan = compute::Plan::new(request, count, &self.device.limits())?;
-        let rows = prepare(g, count, request.camera, &uniform, members, request.heatmap)?;
+        let mut rows = prepare(g, count, request.camera, &uniform, members, request.heatmap)?;
+        if full_sh {
+            shade_orthographic(g, request.camera, &mut rows)?;
+        }
         let result = plan.run(self, request, uniform, rows, mesh)?;
         self.check()?;
         Ok((
@@ -229,7 +256,11 @@ impl Headless {
                 mode: request.mode,
                 heatmap: request.heatmap,
                 source_sh_degree: g.sh_degree(),
-                rendered_sh_degree: (request.mode == GaussianMode::Color).then_some(0),
+                rendered_sh_degree: (request.mode == GaussianMode::Color).then_some(if full_sh {
+                    g.sh_degree()
+                } else {
+                    0
+                }),
                 exposure_ev: 0.,
                 backend: self.backend,
                 active_rows: count as u32,
@@ -442,4 +473,50 @@ pub(crate) fn prepare(
         }
     }
     Ok(rows)
+}
+
+// Orthographic rays have a single world-space camera-to-center direction.
+// Re-read unclamped DC and all planar coefficients, including higher bands
+// that differ between otherwise identical consecutive preparation keys.
+fn shade_orthographic(g: &Gaussians, camera: Camera, rows: &mut [Splat]) -> Result<(), Failure> {
+    if !matches!(camera.projection, crate::Projection::Orthographic { .. }) {
+        return Err(Failure::InvalidCamera("G04 requires orthographic rays"));
+    }
+    let direction = camera.world_to_view.linear().cols.map(|c| -c[2]);
+    let basis = energon_domain::eval_sh_basis(direction)
+        .map_err(|_| Failure::InvalidCamera("invalid viewing direction"))?;
+    let columns = g.columns();
+    let stride = columns.sh_rest.len() / 3;
+    let mut output = rows.iter_mut();
+    let mut planes = columns
+        .sh_dc
+        .iter()
+        .chain(&columns.sh_rest)
+        .map(|c| c.chunks())
+        .collect::<Vec<_>>();
+    for page in 0..columns.opacity_logits.chunks().len() {
+        let data = planes
+            .iter_mut()
+            .map(|c| c.next().ok_or(energon_core::StorageError::OutOfBounds)?)
+            .collect::<Result<Vec<_>, _>>()?;
+        for row in g.active().iter_page(page)? {
+            let i = row as usize % energon_core::PAGE_LEN;
+            let splat = output.next().ok_or(Failure::Readback)?;
+            for channel in 0..3 {
+                let mut raw = f64::from(data[channel][i]) * basis[0];
+                let start = 3 + channel * stride;
+                for (coeff, weight) in data[start..start + stride].iter().zip(&basis[1..]) {
+                    raw += f64::from(coeff[i]) * weight;
+                }
+                if !raw.is_finite() {
+                    return Err(Failure::InvalidGaussian(format!("row {row}: invalid SH")));
+                }
+                splat[3][channel] = (0.5 + raw).clamp(0., 1.) as f32;
+            }
+        }
+    }
+    if output.next().is_some() {
+        return Err(Failure::Readback);
+    }
+    Ok(())
 }
