@@ -7,8 +7,9 @@ use crate::{
     coord::{dot3, normalize3},
     gaussian_ply::GaussianImport,
     mesh::frame::{affine_difference, length},
-    parse_ply_header, read_gaussian_ply_bytes, read_mesh_obj_bytes, read_mesh_ply_bytes,
-    write_gaussian_ply_document_bytes, write_mesh_obj_bytes, write_mesh_ply_bytes,
+    parse_ply_header, read_gaussian_ply_bytes, read_mesh_glb_bytes, read_mesh_obj_bytes,
+    read_mesh_ply_bytes, write_gaussian_ply_document_bytes, write_mesh_glb_bytes,
+    write_mesh_obj_bytes, write_mesh_ply_bytes,
 };
 use energon_core::{Handle, transaction::Root};
 use std::collections::HashMap;
@@ -16,6 +17,7 @@ use std::collections::HashMap;
 enum Expected<'a> {
     MeshPly(&'a Mesh),
     MeshObj(&'a Mesh),
+    MeshGlb(&'a Mesh),
     GaussianPly(&'a Gaussians, &'a GaussianImport),
 }
 
@@ -47,6 +49,10 @@ impl<'a> Manifest<'a> {
             (Object::Mesh(m), Format::MeshObj) => (
                 write_mesh_obj_bytes(m).map_err(unsupported)?,
                 Expected::MeshObj(m),
+            ),
+            (Object::Mesh(m), Format::MeshGlb) => (
+                write_mesh_glb_bytes(m).map_err(unsupported)?,
+                Expected::MeshGlb(m),
             ),
             (Object::Gaussians(g), Format::GaussianPly(source)) => {
                 let import = source.import_for(g).ok_or(Cause::BadArgs)?;
@@ -90,6 +96,16 @@ impl<'a> Manifest<'a> {
                 let live = read_mesh_obj_bytes(actual, mesh.source_transform())
                     .map_err(|_| Mismatch("OBJ"))?;
                 check_mesh(mesh, &live)?;
+            }
+            Expected::MeshGlb(mesh) => {
+                let live = read_mesh_glb_bytes(actual).map_err(|_| Mismatch("GLB"))?;
+                check_mesh_glb(mesh, &live)?;
+                if mesh.nodes() != live.nodes()
+                    || mesh.materials() != live.materials()
+                    || mesh.texture_bytes() != live.texture_bytes()
+                {
+                    return Err(Mismatch("GLB metadata"));
+                }
             }
             Expected::GaussianPly(g, import) => {
                 // No frame override: require the exported header to stand on its own.
@@ -213,6 +229,48 @@ fn check_mesh(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
                 {
                     return Err(Mismatch("UV or seam"));
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_mesh_glb(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
+    use Cause::Mismatch;
+    if src.faces().iter().count() != live.faces().iter().count()
+        || src.columns().uv_sets.len() != live.columns().uv_sets.len()
+        || src.columns().corner_normals.is_some() != live.columns().corner_normals.is_some()
+    {
+        return Err(Mismatch("GLB layout"));
+    }
+    let close = |a: f32, b: f32| (f64::from(a) - f64::from(b)).abs() <= 1e-6;
+    for (sf, lf) in src.faces().iter().zip(live.faces().iter()) {
+        if src.face_material(sf) != live.face_material(lf) {
+            return Err(Mismatch("GLB material partition"));
+        }
+        for i in 0..3 {
+            let sc = sf * 3 + i;
+            let lc = lf * 3 + i;
+            let sp = src.position(src.corner_vertex(sc)?)?;
+            let lp = live.position(live.corner_vertex(lc)?)?;
+            if sp.into_iter().zip(lp).any(|(a, b)| !close(a, b)) {
+                return Err(Mismatch("GLB position"));
+            }
+            if src.columns().uv_sets.is_empty() {
+                if live.corner_uv(0, lc).is_ok() {
+                    return Err(Mismatch("GLB UV layout"));
+                }
+            } else {
+                let su = src.corner_uv(0, sc)?;
+                let lu = live.corner_uv(0, lc)?;
+                if su.into_iter().zip(lu).any(|(a, b)| !close(a, b)) {
+                    return Err(Mismatch("GLB UV"));
+                }
+            }
+            match (src.corner_normal(sc)?, live.corner_normal(lc)?) {
+                (None, None) => {}
+                (Some(a), Some(b)) if a.into_iter().zip(b).all(|(x, y)| close(x, y)) => {}
+                _ => return Err(Mismatch("GLB normal")),
             }
         }
     }

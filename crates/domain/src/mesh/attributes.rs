@@ -103,6 +103,11 @@ impl Mesh {
         Ok(())
     }
 
+    pub(crate) fn set_nodes_from_glb(&mut self, nodes: MeshNodes) {
+        self.nodes = Some(Arc::new(nodes));
+        self.stamp.edit();
+    }
+
     pub fn nodes(&self) -> Option<&MeshNodes> {
         self.nodes.as_deref()
     }
@@ -152,6 +157,10 @@ impl Mesh {
 
     pub fn materials(&self) -> Option<&MaterialLibrary> {
         self.materials.as_deref()
+    }
+
+    pub fn texture_bytes(&self) -> Option<&[Vec<u8>]> {
+        self.texture_bytes.as_deref().map(Vec::as_slice)
     }
 
     pub fn face_material(&self, face: u32) -> Result<Option<u32>, StorageError> {

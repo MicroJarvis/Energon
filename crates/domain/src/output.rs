@@ -7,6 +7,7 @@ mod verify;
 
 use crate::{GaussianPlyDocument, SceneStore};
 use energon_core::Handle;
+use energon_core::StorageError;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Read, Write},
@@ -26,6 +27,7 @@ pub struct At {
 pub enum Format<'a> {
     MeshPly,
     MeshObj,
+    MeshGlb,
     /// Original import supplies the source frame and affine sidecar.
     /// Live rows and all editable values come from the pinned scene.
     GaussianPly(&'a GaussianPlyDocument),
@@ -82,6 +84,12 @@ impl Cause {
 impl From<io::Error> for Cause {
     fn from(error: io::Error) -> Self {
         Self::Io(error.kind())
+    }
+}
+
+impl From<StorageError> for Cause {
+    fn from(_: StorageError) -> Self {
+        Self::Mismatch("storage")
     }
 }
 

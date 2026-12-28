@@ -985,6 +985,8 @@ impl Dispatcher {
                 let mesh = if path.extension().and_then(|ext| ext.to_str()) == Some("obj") {
                     energon_domain::read_mesh_obj_bytes(&bytes, &SourceTransform::identity())
                         .map_err(|_| "bad_args")?
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some("glb") {
+                    energon_domain::read_mesh_glb_bytes(&bytes).map_err(|_| "bad_args")?
                 } else {
                     energon_domain::read_mesh_ply_bytes(&bytes, &SourceTransform::identity())
                         .map_err(|_| "bad_args")?
@@ -1149,6 +1151,11 @@ impl Dispatcher {
                 if path.extension().and_then(|e| e.to_str()) == Some("obj") =>
             {
                 Format::MeshObj
+            }
+            ("mesh-v1", Ok(Object::Mesh(_)))
+                if path.extension().and_then(|e| e.to_str()) == Some("glb") =>
+            {
+                Format::MeshGlb
             }
             ("mesh-v1", Ok(Object::Mesh(_))) => Format::MeshPly,
             ("gs-v1", Ok(Object::Gaussians(_))) => {
