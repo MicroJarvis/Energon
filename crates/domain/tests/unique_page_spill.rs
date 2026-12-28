@@ -526,6 +526,14 @@ fn cold_mesh_diagnostics_and_both_exporters_retain_page_errors() {
                 fs::write(&file, &original[..PAGE_BYTES - 1]).unwrap()
             }
             assert_eq!(diagnose(&mesh), Err(ContractError::Storage(error)));
+            assert!(matches!(
+                energon_domain::mesh_repair::repair_mesh(&mesh, Default::default()),
+                Err(Fault::Storage(e)) if e == error
+            ));
+            assert!(matches!(
+                energon_domain::mesh_clip::clip_box(&mesh, [-1.; 3], [0.5; 3]),
+                Err(Fault::Storage(e)) if e == error
+            ));
             assert!(
                 matches!(write_mesh_obj_bytes(&mesh),Err(MeshObjError::Storage(e)) if e==error)
             );

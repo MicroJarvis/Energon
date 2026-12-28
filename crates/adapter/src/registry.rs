@@ -6,7 +6,7 @@ pub const MAX_STEPS: usize = 64;
 pub const RATIO_PLACES: u32 = 18;
 pub const TOOLS: [&str; 4] = ["inspect", "eval", "tx", "output"];
 pub const MESH_HEALTH: &str = "mesh.health";
-pub const CAPABILITIES: [&str; 7] = [
+pub const CAPABILITIES: [&str; 8] = [
     "eval.output",
     "gs.floaters",
     "gs.crop_world_box",
@@ -14,6 +14,7 @@ pub const CAPABILITIES: [&str; 7] = [
     MESH_HEALTH,
     "mesh.clip_box",
     "obj-bundle-v1",
+    "mesh.repair",
 ];
 
 /// Read-only inspection topics do not add operations to the edit grammar.
@@ -163,6 +164,7 @@ commands! {
     MoveX, "move_x", Object, Mesh, "deform", true, [Distance];
     MoveSelectionX, "move_x", Selection, Mesh, "deform", true, [SelectionLiteral, Distance];
     ClipBox, "mesh.clip_box", Object, Mesh, "mesh.clip_box", true, [Point, Point];
+    Repair, "mesh.repair", Object, Mesh, "mesh.repair", true, [];
     CropWorldBox, "crop_world_box", Object, Gaussian, "gs", true, [Point, Point];
     SoftClip, "gs.soft_clip", Object, Gaussian, "gs", true, [Point, Point, NonnegativeGain, NonnegativeGain];
     Simplify, "mesh.simplify", Object, Mesh, "mesh.simplify", true, [PositiveU32];

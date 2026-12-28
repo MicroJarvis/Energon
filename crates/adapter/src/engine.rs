@@ -3,6 +3,7 @@
 //! loop and the MCP JSON-RPC loop call the same Dispatcher.
 mod mesh_clip;
 mod mesh_health;
+mod mesh_repair;
 
 use crate::{
     condition::{Evidence, Reading},
@@ -127,6 +128,7 @@ pub struct Dispatcher {
     views: BTreeMap<u64, u64>,
     receipts: HashMap<String, Receipt>,
     clip_maps: HashMap<String, String>,
+    repair_maps: HashMap<String, String>,
     next_selection: u64,
     controls: Arc<ControlRegistry>,
     budget_bytes: usize,
@@ -299,6 +301,7 @@ impl Dispatcher {
             views: BTreeMap::new(),
             receipts: HashMap::new(),
             clip_maps: HashMap::new(),
+            repair_maps: HashMap::new(),
             next_selection: 1,
             controls,
             budget_bytes,
@@ -439,6 +442,16 @@ impl Dispatcher {
                 None => mesh_clip::HELP.into(),
                 Some(key) => self
                     .clip_maps
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| error_receipt("bad_args", 1)),
+            };
+        }
+        if topic == Some("mesh.repair") {
+            return match id {
+                None => mesh_repair::HELP.into(),
+                Some(key) => self
+                    .repair_maps
                     .get(key)
                     .cloned()
                     .unwrap_or_else(|| error_receipt("bad_args", 1)),
@@ -600,6 +613,7 @@ impl Dispatcher {
         let mut skip = 0usize;
         let mut progress = Progress::default();
         let mut clips = mesh_clip::Receipts::default();
+        let mut repairs = mesh_repair::Receipts::default();
         let mut clamped = None;
         for (index, (step, target)) in plan.steps().iter().zip(effective).enumerate() {
             let step_number = index + 1;
@@ -914,6 +928,21 @@ impl Dispatcher {
                             }
                         }
                         Ok(())
+                    } else if step.command.op == Op::Repair {
+                        let report = editor.edit_mesh(|mesh| {
+                            energon_domain::mesh_repair::repair_mesh(
+                                mesh,
+                                energon_domain::mesh_repair::RepairOptions::default(),
+                            )
+                        })?;
+                        let draft = editor.mesh()?;
+                        progress.mesh_counts = Some((
+                            draft.vertices().count()? as u64,
+                            draft.faces().count()? as u64,
+                        ));
+                        progress.changed += report.changed_count() as u64;
+                        repairs.push(step_number, report);
+                        Ok(())
                     } else if let [A::Point(lo), A::Point(hi)] = step.args.as_slice() {
                         let report = editor.edit_mesh(|mesh| {
                             energon_domain::mesh_clip::clip_box(mesh, *lo, *hi)
@@ -1006,6 +1035,9 @@ impl Dispatcher {
         if let Some(map) = clips.mapping() {
             self.clip_maps.insert(key.into(), map);
         }
+        if let Some(map) = repairs.mapping() {
+            self.repair_maps.insert(key.into(), map);
+        }
         let Some(commit) = status.committed() else {
             if let Some(preview) = preview {
                 return preview;
@@ -1013,14 +1045,14 @@ impl Dispatcher {
             if output.is_some()
                 && let Status::Unchanged(reason) = status
             {
-                return clips.attach(format!(
+                return repairs.attach(clips.attach(format!(
                     r#"{{"ok":true,"scene":"unchanged","changed":0,"why":"{reason:?}"}}"#
-                ));
+                )));
             }
-            return clips.attach(self.status_body(status, 1));
+            return repairs.attach(clips.attach(self.status_body(status, 1)));
         };
         let Some(child) = output else {
-            let mut body = clips.attach(self.status_body(status, 1));
+            let mut body = repairs.attach(clips.attach(self.status_body(status, 1)));
             if let Some(count) = clamped {
                 body.insert_str(body.len() - 1, &format!(r#","clamped_red":{count}"#));
             }
@@ -1052,7 +1084,7 @@ impl Dispatcher {
                 verify: child.verify,
             },
         });
-        clips.attach(combine(self.status_body(status, 1), result))
+        repairs.attach(clips.attach(combine(self.status_body(status, 1), result)))
     }
 
     fn load_asset(
@@ -2066,6 +2098,7 @@ fn execute_real_step(
             Ok(())
         }
         Op::ClipBox
+        | Op::Repair
         | Op::CropWorldBox
         | Op::SoftClip
         | Op::Simplify

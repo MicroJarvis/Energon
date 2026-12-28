@@ -93,6 +93,7 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
         uv_ids: HashMap::new(),
         normal_ids: HashMap::new(),
         marked: mesh.marked.as_ref().map(|_| Column::default()),
+        repair_marked: mesh.repair_marked.as_ref().map(|_| Column::default()),
     };
     let mut intervals = topology::Intervals::default();
     let mut affected = vec![false; keep.len()];
@@ -139,19 +140,11 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
     })?;
     result.source = Arc::new(output.source);
     result.materials = mesh.materials.clone();
+    result.glb_resources = mesh.glb_resources.clone();
     result.nodes = mesh.nodes.clone();
     result.normals_edited = mesh.normals_edited;
-    result.marked = if let Some(marked) = output.marked {
-        let has_marks = marked
-            .chunks()
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .any(|bits| bits != 0);
-        has_marks.then_some(marked)
-    } else {
-        None
-    };
+    result.marked = nonempty_marks(output.marked)?;
+    result.repair_marked = nonempty_marks(output.repair_marked)?;
     for (i, active) in keep.into_iter().enumerate() {
         if !active {
             result.vertices.delete(i as u32)?;
@@ -160,6 +153,19 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
     topology::check_links(&result, &affected)?;
     output.report.vertices += output.report.new_vertices.len();
     Ok((Some(result), output.report))
+}
+
+fn nonempty_marks(marks: Option<Column<u32>>) -> Result<Option<Column<u32>>, Fault> {
+    if let Some(column) = &marks {
+        let mut any = false;
+        for chunk in column.chunks() {
+            any |= chunk?.into_iter().any(|bits| bits != 0);
+        }
+        if any {
+            return Ok(marks);
+        }
+    }
+    Ok(None)
 }
 
 // The values at *both source endpoints* matter, even if two edited
@@ -176,6 +182,7 @@ struct Builder<'a> {
     uv_ids: HashMap<AttributeKey<2>, u32>,
     normal_ids: HashMap<AttributeKey<3>, u32>,
     marked: Option<Column<u32>>,
+    repair_marked: Option<Column<u32>>,
 }
 
 fn append<const N: usize>(columns: &mut [Column<f32>; N], value: [f32; N]) -> Result<(), Fault> {
@@ -231,6 +238,14 @@ impl Builder<'_> {
                     }
                 }
             }
+            out.extend_from_slice(&[marks])?;
+        }
+        if let (Some(out), Some(src)) = (&mut self.repair_marked, &self.mesh.repair_marked) {
+            let marks = if tri.is_none() {
+                src.get(face as usize)?
+            } else {
+                0
+            };
             out.extend_from_slice(&[marks])?;
         }
         let src = self.mesh.columns();

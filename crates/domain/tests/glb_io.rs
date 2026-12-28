@@ -142,6 +142,24 @@ fn interleaved_attributes_and_shared_references_survive_edits() {
     }
 }
 #[test]
+fn repair_and_clip_retain_embedded_glb_resources() -> Result<(), energon_domain::Fault> {
+    use energon_domain::{mesh_clip::clip_box, mesh_repair::repair_mesh};
+
+    let mesh = read_mesh_glb_bytes(&samples::fixture("", "")).unwrap();
+    let (repaired, report) = repair_mesh(&mesh, Default::default())?;
+    assert_eq!(report.removed_duplicate_faces.len(), 2);
+    let repaired = repaired.expect("duplicate triangles must be removed");
+    let (clipped, _) = clip_box(&repaired, [2., 20., 40.], [5., 25., 44.])?;
+    let clipped = clipped.expect("box must cut the triangle");
+    for edited in [&repaired, &clipped] {
+        assert_eq!(edited.texture_bytes(), mesh.texture_bytes());
+        assert_eq!(edited.materials(), mesh.materials());
+        assert_eq!(edited.nodes(), mesh.nodes());
+    }
+    Ok(())
+}
+
+#[test]
 fn reflected_node_swaps_whole_corners_once() {
     let input = samples::fixture("[2,3,4]", "[-2,3,4]");
     let mesh = read_mesh_glb_bytes(&input).unwrap();
