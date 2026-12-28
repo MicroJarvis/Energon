@@ -6,6 +6,7 @@ use super::{Bounds, EDGES, Face, Node, build};
 use crate::{ContractError, Mesh};
 use std::{array::from_fn, cmp::Ordering};
 
+mod exact;
 mod ray;
 pub mod texels;
 
@@ -170,51 +171,58 @@ impl Surface {
     }
 
     // Visit the nearer subtree first, retaining equal lower bounds for ties.
-    fn visit<'a>(
-        &'a self,
-        i: usize,
-        query: &Query,
-        best: &mut Option<Hit<'a>>,
-        ties: &mut Vec<Hit<'a>>,
-    ) {
+    fn visit<'a>(&'a self, i: usize, search: &mut impl Search<'a>) {
         let node = &self.nodes[i];
         if i + 1 == node.skip {
             for target in &self.faces[node.start..node.end] {
-                if let Some(hit) = query.hit(target) {
-                    if let Some(old) = best {
-                        if hit.distance > old.distance {
-                            continue;
-                        }
-                        if hit.distance == old.distance {
-                            if hit.compare(old).is_lt() {
-                                ties.push(std::mem::replace(old, hit));
-                            } else {
-                                ties.push(hit);
-                            }
-                            continue;
-                        }
-                    }
-                    ties.clear();
-                    *best = Some(hit);
-                }
+                search.consider(target);
             }
             return;
         }
         let left = i + 1;
         let right = self.nodes[left].skip;
-        let child = |j: usize| (query.lower(self.nodes[j].bounds), j);
+        let child = |j: usize| (search.lower(self.nodes[j].bounds), j);
         let mut children = [child(left), child(right)];
         if children[1].0 < children[0].0 {
             children.swap(0, 1);
         }
         for (lower, j) in children {
-            if lower.is_finite()
-                && best
-                    .as_ref()
-                    .is_none_or(|b| lower <= b.distance * (1. + 64. * f64::EPSILON))
-            {
-                self.visit(j, query, best, ties);
+            if lower <= search.limit() {
+                self.visit(j, search);
             }
+        }
+    }
+}
+
+// R5 only needs one witness. Chart correspondence needs every possible
+// minimizer, so it uses certified bounds in the same traversal.
+trait Search<'a> {
+    fn lower(&self, bounds: Bounds) -> f64;
+    fn limit(&self) -> f64;
+    fn consider(&mut self, target: &'a Face);
+}
+
+struct Nearest<'a> {
+    query: Query,
+    best: Option<Hit<'a>>,
+}
+impl<'a> Search<'a> for Nearest<'a> {
+    fn lower(&self, bounds: Bounds) -> f64 {
+        self.query.lower(bounds)
+    }
+    fn limit(&self) -> f64 {
+        self.best
+            .as_ref()
+            .map_or(f64::INFINITY, |b| b.distance * (1. + 64. * f64::EPSILON))
+    }
+    fn consider(&mut self, target: &'a Face) {
+        let hit = self.query.hit(target);
+        if self
+            .best
+            .as_ref()
+            .is_none_or(|old| hit.compare(old).is_lt())
+        {
+            self.best = Some(hit);
         }
     }
 }
@@ -281,7 +289,7 @@ impl Query {
         length(from_fn(|i| self.p[i] - self.p[i].clamp(lo[i], hi[i])))
     }
 
-    fn hit<'a>(&self, face: &'a Face) -> Option<Hit<'a>> {
+    fn hit<'a>(&self, face: &'a Face) -> Hit<'a> {
         let [a, b, c] = face.xyz();
         let normal = face.normal();
         let signed = dot(sub(self.p, a), normal);
@@ -307,11 +315,11 @@ impl Query {
                 }
             }
         }
-        Some(Hit {
+        Hit {
             face,
             point,
             distance: length(sub(point, self.p)),
-        })
+        }
     }
 }
 
@@ -477,7 +485,6 @@ fn directed(
     let start = values.len();
     let offset = sub(from.origin, to.origin);
     let mut maximum: Option<(&Face, Hit)> = None;
-    let mut ties = Vec::new();
     if !to.nodes.is_empty() {
         for source in &from.faces {
             let query = Query {
@@ -491,9 +498,9 @@ fn directed(
                     index: None,
                 });
             }
-            let mut best = None;
-            to.visit(0, &query, &mut best, &mut ties);
-            if let Some(hit) = best {
+            let mut nearest = Nearest { query, best: None };
+            to.visit(0, &mut nearest);
+            if let Some(hit) = nearest.best {
                 values.push(hit.distance);
                 if maximum.as_ref().is_none_or(|(old, h)| {
                     h.distance

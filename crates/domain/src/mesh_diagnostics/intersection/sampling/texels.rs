@@ -1,5 +1,6 @@
 //! Sampled UV displacement on the same material and chart. Source centroids,
 //! closest points and distribution match R5. This is never a strict bound.
+mod nearest;
 use super::*;
 use crate::mesh_diagnostics::HalfEdge;
 use std::collections::HashMap;
@@ -168,20 +169,6 @@ fn weights(hit: &Hit<'_>) -> V {
         |a, b| dot(normal, cross(sub(a, hit.point), sub(b, hit.point))) / dot(normal, normal);
     [area(b, c), area(c, a), area(a, b)]
 }
-// Sharing the projected edge or vertex gives one geometric site. Interior
-// overlaps cannot use that proof, even if the coordinates coincide.
-fn same_site(a: &Hit<'_>, b: &Hit<'_>) -> bool {
-    if a.point != b.point {
-        return false;
-    }
-    [(a, b), (b, a)].iter().all(|(x, y)| {
-        x.face
-            .ids
-            .into_iter()
-            .zip(weights(x))
-            .all(|(v, w)| w.abs() <= 64. * f64::EPSILON || y.face.ids.contains(&v))
-    })
-}
 fn summarize(
     live: usize,
     ambiguous: usize,
@@ -212,7 +199,7 @@ fn observe(
     let mut maximum: Option<Sample> = None;
     let mut ambiguous = 0;
     let mut tied = 0;
-    let mut ties = Vec::new();
+    let mut candidates = Vec::new();
     for f in &a.surface.faces {
         let Some(i) = a.island[f.row as usize] else {
             continue;
@@ -228,37 +215,32 @@ fn observe(
             ambiguous += 1;
             continue;
         }
-        let query = Query {
-            p: add(f.center(), sub(a.surface.origin, b.surface.origin)),
-        };
-        if !query.p.into_iter().all(|x| x.abs() <= 1e150) {
-            continue;
-        }
-        let mut best = None;
-        b.surface.visit(0, &query, &mut best, &mut ties);
-        let Some(hit) = best else {
+        nearest::collect(f, &b.surface, &mut candidates);
+        let Some((first, ties)) = candidates.split_first() else {
             continue;
         };
-        let matches = |h: &Hit<'_>| b.island[h.face.row as usize] == Some(j);
-        let compatible = |h: &Hit<'_>| {
-            let adjacent = h
+        let query = Query { p: f.center() };
+        let mut worst = query.hit(first.face);
+        let matches = |face: &Face| b.island[face.row as usize] == Some(j);
+        let compatible = |other: &nearest::Candidate<'_>| {
+            let adjacent = other
                 .face
                 .ids
                 .iter()
-                .filter(|v| hit.face.ids.contains(v))
+                .filter(|v| first.face.ids.contains(v))
                 .count()
                 == 2;
             // R4 distinguishes legal shared simplices from overlapping
             // interiors without a tolerance on reconstructed coordinates.
-            matches(h)
-                && (adjacent || same_site(h, &hit))
-                && !super::super::intersects(h.face, hit.face)
+            matches(other.face)
+                && (adjacent || other.site == first.site)
+                && !super::super::intersects(other.face, first.face)
         };
-        if !ties.is_empty() && (!matches(&hit) || !ties.iter().all(compatible)) {
+        if !ties.is_empty() && (!matches(first.face) || !ties.iter().all(compatible)) {
             ambiguous += 1;
             continue;
         }
-        if !matches(&hit) {
+        if !matches(first.face) {
             continue;
         }
         let x = a.interpolate(f, [1. / 3.; 3])?;
@@ -270,12 +252,12 @@ fn observe(
         };
         // Never pick the best UV. Bound a multi-valued projection on an
         // adjacent pair conservatively, preserving one vote per source face.
-        let mut worst = &hit;
-        let (mut error, mut y) = displacement(worst)?;
+        let (mut error, mut y) = displacement(&worst)?;
         let mut multiple = false;
-        for h in &ties {
-            multiple |= !same_site(h, &hit);
-            let (delta, uv) = displacement(h)?;
+        for other in ties {
+            multiple |= other.site != first.site;
+            let h = query.hit(other.face);
+            let (delta, uv) = displacement(&h)?;
             if delta > error {
                 worst = h;
                 error = delta;
@@ -312,7 +294,12 @@ pub fn compare(before: &Mesh, after: &Mesh, texture: Texture) -> Result<Report> 
     Mesh::verify_inputs(&[before, after])?;
     let mut a = Charts::read(before, texture)?;
     let mut b = Charts::read(after, texture)?;
-    if before.materials() == after.materials() && before.glb_resources == after.glb_resources {
+    // The supported edits preserve the local frame. Do not feed an
+    // unproved binary64 translation into binary32 predicates.
+    if a.surface.origin == b.surface.origin
+        && before.materials() == after.materials()
+        && before.glb_resources == after.glb_resources
+    {
         for row in after.faces().iter()? {
             let Some(parent) = after.face_parent(before, row) else {
                 continue;

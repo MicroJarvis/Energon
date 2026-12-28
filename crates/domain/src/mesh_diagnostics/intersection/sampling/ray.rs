@@ -1,8 +1,8 @@
 //! First positive material exit. Keep the exact ray (S + t D) / 3
 //! through the centroid, D the unnormalised inward normal. A rounded
 //! intersection point is never used for containment or event ordering.
-mod exact;
-use self::exact::{Exact, Vector, cross, diff, dot};
+
+use super::exact::{Exact, Vector, cross, diff, dot};
 use super::{Bounds, EDGES, Face, Hit, Ordering, Shell, Surface, V, clean, from_fn, length, unit};
 
 struct Parameter {
