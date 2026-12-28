@@ -49,7 +49,9 @@ impl PostCommit {
 
 fn profile(verify: &str, kinds: &[Kind]) -> Check<()> {
     match (verify, kinds) {
-        ("mesh-v1", [Kind::Mesh]) | ("gs-v1" | "gs-spz-v1", [Kind::Gaussian]) => Ok(()),
+        ("mesh-v1" | "obj-bundle-v1", [Kind::Mesh]) | ("gs-v1" | "gs-spz-v1", [Kind::Gaussian]) => {
+            Ok(())
+        }
         _ => Err(BadArgs),
     }
 }
