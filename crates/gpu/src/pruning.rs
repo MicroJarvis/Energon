@@ -13,6 +13,7 @@ use energon_domain::{
     Fault, Gaussians, Object, Options, Outcome, Scene, SceneStore, SpzError, Step, StorageError,
     read_spz_bytes, write_spz_bytes,
 };
+use std::num::NonZeroUsize;
 
 const SIDE: usize = 768;
 
@@ -156,20 +157,28 @@ fn frame(
     Ok(image)
 }
 
+// total_cmp distinguishes the two signs of zero. Normalize only the sort
+// key so numerically equal positions fall through to the physical row ID.
+fn spatial_key(center: [f32; 3]) -> [f32; 3] {
+    center.map(|x| if x == 0. { 0. } else { x })
+}
+
 // Avoid stripping a whole surface patch seen edge-on by the statistics
 // cameras. Median splits keep nearby centers in blocks of ten. The last
 // block can be shorter. Row IDs break all spatial and contribution ties.
-fn partition(points: &mut [([f32; 3], usize)], axis: usize) {
+fn partition(points: &mut [([f32; 3], usize)], axis: usize, scores: &[GaussianImportance]) {
     if points.len() <= 10 {
         return;
     }
     let middle = points.len().div_ceil(10) / 2 * 10;
     points.select_nth_unstable_by(middle, |a, b| {
-        a.0[axis].total_cmp(&b.0[axis]).then(a.1.cmp(&b.1))
+        a.0[axis]
+            .total_cmp(&b.0[axis])
+            .then_with(|| scores[a.1].row.cmp(&scores[b.1].row))
     });
     let (left, right) = points.split_at_mut(middle);
-    partition(left, (axis + 1) % 3);
-    partition(right, (axis + 1) % 3);
+    partition(left, (axis + 1) % 3, scores);
+    partition(right, (axis + 1) % 3, scores);
 }
 
 fn shortlist(
@@ -179,9 +188,9 @@ fn shortlist(
     let mut points = scores
         .iter()
         .enumerate()
-        .map(|(i, v)| Ok((source.center(v.row)?, i)))
+        .map(|(i, v)| Ok((spatial_key(source.center(v.row)?), i)))
         .collect::<Result<Vec<_>, StorageError>>()?;
-    partition(&mut points, 0);
+    partition(&mut points, 0, scores);
     let rank = |i: usize, j: usize| {
         scores[i]
             .score
@@ -197,28 +206,28 @@ fn shortlist(
     Ok(chosen)
 }
 
+fn batch_limit(original: usize) -> Result<NonZeroUsize, PruneError> {
+    NonZeroUsize::new(original / 10).ok_or(PruneError::Count {
+        original,
+        retained: original,
+    })
+}
+
 fn candidate(
     gpu: &Headless,
     source: &Gaussians,
     statistical: &[ImportanceView],
+    limit: NonZeroUsize,
 ) -> Result<(Gaussians, Vec<u32>, Vec<BatchCheck>), PruneError> {
     // Keep holdout poses out of scoring, scheduling and batch acceptance.
     let train = ImportanceCameraSet::new(statistical.to_vec(), Vec::new())?;
     let ranked = compute_importance(source, &train)?.gaussians;
-    let n = ranked.len();
-    let target = n.div_ceil(5);
-    if target >= n {
-        return Err(PruneError::Count {
-            original: n,
-            retained: n,
-        });
-    }
     let chosen = shortlist(source, &ranked)?;
     let mut g = source.clone();
-    let mut removed = Vec::with_capacity(target);
+    let mut removed = Vec::with_capacity(chosen.len());
     let mut batches = Vec::new();
     let mut lost = [0.; 8];
-    for batch in chosen.chunks(n.div_ceil(10)) {
+    for batch in chosen.chunks(limit.get()) {
         for &index in batch {
             let item = &ranked[index];
             if !g.delete(item.row)? {
@@ -309,12 +318,13 @@ pub fn prune_g04_with_frames(
     }
     source.verify_pages()?;
     let original_count = source.active_count()?;
+    let limit = batch_limit(original_count)?;
     let gpu = Headless::open().map_err(ImportanceError::Renderer)?;
-    let (pruned, rows, batches) = candidate(&gpu, source, cameras.train())?;
+    let (pruned, rows, batches) = candidate(&gpu, source, cameras.train(), limit)?;
     let retained_count = pruned.active_count()?;
     if retained_count == 0
         || original_count.checked_sub(retained_count) != Some(rows.len())
-        || rows.len() < original_count.div_ceil(5)
+        || rows.len() != original_count.div_ceil(5)
     {
         return Err(PruneError::Count {
             original: original_count,
@@ -385,6 +395,36 @@ mod tests {
     use energon_domain::GaussianColumns;
 
     #[test]
+    fn batch_capacity_rounds_down_from_original_count() -> Result<(), PruneError> {
+        for n in 0..10 {
+            assert!(
+                matches!(batch_limit(n), Err(PruneError::Count { original, retained })
+                if original == n && retained == n)
+            );
+        }
+        for (n, limit) in [
+            (10, 1),
+            (11, 1),
+            (19, 1),
+            (20, 2),
+            (21, 2),
+            (99, 9),
+            (100, 10),
+        ] {
+            assert_eq!(batch_limit(n)?.get(), limit);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spatial_keys_only_change_negative_zero_on_every_axis() {
+        assert_eq!(spatial_key([-0., 0., -0.]).map(f32::to_bits), [0; 3]);
+        assert_eq!(spatial_key([0., -0., 0.]).map(f32::to_bits), [0; 3]);
+        let nonzero = [f32::MIN, -f32::from_bits(1), f32::MAX];
+        assert_eq!(spatial_key(nonzero), nonzero);
+    }
+
+    #[test]
     fn both_thresholds_are_inclusive_and_checked_in_order() {
         let mut q = Quality {
             psnr_db: 32.,
@@ -423,6 +463,8 @@ mod tests {
             })
             .collect();
         scores[19].score = 0.;
+        // Spatial ties must use row IDs even if scores arrive out of order.
+        scores.rotate_left(3);
         let chosen = shortlist(&g, &scores).map_err(|e| format!("{e:?}"))?;
         assert_eq!(
             chosen.iter().map(|&i| scores[i].row).collect::<Vec<_>>(),

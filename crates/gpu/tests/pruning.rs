@@ -2,10 +2,11 @@
 use energon_core::{Column, Handle, StorageError};
 use energon_domain::{
     Fault, FrameMetadata, GaussianColumns, GaussianPlyImportOptions, Gaussians, Metadata, Object,
-    Options, Scene, SceneStore, Step, read_gaussian_ply_path, read_spz_path, write_spz_bytes,
+    Options, Scene, SceneStore, Step, read_gaussian_ply_bytes, read_gaussian_ply_path,
+    read_spz_path, write_spz_bytes,
 };
 use energon_gpu::{
-    ImportanceCameraSet,
+    ImportanceCameraSet, compute_importance,
     pruning::{PruneError, prune_g04, prune_g04_with_frames, reference_cameras},
 };
 use std::{
@@ -39,13 +40,10 @@ fn count(s: &SceneStore, id: Handle) -> Result<usize, String> {
         .ok_or_else(|| "missing object".into())
 }
 
-// A textured, corrugated Fibonacci shell. Exactly three of every seven
-// unique splats have a byte-for-byte duplicate, interleaved in the PLY.
-fn generate(path: &Path) -> std::io::Result<()> {
-    let mut out = BufWriter::new(fs::File::create(path)?);
+fn write_header(out: &mut impl Write, rows: usize) -> std::io::Result<()> {
     writeln!(
         out,
-        "ply\nformat binary_little_endian 1.0\nelement vertex 1000000"
+        "ply\nformat binary_little_endian 1.0\nelement vertex {rows}"
     )?;
     for field in ["x", "y", "z"] {
         writeln!(out, "property float {field}")?;
@@ -65,7 +63,14 @@ fn generate(path: &Path) -> std::io::Result<()> {
             }
         }
     }
-    writeln!(out, "end_header")?;
+    writeln!(out, "end_header")
+}
+
+// A textured, corrugated Fibonacci shell. Exactly three of every seven
+// unique splats have a byte-for-byte duplicate, interleaved in the PLY.
+fn generate(path: &Path) -> std::io::Result<()> {
+    let mut out = BufWriter::new(fs::File::create(path)?);
+    write_header(&mut out, 1_000_000)?;
     for i in 0..700_000 {
         let z = 1. - (2. * i as f64 + 1.) / 700_000.;
         let t = i as f64 * 2.399963229728653;
@@ -262,6 +267,105 @@ fn cloud(n: usize) -> Result<Gaussians, String> {
         },
     )
     .map_err(debug)
+}
+
+#[test]
+fn small_batch_rejects_nine_active_rows_without_touching_history() -> Result<(), String> {
+    let cameras = reference_cameras().map_err(debug)?;
+    for n in [9, 11] {
+        let mut g = cloud(n)?;
+        for row in 9..n {
+            g.delete(row as u32).map_err(debug)?;
+        }
+        let (s, id) = store(g)?;
+        rename(&s, id)?;
+        s.undo(s.snapshot().tx_id()).map_err(debug)?;
+        let root = s.snapshot();
+        let usage = s.usage();
+        let mut visited = 0;
+        let result = prune_g04_with_frames(&s, id, 3596, &cameras, |_, _, _, _| visited += 1);
+        assert!(
+            matches!(
+                result,
+                Err(PruneError::Count {
+                    original: 9,
+                    retained: 9
+                })
+            ),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(visited, 0);
+        assert!(Arc::ptr_eq(&root, &s.snapshot()));
+        assert_eq!((root.undo_len(), root.redo_len()), (0, 1));
+        assert_eq!(s.usage(), usage);
+        assert_eq!(count(&s, id)?, 9);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Metal or Vulkan"]
+fn small_batch_caps_eleven_at_one_row_per_check() -> Result<(), String> {
+    let (s, id) = store(cloud(11)?)?;
+    let cameras = reference_cameras().map_err(debug)?;
+    let result = prune_g04(&s, id, 4069, &cameras).map_err(debug)?;
+    assert_eq!(
+        result.batches.iter().map(|b| b.removed).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(count(&s, id)?, 8);
+    assert_eq!(result.holdouts.len(), 6);
+    assert_eq!(s.snapshot().undo_len(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Metal or Vulkan"]
+fn small_batch_signed_zero_preserves_colored_rows_and_spz() -> Result<(), String> {
+    let cameras = reference_cameras().map_err(debug)?;
+    let opts = GaussianPlyImportOptions::default().with_frame(FrameMetadata::canonical_world());
+    let mut outputs = Vec::new();
+    for signed in [false, true] {
+        let mut ply = Vec::new();
+        write_header(&mut ply, 20).map_err(debug)?;
+        for i in 0..20 {
+            let mut row = [0f32; 59];
+            let x = if signed && i % 2 == 1 { -0.0 } else { 0.0 };
+            row[..3].copy_from_slice(&[x, 0.4, 0.5]);
+            if matches!(i, 8 | 9) {
+                row[3] = 0.6;
+            }
+            row[51..56].copy_from_slice(&[4., -3., -3., -3., 1.]);
+            ply.extend_from_slice(row.map(f32::to_le_bytes).as_flattened());
+        }
+        let g = read_gaussian_ply_bytes(&ply, &opts)
+            .map_err(debug)?
+            .gaussians;
+        assert_eq!(g.center(1).map_err(debug)?[0].is_sign_negative(), signed);
+        let scores = compute_importance(&g, &cameras)
+            .map_err(debug)?
+            .gaussians
+            .iter()
+            .map(|v| (v.row, v.score.to_bits()))
+            .collect::<Vec<_>>();
+        let (s, id) = store(g)?;
+        let result = prune_g04(&s, id, ply.len() as u64, &cameras).map_err(debug)?;
+        let root = s.snapshot();
+        let Object::Gaussians(committed) = root.state().objects().get(id).map_err(debug)? else {
+            return Err("missing Gaussian object".into());
+        };
+        let kept = committed
+            .active()
+            .iter()
+            .map_err(debug)?
+            .collect::<Vec<_>>();
+        let removed = (0..20).filter(|i| !kept.contains(i)).collect::<Vec<_>>();
+        assert_eq!(removed, [8, 9, 18, 19]);
+        outputs.push((scores, kept, result.spz));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    Ok(())
 }
 
 #[test]
