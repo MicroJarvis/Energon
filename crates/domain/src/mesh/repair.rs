@@ -3,7 +3,7 @@
 use super::MeshSource;
 use super::{Mesh, MeshColumns, frame};
 use crate::{Fault, mesh_diagnostics, row_count};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -369,11 +369,25 @@ pub fn repair_mesh(
     {
         return Err(Fault::AssertFailed);
     }
+    let originals: BTreeMap<u32, Face> = faces.iter().map(|face| (face.id, *face)).collect();
+    let mut source_outputs = BTreeMap::<u32, BTreeSet<u32>>::new();
+    for output in &resolved_faces {
+        let original = originals.get(&output.id).ok_or(Fault::InvalidField)?;
+        for local in 0..3 {
+            source_outputs
+                .entry(original.tri[local])
+                .or_default()
+                .insert(output.tri[local]);
+        }
+    }
     let mut removed_vertices = Vec::new();
     let mut vertex_maps = Vec::with_capacity(vertex_count);
     for source in 0..vertex_count as u32 {
         let root = vertex_union.root_const(source);
-        let outputs = fan_outputs.get(&root).cloned().unwrap_or_default();
+        let outputs: Vec<u32> = source_outputs
+            .get(&source)
+            .map(|values| values.iter().copied().collect())
+            .unwrap_or_default();
         let disposition = if outputs.is_empty() {
             if source_vertices.contains(&source) {
                 removed_vertices.push(source);
@@ -493,8 +507,11 @@ fn candidates(mesh: &Mesh, tolerance: f64) -> Result<Vec<(u32, u32, f64)>, Fault
     if tolerance == 0.0 {
         let mut exact = BTreeMap::<[u32; 3], Vec<u32>>::new();
         for &id in &vertices {
+            let position = mesh
+                .position(id)?
+                .map(|value| if value == 0.0 { 0.0 } else { value });
             exact
-                .entry(mesh.position(id)?.map(f32::to_bits))
+                .entry(position.map(f32::to_bits))
                 .or_default()
                 .push(id);
         }
@@ -720,7 +737,9 @@ fn split_fans(mesh: &Mesh, faces: &[Face]) -> Result<(CornerFans, FanOutputs), F
             .unwrap_or(0),
     );
     let mut edges = BTreeMap::<[u32; 2], Vec<EdgeIncidence>>::new();
+    let mut by_id = BTreeMap::<u32, Face>::new();
     for f in faces {
+        by_id.insert(f.id, *f);
         for l in 0..3 {
             let from = f.tri[l];
             let to = f.tri[(l + 1) % 3];
@@ -735,20 +754,59 @@ fn split_fans(mesh: &Mesh, faces: &[Face]) -> Result<(CornerFans, FanOutputs), F
                 });
         }
     }
+
+    // Ordinary manifold links define the shell sectors that must stay
+    // together when one edge has three or more incidences. The current
+    // non-manifold edge is omitted from this graph so its own pairing cannot
+    // be decided by row order.
+    let mut manifold_links = BTreeMap::<u32, BTreeSet<u32>>::new();
+    for inc in edges.values() {
+        if inc.len() != 2 || inc[0].from != inc[1].to || inc[0].to != inc[1].from {
+            continue;
+        }
+        let a = inc[0].face;
+        let b = inc[1].face;
+        manifold_links.entry(a).or_default().insert(b);
+        manifold_links.entry(b).or_default().insert(a);
+        let ac0 = a * 3 + inc[0].local as u32;
+        let ac1 = a * 3 + ((inc[0].local + 1) % 3) as u32;
+        let bc0 = b * 3 + inc[1].local as u32;
+        let bc1 = b * 3 + ((inc[1].local + 1) % 3) as u32;
+        cu.join(ac0, bc1);
+        cu.join(ac1, bc0);
+    }
+
+    let mut components = BTreeMap::<u32, u32>::new();
+    let mut next_component = 0;
+    for &face in by_id.keys() {
+        if components.contains_key(&face) {
+            continue;
+        }
+        let mut stack = vec![face];
+        components.insert(face, next_component);
+        while let Some(current) = stack.pop() {
+            if let Some(neighbors) = manifold_links.get(&current) {
+                for &neighbor in neighbors {
+                    if components.insert(neighbor, next_component).is_none() {
+                        stack.push(neighbor);
+                    }
+                }
+            }
+        }
+        next_component += 1;
+    }
+
     for inc in edges.values_mut() {
+        if inc.len() <= 2 {
+            continue;
+        }
         inc.sort_unstable_by_key(|e| (e.face, e.local));
         let mut opts = Vec::new();
         for i in 0..inc.len() {
             for j in i + 1..inc.len() {
                 if inc[i].from == inc[j].to && inc[i].to == inc[j].from {
-                    let a = faces
-                        .iter()
-                        .find(|f| f.id == inc[i].face)
-                        .ok_or(Fault::InvalidField)?;
-                    let b = faces
-                        .iter()
-                        .find(|f| f.id == inc[j].face)
-                        .ok_or(Fault::InvalidField)?;
+                    let a = by_id.get(&inc[i].face).ok_or(Fault::InvalidField)?;
+                    let b = by_id.get(&inc[j].face).ok_or(Fault::InvalidField)?;
                     let na = face_normal(mesh, a.tri)?;
                     let nb = face_normal(mesh, b.tri)?;
                     let den = norm(na) * norm(nb);
@@ -757,19 +815,21 @@ fn split_fans(mesh: &Mesh, faces: &[Face]) -> Result<(CornerFans, FanOutputs), F
                     } else {
                         (na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2]).abs() / den
                     };
-                    opts.push((score, inc[i], inc[j]));
+                    let same_sector = components.get(&inc[i].face) == components.get(&inc[j].face);
+                    opts.push((!same_sector, score, inc[i], inc[j]));
                 }
             }
         }
         opts.sort_unstable_by(|a, b| {
-            b.0.total_cmp(&a.0)
-                .then_with(|| a.1.face.cmp(&b.1.face))
-                .then_with(|| a.1.local.cmp(&b.1.local))
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.total_cmp(&a.1))
                 .then_with(|| a.2.face.cmp(&b.2.face))
                 .then_with(|| a.2.local.cmp(&b.2.local))
+                .then_with(|| a.3.face.cmp(&b.3.face))
+                .then_with(|| a.3.local.cmp(&b.3.local))
         });
         let mut paired = HashSet::new();
-        for (_, a, b) in opts {
+        for (_, _, a, b) in opts {
             if paired.contains(&(a.face, a.local)) || paired.contains(&(b.face, b.local)) {
                 continue;
             }

@@ -1,7 +1,7 @@
 use energon_core::Column;
 use energon_domain::{
-    Mesh, MeshColumns,
-    mesh_repair::{RepairOptions, repair_mesh},
+    Mesh, MeshColumns, mesh_diagnostics,
+    mesh_repair::{RepairOptions, VertexDisposition, repair_mesh},
 };
 
 fn mesh(positions: &[[f32; 3]], corners: &[u32]) -> Mesh {
@@ -348,4 +348,164 @@ fn split_outputs_and_ids_are_deterministic() {
     let (second, second_report) = repair_mesh(&first, RepairOptions::default()).unwrap();
     assert!(second.is_none());
     assert!(!second_report.changed);
+}
+
+fn assert_split_shape(
+    positions: &[[f32; 3]],
+    corners: &[u32],
+    vertices: usize,
+    boundary_edges: usize,
+    boundary_loops: usize,
+) {
+    let source = mesh(positions, corners);
+    let (repaired, report) = repair_mesh(
+        &source,
+        RepairOptions {
+            weld: false,
+            weld_tolerance: None,
+        },
+    )
+    .unwrap();
+    let repaired = repaired.expect("non-manifold input must split");
+    let diagnostic = mesh_diagnostics::diagnose(&repaired).unwrap();
+    assert_eq!(repaired.faces().iter().count(), corners.len() / 3);
+    assert_eq!(repaired.vertices().iter().count(), vertices);
+    assert_eq!(diagnostic.boundary_edges, boundary_edges);
+    assert_eq!(
+        diagnostic.boundary_loops,
+        mesh_diagnostics::Metric::Measured(boundary_loops)
+    );
+    assert_eq!(diagnostic.non_manifold_edges, 0);
+    assert!(diagnostic.non_manifold_vertices.is_empty());
+    assert_eq!(diagnostic.degenerate_faces, Vec::<u32>::new());
+    assert!(report.changed);
+}
+
+#[test]
+fn non_manifold_edge_pairing_prefers_connected_shell_sectors() {
+    let positions = [
+        [0., 0., 0.],
+        [1., 0., 0.],
+        [0., 1., 0.],
+        [0., 0., 1.],
+        [0., -1., 0.],
+    ];
+    assert_split_shape(
+        &positions,
+        &[0, 1, 2, 1, 0, 3, 0, 1, 4, 0, 4, 3, 1, 3, 4],
+        7,
+        3,
+        1,
+    );
+}
+
+#[test]
+fn interleaved_and_reordered_closed_shells_remain_closed() {
+    let positions = [
+        [0., 0., 0.],
+        [1., 0., 0.],
+        [0., 1., 0.],
+        [0., 0., 1.],
+        [0., -1., 0.],
+        [0., 0., -1.],
+    ];
+    let interleaved = [
+        0, 2, 1, 0, 1, 5, 0, 1, 3, 0, 4, 1, 0, 3, 2, 1, 2, 3, 0, 5, 4, 1, 4, 5,
+    ];
+    assert_split_shape(&positions, &interleaved, 8, 0, 0);
+    let tet_sane = [
+        0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3, 0, 4, 1, 0, 1, 5, 0, 5, 4, 1, 4, 5,
+    ];
+    assert_split_shape(&positions, &tet_sane, 8, 0, 0);
+}
+
+#[test]
+fn coplanar_non_manifold_pairs_are_deterministic() {
+    let positions = [
+        [0., 0., 0.],
+        [1., 0., 0.],
+        [0., 1., 0.],
+        [0., -1., 0.],
+        [0., 0., 1.],
+        [0., 0., -1.],
+    ];
+    let source = mesh(&positions, &[0, 1, 2, 1, 0, 3, 0, 1, 4, 1, 0, 5]);
+    let (repaired, report) = repair_mesh(
+        &source,
+        RepairOptions {
+            weld: false,
+            weld_tolerance: None,
+        },
+    )
+    .unwrap();
+    let repaired = repaired.unwrap();
+    let diagnostic = mesh_diagnostics::diagnose(&repaired).unwrap();
+    assert_eq!(repaired.vertices().iter().count(), 8);
+    assert_eq!(diagnostic.boundary_edges, 8);
+    assert_eq!(
+        diagnostic.boundary_loops,
+        mesh_diagnostics::Metric::Measured(2)
+    );
+    assert_eq!(report.split_vertices, vec![0, 1]);
+    assert_eq!(repaired.triangle(2).unwrap(), [6, 7, 4]);
+    assert_eq!(repaired.triangle(3).unwrap(), [7, 6, 5]);
+}
+
+#[test]
+fn source_vertex_map_tracks_only_its_surviving_corners() {
+    let source = mesh(
+        &[
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [0., 0., 0.],
+            [0., -1., 0.],
+            [-1., 0., 0.],
+            [0., 0., -1.],
+            [2., 2., 2.],
+        ],
+        &[0, 1, 2, 0, 2, 1, 1, 3, 4, 3, 5, 6, 7, 7, 2],
+    );
+    let (repaired, report) = repair_mesh(&source, RepairOptions::default()).unwrap();
+    assert!(repaired.is_some());
+    let map = |source: u32| {
+        report
+            .vertices
+            .iter()
+            .find(|entry| entry.source == source)
+            .unwrap()
+            .disposition
+            .clone()
+    };
+    assert_eq!(map(0), VertexDisposition::Retained { output: 0 });
+    assert_eq!(
+        map(3),
+        VertexDisposition::Split {
+            outputs: vec![0, 8]
+        }
+    );
+}
+
+#[test]
+fn signed_zero_is_an_exact_zero_candidate() {
+    let source = mesh(
+        &[
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [-0., 0., 0.],
+            [0., -1., 0.],
+        ],
+        &[0, 1, 2, 1, 3, 4],
+    );
+    let (_, report) = repair_mesh(
+        &source,
+        RepairOptions {
+            weld: true,
+            weld_tolerance: Some(0.),
+        },
+    )
+    .unwrap();
+    assert_eq!(report.welds.len(), 1);
+    assert!(report.split_vertices.is_empty());
 }
