@@ -101,9 +101,9 @@ fn compare(
     let encoded_bytes = encoded.len();
     let decoded = read_spz_bytes(&encoded).map_err(|e| ImportanceError::Spz(e.to_string()))?;
     drop(encoded);
-    if (decoded.active_count(), decoded.sh_degree())
-        != (gaussians.active_count(), gaussians.sh_degree())
-    {
+    let decoded_count = decoded.active_count()?;
+    let source_count = gaussians.active_count()?;
+    if (decoded_count, decoded.sh_degree()) != (source_count, gaussians.sh_degree()) {
         return Err(ImportanceError::Spz("count or SH degree changed".into()));
     }
     let original = snapshot(gaussians.clone())?;

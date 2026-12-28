@@ -121,23 +121,33 @@ fn validate_image(frame: &GaussianFrame) -> usize {
     covered
 }
 
-fn foliage() -> energon_domain::Gaussians {
-    let root = PathBuf::from(env::var_os("ENERGON_M0_CORPUS_DIR").unwrap());
+fn foliage() -> Result<energon_domain::Gaussians, String> {
+    let root = PathBuf::from(
+        env::var_os("ENERGON_M0_CORPUS_DIR")
+            .ok_or_else(|| "ENERGON_M0_CORPUS_DIR is not set".to_owned())?,
+    );
     let g = read_gaussian_ply_path(
         &root.join("G01-1.ply"),
         &GaussianPlyImportOptions::default().with_frame(FrameMetadata::canonical_world()),
     )
-    .unwrap()
+    .map_err(|error| format!("{error:?}"))?
     .gaussians;
-    assert_eq!((g.active_count(), g.sh_degree()), (1_000_000, 3));
-    g
+    let active_count = g.active_count().map_err(|error| format!("{error:?}"))?;
+    if (active_count, g.sh_degree()) != (1_000_000, 3) {
+        return Err(format!(
+            "unexpected Gaussian shape ({active_count}, {})",
+            g.sh_degree()
+        ));
+    }
+    Ok(g)
 }
 
 #[test]
 #[ignore = "requires frozen G01-1 via ENERGON_M0_CORPUS_DIR"]
-fn full_scene_reduction_accounts_for_every_active_row() {
+fn full_scene_reduction_accounts_for_every_active_row() -> Result<(), String> {
     let set = proposal();
-    let report = compute_importance(&foliage(), &set).unwrap();
+    let g = foliage()?;
+    let report = compute_importance(&g, &set).map_err(|error| format!("{error:?}"))?;
     assert_eq!(report.gaussians.len(), 1_000_000);
     let mut mass = [0.; 8];
     for (i, row) in report.gaussians.iter().enumerate() {
@@ -156,12 +166,13 @@ fn full_scene_reduction_accounts_for_every_active_row() {
         println!("{} total contribution {total:.12}", view.id);
         assert!((0.1..=1.).contains(&(total / f64::from(SIDE * SIDE))));
     }
+    Ok(())
 }
 
 #[test]
 #[ignore = "requires frozen G01-1 via ENERGON_M0_CORPUS_DIR and hardware Metal or Vulkan"]
-fn pure_spz_v2_every_view_at_least_42_db() {
-    let g = foliage();
+fn pure_spz_v2_every_view_at_least_42_db() -> Result<(), String> {
+    let g = foliage()?;
     let manifest = proposal().to_json().unwrap();
     let set = ImportanceCameraSet::from_json(&manifest).unwrap();
     let evidence = env::var_os("ENERGON_L1_EVIDENCE_DIR").map(PathBuf::from);
@@ -203,7 +214,7 @@ fn pure_spz_v2_every_view_at_least_42_db() {
             }
         }
     })
-    .unwrap();
+    .map_err(|error| format!("{error:?}"))?;
     println!(
         "G01-1.ply SH3 1000000 SPZ v2 {} bytes, G3 Color/DC 768x768 0 EV linear background 0.125 inverse-sRGB8 RGB peak 1\n{table}",
         report.encoded_bytes
@@ -220,4 +231,5 @@ fn pure_spz_v2_every_view_at_least_42_db() {
         assert_eq!(view.id, expected.id);
         assert!(view.psnr_db >= 42., "{}: {} dB", view.id, view.psnr_db);
     }
+    Ok(())
 }

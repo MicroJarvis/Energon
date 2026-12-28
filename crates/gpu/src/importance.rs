@@ -198,6 +198,7 @@ pub enum ImportanceError {
     DuplicateViewId(String),
     DuplicatePose(String),
     UnresolvedFrame,
+    Storage(energon_domain::StorageError),
     Renderer(Failure),
     InvalidImage(String),
     InvalidCamera {
@@ -227,6 +228,7 @@ impl std::fmt::Display for ImportanceError {
             Self::DuplicateViewId(id) => write!(f, "duplicate camera view ID {id:?}"),
             Self::DuplicatePose(id) => write!(f, "duplicate camera pose {id:?}"),
             Self::UnresolvedFrame => write!(f, "unresolved Gaussian source frame"),
+            Self::Storage(error) => write!(f, "Gaussian storage: {error:?}"),
             Self::Renderer(error) => write!(f, "Gaussian renderer: {error:?}"),
             Self::InvalidImage(id) => write!(f, "empty or invalid image for {id:?}"),
             Self::InvalidCamera { set, index, detail } => {
@@ -247,6 +249,12 @@ impl std::fmt::Display for ImportanceError {
 
 impl std::error::Error for ImportanceError {}
 
+impl From<energon_domain::StorageError> for ImportanceError {
+    fn from(error: energon_domain::StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
 /// Accumulate deterministic transmittance-weighted contribution over statistical cameras.
 pub fn compute_multiview_importance(
     gaussians: &Gaussians,
@@ -263,7 +271,7 @@ pub fn compute_importance(
     validate_gaussians(gaussians)?;
     let mut values = gaussians
         .active()
-        .iter()
+        .iter()?
         .map(|row| GaussianImportance {
             row,
             score: 0.,
@@ -283,16 +291,14 @@ pub fn compute_importance(
 }
 
 fn validate_gaussians(gaussians: &Gaussians) -> Result<(), ImportanceError> {
-    if gaussians.active_count() == 0 {
+    if gaussians.active_count()? == 0 {
         return Err(ImportanceError::EmptyGaussianInput);
     }
     if gaussians.origin_shift().is_none() {
         return Err(ImportanceError::UnresolvedFrame);
     }
-    for row in gaussians.active().iter() {
-        let (point, shift) = gaussians
-            .world_parts(row)
-            .map_err(|error| invalid_row(row, format!("center: {error:?}")))?;
+    for row in gaussians.active().iter()? {
+        let (point, shift) = gaussians.world_parts(row)?;
         if !point
             .iter()
             .chain(shift.iter())
@@ -303,45 +309,35 @@ fn validate_gaussians(gaussians: &Gaussians) -> Result<(), ImportanceError> {
                 field: "center",
             });
         }
-        let center = gaussians
-            .center(row)
-            .map_err(|error| invalid_row(row, format!("center: {error:?}")))?;
+        let center = gaussians.center(row)?;
         if !center.iter().all(|value| value.is_finite()) {
             return Err(ImportanceError::NonFiniteGaussian {
                 row,
                 field: "center",
             });
         }
-        let scales = gaussians
-            .log_scale(row)
-            .map_err(|error| invalid_row(row, format!("log_scale: {error:?}")))?;
+        let scales = gaussians.log_scale(row)?;
         if !scales.iter().all(|value| value.is_finite()) {
             return Err(ImportanceError::NonFiniteGaussian {
                 row,
                 field: "log_scale",
             });
         }
-        let rotation = gaussians
-            .rotation_wxyz(row)
-            .map_err(|error| invalid_row(row, format!("rotation: {error:?}")))?;
+        let rotation = gaussians.rotation_wxyz(row)?;
         if !rotation.iter().all(|value| value.is_finite()) {
             return Err(ImportanceError::NonFiniteGaussian {
                 row,
                 field: "rotation",
             });
         }
-        let logit = gaussians
-            .opacity_logit(row)
-            .map_err(|error| invalid_row(row, format!("opacity: {error:?}")))?;
+        let logit = gaussians.opacity_logit(row)?;
         if !logit.is_finite() {
             return Err(ImportanceError::NonFiniteGaussian {
                 row,
                 field: "opacity",
             });
         }
-        let dc = gaussians
-            .sh_dc(row)
-            .map_err(|error| invalid_row(row, format!("sh_dc: {error:?}")))?;
+        let dc = gaussians.sh_dc(row)?;
         if !dc.iter().all(|value| value.is_finite()) {
             return Err(ImportanceError::NonFiniteGaussian {
                 row,
@@ -350,9 +346,7 @@ fn validate_gaussians(gaussians: &Gaussians) -> Result<(), ImportanceError> {
         }
         let rest = 3 * ((usize::from(gaussians.sh_degree()) + 1).pow(2) - 1);
         for component in 0..rest {
-            let value = gaussians
-                .sh_rest(row, component)
-                .map_err(|error| invalid_row(row, format!("sh_rest: {error:?}")))?;
+            let value = gaussians.sh_rest(row, component)?;
             if !value.is_finite() {
                 return Err(ImportanceError::NonFiniteGaussian {
                     row,
