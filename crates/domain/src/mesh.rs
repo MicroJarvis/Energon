@@ -1,6 +1,7 @@
 mod attributes;
 pub mod clip;
 pub(crate) mod frame;
+pub mod remesh;
 pub mod repair;
 mod weld;
 

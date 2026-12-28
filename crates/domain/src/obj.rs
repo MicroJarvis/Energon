@@ -147,11 +147,7 @@ impl Mesh {
         let Some(obj) = &self.source.obj else {
             return Ok((None, None));
         };
-        let index = |col: &Column<u32>| col.get(corner as usize);
-        Ok((
-            obj.vt.as_ref().map(index).transpose()?,
-            obj.vn.as_ref().map(index).transpose()?,
-        ))
+        obj.corner(corner as usize)
     }
 }
 
@@ -239,6 +235,17 @@ impl Source {
         self.vt.iter_mut().chain(&mut self.vn)
     }
 
+    pub(crate) fn corner(
+        &self,
+        row: usize,
+    ) -> std::result::Result<(Option<u32>, Option<u32>), StorageError> {
+        let read = |c: &Column<u32>| c.get(row);
+        Ok((
+            self.vt.as_ref().map(read).transpose()?,
+            self.vn.as_ref().map(read).transpose()?,
+        ))
+    }
+
     pub(crate) fn reset_corners(&mut self) {
         for ids in self.corner_columns_mut() {
             *ids = Column::default();
@@ -278,7 +285,7 @@ impl Source {
     ) -> std::result::Result<(), StorageError> {
         for (col, id) in [(&mut self.vt, refs.0), (&mut self.vn, refs.1)] {
             if let Some(col) = col {
-                col.extend_from_slice(&[id.expect("OBJ layout")])?;
+                col.extend_from_slice(&[id.ok_or(StorageError::OutOfBounds)?])?;
             }
         }
         Ok(())

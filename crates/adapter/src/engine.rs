@@ -128,6 +128,7 @@ pub struct Dispatcher {
     views: BTreeMap<u64, u64>,
     receipts: HashMap<String, Receipt>,
     clip_maps: HashMap<String, String>,
+    remesh_reports: HashMap<String, String>,
     repair_maps: HashMap<String, String>,
     next_selection: u64,
     controls: Arc<ControlRegistry>,
@@ -322,6 +323,7 @@ impl Dispatcher {
             views: BTreeMap::new(),
             receipts: HashMap::new(),
             clip_maps: HashMap::new(),
+            remesh_reports: HashMap::new(),
             repair_maps: HashMap::new(),
             next_selection: 1,
             controls,
@@ -463,6 +465,16 @@ impl Dispatcher {
                 None => mesh_clip::HELP.into(),
                 Some(key) => self
                     .clip_maps
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| error_receipt("bad_args", 1)),
+            };
+        }
+        if topic == Some("mesh.remesh") {
+            return match id {
+                None => r#"{"ok":true,"topic":"mesh.remesh","args":["positive target length in metres"],"scope":"selected triangles (all three vertices selected)","report":"inspect mesh.remesh with eval key as id"}"#.into(),
+                Some(key) => self
+                    .remesh_reports
                     .get(key)
                     .cloned()
                     .unwrap_or_else(|| error_receipt("bad_args", 1)),
@@ -693,6 +705,7 @@ impl Dispatcher {
         let mut skip = 0usize;
         let mut progress = Progress::default();
         let mut clips = mesh_clip::Receipts::default();
+        let mut remeshes = Vec::new();
         let mut repairs = mesh_repair::Receipts::default();
         let mut clamped = None;
         for (index, (step, target)) in plan.steps().iter().zip(effective).enumerate() {
@@ -1031,6 +1044,26 @@ impl Dispatcher {
                         progress.changed += report.flipped_faces.len() as u64;
                         repairs.push_orientation(step_number, report);
                         Ok(())
+                    } else if step.command.op == Op::Remesh {
+                        let [A::Metres(length)] = step.args.as_slice() else {
+                            return Err(energon_domain::Fault::InvalidPlan);
+                        };
+                        let frozen = selection
+                            .as_ref()
+                            .ok_or(energon_domain::Fault::EmptySelection)?;
+                        let report = editor.edit_mesh(|mesh| {
+                            energon_domain::mesh_remesh::remesh_selection(mesh, frozen, *length)
+                        })?;
+                        let draft = editor.mesh()?;
+                        progress.mesh_counts = Some((
+                            draft.vertices().count()? as u64,
+                            draft.faces().count()? as u64,
+                        ));
+                        progress.changed += report.changed() as u64;
+                        progress.remeshed |= report.changed() > 0;
+                        remeshes.push(remesh_summary(step_number, report));
+                        preview = None;
+                        Ok(())
                     } else if step.command.op == Op::Repair {
                         let report = editor.edit_mesh(|mesh| {
                             energon_domain::mesh_repair::repair_mesh(
@@ -1137,6 +1170,12 @@ impl Dispatcher {
         }
         if let Some(map) = clips.mapping() {
             self.clip_maps.insert(key.into(), map);
+        }
+        if !remeshes.is_empty() {
+            self.remesh_reports.insert(
+                key.into(),
+                format!(r#"{{"ok":true,"remeshes":[{}]}}"#, remeshes.join(",")),
+            );
         }
         if let Some(map) = repairs.mapping() {
             self.repair_maps.insert(key.into(), map);
@@ -2122,9 +2161,34 @@ fn make_selection(
 // member was confirmed active and removed from the private draft.
 #[derive(Default, Clone, Copy)]
 struct Progress {
+    remeshed: bool,
     changed: u64,
     deleted: u64,
     mesh_counts: Option<(u64, u64)>,
+}
+
+fn remesh_summary(step: usize, r: energon_domain::mesh_remesh::Report) -> String {
+    let status = if r.editable == 0 {
+        "no_editable_edges"
+    } else if r.in_range == r.editable {
+        "in_range"
+    } else if r.stationary {
+        "constrained"
+    } else {
+        "round_limit"
+    };
+    format!(
+        r#"{{"step":{step},"status":"{status}","rounds":{},"splits":{},"collapses":{},"flips":{},"moves":{},"in_range":{},"editable":{},"blocked_features":{},"selected_faces":{}}}"#,
+        r.rounds,
+        r.splits,
+        r.collapses,
+        r.flips,
+        r.moves,
+        r.in_range,
+        r.editable,
+        r.blocked_features,
+        r.selected_faces
+    )
 }
 
 fn execute_real_step(
@@ -2231,6 +2295,7 @@ fn execute_real_step(
             Ok(())
         }
         Op::ClipBox
+        | Op::Remesh
         | Op::Repair
         | Op::Orient
         | Op::CropWorldBox
@@ -2403,6 +2468,10 @@ fn satisfies(
         _ => return Err(BadArgs),
     };
     if name == "deviation_max" {
+        // Entry-root evidence cannot certify a replacement staged in this batch.
+        if progress.remeshed {
+            return Err(plan::Code::Indeterminate);
+        }
         let Object::Mesh(mesh) = object else {
             return Err(BadArgs);
         };

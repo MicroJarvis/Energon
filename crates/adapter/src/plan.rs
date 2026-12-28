@@ -413,6 +413,11 @@ fn decode(name: &str, values: &[Value]) -> Check<Step> {
     {
         return Err(BadArgs);
     }
+    if command.op == registry::Op::Remesh
+        && !matches!(args.as_slice(), [Argument::Metres(length)] if *length > 0. && length.is_finite())
+    {
+        return Err(BadArgs);
+    }
     if command.op == registry::Op::Tint
         && let [Argument::Metres(lo), Argument::Metres(hi), ..] = &args[..]
         && lo > hi

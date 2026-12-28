@@ -7,6 +7,7 @@ mod json;
 mod mesh_clip;
 mod mesh_health;
 mod mesh_orientation;
+mod mesh_remesh;
 mod obj_bundle;
 mod soft_clip;
 mod spz;
