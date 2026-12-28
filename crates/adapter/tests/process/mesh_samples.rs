@@ -430,3 +430,131 @@ fn moving_an_interior_vertex_does_not_prove_surface_separation() {
         c.finish()
     });
 }
+
+#[test]
+fn shared_edge_exit_and_tangent_keep_geometric_witnesses() -> Result<(), String> {
+    fn close(value: Option<&Value>, expected: f64) {
+        let actual = value
+            .and_then(|v| v.number().ok())
+            .and_then(|s| s.parse::<f64>().ok());
+        assert!(
+            actual.is_some_and(|v| (v - expected).abs() <= 8. * f64::EPSILON * expected.abs()),
+            "{actual:?} vs {expected}"
+        );
+    }
+    let norm = 17_f64.sqrt();
+    for (obj, rows, distance, direction, from, to) in [
+        // Interpolating z on the cavity edge at y=3 gives 35/68.
+        (
+            include_str!("wall/lost.obj"),
+            [0, 4],
+            35. / 68.,
+            [0., 0., 1.],
+            [8., 3., 0.],
+            [8., 3., 35. / 68.],
+        ),
+        // The z=1/4 contact is tangential. Face 4 has z=5/12 at
+        // its centroid and points inward along (-1,0,-4).
+        (
+            include_str!("wall/edge.obj"),
+            [4, 0],
+            5. * norm / 48.,
+            [-1. / norm, 0., -4. / norm],
+            [22. / 3., 10. / 3., 5. / 12.],
+            [347. / 48., 10. / 3., 0.],
+        ),
+    ] {
+        for (reverse, renumber, rotate, scale) in [
+            (false, false, 0, 1.),
+            (true, false, 0, 1.),
+            (false, true, 0, 1.),
+            (false, false, 1, 1.),
+            (true, true, 2, 0.125),
+            (true, true, 1, 1024.),
+        ] {
+            let mut vertices = vec![];
+            let mut faces = vec![];
+            for line in obj.lines() {
+                if let Some(v) = line.strip_prefix("v ") {
+                    let xyz = v
+                        .split_whitespace()
+                        .map(|s| {
+                            s.parse::<f64>()
+                                .map(|x| {
+                                    if x == 0. && renumber {
+                                        "-0.0".to_string()
+                                    } else {
+                                        (x * scale).to_string()
+                                    }
+                                })
+                                .map_err(|e| e.to_string())
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    vertices.push(format!("v {}\n", xyz.join(" ")));
+                } else if let Some(f) = line.strip_prefix("f ") {
+                    let mut ids = f
+                        .split_whitespace()
+                        .map(|s| {
+                            s.parse::<usize>()
+                                .map(|i| if renumber { 9 - i } else { i })
+                                .map_err(|e| e.to_string())
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    ids.rotate_left(rotate);
+                    faces.push(format!("f {} {} {}\n", ids[0], ids[1], ids[2]));
+                }
+            }
+            if reverse {
+                faces.reverse();
+            }
+            if renumber {
+                vertices.reverse();
+            }
+            let input = vertices.concat() + &faces.concat();
+            if !(reverse || renumber) && rotate == 0 {
+                assert_eq!(input, obj);
+            }
+            compare_routes(|bin, pipe| {
+                let mut c = Client::new(bin, pipe);
+                assert!(fs::write(c.dir.join("in.obj"), &input).is_ok());
+                c.eval("load", &[("load", r#""in.obj","mesh""#.into())], "");
+                let w = c.call("inspect", WALL);
+                assert_eq!(at(w, "quality"), Some(&parse(r#""sampled""#)));
+                assert_eq!(at(w, "bounds"), Some(&Value::Null));
+                for key in ["value.live", "value.hits", "value.rays"] {
+                    assert_eq!(at(w, key), Some(&parse("8")));
+                }
+                for key in [
+                    "value.misses",
+                    "value.ambiguous",
+                    "value.degenerate",
+                    "value.open",
+                    "value.unoriented",
+                ] {
+                    assert_eq!(at(w, key), Some(&parse("0")));
+                }
+                for (key, row) in ["value.minimum.source_face", "value.minimum.target_face"]
+                    .into_iter()
+                    .zip(rows)
+                {
+                    let physical = if reverse { 7 - row } else { row };
+                    assert_eq!(at(w, key), Some(&parse(&physical.to_string())));
+                }
+                close(at(w, "value.minimum.distance_m"), distance * scale);
+                for (key, xyz, factor) in [
+                    ("value.direction", direction, 1.),
+                    ("value.minimum.source_m", from, scale),
+                    ("value.minimum.target_m", to, scale),
+                ] {
+                    let coords = at(w, key).and_then(|v| v.array().ok()).unwrap_or_default();
+                    assert_eq!(coords.len(), 3);
+                    for (v, x) in coords.iter().zip(xyz) {
+                        close(Some(v), x * factor);
+                    }
+                }
+                c.finish()
+            });
+        }
+    }
+    Ok(())
+}

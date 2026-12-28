@@ -6,6 +6,8 @@ use super::{Bounds, EDGES, Face, Node, build};
 use crate::{ContractError, Mesh};
 use std::{array::from_fn, cmp::Ordering};
 
+mod ray;
+
 type V = [f64; 3];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -231,7 +233,7 @@ impl Hit<'_> {
             .then_with(|| self.face.order(other.face))
     }
     fn witness(&self, source: &Face, from: V, to: V) -> Result<Witness, ContractError> {
-        let source_m = clean(add(from, source.center()));
+        let source_m = clean(from);
         let target_m = clean(add(to, self.point));
         if !self.distance.is_finite() || !source_m.into_iter().chain(target_m).all(f64::is_finite) {
             return Err(ContractError::NonFiniteValue {
@@ -251,34 +253,13 @@ impl Hit<'_> {
 
 struct Query {
     p: V,
-    ray: Option<(u32, V)>,
 }
 
 impl Query {
     fn lower(&self, bounds: Bounds) -> f64 {
         let lo = bounds.lo.map(f64::from);
         let hi = bounds.hi.map(f64::from);
-        let Some((_, d)) = self.ray else {
-            return length(from_fn(|i| self.p[i] - self.p[i].clamp(lo[i], hi[i])));
-        };
-        let (mut enter, mut leave) = (0_f64, f64::INFINITY);
-        for i in 0..3 {
-            if d[i] == 0. {
-                if self.p[i] < lo[i] || self.p[i] > hi[i] {
-                    return f64::INFINITY;
-                }
-            } else {
-                let a = (lo[i] - self.p[i]) / d[i];
-                let b = (hi[i] - self.p[i]) / d[i];
-                enter = enter.max(a.min(b));
-                leave = leave.min(a.max(b));
-            }
-        }
-        if leave * (1. + 64. * f64::EPSILON) < enter {
-            f64::INFINITY
-        } else {
-            enter
-        }
+        length(from_fn(|i| self.p[i] - self.p[i].clamp(lo[i], hi[i])))
     }
 
     fn hit<'a>(&self, face: &'a Face) -> Option<Hit<'a>> {
@@ -291,25 +272,6 @@ impl Query {
                 .into_iter()
                 .all(|(x, y)| dot(cross(sub(y, x), sub(p, x)), normal) >= 0.)
         };
-        if let Some((row, d)) = self.ray {
-            if row == face.row {
-                return None;
-            }
-            let denom = dot(d, normal);
-            if denom == 0. {
-                return None;
-            }
-            let t = -signed / denom;
-            if t < 0. || !t.is_finite() {
-                return None;
-            }
-            let point = add(self.p, scale(d, t));
-            return inside(point).then_some(Hit {
-                face,
-                point,
-                distance: t.abs(),
-            });
-        }
         let projection = sub(self.p, scale(normal, signed / dot(normal, normal)));
         let mut point = projection;
         if !inside(projection) {
@@ -400,20 +362,14 @@ pub fn wall(mesh: &Mesh) -> Result<Wall, ContractError> {
     let mut s = Surface::read(mesh)?;
     s.index();
     let kinds = shells(&s, mesh.columns().positions[0].len());
-    let mut invalid = Vec::new();
     let mut r = Wall {
         live: s.live,
         degenerate: s.live - s.faces.len(),
         ..Wall::default()
     };
+    let mut contacts = Vec::new();
+    let mut minimum: Option<(&Face, Hit, V, V)> = None;
     for (face, kind) in s.faces.iter().zip(&kinds) {
-        if *kind != Shell::Closed {
-            invalid.push(face.row);
-        }
-    }
-    invalid.sort_unstable();
-    let mut minimum: Option<(&Face, Hit, V)> = None;
-    for (face, kind) in s.faces.iter().zip(kinds) {
         match kind {
             Shell::Open => {
                 r.open += 1;
@@ -425,38 +381,31 @@ pub fn wall(mesh: &Mesh) -> Result<Wall, ContractError> {
             }
             Shell::Closed => {}
         }
-        let d = clean(scale(unit(face.normal()), -1.));
-        let query = Query {
-            p: face.center(),
-            ray: Some((face.row, d)),
+        let (hit, d, center) = match ray::first_exit(&s, &kinds, face, &mut contacts) {
+            ray::Outcome::Miss => {
+                r.misses += 1;
+                continue;
+            }
+            ray::Outcome::Ambiguous => {
+                r.ambiguous += 1;
+                continue;
+            }
+            ray::Outcome::Exit(hit, d, center) => (hit, d, center),
         };
-        let mut best = None;
-        s.visit(0, &query, &mut best);
-        let Some(hit) = best else {
-            r.misses += 1;
-            continue;
-        };
-        if hit.distance == 0.
-            || invalid.binary_search(&hit.face.row).is_ok()
-            || dot(unit(hit.face.normal()), d) <= 64. * f64::EPSILON
-        {
-            r.ambiguous += 1;
-            continue;
-        }
         r.hits += 1;
-        if minimum.as_ref().is_none_or(|(old, h, _)| {
+        if minimum.as_ref().is_none_or(|(old, h, _, _)| {
             hit.distance
                 .total_cmp(&h.distance)
                 .then_with(|| face.order(old))
                 .then_with(|| hit.face.order(h.face))
                 .is_lt()
         }) {
-            minimum = Some((face, hit, d));
+            minimum = Some((face, hit, d, center));
         }
     }
-    if let Some((source, hit, d)) = minimum {
+    if let Some((source, hit, d, center)) = minimum {
         r.direction = Some(d);
-        r.minimum = Some(hit.witness(source, s.origin, s.origin)?);
+        r.minimum = Some(hit.witness(source, add(s.origin, center), s.origin)?);
     }
     Ok(r)
 }
@@ -505,7 +454,6 @@ fn directed(
         for source in &from.faces {
             let query = Query {
                 p: add(source.center(), offset),
-                ray: None,
             };
             // Keep even the largest products with binary32 face normals
             // finite. A frame separation outside this range is indeterminate.
@@ -532,7 +480,7 @@ fn directed(
         }
     }
     let witness = maximum
-        .map(|(source, hit)| hit.witness(source, from.origin, to.origin))
+        .map(|(source, hit)| hit.witness(source, add(from.origin, source.center()), to.origin))
         .transpose()?;
     Ok(summarize(
         from.live,
