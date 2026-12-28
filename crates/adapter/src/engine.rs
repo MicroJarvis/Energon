@@ -33,7 +33,7 @@ use energon_domain::obj::{ObjBundle, read_obj_bundle};
 use energon_domain::output::{At, FileState, Format, Readback};
 use energon_domain::selection::{
     Attribute, Comparison as SelectionComparison, Domain as SelectionDomain, FrozenSelection,
-    Predicate, SelectionIndex, View,
+    Predicate, SelectionError, SelectionIndex, View,
 };
 use energon_domain::{
     Axis, Direction, Editor, GaussianPlyDocument, GaussianPlyImportOptions, LocalTintConfig,
@@ -732,25 +732,19 @@ impl Dispatcher {
                     .short_id(handle)
                     .expect("resolved target");
                 let id = format!("s{}", self.next_selection + pending.len() as u64);
-                let n = frozen.members().len();
-                let population = match (drafts.get(&handle), frozen.binding().domain) {
-                    (Some(mesh), SelectionDomain::Face) => {
-                        mesh.faces().count().map_err(|e| e.code())
-                    }
-                    (Some(mesh), _) => mesh.vertices().count().map_err(|e| e.code()),
-                    (None, SelectionDomain::Face) => face_count(&root, handle),
-                    _ => live_count(&root, handle),
-                };
-                let active = match population {
-                    Ok(n) => n,
-                    Err(code) => {
-                        return error_receipt_scene(
-                            Status::Rejected(batch.cancel()).scene().unwrap(),
-                            code,
-                            step_number,
-                        );
-                    }
-                };
+                let (n, active) =
+                    match selection_counts(&root, handle, drafts.get(&handle), &frozen) {
+                        Ok(counts) => counts,
+                        Err(code) => {
+                            return error_receipt_scene(
+                                Status::Rejected(batch.cancel())
+                                    .scene()
+                                    .unwrap_or("aborted"),
+                                code.as_str(),
+                                step_number,
+                            );
+                        }
+                    };
                 let fraction = if active == 0 {
                     "null".into()
                 } else {
@@ -796,42 +790,49 @@ impl Dispatcher {
                         Err(_) => return error_receipt("stale_rev", step_number),
                     };
                 }
-                if step.command.op == Op::Rebind {
-                    // A rebind is a proof request. It must use the domain
-                    // mapping verifier instead of silently treating an old
-                    // physical row list as current. This preserves the
-                    // distinction between a stale `use` and an ambiguous
-                    // topology mapping.
-                    let rebound = indexer.rebind(&entry.frozen).map_err(|error| match error {
-                        energon_domain::selection::SelectionError::Storage(e) => e.code(),
-                        energon_domain::selection::SelectionError::AmbiguousMapping => {
-                            "ambiguous_mapping"
+                let rebind = step.command.op == Op::Rebind;
+                let resolve = |index: &mut SelectionIndex<'_>| {
+                    if rebind {
+                        // A changed topology needs an explicit bijection. A
+                        // collapse map cannot prove one, even if the survivor
+                        // still has the same physical row.
+                        index.rebind(&entry.frozen).map(|r| r.selection)
+                    } else {
+                        if entry.source_scene != root.state().rev() && entry.frozen.view().is_none()
+                        {
+                            return Err(SelectionError::StaleSelection);
                         }
-                        energon_domain::selection::SelectionError::StaleView => "stale_view",
-                        energon_domain::selection::SelectionError::StaleTopology
-                        | energon_domain::selection::SelectionError::StaleSelection
-                        | energon_domain::selection::SelectionError::StaleRev => "stale_selection",
-                        _ => "bad_args",
-                    });
-                    let rebound = match rebound {
-                        Ok(rebound) => rebound,
-                        Err(code) => return error_receipt(code, step_number),
-                    };
-                    selection = Some(rebound.selection);
-                } else {
-                    if entry.source_scene != root.state().rev() && entry.frozen.view().is_none() {
-                        return error_receipt("stale_selection", step_number);
+                        index.validate(&entry.frozen)?;
+                        Ok(entry.frozen.clone())
                     }
-                    if let Err(error) = indexer.validate(&entry.frozen) {
+                };
+                let result = match drafts.get(&handle) {
+                    Some(mesh) => indexer.with_mesh_draft(mesh, resolve),
+                    None => resolve(&mut indexer),
+                };
+                selection = match result {
+                    Ok(frozen) => Some(frozen),
+                    Err(error) => {
                         let code = match error {
-                            energon_domain::selection::SelectionError::StaleView => "stale_view",
-                            energon_domain::selection::SelectionError::StaleRev => "stale_rev",
-                            _ => "stale_selection",
+                            SelectionError::Storage(e) => e.code(),
+                            SelectionError::AmbiguousMapping if rebind => "ambiguous_mapping",
+                            SelectionError::StaleView => "stale_view",
+                            SelectionError::StaleRev if !rebind => "stale_rev",
+                            SelectionError::StaleTopology
+                            | SelectionError::StaleSelection
+                            | SelectionError::StaleRev
+                            | SelectionError::AmbiguousMapping => "stale_selection",
+                            _ => "bad_args",
                         };
-                        return error_receipt(code, step_number);
+                        return error_receipt_scene(
+                            Status::Rejected(batch.cancel())
+                                .scene()
+                                .unwrap_or("aborted"),
+                            code,
+                            step_number,
+                        );
                     }
-                    selection = Some(entry.frozen.clone());
-                }
+                };
             }
             // Dynamic and guarded selections are known only on the executed
             // path. Let the draft report whether earlier writes rolled back.
@@ -2401,26 +2402,13 @@ fn satisfies(
             numerator: progress.deleted,
             denominator: count,
         },
-        ("fraction", _) => Reading::Ratio {
-            numerator: selection.ok_or(BadArgs)?.members().len() as u64,
-            denominator: match object {
-                Object::Mesh(mesh)
-                    if selection.ok_or(BadArgs)?.binding().domain == SelectionDomain::Face =>
-                {
-                    draft
-                        .unwrap_or(mesh)
-                        .faces()
-                        .count()
-                        .map_err(plan::Code::Storage)? as u64
-                }
-                Object::Mesh(mesh) => draft
-                    .unwrap_or(mesh)
-                    .vertices()
-                    .count()
-                    .map_err(plan::Code::Storage)? as u64,
-                _ => count,
-            },
-        },
+        ("fraction", _) => {
+            let (n, active) = selection_counts(root, handle, draft, selection.ok_or(BadArgs)?)?;
+            Reading::Ratio {
+                numerator: n as u64,
+                denominator: active as u64,
+            }
+        }
         _ => return Err(Unsupported),
     };
     Evidence::Exact(actual).satisfies(cmp, expected)
@@ -2494,15 +2482,34 @@ fn mesh_deviation_evidence(
     })
 }
 
-fn face_count(
+fn selection_counts(
     root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
-) -> Result<usize, &'static str> {
-    let Object::Mesh(m) = root.state().objects().get(handle).map_err(|e| e.code())? else {
-        return Err("bad_args");
-    };
-    m.faces().count().map_err(|e| e.code())
+    draft: Option<&energon_domain::Mesh>,
+    selection: &FrozenSelection,
+) -> Check<(usize, usize)> {
+    use plan::Code::{BadArgs, StaleSelection, Storage};
+    if selection.binding().object != handle {
+        return Err(StaleSelection);
+    }
+    match root.state().objects().get(handle).map_err(Storage)? {
+        Object::Mesh(mesh) => selection
+            .mesh_counts(draft.unwrap_or(mesh))
+            .map_err(|e| match e {
+                SelectionError::Storage(e) => Storage(e),
+                SelectionError::StaleSelection => StaleSelection,
+                _ => BadArgs,
+            }),
+        Object::Gaussians(_) => Ok((
+            selection.members().len(),
+            root.state()
+                .active_count(handle)
+                .map_err(Storage)?
+                .ok_or(BadArgs)?,
+        )),
+    }
 }
+
 fn live_count(
     root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,

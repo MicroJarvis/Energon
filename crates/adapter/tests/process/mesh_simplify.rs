@@ -225,3 +225,199 @@ fn selection_uses_moved_draft_and_active_population_across_routes() {
         (transcript, outputs.remove(0))
     });
 }
+
+fn selection_grid(bin: &str, pipe: bool) -> Client {
+    let mut c = Client::new(bin, pipe);
+    let mut obj = String::new();
+    for i in 0..16 {
+        obj.push_str(&format!("v {} {} 0\n", i % 4, i / 4));
+    }
+    for i in 1..=11 {
+        if i % 4 != 0 {
+            obj.push_str(&format!(
+                "f {i} {} {}\nf {i} {} {}\n",
+                i + 1,
+                i + 5,
+                i + 5,
+                i + 4
+            ));
+        }
+    }
+    fs::write(c.dir.join("in.obj"), obj).unwrap();
+    c.eval("load", &[("load", r#""in.obj","mesh""#.into())], "");
+    let r = c
+        .eval(
+            "preview",
+            &[
+                ("on", r#""m1",1"#.into()),
+                ("select", r#""vertex","x<3m""#.into()),
+            ],
+            "",
+        )
+        .object()
+        .unwrap();
+    assert_eq!(r["n"], parse("12"));
+    assert_eq!(r["active"], parse("16"));
+    assert_eq!(r["sel"], parse(r#""s1""#));
+    let s = c
+        .call("inspect", r#"{"topic":"select","id":"s1"}"#)
+        .object()
+        .unwrap();
+    assert_eq!(s["members"], parse("[0,1,2,4,5,6,8,9,10,12,13,14]"));
+    c
+}
+
+#[test]
+fn ambiguous_draft_rebind_rolls_back_before_fraction_and_use_stays_strict() {
+    compare_routes(|bin, pipe| {
+        let mut c = selection_grid(bin, pipe);
+        let on = ("on", r#""m1",1"#.into());
+        let cut = ("mesh.simplify", "16".into());
+        let guard = ("assert", r#""fraction",">",0.77"#.into());
+        let use_s1 = ("use", r#""s1""#.into());
+        let child =
+            r#","output":{"key":"save","kind":"export","q":{"path":"out.obj","verify":"mesh-v1"}}"#;
+        let initial = c.transcript.len();
+        c.call("inspect", "{}");
+        reject(
+            c.eval(
+                "ambiguous",
+                &[
+                    on.clone(),
+                    cut.clone(),
+                    ("rebind", r#""s1""#.into()),
+                    guard.clone(),
+                ],
+                child,
+            ),
+            "ambiguous_mapping",
+            3,
+            "rolled_back",
+        );
+        reject(
+            c.call("inspect", r#"{"topic":"mesh.simplify","id":"ambiguous"}"#),
+            "bad_args",
+            1,
+            "aborted",
+        );
+        for (key, write) in [
+            ("old_topology", cut.clone()),
+            ("old_data", ("move_x", "100".into())),
+        ] {
+            reject(
+                c.eval(key, &[on.clone(), write, use_s1.clone(), guard.clone()], ""),
+                "stale_selection",
+                3,
+                "aborted",
+            );
+        }
+        let fresh = ("select", r#""vertex","x<3m""#.into());
+        reject(
+            c.eval(
+                "fresh_guard",
+                &[on.clone(), cut.clone(), fresh.clone(), guard],
+                "",
+            ),
+            "assert_failed",
+            4,
+            "rolled_back",
+        );
+        c.call("inspect", "{}");
+        assert_eq!(c.transcript[initial], *c.transcript.last().unwrap());
+        c.files(&["in.obj"]);
+        let ok = c
+            .eval(
+                "valid",
+                &[
+                    on.clone(),
+                    use_s1,
+                    ("assert", r#""fraction","==",0.75"#.into()),
+                    ("assert", r#""faces","==",18"#.into()),
+                ],
+                "",
+            )
+            .object()
+            .unwrap();
+        assert_eq!(ok["ok"], Value::Bool(true));
+        let r = c
+            .eval(
+                "fresh",
+                &[
+                    on,
+                    cut,
+                    fresh,
+                    ("assert", r#""fraction",">",0.73"#.into()),
+                    ("assert", r#""fraction","<",0.74"#.into()),
+                ],
+                child,
+            )
+            .object()
+            .unwrap();
+        assert_eq!(r["scene"].text().unwrap(), "committed");
+        let d = c
+            .call("inspect", r#"{"topic":"mesh.simplify","id":"fresh"}"#)
+            .object()
+            .unwrap();
+        assert_eq!(
+            d["maps"],
+            parse(r#"[{"step":2,"removed_faces":[3,8],"merged":[[6,5]]}]"#)
+        );
+        reject(
+            c.eval(
+                "split",
+                &[("on", r#""m1",2"#.into()), ("rebind", r#""s1""#.into())],
+                "",
+            ),
+            "ambiguous_mapping",
+            2,
+            "aborted",
+        );
+        let bytes = fs::read(c.dir.join("out.obj")).unwrap();
+        (c.finish(), bytes)
+    });
+}
+
+#[test]
+fn moved_draft_rebind_keeps_ids_and_matches_split_reduction() {
+    compare_routes(|bin, pipe| {
+        let mut transcript = Vec::new();
+        let mut outputs = Vec::new();
+        for split in [false, true] {
+            let mut c = selection_grid(bin, pipe);
+            let mut steps = vec![("on", r#""m1",1"#.into()), ("move_x", "100".into())];
+            if split {
+                c.eval("move", &steps, "");
+                steps = vec![("on", r#""m1",2"#.into())];
+            }
+            steps.extend([("rebind", r#""s1""#.into()), ("mesh.simplify", "16".into())]);
+            let child = r#","output":{"key":"save","kind":"export","q":{"path":"out.obj","verify":"mesh-v1"}}"#;
+            let r = c.eval("reduce", &steps, child).object().unwrap();
+            assert_eq!(r["scene"].text().unwrap(), "committed");
+            assert_eq!(r["changed"], parse(if split { "1" } else { "17" }));
+            assert_eq!(
+                r["output"].object().unwrap()["readback"].text().unwrap(),
+                "passed"
+            );
+            let d = c
+                .call("inspect", r#"{"topic":"mesh.simplify","id":"reduce"}"#)
+                .object()
+                .unwrap();
+            let map = d["maps"].array().unwrap()[0].object().unwrap();
+            assert_eq!(map["merged"], parse("[[9,5]]"));
+            assert_eq!(map["removed_faces"], parse("[6,9]"));
+            let obj = fs::read_to_string(c.dir.join("out.obj")).unwrap();
+            assert_eq!(obj.lines().filter(|l| l.starts_with("f ")).count(), 16);
+            let xs: Vec<f32> = obj
+                .lines()
+                .filter_map(|l| l.strip_prefix("v "))
+                .map(|l| l.split_whitespace().next().unwrap().parse().unwrap())
+                .collect();
+            assert_eq!(xs.len(), 15);
+            assert!(xs.iter().all(|x| (100.0..=103.0).contains(x)));
+            outputs.push(obj);
+            transcript.extend(c.finish());
+        }
+        assert_eq!(outputs[0], outputs[1]);
+        (transcript, outputs.remove(0))
+    });
+}

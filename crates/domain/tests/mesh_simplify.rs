@@ -555,3 +555,48 @@ fn vertex_numbering_preserves_actual_oriented_geometry_and_attributes() {
         }
     }
 }
+
+#[test]
+fn draft_proof_checks_both_tickets_and_keeps_order_without_reselection() {
+    use energon_domain::selection::SelectionError::{
+        AmbiguousMapping, StaleSelection, StaleTopology,
+    };
+    let input = grid(4, false);
+    let mut scene = Scene::default();
+    let id = scene.insert(Object::Mesh(input.clone())).unwrap();
+    let mut moved = input.clone();
+    for v in 0..16 {
+        let [x, y, z] = input.position(v).unwrap();
+        moved.set_position(v, [x + 100., y, z]).unwrap();
+    }
+    let collapsed = simplify(&input, 16, None).unwrap().0.unwrap();
+    for (domain, ids, active) in [
+        (Domain::Vertex, [6, 5, 9], 16),
+        (Domain::Face, [8, 3, 0], 18),
+    ] {
+        let entry = SelectionIndex::new(&scene, id, domain).unwrap();
+        let old = entry.explicit(ids).unwrap();
+        assert_eq!(old.mesh_counts(&moved), Err(StaleSelection));
+        let current = entry
+            .with_mesh_draft(&moved, |draft| {
+                assert!(matches!(draft.validate(&old), Err(StaleSelection)));
+                let r = draft.rebind(&old)?;
+                assert_eq!((r.retained, r.lost, r.added), (3, 0, 0));
+                assert_eq!(
+                    draft.validate(&r.selection)?.iter().collect::<Vec<_>>(),
+                    ids
+                );
+                Ok(r.selection)
+            })
+            .unwrap();
+        assert_eq!(current.mesh_counts(&moved).unwrap(), (3, active));
+        assert_eq!(current.mesh_counts(&input), Err(StaleSelection));
+        entry
+            .with_mesh_draft(&collapsed, |draft| {
+                assert!(matches!(draft.validate(&old), Err(StaleTopology)));
+                assert!(matches!(draft.rebind(&old), Err(AmbiguousMapping)));
+                Ok(())
+            })
+            .unwrap();
+    }
+}
