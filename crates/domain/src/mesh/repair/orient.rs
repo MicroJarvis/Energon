@@ -1,8 +1,9 @@
 //! Winding repair is independent of R1 cleanup. Never compact rows, weld
 //! across seams or require a consistently wound input to enter this pass.
+mod containment;
 mod evidence;
 
-use super::{BTreeSet, Fault, Mesh};
+use super::{BTreeSet, Fault, Mesh, UnionFind};
 use energon_core::{Column, Scalar, StorageError};
 use std::sync::Arc;
 
@@ -60,7 +61,7 @@ struct Links {
     blocked: bool,
 }
 
-fn adjacency(faces: &[Triangle]) -> Vec<Links> {
+fn adjacency(faces: &[Triangle]) -> (Vec<Links>, UnionFind) {
     let mut edges = Vec::with_capacity(faces.len() * 3);
     for (i, face) in faces.iter().enumerate() {
         let [a, b, c] = face.vertices;
@@ -68,7 +69,13 @@ fn adjacency(faces: &[Triangle]) -> Vec<Links> {
     }
     edges.sort_unstable();
     let mut graph: Vec<_> = (0..faces.len()).map(|_| Links::default()).collect();
+    // Only used for bounding possible enclosures across blocked edges.
+    // Orientation still travels exclusively through manifold links.
+    let mut groups = UnionFind::new(faces.len());
     for edge in edges.chunk_by(|a, b| a.0 == b.0) {
+        for &(_, i, _) in &edge[1..] {
+            groups.join(edge[0].1 as u32, i as u32);
+        }
         match edge {
             [_] => (),
             [(_, i, x), (_, j, y)] if i != j => {
@@ -87,7 +94,7 @@ fn adjacency(faces: &[Triangle]) -> Vec<Links> {
             }
         }
     }
-    graph
+    (graph, groups)
 }
 
 struct Component {
@@ -149,45 +156,51 @@ pub fn orient_mesh(
     }
     // Every traversal, floating-point reduction and sample uses this order.
     faces.sort_unstable_by_key(|f| f.vertices);
-    let graph = adjacency(&faces);
+    let (graph, mut groups) = adjacency(&faces);
     let mut parity = vec![None; faces.len()];
     let mut parts = Vec::new();
+    let mut shells: Vec<evidence::Shell> = Vec::new();
+    let mut blocked = super::HashMap::<u32, usize>::new();
     for seed in 0..faces.len() {
         if parity[seed].is_some() {
             continue;
         }
         let part = propagate(seed, &graph, &mut parity);
-        let shell = if part.conflict || part.blocked {
-            None
-        } else {
-            let mut triangles = Vec::with_capacity(part.indices.len());
-            for &i in &part.indices {
-                let mut tri = faces[i].vertices;
-                if parity[i] == Some(true) {
-                    tri.swap(1, 2);
-                }
-                let [a, b, c] = tri;
-                triangles.push(
-                    [mesh.position(a)?, mesh.position(b)?, mesh.position(c)?]
-                        .map(|p| p.map(f64::from)),
-                );
+        // Even a rejected shell can enclose a cavity. Preserve its bounds
+        // and closure independently of the availability of a direction.
+        let mut triangles = Vec::with_capacity(part.indices.len());
+        for &i in &part.indices {
+            let mut tri = faces[i].vertices;
+            if parity[i] == Some(true) {
+                tri.swap(1, 2);
             }
-            evidence::Shell::new(triangles, part.open)
-        };
-        parts.push((part, shell));
+            let [a, b, c] = tri;
+            triangles.push(
+                [mesh.position(a)?, mesh.position(b)?, mesh.position(c)?].map(|p| p.map(f64::from)),
+            );
+        }
+        let shell = evidence::Shell::new(triangles, &part);
+        if part.blocked {
+            let root = groups.root(seed as u32);
+            if let Some(&first) = blocked.get(&root) {
+                shells[first].include_bounds(&shell);
+            } else {
+                blocked.insert(root, shells.len());
+            }
+        }
+        shells.push(shell);
+        parts.push(part);
     }
     drop(graph);
+    let decisions = evidence::directions(&shells);
     let mut report = OrientationReport::default();
-    for (part, shell) in &parts {
+    for (part, decision) in parts.iter().zip(decisions) {
         let selected = part.indices.iter().copied().filter(|&i| faces[i].selected);
         let mut ids: Vec<_> = selected.clone().map(|i| faces[i].id).collect();
         if ids.is_empty() {
             continue;
         }
         ids.sort_unstable();
-        let decision = shell
-            .as_ref()
-            .and_then(|s| s.decide(parts.iter().filter_map(|(_, s)| s.as_ref())));
         let verdict = if let Some((reverse, verdict)) = decision {
             for i in selected {
                 if faces[i].reversed ^ (parity[i] == Some(true)) ^ reverse {

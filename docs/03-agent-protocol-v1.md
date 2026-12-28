@@ -237,9 +237,9 @@ CLI 与 MCP 共用 `eval` 计划。整网格清理 `mesh.repair()` 去退化面�
 {"key":"orient","p":[{"op":"on","args":["m1",1]},{"op":"mesh.orient","args":[]},{"op":"assert","args":["changed",">=",0]}]}
 ```
 
-无显式选区时定向当前网格。局部示例为 `m1@1 | select("face","z<0.1m") | mesh.orient()`。面按世界坐标重心筛选，顶点选区仅允许三个顶点全部命中的面。也可用同版 `use` 引用冻结选区。没有可编辑面时报 `empty_selection`。定向消费选区，读取完整壳作为证据，仅写命中行，选区边界仍可能有绕序冲突。清理或裁切后若需局部定向，请在新批次按结果版本重新选择，避免入口行号误指新面。
+无显式选区时定向当前网格。局部示例为 `m1@1 | select("face","z<0.1m") | mesh.orient()`。面按世界坐标重心筛选，顶点选区仅允许三个顶点全部命中的面。三轴的比较与区间谓词按已存坐标和解析后边界的精确二进制值比较，保留世界原点偏移，面重心不预先舍入。也可用同版 `use` 引用冻结选区。没有可编辑面时报 `empty_selection`。定向消费选区，读取完整壳作为证据，仅写命中行，选区边界仍可能有绕序冲突。清理或裁切后若需局部定向，请在新批次按结果版本重新选择，避免入口行号误指新面。
 
-`changed` 按实际翻面数累加。仅定向且无翻面时返回 `unchanged`、零变化，不增加版本或历史。成功回执的 `repairs` 按步骤列出变化数，以及 `unrepaired` 中的 `non_orientable`（方向冲突）和 `insufficient_evidence`（含退化、非流形边界或内外难判）面数。未修复区域保留原始绕序及属性。调用 `inspect({"topic":"mesh.orient","id":"orient"})` 或以相同键查询 `mesh.repair` 可取得逐步映射。定向的 `regions` 列出零基物理面号和 `closed`（含嵌套深度）、`open` 或 `unrepaired` 与原因。面和顶点映射为恒等，`flipped_faces` 中的面按 `flipped_corner_sources=[0,2,1]` 追溯原角。失败批次不发布映射。冷页读取失败保留 `cold_corrupt` 或 `cold_io`，断言失败按整批回滚。撤销、重做和提交后导出沿用 `tx` 与 `output`。
+`changed` 按实际翻面数累加。仅定向且无翻面时返回 `unchanged`、零变化，不增加版本或历史。成功回执的 `repairs` 按步骤列出变化数，以及 `unrepaired` 中的 `non_orientable`（方向冲突）和 `insufficient_evidence`（含退化、非流形边界、可能的外壳未确认或包含边界有歧义）面数。未修复区域保留原始绕序及属性。调用 `inspect({"topic":"mesh.orient","id":"orient"})` 或以相同键查询 `mesh.repair` 可取得逐步映射。定向的 `regions` 列出零基物理面号和 `closed`（含嵌套深度）、`open` 或 `unrepaired` 与原因。面和顶点映射为恒等，`flipped_faces` 中的面按 `flipped_corner_sources=[0,2,1]` 追溯原角。失败批次不发布映射。冷页读取失败保留 `cold_corrupt` 或 `cold_io`，断言失败按整批回滚。撤销、重做和提交后导出沿用 `tx` 与 `output`。
 
 ### 静态 GLB 文件交换（M1-I2）
 

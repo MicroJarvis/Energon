@@ -409,3 +409,179 @@ fn sampled_hemisphere_keeps_its_rim_across_translation_scale_and_reordering() {
         assert!(orient_mesh(&fixed, Whole).unwrap().0.is_none());
     }
 }
+
+#[test]
+fn exact_volume_and_containment_keep_thin_cavities_in_either_direction() {
+    let points = [
+        [-1., -1., 0.],
+        [1., -1., 0.],
+        [0., 1., 0.],
+        [0., 0., 1e-11],
+        [-0.05, -0.05, 2e-12],
+        [0.05, -0.05, 2e-12],
+        [0., 0.05, 2e-12],
+        [0., 0., 6e-12],
+    ];
+    let mut faces = OUT.to_vec();
+    faces.extend(OUT.map(|t| reverse(t).map(|v| v + 4)));
+    for flip in [0..0, 0..4, 4..8, 0..8] {
+        let mut input = faces.clone();
+        for i in flip.clone() {
+            input[i] = reverse(input[i]);
+        }
+        let before = mesh(&points, &input);
+        let (next, report) = orient_mesh(&before, Whole).unwrap();
+        assert_eq!(
+            report.flipped_faces,
+            flip.map(|i| i as u32).collect::<Vec<_>>()
+        );
+        assert_eq!(report.regions[0].verdict, Verdict::Closed { depth: 0 });
+        assert_eq!(report.regions[1].verdict, Verdict::Closed { depth: 1 });
+        assert_eq!(next.is_none(), report.flipped_faces.is_empty());
+        attributes(
+            &before,
+            next.as_ref().unwrap_or(&before),
+            &report.flipped_faces,
+        );
+    }
+}
+
+#[test]
+fn subdivision_and_rejected_outer_shells_preserve_nested_depth_or_abstain() {
+    let mut points = TET.map(|p| p.map(|x| x * 16.)).to_vec();
+    points.extend([[1e-5, 0., 0.], [0., 1e-5, 0.]]);
+    // A small corner triangle, then a cavity, an island and a disjoint solid.
+    let mut faces = vec![
+        [0, 5, 4],
+        [4, 5, 1],
+        [1, 5, 2],
+        [0, 4, 3],
+        [4, 1, 3],
+        [0, 3, 5],
+        [5, 3, 2],
+        [1, 2, 3],
+    ];
+    for (offset, scale) in [(1., 8.), (2., 1.), (32., 1.)] {
+        let base = points.len() as u32;
+        points.extend(TET.map(|p| p.map(|v| v * scale + offset)));
+        faces.extend(OUT.map(|t| reverse(t).map(|v| v + base)));
+    }
+    let before = mesh(&points, &faces);
+    let (next, r) = orient_mesh(&before, Whole).unwrap();
+    assert_eq!(r.flipped_faces, (12..20).collect::<Vec<_>>());
+    for (region, depth) in r.regions.iter().zip([0, 1, 2, 0]) {
+        assert_eq!(region.verdict, Verdict::Closed { depth });
+    }
+    attributes(&before, &next.unwrap(), &r.flipped_faces);
+
+    // Collapsing one subdivision edge leaves the closed topology intact.
+    points[4] = points[0];
+    let before = mesh(&points, &faces);
+    let (next, r) = orient_mesh(&before, Whole).unwrap();
+    assert_eq!(r.flipped_faces, (16..20).collect::<Vec<_>>());
+    assert!(
+        r.regions[..3]
+            .iter()
+            .all(|r| r.verdict == Verdict::InsufficientEvidence)
+    );
+    attributes(&before, &next.unwrap(), &r.flipped_faces);
+    let (next, r) = orient_mesh(&before, OrientationScope::Faces((8..12).collect())).unwrap();
+    assert!(next.is_none() && r.flipped_faces.is_empty());
+    assert_eq!(r.regions[0].verdict, Verdict::InsufficientEvidence);
+}
+
+#[test]
+fn nonorientable_and_zero_volume_closed_candidates_cannot_disappear() {
+    // Six-vertex projective plane. Every edge occurs twice.
+    let projective = [
+        [0, 1, 2],
+        [0, 1, 3],
+        [0, 2, 4],
+        [0, 3, 5],
+        [0, 4, 5],
+        [1, 2, 5],
+        [1, 3, 4],
+        [1, 4, 5],
+        [2, 3, 4],
+        [2, 3, 5],
+    ];
+    for (mut points, mut faces, reason) in [
+        (
+            vec![
+                [0., 0., 0.],
+                [10., 0., 0.],
+                [0., 10., 0.],
+                [0., 0., 10.],
+                [5., 4., 4.],
+                [6., 3., 5.],
+            ],
+            projective.to_vec(),
+            Verdict::NonOrientable,
+        ),
+        // Coplanar but with positive extent on all three axes.
+        (
+            vec![
+                [0., 0., 0.],
+                [10., 0., 10.],
+                [0., 10., 10.],
+                [10., 10., 20.],
+            ],
+            OUT.to_vec(),
+            Verdict::InsufficientEvidence,
+        ),
+    ] {
+        let base = points.len() as u32;
+        points.extend(TET.map(|p| p.map(|x| x + 1.)));
+        faces.extend(OUT.map(|t| reverse(t).map(|v| v + base)));
+        let before = mesh(&points, &faces);
+        let (next, r) = orient_mesh(&before, Whole).unwrap();
+        assert!(next.is_none() && r.flipped_faces.is_empty());
+        assert_eq!(r.regions[0].verdict, reason);
+        assert_eq!(r.regions[1].verdict, Verdict::InsufficientEvidence);
+    }
+}
+
+#[test]
+fn touching_or_crossing_an_outer_face_is_ambiguous_even_away_from_the_ray() {
+    let mut faces = OUT.to_vec();
+    faces.extend(OUT.map(|t| reverse(t).map(|v| v + 4)));
+    for z in [8., 9.] {
+        let mut points = TET.map(|p| p.map(|x| x * 10.)).to_vec();
+        points.extend([[1., 1., 1.], [2., 1., 1.], [1., 2., 1.], [1., 1., z]]);
+        let before = mesh(&points, &faces);
+        let (next, r) = orient_mesh(&before, Whole).unwrap();
+        assert!(next.is_none() && r.flipped_faces.is_empty());
+        assert_eq!(r.regions[1].verdict, Verdict::InsufficientEvidence);
+    }
+}
+
+#[test]
+fn overfull_edges_split_orientation_but_keep_the_possible_enclosing_bounds() {
+    // Doubling each octahedron face blocks every edge. No individual
+    // triangle box encloses the cavity, but the blocked group might.
+    let mut points = vec![
+        [4., 0., 0.],
+        [0., 4., 0.],
+        [-4., 0., 0.],
+        [0., -4., 0.],
+        [0., 0., 4.],
+        [0., 0., -4.],
+    ];
+    let mut faces = Vec::new();
+    for i in 0..4 {
+        for pole in [4, 5] {
+            faces.extend([[i, (i + 1) % 4, pole]; 2]);
+        }
+    }
+    points.extend(TET.map(|p| p.map(|x| x - 0.25)));
+    faces.extend(OUT.map(|t| reverse(t).map(|v| v + 6)));
+    let before = mesh(&points, &faces);
+    let (next, r) = orient_mesh(&before, Whole).unwrap();
+    assert!(next.is_none() && r.flipped_faces.is_empty());
+    assert_eq!(r.regions.len(), 17);
+    assert!(
+        r.regions
+            .iter()
+            .all(|r| r.verdict == Verdict::InsufficientEvidence)
+    );
+}

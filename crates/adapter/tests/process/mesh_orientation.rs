@@ -297,3 +297,56 @@ fn orientation_open_bowl_respects_world_space_vertex_scope_and_noop_receipt() {
         c.finish()
     });
 }
+
+// Regression fixtures for thin shells, local subdivision and exact face selection.
+const THIN: &str = "v -1 -1 0\nv 1 -1 0\nv 0 1 0\nv 0 0 0.00000000001\nv -0.05 -0.05 0.000000000002\nv 0.05 -0.05 0.000000000002\nv 0 0.05 0.000000000002\nv 0 0 0.000000000006\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\nf 5 6 7\nf 5 8 6\nf 5 7 8\nf 6 8 7\n";
+const NESTED: &str = "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 0 0 10\nv 0.00001 0 0\nv 0 0.00001 0\nv 1 1 1\nv 2 1 1\nv 1 2 1\nv 1 1 2\nf 1 6 5\nf 5 6 2\nf 2 6 3\nf 1 5 4\nf 5 2 4\nf 1 4 6\nf 6 4 3\nf 2 3 4\nf 7 8 9\nf 7 10 8\nf 7 9 10\nf 8 10 9\n";
+const CENTROID: &str = "v 0 0 0\nv 72057594037927936 0 0\nv -72057594037927936 72057594037927936 0\nv 1 0 72057594037927936\nf 1 2 3\nf 1 4 2\nf 1 3 4\nf 2 4 3\n";
+
+#[test]
+fn orientation_preserves_cavities_and_only_flips_exactly_selected_faces() {
+    for (input, flipped, regions) in [
+        (
+            THIN,
+            "[]",
+            r#"[{"faces":[0,1,2,3],"status":"closed","depth":0},{"faces":[4,5,6,7],"status":"closed","depth":1}]"#,
+        ),
+        (
+            NESTED,
+            "[]",
+            r#"[{"faces":[0,1,2,3,4,5,6,7],"status":"closed","depth":0},{"faces":[8,9,10,11],"status":"closed","depth":1}]"#,
+        ),
+        (
+            CENTROID,
+            "[0,2]",
+            r#"[{"faces":[0,2],"status":"closed","depth":0}]"#,
+        ),
+    ] {
+        compare_routes(|bin, pipe| {
+            let mut c = load(bin, pipe, input);
+            let mut ops = vec![("on", r#""m1",1"#.into())];
+            let count = if input == CENTROID {
+                ops.push(("select", r#""face","x<=0m""#.into()));
+                2
+            } else {
+                0
+            };
+            ops.push(("mesh.orient", String::new()));
+            ops.push(("assert", format!(r#""changed","==",{count}"#)));
+            let result = c.eval("fix", &ops, "").object().unwrap();
+            assert_eq!(result["ok"], Value::Bool(true));
+            assert_eq!(result.contains_key("tx"), count != 0);
+            let map = c
+                .call("inspect", r#"{"topic":"mesh.orient","id":"fix"}"#)
+                .object()
+                .unwrap()["repairs"]
+                .array()
+                .unwrap()[0]
+                .object()
+                .unwrap();
+            assert_eq!(map["flipped_faces"], parse(flipped));
+            assert_eq!(map["regions"], parse(regions));
+            c.finish()
+        });
+    }
+}

@@ -1,10 +1,14 @@
 //! Geometry tests on consistently oriented, canonically ordered triangles.
-use super::Verdict;
+use super::{Component, Verdict, containment};
 use crate::coord::{cross3, dot3, norm3};
+use crate::selection::geometry::{
+    cross, dot,
+    integer::{Int, Unit},
+};
 use std::f64::consts::TAU;
 
-type Point = [f64; 3];
-type Triangle = [Point; 3];
+pub(super) type Point = [f64; 3];
+pub(super) type Triangle = [Point; 3];
 
 fn sub(a: Point, b: Point) -> Point {
     std::array::from_fn(|i| a[i] - b[i])
@@ -15,107 +19,144 @@ fn normal([a, b, c]: Triangle) -> Point {
 }
 
 fn sum(values: impl Iterator<Item = f64>) -> f64 {
-    let mut total = 0.;
+    let mut total = 0_f64;
+    // Neumaier compensation also retains a small term between two
+    // opposite, much larger coordinates.
     let mut error = 0.;
     for value in values {
-        let term = value - error;
-        let next = total + term;
-        error = (next - total) - term;
+        let next = total + value;
+        error += if total.abs() >= value.abs() {
+            (total - next) + value
+        } else {
+            (value - next) + total
+        };
         total = next;
     }
-    total
+    total + error
+}
+
+fn longest_edge([a, b, c]: Triangle) -> f64 {
+    norm3(sub(a, b)).max(norm3(sub(a, c))).max(norm3(sub(b, c)))
+}
+
+// Work in the translated frame for the common case. A small result is
+// a reason to recompute the determinant sign, not proof of zero volume.
+fn inward(triangles: &[Triangle], scale: f64) -> Option<bool> {
+    let count = 3. * triangles.len() as f64;
+    let center: Point =
+        std::array::from_fn(|i| sum(triangles.iter().flatten().map(|p| p[i])) / count);
+    let volume6 = sum(triangles.iter().map(|tri| {
+        let [a, b, c] = tri.map(|p| sub(p, center));
+        dot3(a, cross3(b, c))
+    }));
+    let margin = 6e-12 + 32. * f64::EPSILON * triangles.len() as f64;
+    if volume6.abs() > margin * scale.powi(3) {
+        return Some(volume6 < 0.);
+    }
+    // Closed, consistently oriented shells are translation invariant.
+    let unit = Unit::common(triangles.iter().flatten().flatten().copied());
+    let exact = triangles.iter().fold(Int::Small(0), |acc, tri| {
+        let [a, b, c] = tri.map(|p| p.map(|x| unit.length(x)));
+        &acc + &dot(&a, &cross(&b, &c))
+    });
+    (!exact.zero()).then(|| exact.negative())
 }
 
 pub(super) struct Shell {
     triangles: Vec<Triangle>,
     min: Point,
     max: Point,
-    // Signed sixfold volume for a closed shell, absent for a design opening.
-    volume6: Option<f64>,
+    open: bool,
+    reliable: bool,
+}
+
+type Decision = Option<(bool, Verdict)>;
+
+pub(super) fn directions(shells: &[Shell]) -> Vec<Decision> {
+    let mut results: Vec<_> = shells.iter().map(|s| s.decide(shells)).collect();
+    // If the *depth* of an otherwise valid outer shell was ambiguous, its
+    // descendants must also abstain. Box containment is transitive.
+    for (i, outer) in shells.iter().enumerate() {
+        if outer.reliable && !outer.open && results[i].is_none() {
+            for (inner, result) in shells.iter().zip(&mut results) {
+                if !inner.open && outer.could_enclose(inner) {
+                    *result = None;
+                }
+            }
+        }
+    }
+    results
 }
 
 impl Shell {
-    pub(super) fn new(triangles: Vec<Triangle>, open: bool) -> Option<Self> {
-        let mut min = triangles.first()?[0];
-        let mut max = min;
-        for &p in triangles.iter().flatten() {
+    pub(super) fn new(triangles: Vec<Triangle>, part: &Component) -> Self {
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        let mut reliable = !part.conflict && !part.blocked;
+        for p in triangles.iter().flatten() {
             for i in 0..3 {
                 if !p[i].is_finite() {
-                    return None;
+                    reliable = false;
+                    min[i] = f64::NEG_INFINITY;
+                    max[i] = f64::INFINITY;
+                } else {
+                    min[i] = min[i].min(p[i]);
+                    max[i] = max[i].max(p[i]);
                 }
-                min[i] = min[i].min(p[i]);
-                max[i] = max[i].max(p[i]);
             }
         }
-        let scale = norm3(sub(max, min));
-        if triangles
-            .iter()
-            .any(|&tri| norm3(normal(tri)) <= 2e-12 * scale * scale)
-        {
-            return None;
-        }
-        let volume6 = if open {
-            None
-        } else {
-            let count = 3. * triangles.len() as f64;
-            let center: Point = std::array::from_fn(|i| {
-                min[i] + sum(triangles.iter().flatten().map(|p| p[i] - min[i])) / count
-            });
-            let volume = sum(triangles.iter().map(|tri| {
-                let [a, b, c] = tri.map(|p| sub(p, center));
-                dot3(a, cross3(b, c))
-            }));
-            // Reject both vanishing volume and unresolved cancellation.
-            let margin = 6e-12 + 32. * f64::EPSILON * triangles.len() as f64;
-            if volume.abs() <= margin * scale.powi(3) {
-                return None;
-            }
-            Some(volume)
-        };
-        Some(Self {
+        // A tiny, well-shaped subdivision is not a degenerate triangle.
+        // Keep the existing opening test, but scale closed faces locally.
+        let diagonal = norm3(sub(max, min));
+        reliable &= triangles.iter().all(|&tri| {
+            let scale = if part.open {
+                diagonal
+            } else {
+                longest_edge(tri)
+            };
+            norm3(normal(tri)) > 2e-12 * scale * scale
+        });
+        Self {
             triangles,
             min,
             max,
-            volume6,
-        })
+            open: part.open && !part.blocked,
+            reliable,
+        }
     }
 
-    pub(super) fn decide<'a>(
-        &self,
-        shells: impl Iterator<Item = &'a Self>,
-    ) -> Option<(bool, Verdict)> {
-        let Some(volume) = self.volume6 else {
+    pub(super) fn include_bounds(&mut self, other: &Self) {
+        for k in 0..3 {
+            self.min[k] = self.min[k].min(other.min[k]);
+            self.max[k] = self.max[k].max(other.max[k]);
+        }
+    }
+
+    fn could_enclose(&self, inner: &Self) -> bool {
+        (0..3).all(|k| self.min[k] <= inner.min[k] && inner.max[k] <= self.max[k])
+    }
+
+    fn decide(&self, shells: &[Self]) -> Decision {
+        if !self.reliable {
+            return None;
+        }
+        if self.open {
             return Some((self.open_direction()?, Verdict::Open));
-        };
+        }
+        let reverse = inward(&self.triangles, norm3(sub(self.max, self.min)))?;
         let mut depth = 0;
         for outer in shells {
-            if outer.volume6.is_none() || std::ptr::eq(self, outer) {
+            if outer.open || std::ptr::eq(self, outer) || !outer.could_enclose(self) {
                 continue;
             }
-            if !(0..3).all(|k| outer.min[k] <= self.min[k] && self.max[k] <= outer.max[k]) {
-                continue;
+            if !outer.reliable {
+                return None;
             }
-            // Bounds only cull candidates. Check actual enclosure at the six
-            // extrema, independent of the enclosing shell's current sign.
-            let mut inside = 0;
-            for k in 0..3 {
-                for bound in [self.min[k], self.max[k]] {
-                    let &p = self.triangles.iter().flatten().find(|p| p[k] == bound)?;
-                    let w = outer.winding(p)?.abs();
-                    if (w - 1.).abs() <= 1e-6 {
-                        inside += 1
-                    } else if w > 1e-6 {
-                        return None;
-                    }
-                }
-            }
-            match inside {
-                0 => (),
-                6 => depth += 1,
-                _ => return None,
+            if containment::contains(&outer.triangles, &self.triangles)? {
+                depth += 1;
             }
         }
-        Some(((volume < 0.) ^ (depth % 2 == 1), Verdict::Closed { depth }))
+        Some((reverse ^ (depth % 2 == 1), Verdict::Closed { depth }))
     }
 
     // Van Oosterom–Strackee solid angles divided by 4π. Scale cancels
@@ -146,10 +187,9 @@ impl Shell {
         let mut direction = None;
         for i in 0..samples {
             let tri = self.triangles[i * self.triangles.len() / samples];
-            let [a, b, c] = tri;
-            let center: Point = std::array::from_fn(|k| (a[k] + b[k] + c[k]) / 3.);
+            let center: Point = std::array::from_fn(|k| sum(tri.iter().map(|p| p[k])) / 3.);
             let n = normal(tri);
-            let longest = norm3(sub(a, b)).max(norm3(sub(a, c))).max(norm3(sub(b, c)));
+            let longest = longest_edge(tri);
             // Offset by 0.1% of the shortest altitude, not a fixed world unit.
             let offset = n.map(|x| x * 1e-3 / longest);
             let minus = self.winding(sub(center, offset))?;

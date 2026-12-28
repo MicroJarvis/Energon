@@ -1,4 +1,8 @@
-use super::geometry::{Bounds, Point, Shape, normal};
+use super::geometry::{
+    Bounds, Point, Shape,
+    integer::{Int, Unit},
+    normal,
+};
 use super::{Domain, FrozenSelection, Object, Result, SelectionError::*, SelectionIndex, SetOp};
 use crate::{Axis, LogScale, SH_C0, sigmoid};
 use energon_core::{Column, PAGE_LEN, selection::RowSet};
@@ -26,7 +30,7 @@ pub enum Attribute {
     Normal(Axis),
     Group,
     Component,
-    /// Canonical mesh vertex position axis.
+    /// World-space vertex position or face centroid axis.
     Position(Axis),
 }
 
@@ -41,7 +45,7 @@ pub enum Comparison {
 }
 
 impl Comparison {
-    fn matches(self, x: f64, value: f64) -> bool {
+    fn matches<T: PartialOrd>(self, x: T, value: T) -> bool {
         match self {
             Self::Lt => x < value,
             Self::Le => x <= value,
@@ -98,6 +102,19 @@ fn xyz(columns: &[Column<f32>; 3], row: u32) -> Result<Point> {
         return Err(InvalidValue);
     }
     Ok(point)
+}
+
+// Use the same exact dyadic arithmetic as Shape::centroid. Do not form
+// 3 * bound, shift + x, or a rounded mean in floating point. In particular
+// an offset of one bit can survive cancellation at either end of the range.
+fn axis_matches(coords: [f64; 3], shift: f64, op: Comparison, bound: f64) -> bool {
+    if shift == 0. && coords[0] == coords[1] && coords[1] == coords[2] {
+        return op.matches(coords[0], bound);
+    }
+    let unit = Unit::common(coords.into_iter().chain([shift, bound]));
+    let [a, b, c] = coords.map(|x| unit.length(x));
+    let rhs = &Int::Small(3) * &(&unit.length(bound) - &unit.length(shift));
+    op.matches(&(&a + &b) + &c, rhs)
 }
 
 impl SelectionIndex<'_> {
@@ -313,10 +330,34 @@ impl SelectionIndex<'_> {
             }
             let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
             for row in self.rows.iter_page(page)? {
-                let x = self.scalar(attr, row)?;
-                lo = lo.min(x);
-                hi = hi.max(x);
-                if op.matches(x, value) {
+                let hit = if let (Object::Mesh(mesh), Position(axis)) = (self.object, attr) {
+                    let k = axis as usize;
+                    let shift = mesh.source_transform().origin_shift()[k];
+                    let coords = if self.binding.domain == Domain::Face {
+                        self.triangle(row)?.map(|p| p[k])
+                    } else {
+                        let x = f64::from(mesh.columns().positions[k].get(row as usize)?);
+                        if !x.is_finite() {
+                            return Err(InvalidValue);
+                        }
+                        [x; 3]
+                    };
+                    // Cache enclosing vertex intervals, never a rounded centroid.
+                    // Widen shifted endpoints even for strict or != comparisons.
+                    if build.is_some() {
+                        for x in coords {
+                            lo = lo.min((x + shift).next_down());
+                            hi = hi.max((x + shift).next_up());
+                        }
+                    }
+                    axis_matches(coords, shift, op, value)
+                } else {
+                    let x = self.scalar(attr, row)?;
+                    lo = lo.min(x);
+                    hi = hi.max(x);
+                    op.matches(x, value)
+                };
+                if hit {
                     out.insert(self.id(row)?)?;
                 }
             }
@@ -370,16 +411,6 @@ impl SelectionIndex<'_> {
                 .as_ref()
                 .ok_or(MissingAttribute)?
                 .get(i)? as f64,
-            (Object::Mesh(m), Position(axis)) if self.binding.domain == Domain::Face => {
-                let k = axis as usize;
-                let mut values = self.triangle(row)?.map(|p| p[k]);
-                values.sort_unstable_by(f64::total_cmp);
-                values.iter().sum::<f64>() / 3. + m.source_transform().origin_shift()[k]
-            }
-            (Object::Mesh(m), Position(axis)) => {
-                f64::from(m.columns().positions[axis as usize].get(i)?)
-                    + m.source_transform().origin_shift()[axis as usize]
-            }
             (Object::Mesh(m), Component) => {
                 let vertex = if self.binding.domain == Domain::Face {
                     m.triangle(row)?[0]
