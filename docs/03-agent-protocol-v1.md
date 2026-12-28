@@ -340,7 +340,7 @@ step 从 1 起算，包含 on。写入前拒绝标 aborted，丢弃已产生的�
 
 - `rev`、`tx`、`undo`、`redo` 分别为场景版本、当前头、两侧可走步数。
 - `hot_undo`、`hot_redo`、`cold_undo`、`cold_redo` 只计实际成功发布。进入内核遍历后失败计入 `failed`，发生冷读的失败同时计入 `cold_failed`。入口参数、过期头预检和幂等重放不增加这些计数。
-- `pending_pages` 是在途页数。`writes` 和 `restores` 延续 L3 语义，分别计成功卸载和重新常驻的页数。隐藏页仅校验不增加 `restores`。后台失败见 `error` 和 `recovery`，查询本身成功仍要检查这两个字段。
+- `pending_pages` 是在途页数。`writes` 和 `restores` 延续 L3 语义，分别计成功卸载和重新常驻的页数。隐藏页仅校验不增加 `restores`。后台失败见 `error` 和 `recovery`，查询本身成功仍要检查这两个字段。可选字段 `cleanup_error` 报告仍未删除的临时块（`cold_io`，正常为 null）。若与后台写故障叠加，`error` 保留原写故障。正常 EOF 会等会话释放后检查清理结果，若仍有故障，进程非零退出并写 stderr，stdout 不追加协议外文本。
 - `disk` 的 `limit`、`reserved`、`live`、`peak` 按字节报告配额、预留、存活和二者之和的历史峰值。暂存及待清理块占用预留。默认上限 2147483648。
 
 进入内核的 `tx` 回执在原字段上增加 `source`、`cold_pages` 和 `verified_pages`。没有冷读为 `hot`，实际尝试校验至少一张冷页为 `cold`，包括冷热混合、仍隐藏的目标页、首张冷页就读失败等情况。后两项分别是本次尝试和通过的唯一冷页数。失败时校验通过的前缀也不会发布。只凭 `source` 不能推断成功。相同 key 返回原始回执，修复后先检查当前头，再用新 key 重试。

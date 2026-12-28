@@ -33,6 +33,8 @@ pub struct SpillStats {
     pub peak_with_reservations: usize,
     pub waits: usize,
     pub error: Option<StorageError>,
+    /// Tracked separately so a cached write failure cannot mask a failed unlink.
+    pub cleanup_error: Option<StorageError>,
 }
 
 #[cfg(test)]
@@ -122,7 +124,10 @@ impl Spill {
 
     pub fn stats(&self) -> SpillStats {
         let b = self.queue.book.lock().unwrap();
+        let cleanup_error = self.queue.quota.cleanup_error();
         SpillStats {
+            error: b.stats.error.or(cleanup_error),
+            cleanup_error,
             disk: self.queue.quota.usage(),
             active_bytes: b.active.len() * PAGE_BYTES,
             retained_bytes: b.retained(self.resident()),
@@ -144,8 +149,10 @@ impl Spill {
     pub fn retry(&mut self) {
         let q = self.queue.clone();
         let mut b = q.book.lock().unwrap();
-        b.stats.error = q.quota.cleanup().err();
-        self.schedule(&mut b);
+        if q.quota.cleanup().is_ok() {
+            b.stats.error = None;
+            self.schedule(&mut b);
+        }
     }
 
     pub fn admit(&mut self, reserved: usize) -> Result<Option<Arc<Queue>>, Fault> {
@@ -205,6 +212,7 @@ impl Spill {
         let active_keys: HashSet<_> = active.iter().map(|p| p.key()).collect();
         let publication;
         let mut planned = Vec::new();
+        let mut leases = Vec::new();
         loop {
             // A pending job may have finished while waiting. Recompute both
             // the incoming cold set and the pre-publication allocation peak.
@@ -228,12 +236,11 @@ impl Spill {
                 b = q.changed.wait(b).unwrap();
                 continue;
             }
-            // Only reserve net growth here. The old blocks stay charged
-            // through staging. Replacement jobs must obtain real leases
-            // from the ledger after the installs release their blocks.
+            // Pending jobs already hold actual reservations. Every other
+            // eligible victim needs a lease before we can change residency.
             let retained = (total + growth).saturating_sub(active.len() * PAGE_BYTES);
             if retained >= HISTORY_SPILL_TRIGGER {
-                let needed = deficit(retained).saturating_sub(b.pending.len() + cold.len());
+                let needed = deficit(retained).saturating_sub(b.pending.len());
                 if let Some(error) = b.stats.error
                     && (history.is_none() || needed > 0)
                 {
@@ -251,9 +258,7 @@ impl Spill {
                         .iter()
                         .map(|(k, _)| *k)
                         .filter(|k| !active_keys.contains(k));
-                    for key in old.chain(fresh).take(needed) {
-                        planned.push((key, q.quota.reserve(PAGE_BYTES)?));
-                    }
+                    planned.extend(old.chain(fresh).take(needed));
                 }
             }
             // Under the book lock the worker cannot change residency between
@@ -271,26 +276,56 @@ impl Spill {
             let mut installs = Vec::with_capacity(cold.len());
             for page in &cold {
                 report.attempted += 1;
-                installs.push(page.clone().stage(&q.total)?);
+                installs.push(page.stage()?);
                 report.verified += 1;
                 #[cfg(test)]
                 if let Some(hook) = &b.after_read {
                     hook(report.verified);
                 }
             }
-            publication = prepare(*report)?;
-            for (i, (_, weak)) in new.iter().enumerate() {
-                if !weak.upgrade().is_some_and(|p| p.register(&q.total)) {
-                    for (_, previous) in &new[..i] {
-                        if let Some(p) = previous.upgrade() {
-                            p.unregister(&q.total);
-                        }
-                    }
-                    return Err(Fault::ResourceLimit);
+            // A failed read must not change even the disk high-water mark.
+            // Once the whole batch verifies, reserve free blocks first.
+            for _ in &planned {
+                match q.quota.reserve(PAGE_BYTES) {
+                    Ok(lease) => leases.push(lease),
+                    Err(StorageError::ColdQuota) => break,
+                    Err(error) => return Err(error.into()),
                 }
             }
-            for install in installs {
-                install();
+            let short = planned.len() - leases.len();
+            let mut credits: Vec<_> = installs
+                .iter_mut()
+                .filter_map(|page| page.exclusive())
+                .take(short)
+                .collect();
+            if credits.len() != short {
+                return Err(StorageError::ColdQuota.into());
+            }
+            publication = prepare(*report)?;
+            let mut registered = 0;
+            let admission = (|| {
+                for (_, weak) in &new {
+                    if !weak.upgrade().is_some_and(|p| p.register(&q.total)) {
+                        return Err(Fault::ResourceLimit);
+                    }
+                    registered += 1;
+                }
+                for cold in &mut credits {
+                    cold.detach()?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = admission {
+                for (_, previous) in &new[..registered] {
+                    if let Some(p) = previous.upgrade() {
+                        p.unregister(&q.total);
+                    }
+                }
+                return Err(error);
+            }
+            leases.extend(credits.into_iter().map(ColdPage::transfer));
+            for page in installs {
+                page.install(&q.total);
             }
             b.stats.restores += cold.len();
             if !b.pages.is_empty() {
@@ -314,7 +349,7 @@ impl Spill {
             .extend(book.pending.intersection(&active_keys));
         b.active = active_keys;
         if !planned.is_empty() {
-            for (key, lease) in planned {
+            for (key, lease) in planned.into_iter().zip(leases) {
                 b.pending.insert(key);
                 b.jobs.push_back((key, lease));
             }
@@ -322,7 +357,6 @@ impl Spill {
         }
         b.hidden = hidden.iter().map(|p| p.key()).collect();
         b.observe(self.resident(), reserved);
-        self.schedule(&mut b);
         Ok(publication)
     }
 
@@ -386,11 +420,20 @@ impl Queue {
     }
 
     pub fn drain(&self) -> Result<(), StorageError> {
+        self.drain_after(|| {})
+    }
+
+    pub fn drain_after(&self, release: impl FnOnce()) -> Result<(), StorageError> {
         let b = self
             .changed
             .wait_while(self.book.lock().unwrap(), |b| !b.pending.is_empty())
             .unwrap();
-        b.stats.error.map_or_else(|| self.quota.cleanup(), Err)
+        let writes = b.stats.error.map_or(Ok(()), Err);
+        drop(b);
+        // Closing a Store joins the worker (which needs the book lock)
+        // and may add new failed unlinks while releasing roots and history.
+        release();
+        self.quota.cleanup().and(writes)
     }
 
     fn run(&self, directory: PathBuf) {

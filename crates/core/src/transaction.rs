@@ -281,6 +281,13 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
         let queue = self.lock().spill.queue();
         queue.drain()
     }
+    /// Release external snapshots and asset clones first. Wait for writes,
+    /// then join the worker and drop roots/history before checking unlinks.
+    pub fn close(self) -> Result<(), StorageError> {
+        let queue = self.lock().spill.queue();
+        queue.drain_after(|| drop(self))
+    }
+
     pub fn retry_spills(&self) {
         self.lock().spill.retry();
     }

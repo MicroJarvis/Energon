@@ -236,6 +236,22 @@ impl Hub {
         }
     }
 
+    fn close(self) -> ExitCode {
+        let mut status = ExitCode::SUCCESS;
+        for mut dispatcher in self.sessions.into_values() {
+            let store = dispatcher.store.take();
+            // Baseline assets and documents may still share cold allocations.
+            drop(dispatcher);
+            if let Some(store) = store
+                && let Err(error) = store.close()
+            {
+                eprintln!("{}: session spill shutdown failed", error.code());
+                status = ExitCode::FAILURE;
+            }
+        }
+        status
+    }
+
     pub fn dispatch(&mut self, session: &str, tool: &str, args: &str) -> String {
         if self.expired.contains(session) {
             return error_receipt("session_expired", 1);
@@ -497,7 +513,7 @@ impl Dispatcher {
             concat!(
                 r#"{{"ok":true,"topic":"history","loaded":true,"rev":{},"tx":{},"undo":{},"redo":{},"#,
                 r#""hot_undo":{},"hot_redo":{},"cold_undo":{},"cold_redo":{},"failed":{},"cold_failed":{},"#,
-                r#""pending_pages":{},"writes":{},"restores":{},"error":{},"recovery":{},"#,
+                r#""pending_pages":{},"writes":{},"restores":{},"error":{},"recovery":{},"cleanup_error":{},"#,
                 r#""disk":{{"limit":{},"reserved":{},"live":{},"peak":{}}}}}"#
             ),
             root.state().rev(),
@@ -515,6 +531,9 @@ impl Dispatcher {
             stats.restores,
             error,
             guidance,
+            stats
+                .cleanup_error
+                .map_or_else(|| "null".into(), |e| quote(e.code())),
             disk.limit,
             disk.reserved,
             disk.live,
@@ -2501,7 +2520,7 @@ pub fn run_cli(name: &str) -> ExitCode {
             let input = rest.unwrap_or_else(|| "{}".into());
             let mut d = Hub::default();
             println!("{}", d.dispatch("u1", command, &input));
-            ExitCode::SUCCESS
+            d.close()
         }
         (None, None) => cli_jsonl(),
         _ => {
@@ -2549,7 +2568,7 @@ fn serve(reply: fn(&mut Hub, &str) -> String, mcp: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    ExitCode::SUCCESS
+    hub.close()
 }
 
 /// Transport controls are deliberately outside the four-tool registry. CLI

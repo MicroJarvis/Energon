@@ -5,10 +5,10 @@ use crate::StorageError;
 use std::{
     fs::{self, File},
     hash::{Hash, Hasher},
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -133,12 +133,17 @@ pub(crate) struct ColdPage {
     checksum: u64,
     lease: crate::quota::Lease,
     alias: Option<PathBuf>,
+    // An earlier unlink in a multi-page exchange may succeed before a
+    // later one fails. Its open inode remains cold, readable and charged.
+    detached: Option<Mutex<File>>,
 }
 
 impl Drop for ColdPage {
     fn drop(&mut self) {
-        self.lease
-            .remove(std::mem::take(&mut self.path), self.alias.take());
+        if self.detached.take().is_none() {
+            self.lease
+                .remove(std::mem::take(&mut self.path), self.alias.take());
+        }
     }
 }
 
@@ -180,6 +185,7 @@ impl ColdPage {
             checksum: checksum(bytes),
             lease,
             alias: None,
+            detached: None,
         };
         let (first, rest) = bytes.split_at(PAGE_BYTES / 2);
         file.write_all(first).map_err(io)?;
@@ -204,11 +210,32 @@ impl ColdPage {
         Ok(cold)
     }
 
+    // Called only under a locked, exclusively owned cold slot. Until
+    // every unlink succeeds, no lease changes hands and no page goes hot.
+    pub(crate) fn detach(&mut self) -> Result<(), StorageError> {
+        if self.detached.is_none() {
+            let file = File::open(&self.path).map_err(|_| StorageError::ColdIo)?;
+            fs::remove_file(&self.path).map_err(|_| StorageError::ColdIo)?;
+            self.detached = Some(Mutex::new(file));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn transfer(&mut self) -> crate::quota::Lease {
+        self.lease.transfer()
+    }
+
     fn bytes(&self) -> Result<Vec<u8>, StorageError> {
         let mut bytes = Vec::with_capacity(PAGE_BYTES + 1);
-        File::open(&self.path)
-            .and_then(|f| f.take(PAGE_BYTES as u64 + 1).read_to_end(&mut bytes))
-            .map_err(|_| StorageError::ColdIo)?;
+        let limit = PAGE_BYTES as u64 + 1;
+        if let Some(file) = &self.detached {
+            let mut file = file.lock().map_err(|_| StorageError::ColdIo)?;
+            file.rewind()
+                .and_then(|()| (&mut *file).take(limit).read_to_end(&mut bytes))
+        } else {
+            File::open(&self.path).and_then(|f| f.take(limit).read_to_end(&mut bytes))
+        }
+        .map_err(|_| StorageError::ColdIo)?;
         if bytes.len() != PAGE_BYTES || checksum(&bytes) != self.checksum {
             return Err(StorageError::ColdCorrupt);
         }
@@ -226,7 +253,33 @@ impl ColdPage {
 }
 
 pub(crate) type WeakPage = Weak<dyn Frame>;
-pub(crate) type Install = Box<dyn FnOnce()>;
+// Staging keeps the slot locked until either abort or install. Both
+// snapshot reads and detached COW allocations clone the Arc under this
+// same lock. A previously cloned Arc also prevents exclusive access.
+pub(crate) trait Staged {
+    fn exclusive(&mut self) -> Option<&mut ColdPage>;
+    fn install(self: Box<Self>, counter: &Arc<AtomicUsize>);
+}
+
+struct Restore<'a, T> {
+    slot: MutexGuard<'a, Slot<T>>,
+    page: Box<Page<T>>,
+}
+
+impl<T> Staged for Restore<'_, T> {
+    fn exclusive(&mut self) -> Option<&mut ColdPage> {
+        match &mut self.slot.data {
+            PageData::Cold(cold) => Arc::get_mut(cold),
+            PageData::Hot(_) => None,
+        }
+    }
+
+    fn install(mut self: Box<Self>, counter: &Arc<AtomicUsize>) {
+        self.slot.data = PageData::Hot(self.page);
+        counter.fetch_add(PAGE_BYTES, Ordering::Relaxed);
+        self.slot.charge.0.push(Arc::downgrade(counter));
+    }
+}
 
 pub(crate) trait Frame: Send + Sync {
     fn hot(&self) -> bool;
@@ -234,7 +287,7 @@ pub(crate) trait Frame: Send + Sync {
     fn encode(&self) -> Option<Vec<u8>>;
     fn evict(&self, cold: ColdPage) -> bool;
     fn verify(&self) -> Result<(), StorageError>;
-    fn stage(self: Arc<Self>, counter: &Arc<AtomicUsize>) -> Result<Install, StorageError>;
+    fn stage(&self) -> Result<Box<dyn Staged + '_>, StorageError>;
     fn register(&self, counter: &Arc<AtomicUsize>) -> bool;
     fn unregister(&self, counter: &Arc<AtomicUsize>);
 }
@@ -277,21 +330,13 @@ impl<T: Scalar> Frame for Allocation<T> {
         }
         Ok(())
     }
-    fn stage(self: Arc<Self>, counter: &Arc<AtomicUsize>) -> Result<Install, StorageError> {
-        let page = {
-            let slot = self.0.lock().unwrap();
-            let PageData::Cold(cold) = &slot.data else {
-                unreachable!()
-            };
-            cold.decode::<T>()?
+    fn stage(&self) -> Result<Box<dyn Staged + '_>, StorageError> {
+        let slot = self.0.lock().map_err(|_| StorageError::ColdIo)?;
+        let PageData::Cold(cold) = &slot.data else {
+            return Err(StorageError::ColdIo);
         };
-        let counter = counter.clone();
-        Ok(Box::new(move || {
-            let mut slot = self.0.lock().unwrap();
-            slot.data = PageData::Hot(page);
-            counter.fetch_add(PAGE_BYTES, Ordering::Relaxed);
-            slot.charge.0.push(Arc::downgrade(&counter));
-        }))
+        let page = cold.decode::<T>()?;
+        Ok(Box::new(Restore { slot, page }))
     }
     fn register(&self, counter: &Arc<AtomicUsize>) -> bool {
         let mut slot = self.0.lock().unwrap();

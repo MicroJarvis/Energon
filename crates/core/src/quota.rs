@@ -48,6 +48,14 @@ impl Quota {
         *self.lock()
     }
 
+    pub fn cleanup_error(&self) -> Option<StorageError> {
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!pending.is_empty()).then_some(StorageError::ColdIo)
+    }
+
     pub fn cleanup(&self) -> Result<(), StorageError> {
         let mut pending = self
             .pending
@@ -94,7 +102,15 @@ fn unlink_failed(path: &PathBuf) -> bool {
 
 impl Drop for Quota {
     fn drop(&mut self) {
-        let _ = self.cleanup();
+        if let Err(error) = self.cleanup() {
+            use std::io::Write;
+            // Library clients may drop the last snapshot after its Store.
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}: could not delete session spill files",
+                error.code()
+            );
+        }
     }
 }
 
@@ -126,6 +142,19 @@ impl Lease {
             }
             pending.push((paths, self.bytes));
             self.bytes = 0;
+        }
+    }
+
+    // Move a live block directly into a new reservation. No interval
+    // exists in which another writer could acquire the same bytes.
+    pub fn transfer(&mut self) -> Self {
+        let mut d = self.quota.lock();
+        d.live -= self.bytes;
+        d.reserved += self.bytes;
+        Self {
+            quota: self.quota.clone(),
+            bytes: std::mem::take(&mut self.bytes),
+            live: false,
         }
     }
 
