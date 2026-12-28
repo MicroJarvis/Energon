@@ -448,7 +448,7 @@ fn exercise(bin: &str, pipe: bool) -> (Vec<Value>, Vec<u8>, Vec<u8>) {
     );
     let undo = r#"{"key":"undo","action":"undo","head":"t2"}"#;
     let undone = parse(
-        r#"{"ok":true,"scene":"committed","tx":"t3","rev":3,"changed":1,"revisions":{"g1":4}}"#,
+        r#"{"ok":true,"scene":"committed","tx":"t3","rev":3,"changed":1,"revisions":{"g1":4},"source":"hot","cold_pages":0,"verified_pages":0}"#,
     );
     assert_eq!(c.call("tx", undo), &undone);
     assert_eq!(c.call("tx", undo), &undone);

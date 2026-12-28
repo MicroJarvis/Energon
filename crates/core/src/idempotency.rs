@@ -13,7 +13,10 @@ use crate::{
 use std::{
     collections::{HashMap, hash_map::Entry},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// The adapter supplies the complete, lossless canonical encoding, never a
@@ -35,6 +38,7 @@ pub struct Commit {
     pub rev: u64,
     pub revisions: HashMap<Handle, u64>,
     pub changed: u64,
+    pub recovery: Option<crate::transaction::Recovery>,
 }
 
 impl Commit {
@@ -191,6 +195,7 @@ impl Registry {
                     session: session.into(),
                     record,
                     failure: aborted(Fault::Cancelled),
+                    cancellation: None,
                 })
             }
         }
@@ -210,13 +215,27 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
     /// Session-scoped undo/redo shares the edit key space. Replays must
     /// resolve before the head check, even after the redo branch is gone.
     pub fn tx_request(&self, session: &str, key: &str, direction: Direction, head: TxId) -> Status {
-        let ticket = match self
+        self.tx_request_with_cancel(session, key, direction, head, None)
+    }
+
+    /// The transport may cancel during a cold read. Sample its token under
+    /// the same publication fence as a registry interrupt.
+    pub fn tx_request_with_cancel(
+        &self,
+        session: &str,
+        key: &str,
+        direction: Direction,
+        head: TxId,
+        cancellation: Option<Arc<AtomicBool>>,
+    ) -> Status {
+        let mut ticket = match self
             .requests
             .claim(session, key, Request::History(direction, head))
         {
             Ok(ticket) => ticket,
             Err(status) => return status,
         };
+        ticket.cancellation = cancellation;
         let result = self.traverse_request(direction, head, &ticket);
         let mut state = ticket.record.lock();
         if let Err(failure) = result {
@@ -301,6 +320,7 @@ pub(crate) struct Ticket {
     pub(crate) session: Arc<str>,
     record: Arc<Record>,
     failure: Failure,
+    cancellation: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for Ticket {
@@ -325,15 +345,22 @@ impl Ticket {
         tx_id: TxId,
         revisions: &HashMap<Handle, u64>,
         changed: u64,
+        recovery: Option<crate::transaction::Recovery>,
     ) -> Result<Publication<'_>, Failure> {
         let commit = Arc::new(Commit {
             tx_id,
             rev: tx_id.revision(),
             revisions: revisions.clone(),
             changed,
+            recovery,
         });
         let state = self.record.lock();
-        if state.cancelled {
+        if state.cancelled
+            || self
+                .cancellation
+                .as_ref()
+                .is_some_and(|t| t.load(Ordering::Acquire))
+        {
             return Err(self.failure);
         }
         Ok(Publication { state, commit })
@@ -398,6 +425,11 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> RequestBatch<'_, M, G> {
 
     /// Supply the executor's net changed-member count. B2 decides whether
     /// there was any change. Rejections and no-ops always report zero.
+    pub fn commit_with_cancel(mut self, changed: u64, cancellation: Arc<AtomicBool>) -> Status {
+        self.ticket.cancellation = Some(cancellation);
+        self.commit(changed)
+    }
+
     pub fn commit(self, changed: u64) -> Status {
         if self.ticket.record.lock().cancelled {
             return Status::Rejected(self.ticket.failure);

@@ -5,7 +5,9 @@ use super::{
     Asset, Fault, HISTORY_SPILL_LIMIT, HISTORY_SPILL_TRIGGER, Object, PAGE_BYTES, State,
     StorageError,
 };
+use super::{Handle, Recovery};
 use crate::column::{ColdPage, WeakPage};
+use crate::quota::{Lease, Quota};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -18,6 +20,7 @@ use std::{
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SpillStats {
+    pub disk: crate::DiskUsage,
     pub active_bytes: usize,
     /// Unique resident payload outside the visible scene, including pinned readers.
     pub retained_bytes: usize,
@@ -33,7 +36,7 @@ pub struct SpillStats {
 }
 
 #[cfg(test)]
-type Hook = Arc<dyn Fn(&std::path::Path, bool) -> Result<(), StorageError> + Send + Sync>;
+type Hook = Arc<dyn Fn(&std::path::Path, bool) -> std::io::Result<()> + Send + Sync>;
 
 #[derive(Default)]
 struct Book {
@@ -41,11 +44,16 @@ struct Book {
     active: HashSet<usize>,
     hidden: HashSet<usize>,
     pending: HashSet<usize>,
-    jobs: VecDeque<usize>,
+    jobs: VecDeque<(usize, Lease)>,
+    // Reactivation invalidates an in-flight result even if the page is
+    // hidden again before the old I/O finishes.
+    obsolete: HashSet<usize>,
     stats: SpillStats,
     closing: bool,
     #[cfg(test)]
     hook: Option<Hook>,
+    #[cfg(test)]
+    after_read: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     #[cfg(test)]
     waiting: Option<std::sync::mpsc::Sender<()>>,
 }
@@ -76,8 +84,8 @@ impl Book {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Queue {
+    quota: Arc<Quota>,
     total: Arc<AtomicUsize>,
     book: Mutex<Book>,
     changed: Condvar,
@@ -91,13 +99,22 @@ pub(super) struct Spill {
 }
 
 impl Spill {
-    pub fn new(directory: Option<PathBuf>, limit: usize) -> Self {
-        Self {
-            queue: Arc::default(),
+    pub fn new(
+        directory: Option<PathBuf>,
+        limit: usize,
+        quota: usize,
+    ) -> Result<Self, StorageError> {
+        Ok(Self {
+            queue: Arc::new(Queue {
+                quota: Quota::new(quota)?,
+                total: Arc::default(),
+                book: Mutex::default(),
+                changed: Condvar::new(),
+            }),
             worker: None,
             directory: directory.unwrap_or_else(std::env::temp_dir),
             limit,
-        }
+        })
     }
     pub fn resident(&self) -> usize {
         self.queue.total.load(Ordering::Acquire)
@@ -106,6 +123,7 @@ impl Spill {
     pub fn stats(&self) -> SpillStats {
         let b = self.queue.book.lock().unwrap();
         SpillStats {
+            disk: self.queue.quota.usage(),
             active_bytes: b.active.len() * PAGE_BYTES,
             retained_bytes: b.retained(self.resident()),
             hidden_bytes: b
@@ -126,7 +144,7 @@ impl Spill {
     pub fn retry(&mut self) {
         let q = self.queue.clone();
         let mut b = q.book.lock().unwrap();
-        b.stats.error = None;
+        b.stats.error = q.quota.cleanup().err();
         self.schedule(&mut b);
     }
 
@@ -147,17 +165,24 @@ impl Spill {
 
     // Build the two disjoint sets from the current scene only. Historical
     // pages are already registered, with last-owner refunds even after a fork.
-    pub fn switch<M: Asset, G: Asset>(
+    pub fn switch<M: Asset, G: Asset, T>(
         &mut self,
         state: &State<M, G>,
         reserved: usize,
-    ) -> Result<(), Fault> {
+        history: Option<(&[Handle], &mut Recovery)>,
+        prepare: impl FnOnce(Recovery) -> Result<T, Fault>,
+    ) -> Result<T, Fault> {
         let mut active = HashSet::new();
         let mut hidden = HashSet::new();
+        let mut verify = HashSet::new();
         for (name, obj) in state.objects().iter() {
             let id = state.objects().resolve(name)?;
             let set = if state.hidden.contains(&id) {
-                &mut hidden
+                if history.as_ref().is_some_and(|(ids, _)| ids.contains(&id)) {
+                    &mut verify
+                } else {
+                    &mut hidden
+                }
             } else {
                 &mut active
             };
@@ -166,6 +191,8 @@ impl Spill {
                 Object::Gaussians(g) => g.collect_pages(set),
             }
         }
+        verify.retain(|p| !active.contains(p));
+        hidden.extend(&verify);
         hidden.retain(|p| !active.contains(p));
         let q = self.queue.clone();
         let mut b = q.book.lock().unwrap();
@@ -175,6 +202,9 @@ impl Spill {
             .filter(|p| !b.pages.contains_key(&p.key()))
             .map(|p| (p.key(), p.weak()))
             .collect();
+        let active_keys: HashSet<_> = active.iter().map(|p| p.key()).collect();
+        let publication;
+        let mut planned = Vec::new();
         loop {
             // A pending job may have finished while waiting. Recompute both
             // the incoming cold set and the pre-publication allocation peak.
@@ -198,17 +228,63 @@ impl Spill {
                 b = q.changed.wait(b).unwrap();
                 continue;
             }
-            // No page is installed until the *whole* cold read set validates.
-            let installs = cold
-                .iter()
-                .map(|page| page.clone().stage(&self.queue.total))
-                .collect::<Result<Vec<_>, _>>()?;
+            // Only reserve net growth here. The old blocks stay charged
+            // through staging. Replacement jobs must obtain real leases
+            // from the ledger after the installs release their blocks.
+            let retained = (total + growth).saturating_sub(active.len() * PAGE_BYTES);
+            if retained >= HISTORY_SPILL_TRIGGER {
+                let needed = deficit(retained).saturating_sub(b.pending.len() + cold.len());
+                if let Some(error) = b.stats.error
+                    && (history.is_none() || needed > 0)
+                {
+                    return Err(error.into());
+                }
+                if needed != 0 {
+                    self.ensure_worker()?;
+                    let old = b.pages.iter().filter_map(|(&key, page)| {
+                        (!active_keys.contains(&key)
+                            && !b.pending.contains(&key)
+                            && page.upgrade().is_some_and(|p| p.eligible()))
+                        .then_some(key)
+                    });
+                    let fresh = new
+                        .iter()
+                        .map(|(k, _)| *k)
+                        .filter(|k| !active_keys.contains(k));
+                    for key in old.chain(fresh).take(needed) {
+                        planned.push((key, q.quota.reserve(PAGE_BYTES)?));
+                    }
+                }
+            }
+            // Under the book lock the worker cannot change residency between
+            // classification, verification and the final cancellation fence.
+            let mut unused = Recovery::default();
+            let report = history.map_or(&mut unused, |(_, report)| report);
+            for id in verify {
+                let page = id.weak().upgrade().ok_or(StorageError::ColdIo)?;
+                if !page.hot() {
+                    report.attempted += 1;
+                    page.verify()?;
+                    report.verified += 1;
+                }
+            }
+            let mut installs = Vec::with_capacity(cold.len());
+            for page in &cold {
+                report.attempted += 1;
+                installs.push(page.clone().stage(&q.total)?);
+                report.verified += 1;
+                #[cfg(test)]
+                if let Some(hook) = &b.after_read {
+                    hook(report.verified);
+                }
+            }
+            publication = prepare(*report)?;
             for (i, (_, weak)) in new.iter().enumerate() {
-                // Cold files belong to their originating session. Never
-                // silently promote one against another session's allowance.
-                if !weak.upgrade().unwrap().register(&self.queue.total) {
+                if !weak.upgrade().is_some_and(|p| p.register(&q.total)) {
                     for (_, previous) in &new[..i] {
-                        previous.upgrade().unwrap().unregister(&self.queue.total);
+                        if let Some(p) = previous.upgrade() {
+                            p.unregister(&q.total);
+                        }
                     }
                     return Err(Fault::ResourceLimit);
                 }
@@ -233,10 +309,34 @@ impl Spill {
                 .retain(|key, p| book.pending.contains(key) || p.strong_count() > 0);
         }
         b.pages.extend(new);
-        b.active = active.iter().map(|p| p.key()).collect();
+        let book = &mut *b;
+        book.obsolete
+            .extend(book.pending.intersection(&active_keys));
+        b.active = active_keys;
+        if !planned.is_empty() {
+            for (key, lease) in planned {
+                b.pending.insert(key);
+                b.jobs.push_back((key, lease));
+            }
+            q.changed.notify_all();
+        }
         b.hidden = hidden.iter().map(|p| p.key()).collect();
         b.observe(self.resident(), reserved);
         self.schedule(&mut b);
+        Ok(publication)
+    }
+
+    fn ensure_worker(&mut self) -> Result<(), StorageError> {
+        if self.worker.is_none() {
+            let q = self.queue.clone();
+            let dir = self.directory.clone();
+            self.worker = Some(
+                thread::Builder::new()
+                    .name("energon-spill".into())
+                    .spawn(move || q.run(dir))
+                    .map_err(|_| StorageError::ColdIo)?,
+            );
+        }
         Ok(())
     }
 
@@ -245,28 +345,21 @@ impl Spill {
         if retained < HISTORY_SPILL_TRIGGER || b.stats.error.is_some() {
             return;
         }
-        let needed = (retained - HISTORY_SPILL_TRIGGER) / PAGE_BYTES + 1;
+        let needed = deficit(retained);
         if b.pending.len() >= needed {
             return;
         }
-        if self.worker.is_none() {
-            let q = self.queue.clone();
-            let dir = self.directory.clone();
-            match thread::Builder::new()
-                .name("energon-spill".into())
-                .spawn(move || q.run(dir))
-            {
-                Ok(worker) => self.worker = Some(worker),
-                Err(_) => {
-                    b.stats.error = Some(StorageError::ColdIo);
-                    return;
-                }
-            }
+        if let Err(error) = self.ensure_worker() {
+            b.stats.error = Some(error);
+            return;
         }
-
         self.queue.enqueue(b, needed);
         self.queue.changed.notify_all();
     }
+}
+
+fn deficit(retained: usize) -> usize {
+    (retained - HISTORY_SPILL_TRIGGER) / PAGE_BYTES + 1
 }
 
 impl Queue {
@@ -276,8 +369,15 @@ impl Queue {
                 continue;
             }
             if page.upgrade().is_some_and(|p| p.eligible()) {
+                let lease = match self.quota.reserve(PAGE_BYTES) {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        b.stats.error = Some(error);
+                        break;
+                    }
+                };
                 b.pending.insert(key);
-                b.jobs.push_back(key);
+                b.jobs.push_back((key, lease));
                 if b.pending.len() >= needed {
                     break;
                 }
@@ -290,7 +390,7 @@ impl Queue {
             .changed
             .wait_while(self.book.lock().unwrap(), |b| !b.pending.is_empty())
             .unwrap();
-        b.stats.error.map_or(Ok(()), Err)
+        b.stats.error.map_or_else(|| self.quota.cleanup(), Err)
     }
 
     fn run(&self, directory: PathBuf) {
@@ -304,9 +404,11 @@ impl Queue {
             if b.closing {
                 return;
             }
-            let key = b.jobs.pop_front().unwrap();
+            let Some((key, lease)) = b.jobs.pop_front() else {
+                continue;
+            };
             let page = b.pages.get(&key).cloned();
-            let active = b.active.contains(&key);
+            let active = b.active.contains(&key) || b.obsolete.contains(&key);
             #[cfg(test)]
             let hook = b.hook.clone().unwrap_or_else(|| Arc::new(|_, _| Ok(())));
             drop(b);
@@ -320,6 +422,7 @@ impl Queue {
                     ColdPage::write(
                         &directory,
                         &bytes,
+                        lease,
                         #[cfg(test)]
                         &*hook,
                     )
@@ -328,9 +431,10 @@ impl Queue {
 
             let mut b = self.book.lock().unwrap();
             b.pending.remove(&key);
-            if !b.active.contains(&key)
+            if !b.obsolete.remove(&key)
+                && !b.active.contains(&key)
                 && !b.closing
-                && let Some(p) = page.and_then(|p| p.upgrade())
+                && let Some(p) = page.and_then(|p| p.upgrade()).filter(|p| p.eligible())
             {
                 match result {
                     Ok(Some(cold)) => {
@@ -342,6 +446,7 @@ impl Queue {
                         b.stats.error = Some(error);
                         b.jobs.clear();
                         b.pending.clear();
+                        b.obsolete.clear();
                     }
                     _ => {}
                 }
@@ -353,7 +458,7 @@ impl Queue {
             if !b.closing && b.stats.error.is_none() {
                 let retained = b.retained(self.total.load(Ordering::Acquire));
                 if retained >= HISTORY_SPILL_TRIGGER {
-                    let needed = (retained - HISTORY_SPILL_TRIGGER) / PAGE_BYTES + 1;
+                    let needed = deficit(retained);
                     if b.pending.len() < needed {
                         self.enqueue(&mut b, needed);
                     }

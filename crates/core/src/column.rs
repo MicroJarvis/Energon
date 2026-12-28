@@ -131,11 +131,14 @@ impl<T: Scalar> Allocation<T> {
 pub(crate) struct ColdPage {
     path: PathBuf,
     checksum: u64,
+    lease: crate::quota::Lease,
+    alias: Option<PathBuf>,
 }
 
 impl Drop for ColdPage {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        self.lease
+            .remove(std::mem::take(&mut self.path), self.alias.take());
     }
 }
 
@@ -146,39 +149,58 @@ fn checksum(bytes: &[u8]) -> u64 {
 }
 
 impl ColdPage {
-    // The file is private until installed into a Slot. Exclusive creation
-    // avoids both truncating a stranger's file and rename-overwrite races.
+    // Same-volume, exclusive publication. A hard link aliases the verified
+    // inode without copying or replacing an existing destination.
     pub(crate) fn write(
         directory: &Path,
         bytes: &[u8],
-        #[cfg(test)] hook: &dyn Fn(&Path, bool) -> Result<(), StorageError>,
+        lease: crate::quota::Lease,
+        #[cfg(test)] hook: &dyn Fn(&Path, bool) -> std::io::Result<()>,
     ) -> Result<Self, StorageError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(directory).map_err(|_| StorageError::ColdIo)?;
+        if bytes.len() != PAGE_BYTES {
+            return Err(StorageError::ColdCorrupt);
+        }
+        let io = |_| StorageError::ColdIo;
+        fs::create_dir_all(directory).map_err(io)?;
         let (path, mut file) = loop {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = directory.join(format!("energon-{}-{id}.cold", std::process::id()));
+            let path = directory.join(format!("energon-{}-{id}.part", std::process::id()));
+            if path.with_extension("cold").try_exists().map_err(io)? {
+                continue;
+            }
             match File::create_new(&path) {
                 Ok(file) => break (path, file),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return Err(StorageError::ColdIo),
+                Err(e) => return Err(io(e)),
             }
         };
-        let cold = Self {
+        let mut cold = Self {
             path,
             checksum: checksum(bytes),
+            lease,
+            alias: None,
         };
+        let (first, rest) = bytes.split_at(PAGE_BYTES / 2);
+        file.write_all(first).map_err(io)?;
         #[cfg(test)]
-        hook(&cold.path, false)?;
-        file.write_all(bytes)
+        hook(&cold.path, false).map_err(io)?;
+        file.write_all(rest)
             .and_then(|()| file.sync_all())
-            .map_err(|_| StorageError::ColdIo)?;
+            .map_err(io)?;
         drop(file);
         #[cfg(test)]
-        hook(&cold.path, true)?;
+        hook(&cold.path, true).map_err(io)?;
         if cold.bytes()? != bytes {
             return Err(StorageError::ColdCorrupt);
         }
+        let published = cold.path.with_extension("cold");
+        fs::hard_link(&cold.path, &published).map_err(io)?;
+        if let Err(error) = fs::remove_file(&cold.path) {
+            cold.alias = Some(published);
+            return Err(io(error));
+        }
+        cold.path = published;
         Ok(cold)
     }
 
@@ -237,13 +259,14 @@ impl<T: Scalar> Frame for Allocation<T> {
         }
         Some(bytes)
     }
-    fn evict(&self, cold: ColdPage) -> bool {
+    fn evict(&self, mut cold: ColdPage) -> bool {
         let mut slot = self.0.lock().unwrap();
         // A different session may have registered this page during I/O.
         slot.charge.0.retain(|w| w.strong_count() != 0);
         if slot.charge.0.len() != 1 || !matches!(slot.data, PageData::Hot(_)) {
             return false;
         }
+        cold.lease.publish();
         slot.data = PageData::Cold(Arc::new(cold));
         slot.charge = Charge::default();
         true

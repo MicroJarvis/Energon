@@ -175,6 +175,20 @@ fn async_thousand_gaussian_edits_with_visibility_undo_redo() {
             "redo={redo} checked_steps={N} ms={} stats={stats:?}",
             start.elapsed().as_millis()
         );
+        let history = s.history_stats();
+        let count = if redo {
+            history.hot_redo + history.cold_redo
+        } else {
+            history.hot_undo + history.cold_undo
+        };
+        assert_eq!(count, N);
+        assert_eq!(history.failed, 0);
+        assert_eq!(
+            stats.disk.live,
+            (stats.writes - stats.restores) * PAGE_BYTES
+        );
+        assert_eq!(stats.disk.reserved, 0);
+        println!("history={history:?} expected={N} actual={count}");
         assert!(stats.restores > 0);
         assert_eq!(
             stats.writes - stats.restores,
@@ -195,7 +209,14 @@ fn async_thousand_gaussian_edits_with_visibility_undo_redo() {
     assert_eq!(s.snapshot().redo_len(), 0);
     assert_eq!(s.usage(), (base, 0));
     fs::remove_dir(&dir).unwrap();
-    println!("fork_live={base} redo=0 files=0");
+    let h = s.history_stats();
+    let d = s.spill_stats().disk;
+    assert_eq!(
+        (h.hot_undo + h.cold_undo, h.hot_redo + h.cold_redo, h.failed),
+        (2 * N, N, 0)
+    );
+    assert_eq!((d.live, d.reserved), (0, 0));
+    println!("fork_live={base} redo=0 files=[] history={h:?} disk={d:?}");
 }
 
 #[test]
@@ -560,4 +581,96 @@ fn cold_mesh_diagnostics_and_both_exporters_retain_page_errors() {
     println!(
         "mesh pages=6 corrupt=6 missing=6 diagnostics=Storage OBJ=Storage PLY=Storage publish=Encode/Storage restored=6 identical=true files=0"
     );
+}
+
+#[test]
+fn l4_mixed_hidden_validation_and_resident_returns() -> Result<(), String> {
+    fn check_result<T>(result: Result<T, impl std::fmt::Debug>) -> Result<T, String> {
+        result.map_err(|e| format!("{e:?}"))
+    }
+
+    let dir = directory("mixed");
+    let mut objects = Scene::default();
+    let filler = check_result(objects.insert(Object::Gaussians(ballast(8935))))?;
+    let pins = check_result(SceneStore::new(objects.clone(), 1, usize::MAX, metadata))?;
+    let gs = splats(PAGE_LEN);
+    let id = check_result(objects.insert(Object::Gaussians(gs.clone())))?;
+    let s = check_result(SceneStore::new_with_spill_quota(
+        objects,
+        1,
+        usize::MAX,
+        metadata,
+        Some(dir.clone()),
+        4 * PAGE_BYTES,
+    ))?;
+    assert_eq!(pins.usage().0, 9215 * PAGE_BYTES);
+    let mut batch = check_result(s.begin(OPTIONS, &[Step::On(filler, 1), Step::On(id, 1)]))?;
+    for _ in 0..2 {
+        check_result(batch.step(|e| {
+            e.set_visible(false);
+            Ok(())
+        }))?;
+    }
+    check_result(batch.commit())?;
+    check_result(s.flush_spills())?;
+    assert_eq!(s.spill_stats().disk.live, 4 * PAGE_BYTES);
+    let mut batch = check_result(s.begin(OPTIONS, &[Step::On(id, 2)]))?;
+    check_result(batch.step(|e| {
+        e.rename("hidden");
+        Ok(())
+    }))?;
+    check_result(batch.commit())?;
+    let shared = s.snapshot();
+    let first = check_result(s.undo(shared.tx_id()))?;
+    assert_eq!(first.recovery.verified, 4);
+    // Changing a cold hidden page would retain the original and require
+    // another block. Even with a redo branch it must fail before publication.
+    let before = s.snapshot();
+    let mut batch = check_result(s.begin(OPTIONS, &[Step::On(id, 4)]))?;
+    check_result(batch.step(|e| e.write(Field::OpacityLogit, 0, 2.)))?;
+    assert_eq!(
+        batch.commit().err().map(|e| e.fault),
+        Some(Fault::Storage(StorageError::ColdQuota))
+    );
+    assert!(Arc::ptr_eq(&before, &s.snapshot()));
+    let second = check_result(s.redo(before.tx_id()))?;
+    assert_eq!(second.recovery.verified, 4);
+    assert_eq!(s.cold_stats(), (4, 0));
+    assert_eq!(s.spill_stats().disk.live, 4 * PAGE_BYTES);
+    check_result(s.undo(Some(second.tx_id)))?;
+    let restored = check_result(s.undo(s.snapshot().tx_id()))?;
+    assert_eq!(restored.recovery.verified, 4);
+    assert_eq!(s.cold_stats(), (4, 4));
+    assert_eq!(check_result(gs.columns().opacity_logits.get(0))?, -1.);
+    let hot = check_result(SceneStore::new(
+        s.snapshot().state().objects().clone(),
+        1,
+        usize::MAX,
+        metadata,
+    ))?;
+    assert_eq!(
+        check_result(s.redo(s.snapshot().tx_id()))?
+            .recovery
+            .source(),
+        "hot"
+    );
+    assert_eq!(
+        check_result(s.undo(s.snapshot().tx_id()))?
+            .recovery
+            .source(),
+        "hot"
+    );
+    let h = s.history_stats();
+    assert_eq!(
+        (h.cold_undo, h.cold_redo, h.hot_undo, h.hot_redo),
+        (3, 1, 1, 1)
+    );
+    let d = s.spill_stats().disk;
+    assert_eq!((d.live, d.reserved, d.peak), (0, 0, 4 * PAGE_BYTES));
+    check_result(fs::remove_dir(dir))?;
+    println!(
+        "hidden_verified=4 installed=4 mixed_pages=9219 quota_refused=true history={h:?} disk={d:?} files=[]"
+    );
+    drop((pins, hot));
+    Ok(())
 }

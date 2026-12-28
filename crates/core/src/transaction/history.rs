@@ -67,8 +67,34 @@ impl HistoryError {
     }
 }
 
+/// Unique cold pages read during one history operation. Hidden targets
+/// can be verified without installation. A failed read counts as attempted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Recovery {
+    pub attempted: usize,
+    pub verified: usize,
+}
+
+impl Recovery {
+    pub fn source(self) -> &'static str {
+        if self.attempted == 0 { "hot" } else { "cold" }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HistoryStats {
+    pub hot_undo: usize,
+    pub hot_redo: usize,
+    pub cold_undo: usize,
+    pub cold_redo: usize,
+    pub failed: usize,
+    pub cold_failed: usize,
+    pub last: Recovery,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryReceipt {
+    pub recovery: Recovery,
     pub tx_id: TxId,
     /// The original edit, distinct from this undo/redo publication.
     pub edit: TxId,
@@ -177,6 +203,7 @@ pub(super) struct History<M, G> {
     // Indexing makes both directions allocation-free with respect to depth.
     edits: Vec<Arc<Edit<M, G>>>,
     receipts: HashMap<String, Replay>,
+    stats: HistoryStats,
 }
 
 impl<M, G> History<M, G> {
@@ -184,6 +211,7 @@ impl<M, G> History<M, G> {
         Self {
             edits: Vec::new(),
             receipts: HashMap::new(),
+            stats: HistoryStats::default(),
         }
     }
 }
@@ -224,6 +252,35 @@ impl<M, G> Live<M, G> {
         direction: Direction,
         expected_head: Option<TxId>,
         ticket: Option<&Ticket>,
+    ) -> Result<HistoryReceipt, Failure>
+    where
+        M: Asset,
+        G: Asset<Field = M::Field>,
+    {
+        let mut recovery = Recovery::default();
+        let result = self.try_traverse(direction, expected_head, ticket, &mut recovery);
+        let stats = &mut self.history.stats;
+        stats.last = recovery;
+        let cold = recovery.attempted != 0;
+        match (result.is_ok(), cold, direction) {
+            (true, false, Direction::Undo) => stats.hot_undo += 1,
+            (true, false, Direction::Redo) => stats.hot_redo += 1,
+            (true, true, Direction::Undo) => stats.cold_undo += 1,
+            (true, true, Direction::Redo) => stats.cold_redo += 1,
+            (false, _, _) => {
+                stats.failed += 1;
+                stats.cold_failed += usize::from(cold);
+            }
+        }
+        result
+    }
+
+    fn try_traverse(
+        &mut self,
+        direction: Direction,
+        expected_head: Option<TxId>,
+        ticket: Option<&Ticket>,
+        recovery: &mut Recovery,
     ) -> Result<HistoryReceipt, Failure>
     where
         M: Asset,
@@ -272,32 +329,32 @@ impl<M, G> Live<M, G> {
             hidden: target.hidden.clone(),
             versions,
         });
-        // Pages staying hidden need validation too when traversing an
-        // older version. Visible targets are staged by switch below.
-        for &id in &edit.touched {
-            if state.hidden.contains(&id) {
-                match state.objects.get(id).unwrap() {
-                    super::Object::Mesh(m) => m.verify_pages(),
-                    super::Object::Gaussians(g) => g.verify_pages(),
-                }
-                .map_err(|error| aborted(error.into(), 1, Some(id)))?;
-            }
-        }
+        let session = root.session;
+        let root_len = root.len;
+        drop(root);
+        let publication = self
+            .spill
+            .switch(
+                &state,
+                self.reserved,
+                Some((&edit.touched, recovery)),
+                |report| {
+                    ticket
+                        .map(|t| {
+                            t.prepare(tx_id, &revisions, edit.touched.len() as u64, Some(report))
+                        })
+                        .transpose()
+                        .map_err(|failure| failure.fault)
+                },
+            )
+            .map_err(|fault| aborted(fault, 1, None))?;
         let receipt = HistoryReceipt {
+            recovery: *recovery,
             tx_id,
             edit: edit.tx_id,
             rev,
             revisions,
         };
-        let session = root.session;
-        let root_len = root.len;
-        drop(root);
-        let publication = ticket
-            .map(|t| t.prepare(tx_id, &receipt.revisions, edit.touched.len() as u64))
-            .transpose()?;
-        self.spill
-            .switch(&state, self.reserved)
-            .map_err(|fault| aborted(fault, 1, None))?;
         self.root = Arc::new(Root {
             state,
             session,
@@ -314,6 +371,10 @@ impl<M, G> Live<M, G> {
 }
 
 impl<M: Asset, G: Asset<Field = M::Field>> Store<M, G> {
+    pub fn history_stats(&self) -> HistoryStats {
+        self.lock().history.stats
+    }
+
     pub(crate) fn traverse_request(
         &self,
         direction: Direction,
