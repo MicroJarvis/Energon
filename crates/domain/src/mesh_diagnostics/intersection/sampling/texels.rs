@@ -189,6 +189,18 @@ fn summarize(
         statistics,
     }
 }
+
+// Legal adjacency is not transitive. Even when all projections share
+// one vertex, two of the incident faces can overlap away from that vertex.
+fn compatible(candidates: &[nearest::Candidate<'_>]) -> bool {
+    candidates.iter().enumerate().all(|(i, a)| {
+        candidates[..i].iter().all(|b| {
+            let adjacent = a.face.ids.iter().filter(|v| b.face.ids.contains(v)).count() == 2;
+            (adjacent || a.site == b.site) && !super::super::intersects(a.face, b.face)
+        })
+    })
+}
+
 fn observe(
     a: &Charts<'_>,
     b: &Charts<'_>,
@@ -219,30 +231,18 @@ fn observe(
         let Some((first, ties)) = candidates.split_first() else {
             continue;
         };
-        let query = Query { p: f.center() };
-        let mut worst = query.hit(first.face);
         let matches = |face: &Face| b.island[face.row as usize] == Some(j);
-        let compatible = |other: &nearest::Candidate<'_>| {
-            let adjacent = other
-                .face
-                .ids
-                .iter()
-                .filter(|v| first.face.ids.contains(v))
-                .count()
-                == 2;
-            // R4 distinguishes legal shared simplices from overlapping
-            // interiors without a tolerance on reconstructed coordinates.
-            matches(other.face)
-                && (adjacent || other.site == first.site)
-                && !super::super::intersects(other.face, first.face)
-        };
-        if !ties.is_empty() && (!matches(first.face) || !ties.iter().all(compatible)) {
+        if !ties.is_empty()
+            && (!candidates.iter().all(|c| matches(c.face)) || !compatible(&candidates))
+        {
             ambiguous += 1;
             continue;
         }
         if !matches(first.face) {
             continue;
         }
+        let query = Query { p: f.center() };
+        let mut worst = query.hit(first.face);
         let x = a.interpolate(f, [1. / 3.; 3])?;
         let displacement = |h: &Hit<'_>| -> Result<_> {
             let y = b.interpolate(h.face, weights(h))?;
@@ -333,3 +333,6 @@ pub fn compare(before: &Mesh, after: &Mesh, texture: Texture) -> Result<Report> 
         symmetric,
     })
 }
+
+#[cfg(test)]
+mod tests;
