@@ -71,7 +71,7 @@ impl Intervals {
 // the only one in the fan that crossed the box.
 pub(super) fn check_links(mesh: &Mesh, affected: &[bool]) -> Result<(), Fault> {
     let mut links = HashMap::<u32, Vec<[u32; 2]>>::new();
-    for face in mesh.faces().iter() {
+    for face in mesh.faces().iter()? {
         let [a, b, c] = mesh.triangle(face)?;
         if a == b || b == c || c == a {
             continue; // Same repeated-index convention as mesh.health.

@@ -124,7 +124,7 @@ fn preview_is_read_only_and_commit_matches_ids_and_attributes() {
         plan.rows()
             .iter()
             .map(|r| r.id)
-            .eq(original.active().iter())
+            .eq(original.active().iter().unwrap())
     );
     assert_eq!(preview.removed_ids().collect::<Vec<_>>(), [0, 3]);
     assert_eq!(preview.modified_ids().collect::<Vec<_>>(), [1]);
@@ -211,7 +211,7 @@ fn default_f5_crop_keeps_shape_while_explicit_mode_changes_only_cross_boundary()
     let before_cross = explicit.log_scale(1).unwrap();
     let removed = hard.crop_world_box([-1.0; 3], [1.0; 3]).unwrap();
     assert_eq!(removed, 2);
-    assert!(hard.active().iter().eq([1, 2]));
+    assert!(hard.active().iter().unwrap().eq([1, 2]));
     assert_shared(&original, &hard, true);
     let report = explicit.soft_clip_world_box(params()).unwrap();
     assert_eq!(
@@ -233,7 +233,7 @@ fn no_change_soft_clip_does_not_create_history_or_refresh_stamp() {
     let (mut history, report) = SoftClipHistory::commit(&mut source, &plan).unwrap();
     assert_eq!(report.changed, 0);
     assert_eq!(report.removed, 0);
-    assert_eq!(source.active_count(), 1);
+    assert_eq!(source.active_count().unwrap(), 1);
     assert_snapshot(&source, &original);
     assert_eq!(history.undo(&mut source), Err(SoftClipError::StaleHistory));
     assert_eq!(plan.apply(&mut source).unwrap(), report);
@@ -288,7 +288,7 @@ fn empty_input_is_rejected_but_empty_result_is_valid() {
         (
             report.removed,
             report.active_after,
-            all_outside.active_count()
+            all_outside.active_count().unwrap()
         ),
         (4, 0, 0)
     );
@@ -305,7 +305,7 @@ fn empty_input_is_rejected_but_empty_result_is_valid() {
         assert_snapshot(source, &before);
     }
     history.undo(&mut all_outside).unwrap();
-    assert_eq!(all_outside.active_count(), 4);
+    assert_eq!(all_outside.active_count().unwrap(), 4);
 }
 
 #[test]
@@ -349,7 +349,7 @@ fn edited_shifted_centers_match_f5_even_below_a_world_ulp() {
     }
     let mut hard = source.clone();
     hard.crop_world_box(params().min, params().max).unwrap();
-    assert!(hard.active().iter().eq([1, 2]));
+    assert!(hard.active().iter().unwrap().eq([1, 2]));
     let report = source.soft_clip_world_box(params()).unwrap();
     assert_eq!(active_words(&source), active_words(&hard));
     assert!(report.modified_ids().eq([1, 2]));

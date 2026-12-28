@@ -46,7 +46,7 @@ fn export(mesh: &Mesh) -> String {
 #[test]
 fn three_islands_keep_coincident_uv_ids_object_and_group_membership() {
     let mesh = read(SEAMS);
-    assert_eq!(mesh.vertices().iter().count(), 4);
+    assert_eq!(mesh.vertices().iter().unwrap().count(), 4);
     assert!(mesh.columns().vertex_normals.is_none());
     assert_eq!(mesh.columns().uv_sets.len(), 1);
     for (face, uv, id, normal, object, groups) in [
@@ -711,7 +711,7 @@ fn repeated_vertex_faces_round_trip_in_every_corner_order() {
             let text = export(&mesh);
             assert!(text.ends_with(&format!("f 1 2 3\nf {face}\n")));
             let live = read(&text);
-            assert_eq!(live.faces().iter().count(), 2);
+            assert_eq!(live.faces().iter().unwrap().count(), 2);
             for id in 0..2 {
                 assert_eq!(live.triangle(id), mesh.triangle(id));
             }
@@ -751,7 +751,7 @@ fn compaction_checks_the_live_box_before_publishing_any_bytes() {
     let mut exact = read(&input.replace(".1 ", ".125 "));
     exact.delete_vertex(3).unwrap();
     let text = export(&exact);
-    assert_eq!(read(&text).vertices().iter().count(), 3);
+    assert_eq!(read(&text).vertices().iter().unwrap().count(), 3);
     assert_eq!(export(&read(&text)), text);
 
     // A successfully re-parsed integer spelling can hide loss incurred

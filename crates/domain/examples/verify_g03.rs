@@ -143,7 +143,7 @@ fn score(case: &Case, before: &Gaussians, after: &Gaussians, preview: &LocalTint
             .chunks()
             .eq(after.active().words().chunks())
     );
-    assert_eq!(after.active_count(), case.rows as usize);
+    assert_eq!(after.active_count().unwrap(), case.rows as usize);
     let mut score = Score::default();
     let norm = (4.0 * std::f64::consts::PI).sqrt();
     let mut edits = preview.edits().iter();
@@ -251,7 +251,7 @@ fn run(case: &Case) {
     let options = GaussianPlyImportOptions::default().with_frame(FrameMetadata::canonical_world());
     let doc = read_gaussian_ply_path(&case.path, &options).unwrap();
     assert_eq!(doc.gaussians.sh_degree(), 3);
-    assert_eq!(doc.active_count(), case.rows as usize);
+    assert_eq!(doc.active_count().unwrap(), case.rows as usize);
     let mut scene = Scene::default();
     let id = scene.insert(Object::Gaussians(doc.gaussians)).unwrap();
     let store = SceneStore::new(scene, 1, usize::MAX, |name| Metadata {

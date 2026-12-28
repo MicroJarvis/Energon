@@ -59,7 +59,7 @@ fn every_attribute_uses_its_own_domain() {
     );
     assert_eq!(diagnose(&out).unwrap().area_m2, 1.5);
     let q = std::f32::consts::FRAC_1_SQRT_2;
-    for f in out.faces().iter() {
+    for f in out.faces().iter().unwrap() {
         assert_eq!(
             out.columns().face_groups.as_ref().unwrap().get(f as usize),
             Ok(99)
@@ -116,7 +116,7 @@ fn obj_edge_is_shared_across_seams_and_survives_export() {
             assert_eq!(health.boundary_loops, Measured(1));
             assert_eq!(health.area_m2, 2.);
             let mut hits = std::collections::HashMap::new();
-            for f in m.faces().iter() {
+            for f in m.faces().iter().unwrap() {
                 for (k, id) in m.triangle(f).unwrap().into_iter().enumerate() {
                     if m.position(id).unwrap() != [0., 1., 0.] {
                         continue;
@@ -165,7 +165,7 @@ fn huge_crossings_preserve_tiny_offsets_and_order_independent_area() {
             let report = diagnose(&out).unwrap();
             assert_eq!((report.faces, report.area_m2), (2, 1.));
             assert!(report.degenerate_faces.is_empty());
-            for f in out.faces().iter() {
+            for f in out.faces().iter().unwrap() {
                 let mut points = vec![];
                 for (i, v) in out.triangle(f).unwrap().into_iter().enumerate() {
                     let [x, y, _] = out.position(v).unwrap();
@@ -231,7 +231,12 @@ fn off_grid_box_and_shifted_ply_round_trip_without_reclipping() {
     let out = clip_box(&m, lo, HIGH).unwrap().0.unwrap();
     assert!(clip_box(&out, lo, HIGH).unwrap().0.is_none());
     let decoded = read_mesh_ply_bytes(&write_mesh_ply_bytes(&out).unwrap(), &tx).unwrap();
-    for (a, b) in out.vertices().iter().zip(decoded.vertices().iter()) {
+    for (a, b) in out
+        .vertices()
+        .iter()
+        .unwrap()
+        .zip(decoded.vertices().iter().unwrap())
+    {
         assert_eq!(out.position(a), decoded.position(b));
         assert_eq!(out.vertex_rgb(a), decoded.vertex_rgb(b));
         assert_eq!(out.vertex_normal(a), decoded.vertex_normal(b));
@@ -334,7 +339,7 @@ fn m03_surface_and_open_cuts() {
         }
         assert_eq!(parents.next(), None);
         let mut cuts = [0, 0];
-        for v in out.vertices().iter() {
+        for v in out.vertices().iter().unwrap() {
             let [x, y, z] = out.position(v).unwrap();
             assert!(x.abs() <= 1. && y.abs() <= 2. && z.abs() <= 2.);
             if x.abs() == 1. {

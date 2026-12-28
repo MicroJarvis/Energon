@@ -60,6 +60,7 @@ pub enum Phase {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Cause {
+    Storage(energon_core::StorageError),
     StaleRev,
     BadArgs,
     Unsupported(String),
@@ -70,6 +71,7 @@ pub enum Cause {
 impl Cause {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Storage(e) => e.code(),
             Self::StaleRev => "stale_rev",
             Self::BadArgs => "bad_args",
             Self::Unsupported(_) => "unsupported",
@@ -309,4 +311,10 @@ fn verify_file(
         return Err(Cause::Mismatch("directory entry"));
     }
     Ok(())
+}
+
+impl From<energon_core::StorageError> for Cause {
+    fn from(error: energon_core::StorageError) -> Self {
+        Self::Storage(error)
+    }
 }

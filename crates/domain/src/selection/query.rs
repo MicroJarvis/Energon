@@ -137,8 +137,8 @@ impl SelectionIndex<'_> {
         match p {
             All => {
                 let mut out = RowSet::new(self.limit);
-                for row in self.rows.iter() {
-                    out.insert(self.id(row))?;
+                for row in self.rows.iter()? {
+                    out.insert(self.id(row)?)?;
                 }
                 Ok(out)
             }
@@ -175,11 +175,11 @@ impl SelectionIndex<'_> {
         }
     }
 
-    pub(super) fn id(&self, row: u32) -> u32 {
+    pub(super) fn id(&self, row: u32) -> Result<u32> {
         if self.binding.domain == Domain::Component {
             self.component(row)
         } else {
-            row
+            Ok(row)
         }
     }
 
@@ -230,7 +230,7 @@ impl SelectionIndex<'_> {
                 continue;
             }
             let mut bounds = Bounds::EMPTY;
-            for row in self.rows.iter_page(page) {
+            for row in self.rows.iter_page(page)? {
                 let hit = match self.object {
                     Object::Mesh(_) if self.binding.domain == Domain::Face => {
                         let tri = self.triangle(row)?;
@@ -264,7 +264,7 @@ impl SelectionIndex<'_> {
                     }
                 };
                 if hit {
-                    out.insert(self.id(row))?;
+                    out.insert(self.id(row)?)?;
                 }
             }
             if let Some(pages) = &mut build {
@@ -312,12 +312,12 @@ impl SelectionIndex<'_> {
                 continue;
             }
             let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-            for row in self.rows.iter_page(page) {
+            for row in self.rows.iter_page(page)? {
                 let x = self.scalar(attr, row)?;
                 lo = lo.min(x);
                 hi = hi.max(x);
                 if op.matches(x, value) {
-                    out.insert(self.id(row))?;
+                    out.insert(self.id(row)?)?;
                 }
             }
             if let Some(pages) = &mut build {
@@ -334,7 +334,7 @@ impl SelectionIndex<'_> {
         use Attribute::*;
         let i = row as usize;
         let x = match (self.object, attr) {
-            (_, Row) => self.id(row) as f64,
+            (_, Row) => self.id(row)? as f64,
             (Object::Gaussians(g), Opacity) => {
                 sigmoid(g.columns().opacity_logits.get(i)? as f64).map_err(|_| InvalidValue)?
             }
@@ -379,7 +379,7 @@ impl SelectionIndex<'_> {
                 } else {
                     row
                 };
-                self.component(vertex) as f64
+                self.component(vertex)? as f64
             }
             _ => return Err(InvalidDomain),
         };

@@ -192,13 +192,13 @@ fn gaussian_sh0_and_sh3_use_the_import_frame_with_current_values_and_deletions()
         let bytes = case.output(Format::GaussianPly(&doc), "g.ply");
         let output = read_gaussian_ply_bytes(&bytes, &Default::default()).unwrap();
         assert_eq!(output.source_transform(), Some(&frame()));
-        assert_eq!(output.active_count(), 2);
+        assert_eq!(output.active_count().unwrap(), 2);
         assert_eq!(output.gaussians.sh_degree(), degree);
         assert_eq!(output.gaussians.center(0), Ok([0.25, 0., 0.]));
         assert_eq!(output.gaussians.center(1), Ok([2., 0., 0.]));
         assert_eq!(output.gaussians.opacity_logit(1), Ok(-2.));
         assert_eq!(doc.gaussians.opacity_logit(2), Ok(0.5));
-        assert_eq!(doc.active_count(), 3);
+        assert_eq!(doc.active_count().unwrap(), 3);
         if degree == 3 {
             assert!((output.gaussians.sh_rest(1, 44).unwrap() - 44. / 64.).abs() < 1e-5);
         }
@@ -350,7 +350,7 @@ fn crop_before_insertion_preserves_source_centers_even_when_local_columns_collid
     let bytes = case.output(Format::GaussianPly(&original), "cropped.ply");
     let mut read = read_gaussian_ply_bytes(&bytes, &Default::default()).unwrap();
     assert_eq!(read.frame, original.frame);
-    assert_eq!(read.active_count(), 2);
+    assert_eq!(read.active_count().unwrap(), 2);
     assert_eq!(read.crop_world_box([-1.; 3], [1.; 3]), Ok(0));
     for i in 0..2 {
         assert_eq!(read.world_center(i), original.world_center(i + 1));
@@ -372,7 +372,8 @@ fn import_survives_undo_redo_and_a_fresh_store_with_no_history() {
     assert_eq!(
         read_gaussian_ply_bytes(&bytes, &Default::default())
             .unwrap()
-            .active_count(),
+            .active_count()
+            .unwrap(),
         3
     );
     fs::remove_file(case.dir.join("undo.ply")).unwrap();

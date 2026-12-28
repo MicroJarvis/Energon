@@ -129,7 +129,7 @@ fn frozen_sparse_preview_and_commit_isolate_exact_pages_and_restore_every_bit() 
             .page_ids()
             .eq(b.active().words().page_ids())
     );
-    assert_eq!(b.active_count(), n - 1);
+    assert_eq!(b.active_count().unwrap(), n - 1);
     let mut shared = 0;
     for (i, (left, right)) in all_columns(a.columns())
         .zip(all_columns(b.columns()))

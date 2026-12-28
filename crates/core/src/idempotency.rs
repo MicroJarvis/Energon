@@ -82,7 +82,8 @@ impl Status {
             Fault::Cancelled => "cancelled",
             Fault::EmptySelection => "empty_selection",
             Fault::AssertFailed => "assert_failed",
-            Fault::InvalidPlan | Fault::InvalidField | Fault::Storage(_) => "bad_args",
+            Fault::Storage(e) => e.code(),
+            Fault::InvalidPlan | Fault::InvalidField => "bad_args",
         };
         Some((code, failure.step))
     }

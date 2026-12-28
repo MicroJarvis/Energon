@@ -135,7 +135,10 @@ fn x02_published_manifest_replay() {
         .unwrap()
         .gaussians;
         assert_eq!(
-            (mesh.faces().iter().count(), gs.active_count()),
+            (
+                mesh.faces().iter().unwrap().count(),
+                gs.active_count().unwrap()
+            ),
             (100_000, 300_000)
         );
         let (store, m, g) = store(mesh, gs);

@@ -347,7 +347,7 @@ fn roundtrip_m0_sh0_room_and_sh3_multipage_with_golden_c1_probes() {
 
     let doc = read_gaussian_ply_bytes(&room_ply, &room_opts).unwrap();
     assert_eq!(doc.sh_degree(), ShDegree::Sh0);
-    assert_eq!(doc.active_count(), 5000);
+    assert_eq!(doc.active_count().unwrap(), 5000);
     // Verify 16 KiB paging boundary crossing (4096 + 904).
     assert_eq!(
         doc.gaussians.columns().centers[0]
@@ -409,7 +409,7 @@ fn roundtrip_m0_sh0_room_and_sh3_multipage_with_golden_c1_probes() {
     assert_eq!(reimported.frame, doc.frame);
     assert_eq!(reimported.source_transform, doc.source_transform);
     assert_eq!(reimported.sh_degree(), ShDegree::Sh0);
-    assert_eq!(reimported.active_count(), 5000);
+    assert_eq!(reimported.active_count().unwrap(), 5000);
 
     let raw_exported = parse_raw_standard_records(&exported_bytes, 0);
     let sh0_metrics = compare_raw_records_in_world(
@@ -482,7 +482,7 @@ fn roundtrip_m0_sh0_room_and_sh3_multipage_with_golden_c1_probes() {
 
         let doc = read_gaussian_ply_reader(Cursor::new(&sh3_ply), &world_opts).unwrap();
         assert_eq!(doc.sh_degree(), ShDegree::Sh3);
-        assert_eq!(doc.active_count(), 5000);
+        assert_eq!(doc.active_count().unwrap(), 5000);
         assert_eq!(doc.gaussians.columns().sh_rest.len(), 45);
         assert_eq!(
             doc.gaussians.columns().sh_rest[44]
@@ -506,7 +506,7 @@ fn roundtrip_m0_sh0_room_and_sh3_multipage_with_golden_c1_probes() {
         let reimported =
             read_gaussian_ply_bytes(&exported, &GaussianPlyImportOptions::default()).unwrap();
         assert_eq!(reimported.sh_degree(), ShDegree::Sh3);
-        assert_eq!(reimported.active_count(), 5000);
+        assert_eq!(reimported.active_count().unwrap(), 5000);
         assert_eq!(reimported.frame, FrameMetadata::canonical_world());
 
         let raw_out = parse_raw_standard_records(&exported, 45);
@@ -688,7 +688,7 @@ fn roundtrip_non_identity_reflections_rotations_units_and_large_origin_shift() {
             read_gaussian_ply_bytes(&exported, &GaussianPlyImportOptions::default()).unwrap();
         assert_eq!(reimported.frame, doc.frame, "{label}");
         assert_eq!(reimported.source_transform, doc.source_transform, "{label}");
-        assert_eq!(reimported.active_count(), records.len());
+        assert_eq!(reimported.active_count().unwrap(), records.len());
         assert_eq!(reimported.sh_degree(), ShDegree::Sh3);
 
         let raw_out = parse_raw_standard_records(&exported, 45);
@@ -1024,7 +1024,7 @@ end_header\n";
 
     let opts = GaussianPlyImportOptions::default().with_frame(FrameMetadata::canonical_world());
     let doc = read_gaussian_ply_bytes(&bytes, &opts).unwrap();
-    assert_eq!(doc.active_count(), 2);
+    assert_eq!(doc.active_count().unwrap(), 2);
     assert_eq!(doc.gaussians.center(0).unwrap(), [1.0, 2.0, 3.0]);
     assert_eq!(doc.gaussians.center(1).unwrap(), [2.0, 3.0, 4.0]);
     assert_eq!(doc.gaussians.sh_dc(0).unwrap(), [0.5, 0.125, -0.25]);
@@ -1071,7 +1071,7 @@ fn active_rows_tombstones_zero_rows_and_multipage_deletions() {
         assert_eq!(doc.gaussians.delete(row), Ok(true));
     }
     let expected_remaining = n - deleted.len();
-    assert_eq!(doc.active_count(), expected_remaining);
+    assert_eq!(doc.active_count().unwrap(), expected_remaining);
 
     let exported =
         write_gaussian_ply_document_bytes(&doc, &GaussianPlyExportOptions::default()).unwrap();
@@ -1083,7 +1083,7 @@ fn active_rows_tombstones_zero_rows_and_multipage_deletions() {
 
     let reimported =
         read_gaussian_ply_bytes(&exported, &GaussianPlyImportOptions::default()).unwrap();
-    assert_eq!(reimported.active_count(), expected_remaining);
+    assert_eq!(reimported.active_count().unwrap(), expected_remaining);
 
     let expected_surviving: Vec<RawGaussian> = records
         .iter()
@@ -1112,7 +1112,7 @@ fn active_rows_tombstones_zero_rows_and_multipage_deletions() {
         let reimported =
             read_gaussian_ply_reader(Cursor::new(&exported), &GaussianPlyImportOptions::default())
                 .unwrap();
-        assert_eq!(reimported.active_count(), 0);
+        assert_eq!(reimported.active_count().unwrap(), 0);
         assert_eq!(reimported.sh_degree(), deg);
         assert_eq!(reimported.source_transform, Some(tx));
     }
@@ -1130,7 +1130,7 @@ fn active_rows_tombstones_zero_rows_and_multipage_deletions() {
         write_gaussian_ply_document_bytes(&all_del, &GaussianPlyExportOptions::default()).unwrap();
     let re_zero =
         read_gaussian_ply_bytes(&exported_zero, &GaussianPlyImportOptions::default()).unwrap();
-    assert_eq!(re_zero.active_count(), 0);
+    assert_eq!(re_zero.active_count().unwrap(), 0);
     assert_eq!(re_zero.sh_degree(), ShDegree::Sh3);
 
     // 3) Corrupted TOMBSTONED row does NOT break export of remaining active rows!
@@ -1171,7 +1171,7 @@ fn active_rows_tombstones_zero_rows_and_multipage_deletions() {
     )
     .unwrap();
     let re = read_gaussian_ply_bytes(&clean_bytes, &GaussianPlyImportOptions::default()).unwrap();
-    assert_eq!(re.active_count(), 2);
+    assert_eq!(re.active_count().unwrap(), 2);
     assert_eq!(re.gaussians.center(0).unwrap(), [0.0, 0.0, 0.0]);
     assert_eq!(re.gaussians.center(1).unwrap(), [2.0, 2.0, 2.0]);
     let _ = &mut cols;
@@ -1697,7 +1697,7 @@ comment end_header\n";
     let crlf_doc =
         read_gaussian_ply_reader(TinyChunkReader::new(valid_crlf.as_bytes(), 5), &world_opts)
             .unwrap();
-    assert_eq!(crlf_doc.active_count(), 0);
+    assert_eq!(crlf_doc.active_count().unwrap(), 0);
 
     // Scale ±1000 rejected on all 3 axes with exact record index & Import stage!
     for axis in 0..3 {
@@ -1762,7 +1762,7 @@ fn roundtrip_real_generated_m0_corpus_when_env_set() {
         let doc = read_gaussian_ply_path(&path, &opts)
             .unwrap_or_else(|e| panic!("import {filename} failed: {e}"));
         assert_eq!(doc.sh_degree(), expected_deg, "{filename}");
-        assert_eq!(doc.active_count(), expected_count, "{filename}");
+        assert_eq!(doc.active_count().unwrap(), expected_count, "{filename}");
 
         let out_path = temp_test_file(&format!("m0_rt_{filename}"));
         let summary = write_gaussian_ply_path(
@@ -1779,7 +1779,11 @@ fn roundtrip_real_generated_m0_corpus_when_env_set() {
         let reimported =
             read_gaussian_ply_path(&out_path, &GaussianPlyImportOptions::default()).unwrap();
         assert_eq!(reimported.frame, doc.frame, "{filename}");
-        assert_eq!(reimported.active_count(), expected_count, "{filename}");
+        assert_eq!(
+            reimported.active_count().unwrap(),
+            expected_count,
+            "{filename}"
+        );
         assert_eq!(reimported.sh_degree(), expected_deg, "{filename}");
 
         // Compare raw source-space records of original vs exported PLY!
@@ -2018,7 +2022,11 @@ fn shear_roundtrip_preserves_axis_order_scales_orientation_and_degenerate_frames
         let doc2 =
             read_gaussian_ply_bytes(&exported1, &GaussianPlyImportOptions::default()).unwrap();
         assert_eq!(doc2.frame, doc1.frame, "{label} hop1 frame");
-        assert_eq!(doc2.active_count(), records.len(), "{label} hop1 count");
+        assert_eq!(
+            doc2.active_count().unwrap(),
+            records.len(),
+            "{label} hop1 count"
+        );
         assert_eq!(doc2.sh_degree(), ShDegree::Sh3, "{label} hop1 sh");
 
         // Hop 2: export2 -> independent re-import2 (verify 2-hop stability across ALL 33 rows!).
@@ -2030,7 +2038,11 @@ fn shear_roundtrip_preserves_axis_order_scales_orientation_and_degenerate_frames
         )
         .unwrap();
         assert_eq!(doc3.frame, doc1.frame, "{label} hop2 frame");
-        assert_eq!(doc3.active_count(), records.len(), "{label} hop2 count");
+        assert_eq!(
+            doc3.active_count().unwrap(),
+            records.len(),
+            "{label} hop2 count"
+        );
         assert_eq!(doc3.sh_degree(), ShDegree::Sh3, "{label} hop2 sh");
 
         for (hop_tag, exp_bytes) in [("hop1", &exported1), ("hop2", &exported2)] {
@@ -2490,7 +2502,7 @@ fn shear_anti_stale_cache_edited_rows_and_small_axis_raw_svd() {
         write_gaussian_ply_document_bytes(&doc, &GaussianPlyExportOptions::default()).unwrap();
     let reimported =
         read_gaussian_ply_bytes(&exported, &GaussianPlyImportOptions::default()).unwrap();
-    assert_eq!(reimported.active_count(), 4);
+    assert_eq!(reimported.active_count().unwrap(), 4);
     let raw_out = parse_raw_standard_records(&exported, 0);
     assert_eq!(raw_out.len(), 4);
 
@@ -2708,7 +2720,7 @@ end_header\n",
     let mut spy = BoundedReadSpy::new(&valid_wide);
     let doc_stream = read_gaussian_ply_reader(&mut spy, &world_opts).unwrap();
     assert!(spy.max_buf_len <= STREAM_READ_BUFFER_MAX_BYTES);
-    assert_eq!(doc_stream.active_count(), 2);
+    assert_eq!(doc_stream.active_count().unwrap(), 2);
     assert_eq!(doc_stream.sh_degree(), ShDegree::Sh0);
     assert_eq!(doc_stream.gaussians.center(0).unwrap(), [1.0, -2.0, 3.0]);
     assert_eq!(doc_stream.gaussians.center(1).unwrap(), [2.0, -1.0, 4.0]);

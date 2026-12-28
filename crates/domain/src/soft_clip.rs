@@ -160,7 +160,7 @@ impl SoftClipPlan {
         if source.origin_shift().is_none() {
             return Err(SoftClipError::MissingWorldFrame);
         }
-        let count = source.active_count();
+        let count = source.active_count()?;
         if count == 0 {
             return Err(SoftClipError::EmptyInput);
         }
@@ -168,7 +168,7 @@ impl SoftClipPlan {
             .map_err(|_| SoftClipError::InvalidBox)?;
         let fingerprint = fingerprint(source)?;
         let mut rows = Vec::with_capacity(count);
-        for id in source.active().iter() {
+        for id in source.active().iter()? {
             rows.push(classify_row(source, id, params, &contains)?);
         }
         Ok(Self {
@@ -247,7 +247,7 @@ impl SoftClipHistory {
     }
 
     pub fn undo(&mut self, target: &mut Gaussians) -> Result<(), SoftClipError> {
-        if !self.committed || !same_state(target, &self.after) {
+        if !self.committed || !same_state(target, &self.after)? {
             return Err(SoftClipError::StaleHistory);
         }
         *target = self.before.clone();
@@ -258,7 +258,7 @@ impl SoftClipHistory {
     }
 
     pub fn redo(&mut self, target: &mut Gaussians) -> Result<(), SoftClipError> {
-        if self.committed || !same_state(target, &self.before) {
+        if self.committed || !same_state(target, &self.before)? {
             return Err(SoftClipError::StaleHistory);
         }
         *target = self.after.clone();
@@ -516,7 +516,7 @@ fn unit(axis: usize) -> [f64; 3] {
 
 fn fingerprint(source: &Gaussians) -> Result<u64, SoftClipError> {
     let mut hash = 0xcbf29ce484222325_u64;
-    for id in source.active().iter() {
+    for id in source.active().iter()? {
         hash_u32(&mut hash, id);
         for value in source.center(id)? {
             hash_u32(&mut hash, value.to_bits());
@@ -651,9 +651,9 @@ fn validate_final(target: &Gaussians, plan: &SoftClipPlan) -> Result<(), SoftCli
     Ok(())
 }
 
-fn same_state(left: &Gaussians, right: &Gaussians) -> bool {
-    left.stamp.revisions() == right.stamp.revisions()
-        && fingerprint(left).ok() == fingerprint(right).ok()
+fn same_state(left: &Gaussians, right: &Gaussians) -> Result<bool, SoftClipError> {
+    Ok(left.stamp.revisions() == right.stamp.revisions()
+        && fingerprint(left)? == fingerprint(right)?)
 }
 
 #[cfg(test)]
@@ -727,7 +727,7 @@ mod tests {
         );
         let committed = plan.apply(&mut source).unwrap();
         assert_eq!(preview, committed);
-        assert_eq!(source.active_count(), 0);
+        assert_eq!(source.active_count().unwrap(), 0);
         assert_eq!(source.active().words().get(0), Ok(0));
     }
 
@@ -805,7 +805,7 @@ mod tests {
             );
         }
         assert_eq!(source.stamp, stamp);
-        assert_eq!(source.active_count(), 2);
+        assert_eq!(source.active_count().unwrap(), 2);
         assert_eq!(source.log_scale(0).unwrap(), [-2.; 3]);
         assert_eq!(plan.apply(&mut source).unwrap(), plan.report());
     }

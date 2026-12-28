@@ -216,12 +216,11 @@ impl ExactAreaSquared {
     }
 }
 
-pub(super) fn face_area_squared(mesh: &Mesh, triangle: [u32; 3]) -> ExactAreaSquared {
-    let [a, b, c] = triangle.map(|vertex| {
-        mesh.position(vertex)
-            .expect("active mesh vertex")
-            .map(area_part)
-    });
+pub(super) fn face_area_squared(
+    mesh: &Mesh,
+    triangle: [u32; 3],
+) -> Result<ExactAreaSquared, crate::ContractError> {
+    let [a, b, c] = crate::try_three(triangle, |v| mesh.position(v))?.map(|p| p.map(area_part));
     let u = [
         [
             DifferenceTerm {
@@ -303,7 +302,7 @@ pub(super) fn face_area_squared(mesh: &Mesh, triangle: [u32; 3]) -> ExactAreaSqu
             }
         }
     }
-    ExactAreaSquared { bins }
+    Ok(ExactAreaSquared { bins })
 }
 
 pub(super) fn bounding_diagonal_fourth(
@@ -311,8 +310,8 @@ pub(super) fn bounding_diagonal_fourth(
 ) -> Result<ExactAreaSquared, crate::ContractError> {
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
-    for vertex in mesh.vertices().iter() {
-        let point = mesh.position(vertex).expect("active mesh vertex");
+    for vertex in mesh.vertices().iter()? {
+        let point = mesh.position(vertex)?;
         for axis in 0..3 {
             if !point[axis].is_finite() {
                 return Err(crate::ContractError::NonFiniteValue {
@@ -384,13 +383,11 @@ fn split(x: f32) -> Part {
 // 6 * (u32::MAX / 3) terms in one bin, 72 + 15 + 33 bits fit in i128.
 const BINS: usize = 48;
 
-pub(super) fn signed(mesh: &Mesh) -> f64 {
+pub(super) fn signed(mesh: &Mesh) -> Result<f64, crate::ContractError> {
     let mut bins = [0_i128; BINS];
-    for face in mesh.faces().iter() {
-        let [a, b, c] = mesh
-            .triangle(face)
-            .expect("active mesh face")
-            .map(|v| mesh.position(v).expect("active mesh vertex").map(split));
+    for face in mesh.faces().iter()? {
+        let [a, b, c] =
+            crate::try_three(mesh.triangle(face)?, |v| mesh.position(v))?.map(|p| p.map(split));
         let mut add = |x: Part, y: Part, z: Part, sign: i128| {
             let shift = x.shift + y.shift + z.shift;
             let product = x.mantissa * y.mantissa * z.mantissa;
@@ -401,7 +398,7 @@ pub(super) fn signed(mesh: &Mesh) -> f64 {
             add(a[i], b[k], c[j], -1);
         }
     }
-    finish(bins)
+    Ok(finish(bins))
 }
 
 // Propagate signed carries. The top bin keeps all remaining high bits,

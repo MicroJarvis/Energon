@@ -128,7 +128,7 @@ fn corners(
     budget: u64,
     max_buffer: u64,
 ) -> Result<Vec<Corner>, Failure> {
-    let count = mesh.faces().iter().count() * 3;
+    let count = mesh.faces().count()? * 3;
     if count == 0 {
         return Err(Failure::InvalidMesh("no active triangles".into()));
     }
@@ -139,16 +139,14 @@ fn corners(
     let mut out = Vec::new();
     out.try_reserve_exact(count)
         .map_err(|_| Failure::ResourceLimit)?;
-    for face in mesh.faces().iter() {
+    for face in mesh.faces().iter()? {
         let invalid = |reason: &str| Failure::InvalidMesh(format!("face {face}: {reason}"));
-        let ids = mesh
-            .triangle(face)
-            .map_err(|_| invalid("invalid indices"))?;
+        let ids = mesh.triangle(face)?;
         let mut points = [[0.; 3]; 3];
         let mut normals = [[0.; 3]; 3];
         let mut positions = [[0.; 3]; 3];
         for (i, id) in ids.into_iter().enumerate() {
-            let p = mesh.position(id).map_err(|_| invalid("inactive vertex"))?;
+            let p = mesh.position(id)?;
             if !p.iter().all(|x| x.is_finite()) {
                 return Err(invalid("non-finite position"));
             }
@@ -176,9 +174,7 @@ fn corners(
             positions[i] = p;
             if mode == MeshMode::Shaded {
                 normals[i] = mesh
-                    .vertex_normal(id)
-                    .ok()
-                    .flatten()
+                    .vertex_normal(id)?
                     .ok_or_else(|| invalid("shaded requires vertex normals"))?;
             }
         }

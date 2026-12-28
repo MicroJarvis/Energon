@@ -361,7 +361,7 @@ impl<T: Scalar> Column<T> {
 
     pub fn from_slice(values: &[T]) -> Self {
         let mut column = Self::default();
-        column.extend_from_slice(values);
+        column.extend_from_slice(values).expect("new column");
         column
     }
 
@@ -445,14 +445,14 @@ impl<T: Scalar> Column<T> {
     }
 
     /// Grow at the tail. Like Vec, capacity overflow is a programming error.
-    pub fn extend_from_slice(&mut self, values: &[T]) {
+    pub fn extend_from_slice(&mut self, values: &[T]) -> Result<(), StorageError> {
         let len = self
             .len
             .checked_add(values.len())
             .expect("column length overflow");
-        self.copy_in(self.len, values)
-            .expect("append to readable tail");
+        self.copy_in(self.len, values)?;
         self.len = len;
+        Ok(())
     }
 
     fn copy_in(&mut self, mut start: usize, mut values: &[T]) -> Result<(), StorageError> {
@@ -486,14 +486,14 @@ mod tests {
         let mut c = Column::<u32>::default();
         c.read(0, &mut []).unwrap();
         c.write(0, &[]).unwrap();
-        c.extend_from_slice(&[]);
+        c.extend_from_slice(&[]).unwrap();
         assert!(c.is_empty());
         assert_eq!(c.chunks().len(), 0);
         assert_eq!(c.get(0), Err(OutOfBounds));
         assert_eq!(c.set(0, 1), Err(OutOfBounds));
         assert_eq!(c.write(1, &[]), Err(OutOfBounds));
         assert_eq!(c.read(usize::MAX, &mut []), Err(OutOfBounds));
-        c.extend_from_slice(&[1, 2]);
+        c.extend_from_slice(&[1, 2]).unwrap();
         let saved = c.clone();
         let mut out = [9, 9];
         assert_eq!(c.read(1, &mut out), Err(OutOfBounds));
@@ -515,7 +515,7 @@ mod tests {
         c.set(PAGE_LEN - 1, 2.0).unwrap();
         assert_eq!(c.get(PAGE_LEN), Err(OutOfBounds));
         let full = c.clone();
-        c.extend_from_slice(&vec![3.0; 2 * PAGE_LEN + 7]);
+        c.extend_from_slice(&vec![3.0; 2 * PAGE_LEN + 7]).unwrap();
         assert_eq!(full.page_ids().next(), c.page_ids().next());
         assert_eq!(c.len(), PAGE_LEN * 3 + 7);
         assert_eq!(
@@ -529,7 +529,7 @@ mod tests {
             page.as_ptr().align_offset(4) == 0
         }));
         let tail = c.clone();
-        c.extend_from_slice(&[4.0; 3]);
+        c.extend_from_slice(&[4.0; 3]).unwrap();
         assert_eq!(tail.get(c.len() - 1), Err(OutOfBounds));
         assert_eq!(c.get(c.len() - 1), Ok(4.0));
         assert_eq!(c.get(PAGE_LEN - 1), Ok(2.0));
@@ -540,7 +540,7 @@ mod tests {
     fn append_across_a_partial_tail_then_overwrite_through_the_last_row() {
         let mut c = Column::filled(PAGE_LEN - 1, 0u32);
         let before = c.clone();
-        c.extend_from_slice(&[1, 2, 3]);
+        c.extend_from_slice(&[1, 2, 3]).unwrap();
         let mut out = [0; 3];
         c.read(PAGE_LEN - 1, &mut out).unwrap();
         assert_eq!(out, [1, 2, 3]);

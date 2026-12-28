@@ -39,13 +39,13 @@ impl<T: Scalar> PagePatch<T> {
         self.differences != 0
     }
 
-    pub(crate) fn get(&self, row: usize, original: T) -> T {
+    pub(crate) fn get(&self, row: usize, original: T) -> Result<T, StorageError> {
         let offset = (row % PAGE_LEN) as u16;
         match &self.data {
-            Data::Sparse(entries) => entries
+            Data::Sparse(entries) => Ok(entries
                 .binary_search_by_key(&offset, |e| e.0)
-                .map_or(original, |i| entries[i].1),
-            Data::Dense(page) => page.get(offset as usize).expect("dense page is readable"),
+                .map_or(original, |i| entries[i].1)),
+            Data::Dense(page) => page.get(offset as usize),
         }
     }
 
@@ -61,7 +61,7 @@ impl<T: Scalar> PagePatch<T> {
         let offset = (row % PAGE_LEN) as u16;
         let base = &column.pages[self.index];
         let original = base.get(offset as usize)?;
-        let old = self.get(row, original);
+        let old = self.get(row, original)?;
         if old == value {
             return Ok(());
         }

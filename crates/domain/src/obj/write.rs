@@ -14,7 +14,7 @@ use std::{
 
 fn position(mesh: &Mesh, id: u32) -> Result<([f64; 3], f64)> {
     let row = id as usize;
-    let current = mesh.position(id).expect("active vertex");
+    let current = mesh.position(id)?;
     if !current.iter().all(|v| v.is_finite()) {
         return Err(Export {
             field: "v",
@@ -26,11 +26,13 @@ fn position(mesh: &Mesh, id: u32) -> Result<([f64; 3], f64)> {
     let Some(obj) = &frame.obj else {
         return Ok((current.map(f64::from), 0.));
     };
-    let source = obj.positions.get(row);
+    let source = obj.positions.get(row)?;
     let mask = obj
         .inexact
         .as_ref()
-        .map_or(0, |bits| bits.get(row).unwrap());
+        .map(|bits| bits.get(row))
+        .transpose()?
+        .unwrap_or(0);
     let uncertainty = decimal::world_bound(
         frame.transform.linear(),
         std::array::from_fn(|i| {
@@ -87,15 +89,15 @@ fn position(mesh: &Mesh, id: u32) -> Result<([f64; 3], f64)> {
     ))
 }
 
-fn write_tables(out: &mut impl Write, obj: &Source) -> io::Result<()> {
+fn write_tables(out: &mut impl Write, obj: &Source) -> Result<()> {
     for i in 0..obj.uv.len() {
-        let [u, v] = obj.uv.get(i);
+        let [u, v] = obj.uv.get(i)?;
         writeln!(out, "vt {u} {v}")?;
     }
     // Mesh has no normal mutator. The immutable source direction avoids
     // amplifying f32 error through an ill-conditioned inverse normal map.
     for i in 0..obj.normals.len() {
-        let [x, y, z] = obj.normals.get(i);
+        let [x, y, z] = obj.normals.get(i)?;
         writeln!(out, "vn {x} {y} {z}")?;
     }
     Ok(())
@@ -140,7 +142,7 @@ impl UvTable {
         if mesh.columns().uv_sets.is_empty() {
             return Ok(None);
         }
-        let values = mesh.corner_uv(0, corner).expect("active UV");
+        let values = mesh.corner_uv(0, corner)?;
         if !values.iter().all(|v| v.is_finite()) {
             return Err(Export {
                 field: "vt",
@@ -149,7 +151,7 @@ impl UvTable {
             });
         }
         if let (Some(obj), Some(id)) = (&mesh.source.obj, original) {
-            let before = obj.uv.get(id as usize);
+            let before = obj.uv.get(id as usize)?;
             if before.map(|x| x as f32) == values {
                 return Ok(Some(id + 1));
             }
@@ -185,8 +187,7 @@ impl UvTable {
 
 /// Return a complete source-frame OBJ for the live triangles.
 pub fn write_mesh_obj_bytes(mesh: &Mesh) -> Result<Vec<u8>> {
-    energon_core::transaction::Asset::verify_pages(mesh)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+    energon_core::transaction::Asset::verify_pages(mesh)?;
     let mut bytes = Vec::new();
     let (row, error) = emit(mesh, &mut bytes)?;
     // Validate the actual decimal tokens, live box and new anchor using
@@ -222,11 +223,11 @@ pub fn write_mesh_obj_bytes(mesh: &Mesh) -> Result<Vec<u8>> {
             },
         });
     }
-    for (old, new) in mesh.vertices().iter().zip(live.vertices().iter()) {
+    for (old, new) in mesh.vertices().iter()?.zip(live.vertices().iter()?) {
         let difference = affine_difference(
             crate::Mat3::IDENTITY,
-            mesh.position(old).unwrap().map(f64::from),
-            live.position(new).unwrap().map(f64::from),
+            mesh.position(old)?.map(f64::from),
+            live.position(new)?.map(f64::from),
             mesh.source_transform().origin_shift(),
             live.source_transform().origin_shift(),
         );
@@ -241,17 +242,17 @@ pub fn write_mesh_obj_bytes(mesh: &Mesh) -> Result<Vec<u8>> {
     }
     // A proven flat triangle is valid input, but only if it was already
     // flat in the edited columns before conversion to source coordinates.
-    let area = |m: &Mesh, face| {
-        let indices = m.triangle(face).unwrap();
+    let area = |m: &Mesh, face| -> Result<Option<bool>> {
+        let indices = m.triangle(face)?;
         if geometry::repeated_index(indices) {
-            return Some(false);
+            return Ok(Some(false));
         }
-        let vertices = indices.map(|id| m.position(id).unwrap().map(f64::from));
-        geometry::nondegenerate(vertices, [[0.; 3]; 3])
+        let vertices = crate::try_three(indices, |id| m.position(id))?.map(|p| p.map(f64::from));
+        Ok(geometry::nondegenerate(vertices, [[0.; 3]; 3]))
     };
-    for (old, new) in mesh.faces().iter().zip(live.faces().iter()) {
-        let before = area(mesh, old);
-        if before.is_none() || before != area(&live, new) {
+    for (old, new) in mesh.faces().iter()?.zip(live.faces().iter()?) {
+        let before = area(mesh, old)?;
+        if before.is_none() || before != area(&live, new)? {
             return Err(Export {
                 field: "f",
                 row: old as usize,
@@ -284,14 +285,14 @@ fn emit(mesh: &Mesh, writer: impl Write) -> Result<(usize, f64)> {
             "cannot preserve source layout or mesh attributes",
         ));
     }
-    if mesh.faces().iter().next().is_none() {
+    if mesh.faces().iter()?.next().is_none() {
         return Err(Unsupported("no active triangles"));
     }
 
     let mut out = BufWriter::new(writer);
     let mut vertices = vec![0; columns.positions[0].len()];
     let mut worst = (0, 0.);
-    for (new, id) in mesh.vertices().iter().enumerate() {
+    for (new, id) in mesh.vertices().iter()?.enumerate() {
         let ([x, y, z], error) = position(mesh, id)?;
         if error > worst.1 {
             worst = (id as usize, error);
@@ -312,17 +313,12 @@ fn emit(mesh: &Mesh, writer: impl Write) -> Result<(usize, f64)> {
     let order = mesh
         .source_transform()
         .transform_triangle_winding([0, 1, 2]);
-    for face in mesh.faces().iter() {
+    for face in mesh.faces().iter()? {
         if let Some(obj) = source {
-            let next = columns
-                .face_groups
-                .as_ref()
-                .unwrap()
-                .get(face as usize)
-                .unwrap();
+            let next = columns.face_groups.as_ref().unwrap().get(face as usize)?;
             write_names(&mut out, obj, &mut state, next as usize)?;
         }
-        let tri = mesh.triangle(face).expect("active triangle");
+        let tri = mesh.triangle(face)?;
         let mut refs = [(0, None, None); 3];
         for (slot, offset) in refs.iter_mut().zip(order) {
             let corner = face * 3 + offset;
@@ -334,11 +330,11 @@ fn emit(mesh: &Mesh, writer: impl Write) -> Result<(usize, f64)> {
                     detail: "deleted vertex",
                 });
             }
-            let (vt, vn) = mesh.obj_corner_indices(corner).expect("active corner");
+            let (vt, vn) = mesh.obj_corner_indices(corner)?;
             let uv = uvs.reference(&mut out, mesh, corner, vt)?;
             let mut normal = vn.map(|id| id + 1);
             if source.is_none()
-                && let Some(n) = mesh.corner_normal(corner).unwrap()
+                && let Some(n) = mesh.corner_normal(corner)?
             {
                 let [x, y, z] = mesh
                     .source_transform()

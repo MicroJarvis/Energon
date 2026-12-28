@@ -115,7 +115,7 @@ fn strict_preview_rejects_protected_nan_before_deleting_normal_candidate() {
         after.state().metadata(handle).unwrap().rev,
         before_object_rev
     );
-    assert_eq!(after.state().active_count(handle), Some(29));
+    assert_eq!(after.state().active_count(handle).unwrap(), Some(29));
     assert_eq!(after.tx_id(), before.tx_id());
 }
 
@@ -126,13 +126,19 @@ fn commit_deletes_exact_ids_and_undo_redo_restores_them() {
     let committed = commit_floating_cleanup(&store, handle, &preview).unwrap();
     assert_eq!(committed.deleted, [27]);
     let after = store.snapshot();
-    assert_eq!(after.state().active_count(handle), Some(28));
+    assert_eq!(after.state().active_count(handle).unwrap(), Some(28));
     let head = after.tx_id();
     store.undo(head).unwrap();
-    assert_eq!(store.snapshot().state().active_count(handle), Some(29));
+    assert_eq!(
+        store.snapshot().state().active_count(handle).unwrap(),
+        Some(29)
+    );
     let undo_head = store.snapshot().tx_id();
     store.redo(undo_head).unwrap();
-    assert_eq!(store.snapshot().state().active_count(handle), Some(28));
+    assert_eq!(
+        store.snapshot().state().active_count(handle).unwrap(),
+        Some(28)
+    );
 }
 
 #[test]
@@ -158,7 +164,10 @@ fn stale_preview_is_rejected_without_deleting_any_row() {
     let error = commit_floating_cleanup(&store, handle, &preview).unwrap_err();
     assert!(matches!(error, FloaterError::Selection(_)));
     assert!(Arc::ptr_eq(&before, &store.snapshot()));
-    assert_eq!(store.snapshot().state().active_count(handle), Some(29));
+    assert_eq!(
+        store.snapshot().state().active_count(handle).unwrap(),
+        Some(29)
+    );
 }
 
 #[test]
@@ -192,5 +201,8 @@ fn scene_revision_change_is_rejected_without_deleting_any_row() {
         })
     ));
     assert!(Arc::ptr_eq(&before, &store.snapshot()));
-    assert_eq!(store.snapshot().state().active_count(handle), Some(29));
+    assert_eq!(
+        store.snapshot().state().active_count(handle).unwrap(),
+        Some(29)
+    );
 }

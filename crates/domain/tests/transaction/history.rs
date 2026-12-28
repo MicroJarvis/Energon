@@ -235,7 +235,7 @@ fn mesh_and_splats_restore_exact_tables_and_invalidate_only_changed_caches() {
     let start = store.snapshot();
     let other = start.state().objects().resolve("m2").unwrap();
     for (id, n) in [(m, 3), (g, 2), (other, 3)] {
-        assert_eq!(start.state().active_count(id), Some(n));
+        assert_eq!(start.state().active_count(id).unwrap(), Some(n));
     }
     let mut stale = store.begin(ZERO, &[On(m, 4)]).unwrap();
     stale
@@ -269,8 +269,8 @@ fn mesh_and_splats_restore_exact_tables_and_invalidate_only_changed_caches() {
     let middle = store.snapshot();
     assert_eq!(middle.state().cached_active_count(m), None);
     assert_eq!(middle.state().cached_active_count(g), None);
-    assert_eq!(middle.state().active_count(m), Some(3));
-    assert_eq!(middle.state().active_count(g), Some(1));
+    assert_eq!(middle.state().active_count(m).unwrap(), Some(3));
+    assert_eq!(middle.state().active_count(g).unwrap(), Some(1));
     let mut tx = store.begin(ONE, &[On(g, 8)]).unwrap();
     tx.step(|e| {
         e.rename("cloud");
@@ -281,7 +281,7 @@ fn mesh_and_splats_restore_exact_tables_and_invalidate_only_changed_caches() {
     let end = store.snapshot();
     assert_eq!(end.state().cached_active_count(m), Some(3));
     assert_eq!(end.state().cached_active_count(g), None);
-    assert_eq!(end.state().active_count(g), Some(1));
+    assert_eq!(end.state().active_count(g).unwrap(), Some(1));
     let mut head = single;
     for (i, (direction, edit, target, mr, gr, count)) in [
         (Undo, single, &middle, 5, 10, 1),
@@ -329,8 +329,8 @@ fn mesh_and_splats_restore_exact_tables_and_invalidate_only_changed_caches() {
         assert_eq!(s.cached_active_count(other), Some(3));
         assert_eq!(s.cached_active_count(g), None);
         assert_eq!(s.cached_active_count(m), (edit == single).then_some(3));
-        assert_eq!(s.active_count(g), Some(count));
-        assert_eq!(s.active_count(m), Some(3));
+        assert_eq!(s.active_count(g).unwrap(), Some(count));
+        assert_eq!(s.active_count(m).unwrap(), Some(3));
         assert_eq!(store.usage(), (41 * PAGE_BYTES, 0));
         if i == 1 {
             assert_eq!(
@@ -448,7 +448,7 @@ fn full_budget_never_spends_a_future_refund_and_metadata_fork_releases_masks() {
     rename(&store, m, "new branch");
     assert_eq!(store.usage(), (37 * PAGE_BYTES, 0));
     assert_eq!(store.snapshot().redo_len(), 0);
-    assert_eq!(store.snapshot().state().active_count(g), Some(2));
+    assert_eq!(store.snapshot().state().active_count(g).unwrap(), Some(2));
 }
 
 #[test]
@@ -499,7 +499,7 @@ fn redo_overflow_keeps_the_whole_cross_asset_cursor_and_cache() {
     let head = tx.commit_with_id().unwrap().1;
     store.undo(head).unwrap();
     let before = store.snapshot();
-    assert_eq!(before.state().active_count(g), Some(2));
+    assert_eq!(before.state().active_count(g).unwrap(), Some(2));
     assert_eq!(
         store.redo(before.tx_id()),
         Err(Failure {

@@ -205,7 +205,7 @@ fn x02(variant: i32) -> ([(Camera, [f64; 4]); 4], Mesh) {
         (view, mask)
     });
     let mesh = read_mesh_ply_bytes(rows.next().unwrap(), &SourceTransform::identity()).unwrap();
-    assert_eq!(mesh.faces().iter().count(), 100_000);
+    assert_eq!(mesh.faces().iter().unwrap().count(), 100_000);
 
     let views = views.map(|(world_to_view, mask)| {
         let camera = Camera {

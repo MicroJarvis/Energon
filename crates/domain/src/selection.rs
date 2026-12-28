@@ -266,7 +266,7 @@ impl<'a> SelectionIndex<'a> {
 
     fn require_active(&self, row: u32) -> Result<()> {
         self.rows.require_active(row)?;
-        if self.binding.domain == Domain::Component && self.component(row) != row {
+        if self.binding.domain == Domain::Component && self.component(row)? != row {
             return Err(SelectionError::Storage(StorageError::InactiveRow));
         }
         Ok(())
@@ -325,15 +325,19 @@ impl<'a> SelectionIndex<'a> {
         Ok(self.freeze(members, None))
     }
 
-    fn component(&self, vertex: u32) -> u32 {
+    fn component(&self, vertex: u32) -> Result<u32> {
         let Object::Mesh(mesh) = self.object else {
             unreachable!()
         };
-        self.components.get_or_init(|| components(mesh))[vertex as usize]
+        if let Some(ids) = self.components.get() {
+            return Ok(ids[vertex as usize]);
+        }
+        let ids = components(mesh)?;
+        Ok(self.components.get_or_init(|| ids)[vertex as usize])
     }
 }
 
-fn components(mesh: &Mesh) -> Vec<u32> {
+fn components(mesh: &Mesh) -> Result<Vec<u32>> {
     fn find(parent: &mut [u32], mut v: u32) -> u32 {
         while parent[v as usize] != v {
             parent[v as usize] = parent[parent[v as usize] as usize];
@@ -342,16 +346,16 @@ fn components(mesh: &Mesh) -> Vec<u32> {
         v
     }
     let mut parent: Vec<_> = (0..mesh.columns().positions[0].len() as u32).collect();
-    for f in mesh.faces().iter() {
-        let [a, b, c] = mesh.triangle(f).unwrap();
+    for f in mesh.faces().iter()? {
+        let [a, b, c] = mesh.triangle(f)?;
         for v in [b, c] {
             let x = find(&mut parent, a);
             let y = find(&mut parent, v);
             parent[x.max(y) as usize] = x.min(y);
         }
     }
-    for v in mesh.vertices().iter() {
+    for v in mesh.vertices().iter()? {
         find(&mut parent, v);
     }
-    parent
+    Ok(parent)
 }

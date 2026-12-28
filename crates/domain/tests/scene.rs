@@ -69,15 +69,18 @@ fn tombstones_hide_incident_faces_and_corners_without_compacting() {
     assert_eq!(mesh.delete_vertex(1), Ok(false));
     assert_eq!(mesh.position(1), Err(InactiveRow));
     assert_eq!(mesh.set_position(1, [0.; 3]), Err(InactiveRow));
-    assert_eq!(mesh.vertices().iter().collect::<Vec<_>>(), [0, 2, 3]);
-    assert_eq!(mesh.faces().iter().collect::<Vec<_>>(), [1]);
+    assert_eq!(
+        mesh.vertices().iter().unwrap().collect::<Vec<_>>(),
+        [0, 2, 3]
+    );
+    assert_eq!(mesh.faces().iter().unwrap().collect::<Vec<_>>(), [1]);
     assert_eq!(mesh.triangle(0), Err(InactiveRow));
     assert_eq!(mesh.corner_uv(0, 2), Err(InactiveRow));
     assert_eq!(mesh.set_corner_uv(0, 2, [0.; 2]), Err(InactiveRow));
     assert_eq!(mesh.triangle(1), Ok([0, 2, 3]));
     assert_eq!(mesh.delete_face(1), Ok(true));
-    assert_eq!(mesh.faces().iter().next(), None);
-    assert_eq!(saved.faces().iter().count(), 2);
+    assert_eq!(mesh.faces().iter().unwrap().next(), None);
+    assert_eq!(saved.faces().iter().unwrap().count(), 2);
     assert!(
         saved
             .columns()
@@ -93,7 +96,7 @@ fn reject_misaligned_domains_indices_and_sh_layouts() {
     m.corner_vertices.set(0, 4).unwrap();
     assert!(matches!(Mesh::new(m), Err(InvalidTriangle)));
     let mut m = seam();
-    m.corner_vertices.extend_from_slice(&[0]);
+    m.corner_vertices.extend_from_slice(&[0]).unwrap();
     assert!(matches!(Mesh::new(m), Err(InvalidTriangle)));
     let mut m = seam();
     m.uv_sets[0][1] = Column::filled(4, 0.);
@@ -136,7 +139,7 @@ fn zero_row_assets_are_valid_and_reject_element_access() {
     let Object::Mesh(mesh) = scene.get_mut(m).unwrap() else {
         panic!()
     };
-    assert_eq!(mesh.vertices().iter().count(), 0);
+    assert_eq!(mesh.vertices().iter().unwrap().count(), 0);
     assert_eq!(mesh.position(0), Err(OutOfBounds));
     assert_eq!(mesh.set_position(0, [0.; 3]), Err(OutOfBounds));
     assert_eq!(mesh.delete_face(0), Err(OutOfBounds));
@@ -176,7 +179,7 @@ fn gaussian_writes_preserve_raw_parameters_and_stable_deleted_rows() {
     assert_eq!(c.sh_dc[2].get(1), Ok(0.3));
     assert_eq!(c.sh_rest[44].get(1), Ok(-0.8));
     assert_eq!(gs.delete(1), Ok(true));
-    assert_eq!(gs.active().iter().collect::<Vec<_>>(), [0, 2]);
+    assert_eq!(gs.active().iter().unwrap().collect::<Vec<_>>(), [0, 2]);
     assert_eq!(gs.active().words().get(0), Ok(5));
     assert_eq!(gs.center(1), Err(InactiveRow));
     assert_eq!(gs.set_opacity_logit(1, 0.), Err(InactiveRow));

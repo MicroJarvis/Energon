@@ -138,7 +138,7 @@ impl<'a> Views<'a> {
         else {
             return Err(Failure::StaleRev);
         };
-        let rows: Vec<u32> = g.active().iter().collect();
+        let rows: Vec<u32> = g.active().iter()?.collect();
         let mut rgba = vec![0; SIDE * SIDE * 4];
         let mut layers = Vec::with_capacity(4);
         for (slot, camera) in request.cameras.into_iter().enumerate() {

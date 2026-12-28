@@ -16,6 +16,7 @@ use std::{
 
 #[derive(Debug)]
 pub enum MeshPlyError {
+    Storage(energon_core::StorageError),
     Contract(ContractError),
     Io(io::Error),
     Unsupported(&'static str),
@@ -37,6 +38,7 @@ impl fmt::Display for MeshPlyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Contract(e) => e.fmt(f),
+            Self::Storage(e) => write!(f, "storage: {e:?}"),
             Self::Io(e) => e.fmt(f),
             Self::Unsupported(detail) => write!(f, "unsupported Mesh PLY: {detail}"),
         }
@@ -48,7 +50,7 @@ impl std::error::Error for MeshPlyError {
         match self {
             Self::Contract(e) => Some(e),
             Self::Io(e) => Some(e),
-            Self::Unsupported(_) => None,
+            Self::Storage(_) | Self::Unsupported(_) => None,
         }
     }
 }
@@ -210,10 +212,11 @@ fn finite(v: [f32; 3], fields: [&'static str; 3], row: usize) -> Result<[f32; 3]
     Ok(v)
 }
 
-fn append(columns: &mut [Column<f32>; 3], values: [f32; 3]) {
+fn append(columns: &mut [Column<f32>; 3], values: [f32; 3]) -> Result<()> {
     for (column, value) in columns.iter_mut().zip(values) {
-        column.extend_from_slice(&[value]);
+        column.extend_from_slice(&[value])?;
     }
+    Ok(())
 }
 
 /// Read one complete file. Pass identity only for known canonical, meter-scale data.
@@ -249,7 +252,7 @@ pub fn read_mesh_ply_reader(input: impl Read + Seek, transform: &SourceTransform
         let tri = layout.triangle(&face, i)?;
         columns
             .corner_vertices
-            .extend_from_slice(&transform.transform_triangle_winding(tri));
+            .extend_from_slice(&transform.transform_triangle_winding(tri))?;
     }
 
     input.seek(SeekFrom::Start(start))?;
@@ -281,7 +284,7 @@ pub fn read_mesh_ply_reader(input: impl Read + Seek, transform: &SourceTransform
                 }
                 source.anchor_local = shifted_anchor(&source.transform, source.anchor_source);
             }
-            append(source.positions.as_mut().expect("converted positions"), xyz);
+            append(source.positions.as_mut().expect("converted positions"), xyz)?;
             let point = relative(&source, xyz.map(f64::from));
             let offset = source.anchor_local;
             let stored = finite(project(point, offset), XYZ, row)?;
@@ -290,18 +293,18 @@ pub fn read_mesh_ply_reader(input: impl Read + Seek, transform: &SourceTransform
         } else {
             xyz
         };
-        append(&mut columns.positions, stored);
+        append(&mut columns.positions, stored)?;
         if let (Some(offsets), Some(normals)) = (layout.normals, &mut columns.vertex_normals) {
             let n = finite(offsets.map(read), NORMAL, row)?;
             let unit = transform.source_to_world_normal(n.map(f64::from))?;
-            append(normals, unit.map(|v| v as f32));
+            append(normals, unit.map(|v| v as f32))?;
             if let Some(original) = &mut source.normals {
-                append(original, n);
+                append(original, n)?;
             }
         }
         if let (Some(offsets), Some(rgb)) = (layout.rgb, &mut columns.vertex_rgb) {
             let [r, g, b] = offsets.map(|i| record[i]);
-            rgb.extend_from_slice(&[u32::from_le_bytes([r, g, b, 0])]);
+            rgb.extend_from_slice(&[u32::from_le_bytes([r, g, b, 0])])?;
         }
     }
     if converted && layout.vertices > 0 {
@@ -314,20 +317,18 @@ pub fn read_mesh_ply_reader(input: impl Read + Seek, transform: &SourceTransform
     Ok(mesh)
 }
 
-fn original(columns: &[Column<f32>; 3], row: usize) -> [f32; 3] {
-    columns
-        .each_ref()
-        .map(|c| c.get(row).expect("aligned source column"))
+fn original([x, y, z]: &[Column<f32>; 3], row: usize) -> Result<[f32; 3]> {
+    Ok([x.get(row)?, y.get(row)?, z.get(row)?])
 }
 
 fn source_position(mesh: &Mesh, id: u32) -> Result<[f32; 3]> {
     let row = id as usize;
-    let current = finite(mesh.position(id).expect("active vertex"), XYZ, row)?;
+    let current = finite(mesh.position(id)?, XYZ, row)?;
     let Some(positions) = &mesh.source.positions else {
         return Ok(current);
     };
     let tx = mesh.source_transform();
-    let source = original(positions, row);
+    let source = original(positions, row)?;
     let before = project(
         relative(&mesh.source, source.map(f64::from)),
         mesh.source.anchor_local,
@@ -386,9 +387,9 @@ fn type_name(ty: Ty) -> &'static str {
 }
 
 impl Layout {
-    fn output(mesh: &Mesh) -> Self {
-        let vertices = mesh.vertices().iter().count();
-        let faces = mesh.faces().iter().count();
+    fn output(mesh: &Mesh) -> Result<Self> {
+        let vertices = mesh.vertices().count()?;
+        let faces = mesh.faces().count()?;
         if let Some(layout) = mesh.source.ply_layout {
             // New intersections may exceed the source index width.
             let max = match layout.index {
@@ -399,7 +400,7 @@ impl Layout {
                 Ty::Int => i32::MAX as usize,
                 _ => u32::MAX as usize,
             };
-            return Self {
+            return Ok(Self {
                 vertices,
                 faces,
                 index: if vertices.saturating_sub(1) > max {
@@ -408,7 +409,7 @@ impl Layout {
                     layout.index
                 },
                 ..layout
-            };
+            });
         }
         let columns = mesh.columns();
         let normals = columns.vertex_normals.is_some().then_some([12, 16, 20]);
@@ -417,7 +418,7 @@ impl Layout {
             .vertex_rgb
             .is_some()
             .then_some([offset, offset + 1, offset + 2]);
-        Self {
+        Ok(Self {
             vertices,
             faces,
             stride: offset + if rgb.is_some() { 3 } else { 0 },
@@ -430,7 +431,7 @@ impl Layout {
             } else {
                 Ty::Int
             },
-        }
+        })
     }
 
     fn write_header(&self, out: &mut impl Write) -> io::Result<()> {
@@ -483,8 +484,7 @@ pub fn write_mesh_ply_bytes(mesh: &Mesh) -> Result<Vec<u8>> {
 
 /// Stream to a caller-owned destination. Discard any partial output on error.
 pub fn write_mesh_ply_writer(mesh: &Mesh, writer: impl Write) -> Result<()> {
-    energon_core::transaction::Asset::verify_pages(mesh)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+    energon_core::transaction::Asset::verify_pages(mesh)?;
     let columns = mesh.columns();
     if mesh.source.obj.is_some() {
         return Err(Unsupported("OBJ source requires OBJ export"));
@@ -497,7 +497,7 @@ pub fn write_mesh_ply_writer(mesh: &Mesh, writer: impl Write) -> Result<()> {
         return Err(Unsupported("cannot preserve corner or face attributes"));
     }
 
-    let layout = Layout::output(mesh);
+    let layout = Layout::output(mesh)?;
     let vertices = layout.vertices;
     let mut out = BufWriter::new(writer);
     layout.write_header(&mut out)?;
@@ -505,31 +505,31 @@ pub fn write_mesh_ply_writer(mesh: &Mesh, writer: impl Write) -> Result<()> {
     let mut remap = (vertices != columns.positions[0].len())
         .then(|| vec![u32::MAX; columns.positions[0].len()]);
     let tx = mesh.source_transform();
-    for (new, id) in mesh.vertices().iter().enumerate() {
+    for (new, id) in mesh.vertices().iter()?.enumerate() {
         if let Some(indices) = &mut remap {
             indices[id as usize] = new as u32;
         }
         put_vector(&mut record, layout.xyz, source_position(mesh, id)?);
-        if let Some(normal) = mesh.vertex_normal(id).expect("active vertex") {
+        if let Some(normal) = mesh.vertex_normal(id)? {
             // Normals are immutable on Mesh. Converted assets retain the exact
             // source direction, including under poorly conditioned affine maps.
             let n = if let Some(normals) = &mesh.source.normals {
-                original(normals, id as usize)
+                original(normals, id as usize)?
             } else {
                 tx.world_to_source_normal(normal.map(f64::from))?
                     .map(|x| x as f32)
             };
             put_vector(&mut record, layout.normals.expect("normal offsets"), n);
         }
-        if let Some(rgb) = mesh.vertex_rgb(id).expect("active vertex") {
+        if let Some(rgb) = mesh.vertex_rgb(id)? {
             for (offset, byte) in layout.rgb.expect("color offsets").into_iter().zip(rgb) {
                 record[offset] = byte;
             }
         }
         out.write_all(&record[..layout.stride])?;
     }
-    for id in mesh.faces().iter() {
-        let tri = mesh.triangle(id).expect("active triangle");
+    for id in mesh.faces().iter()? {
+        let tri = mesh.triangle(id)?;
         out.write_all(&3_u32.to_le_bytes()[..layout.count.byte_size()])?;
         for v in tx.transform_triangle_winding(tri) {
             let index = remap.as_ref().map_or(v, |map| map[v as usize]);
@@ -541,4 +541,10 @@ pub fn write_mesh_ply_writer(mesh: &Mesh, writer: impl Write) -> Result<()> {
     }
     out.flush()?;
     Ok(())
+}
+
+impl From<energon_core::StorageError> for MeshPlyError {
+    fn from(error: energon_core::StorageError) -> Self {
+        Self::Storage(error)
+    }
 }

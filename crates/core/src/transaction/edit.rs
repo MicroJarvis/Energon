@@ -268,7 +268,7 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
         let Some(mask) = self.draft.changes.masks.get(&(self.id, word / PAGE_LEN)) else {
             return Ok(true);
         };
-        Ok(mask.get(word, rows.words().get(word)?) & (1 << (row % 32)) != 0)
+        Ok(mask.get(word, rows.words().get(word)?)? & (1 << (row % 32)) != 0)
     }
 
     pub fn delete_splat(&mut self, row: u32) -> Result<bool, Fault> {
@@ -290,7 +290,7 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
                 .masks
                 .entry(key)
                 .or_insert_with(|| PagePatch::new(key.1));
-            let value = patch.get(word, words.get(word)?) & !(1 << (row % 32));
+            let value = patch.get(word, words.get(word)?)? & !(1 << (row % 32));
             patch.set(words, word, value)?;
             changes.staged = true;
             Ok(true)
@@ -317,7 +317,7 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
                 .changes
                 .scalars
                 .get(&key)
-                .map_or(original, |p| p.get(row as usize, original)))
+                .map_or(Ok(original), |p| p.get(row as usize, original))?)
         })
     }
 

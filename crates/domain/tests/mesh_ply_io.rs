@@ -229,7 +229,7 @@ fn live_rows_compact_across_pages_without_mutating_the_snapshot() {
         assert_eq!(&last[16 + 4 * i..20 + 4 * i], &vertex.to_le_bytes());
     }
     assert_eq!(old.triangle(0), Ok([0, 1, end]));
-    assert_eq!(old.vertices().iter().count(), n);
+    assert_eq!(old.vertices().iter().unwrap().count(), n);
 }
 
 #[test]

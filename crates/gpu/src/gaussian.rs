@@ -212,7 +212,7 @@ impl Headless {
         // The input rows are already camera-relative. Only the projection
         // belongs in the f32 uniform, never the world translation or anchor.
         let uniform = request.camera.projection_uniform()?;
-        let count = g.active_count();
+        let count = g.active_count()?;
         if count == 0 {
             return Err(Failure::InvalidGaussian("no active rows".into()));
         }
@@ -317,11 +317,7 @@ fn next_page<const N: usize, I: Iterator<Item = Result<Vec<f32>, energon_core::S
 ) -> Result<[Vec<f32>; N], Failure> {
     let mut page = std::array::from_fn(|_| Vec::new());
     for (out, c) in page.iter_mut().zip(columns) {
-        *out = c
-            .next()
-            .transpose()
-            .map_err(|e| Failure::InvalidGaussian(format!("{e:?}")))?
-            .unwrap_or_default();
+        *out = c.next().ok_or(energon_core::StorageError::OutOfBounds)??;
     }
     if page.iter().any(|c| c.len() != len) {
         return Err(Failure::InvalidGaussian(
@@ -371,14 +367,14 @@ fn prepare(
     let mut rotations = columns.rotations_wxyz.each_ref().map(|c| c.chunks());
     let mut colors = columns.sh_dc.each_ref().map(|c| c.chunks());
     for (page, logits) in columns.opacity_logits.chunks().enumerate() {
-        let logits = logits.map_err(|e| Failure::InvalidGaussian(format!("{e:?}")))?;
+        let logits = logits?;
         let logs = next_page(&mut logs, logits.len())?;
         let rotations = next_page(&mut rotations, logits.len())?;
         let colors = next_page(&mut colors, logits.len())?;
-        for row in g.active().iter_page(page) {
+        for row in g.active().iter_page(page)? {
             let invalid =
                 |field: &str| Failure::InvalidGaussian(format!("row {row}: invalid {field}"));
-            let (point, shift) = g.world_parts(row).map_err(|_| invalid("center"))?;
+            let (point, shift) = g.world_parts(row)?;
             let center = view_center(&camera.world_to_view, point, shift);
             let p = center.map(|v| v as f32);
             if !p.into_iter().all(f32::is_finite)

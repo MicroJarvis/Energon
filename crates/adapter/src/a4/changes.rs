@@ -44,7 +44,7 @@ impl Draft for Translation<'_> {
             (Op::On, _) => Ok(()),
             (Op::MoveX, [A::Metres(dx)]) => {
                 let rows = self.mesh.vertices().clone();
-                for row in rows.iter() {
+                for row in rows.iter().unwrap() {
                     let mut p = self.mesh.position(row).unwrap();
                     p[0] += *dx as f32;
                     self.mesh.set_position(row, p).unwrap();
@@ -59,7 +59,7 @@ impl Draft for Translation<'_> {
     fn measure(&self, metric: &Metric) -> Result<Evidence, Code> {
         assert_eq!(metric.name, "vertices");
         Ok(Evidence::Exact(Reading::Count(
-            self.mesh.vertices().iter().count() as u64,
+            self.mesh.vertices().iter().unwrap().count() as u64,
         )))
     }
 }
@@ -68,7 +68,7 @@ fn translation(input: Result<Prepared, Error>, pre: &Fields, oracle: &Fields) ->
     let mut cols = MeshColumns::default();
     for p in vertices(pre) {
         for (column, v) in cols.positions.iter_mut().zip(p) {
-            column.extend_from_slice(&[v]);
+            column.extend_from_slice(&[v]).unwrap();
         }
     }
     let entry = Mesh::new(cols).unwrap();
@@ -83,6 +83,7 @@ fn translation(input: Result<Prepared, Error>, pre: &Fields, oracle: &Fields) ->
     let positions = visible
         .vertices()
         .iter()
+        .unwrap()
         .map(|i| visible.position(i).unwrap())
         .collect::<Vec<_>>();
     assert_eq!(positions, vertices(oracle));
@@ -153,7 +154,9 @@ impl Draft for Deletion<'_> {
                 numerator: self.selected.as_ref().ok_or(Code::BadArgs)?.members().len() as u64,
                 denominator: self.total,
             },
-            "changed" => Reading::Count(self.total - self.gs.active().iter().count() as u64),
+            "changed" => {
+                Reading::Count(self.total - self.gs.active().iter().unwrap().count() as u64)
+            }
             _ => return Err(Code::Unsupported),
         }))
     }
@@ -163,13 +166,16 @@ fn splats(total: u64) -> Gaussians {
     // Physical row IDs and active mask only. No generated PLY is required.
     let mut cols = GaussianColumns::default();
     cols.opacity_logits
-        .extend_from_slice(&vec![0.; total as usize]);
+        .extend_from_slice(&vec![0.; total as usize])
+        .unwrap();
     cols.centers = std::array::from_fn(|_| cols.opacity_logits.clone());
     cols.log_scales = cols.centers.clone();
     cols.sh_dc = cols.centers.clone();
     cols.rotations_wxyz = std::array::from_fn(|_| cols.opacity_logits.clone());
     cols.rotations_wxyz[0] = Default::default();
-    cols.rotations_wxyz[0].extend_from_slice(&vec![1.; total as usize]);
+    cols.rotations_wxyz[0]
+        .extend_from_slice(&vec![1.; total as usize])
+        .unwrap();
     Gaussians::new(0, cols).unwrap()
 }
 
@@ -208,13 +214,14 @@ fn deletion(
         removed[0] as u32..removed[1] as u32
     };
     assert_eq!(
-        visible.active().iter().count() as u64,
+        visible.active().iter().unwrap().count() as u64,
         num(oracle, "retained")
     );
     assert!(
         visible
             .active()
             .iter()
+            .unwrap()
             .eq((0..total as u32).filter(|i| !range.contains(i)))
     );
     result.map(|_| ())
@@ -376,6 +383,7 @@ fn opacity_selection_and_guarded_delete() {
                         .gs
                         .active()
                         .iter()
+                        .unwrap()
                         .eq((0..n as u32).filter(|&i| i != 7))
                 );
             }

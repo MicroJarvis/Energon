@@ -26,6 +26,7 @@ const WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
+    Storage(energon_core::StorageError),
     InvalidMode(String),
     ModeMismatch {
         requested: MeshMode,
@@ -55,12 +56,14 @@ impl Failure {
             Self::InvalidGaussian(_) => "invalid_gaussian",
             Self::InvalidHeatmap => "invalid_heatmap",
             Self::Selection(e) => match e {
+                energon_domain::selection::SelectionError::Storage(e) => e.code(),
                 energon_domain::selection::SelectionError::StaleView => "stale_view",
                 energon_domain::selection::SelectionError::StaleRev => "stale_rev",
                 energon_domain::selection::SelectionError::StaleSelection
                 | energon_domain::selection::SelectionError::StaleTopology => "stale_selection",
                 _ => "invalid_selection",
             },
+            Self::Storage(e) => e.code(),
             Self::StaleRev => "stale_rev",
             Self::ResourceLimit => "resource_limit",
             Self::ModeMismatch { .. }
@@ -245,7 +248,7 @@ impl Headless {
                 .map_err(|_| Failure::ResourceLimit)?;
             let mut offset = 0;
             for chunk in chunks {
-                let chunk = chunk.map_err(|e| Failure::InvalidMesh(format!("{e:?}")))?;
+                let chunk = chunk?;
                 let bytes = bytemuck::cast_slice(chunk.as_ref());
                 view.slice(offset..offset + bytes.len())
                     .copy_from_slice(bytes);
@@ -429,6 +432,12 @@ fn check_wait(
         Err(_) => Err(fault
             .get_or_init(|| Failure::Driver("fatal error waiting for GPU submission".into()))
             .clone()),
+    }
+}
+
+impl From<energon_core::StorageError> for Failure {
+    fn from(error: energon_core::StorageError) -> Self {
+        Self::Storage(error)
     }
 }
 

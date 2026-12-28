@@ -224,13 +224,16 @@ fn pv4_success_cancel_and_failed_constraint_share_the_same_six_steps() {
         assert!(std::ptr::eq(old.state(), now.history()[1].as_ref()));
         assert_eq!(old.state().metadata(m).unwrap().name, "mesh");
         assert_eq!(mesh(old.state()).position(0), Ok([0.; 3]));
-        assert_eq!(splats(old.state()).active().iter().count(), 2);
+        assert_eq!(splats(old.state()).active().iter().unwrap().count(), 2);
         let state = now.state();
         assert_eq!(state.named("moved").next(), Some(m));
         assert_eq!(state.named("mesh").next(), None);
         assert_eq!(state.objects().resolve("m1"), Ok(m));
         assert_eq!(mesh(state).position(0), Ok([1., 0., 0.]));
-        assert_eq!(splats(state).active().iter().collect::<Vec<_>>(), [0]);
+        assert_eq!(
+            splats(state).active().iter().unwrap().collect::<Vec<_>>(),
+            [0]
+        );
         assert_eq!(splats(state).columns().centers[0].get(1), Ok(1.));
         assert!(
             mesh(state).columns().positions[1]

@@ -49,6 +49,16 @@ impl<T> Snapshot<T> {
     }
 }
 
+impl StorageError {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::ColdIo => "cold_io",
+            Self::ColdCorrupt => "cold_corrupt",
+            _ => "bad_args",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

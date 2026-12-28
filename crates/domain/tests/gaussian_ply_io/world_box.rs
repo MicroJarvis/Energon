@@ -37,10 +37,10 @@ fn shifted_preview_and_crop_agree_on_six_faces_corners_and_outside_ellipsoids() 
         assert!(preview.members().iter().eq(expected));
     }
     assert_eq!(doc.crop_world_box(LO, HI), Ok(2));
-    assert!(doc.gaussians.active().iter().eq(expected));
+    assert!(doc.gaussians.active().iter().unwrap().eq(expected));
     assert_eq!(doc.crop_world_box(LO, HI), Ok(0));
     assert_eq!(doc.crop_world_box([3.; 3], [4.; 3]), Ok(expected.len()));
-    assert_eq!(doc.active_count(), 0);
+    assert_eq!(doc.active_count().unwrap(), 0);
     assert_eq!(doc.crop_world_box(LO, HI), Ok(0));
 }
 
@@ -79,7 +79,13 @@ fn closed_faces_survive_anchor_changes_and_source_roundtrip() {
             assert!(preview.members().iter().eq(expected.iter().copied()));
         }
         assert_eq!(doc.crop_world_box(LO, HI), Ok(2));
-        assert!(doc.gaussians.active().iter().eq(expected.iter().copied()));
+        assert!(
+            doc.gaussians
+                .active()
+                .iter()
+                .unwrap()
+                .eq(expected.iter().copied())
+        );
         let out = write_gaussian_ply_document_bytes(&doc, &Default::default()).unwrap();
         for (row, id) in parse_raw_standard_records(&out, 0).iter().zip(expected) {
             assert_eq!(row.pos, rows[id as usize].pos);
@@ -137,7 +143,7 @@ fn source_rounding_collisions_and_single_axis_edits_across_pages() {
         assert!(index.preview(&query).unwrap().members().iter().eq([inside]));
     }
     assert_eq!(doc.crop_world_box(LO, HI), Ok(PAGE_LEN + 2));
-    assert!(doc.gaussians.active().iter().eq([inside]));
+    assert!(doc.gaussians.active().iter().unwrap().eq([inside]));
     let out = write_gaussian_ply_document_bytes(&doc, &Default::default()).unwrap();
     let read = read_gaussian_ply_bytes(&out, &Default::default()).unwrap();
     assert_eq!(read.world_center(0).unwrap(), point);
@@ -200,7 +206,7 @@ fn shifted_transaction_edits_and_undo_use_the_matching_snapshot() {
             unreachable!()
         };
         g.crop_world_box(LO, HI).unwrap();
-        assert!(g.active().iter().eq(ids));
+        assert!(g.active().iter().unwrap().eq(ids));
     }
     // A raw export with another target transform must honor that target.
     let out = write_gaussian_ply_bytes(
@@ -229,7 +235,7 @@ fn invalid_or_unresolved_input_never_commits_a_partial_mask() {
         doc.crop_world_box(LO, HI),
         Err(WorldCropError::Selection(SelectionError::InvalidValue))
     );
-    assert!(doc.gaussians.active().iter().eq(0..16));
+    assert!(doc.gaussians.active().iter().unwrap().eq(0..16));
     doc.gaussians.delete(15).unwrap();
     doc.frame.origin_shift[0] += 1.;
     assert_eq!(
@@ -264,7 +270,7 @@ fn invalid_or_unresolved_input_never_commits_a_partial_mask() {
             local.gaussians.crop_world_box(LO, HI),
             Err(SelectionError::MissingAttribute)
         );
-        assert_eq!(local.active_count(), 16);
+        assert_eq!(local.active_count().unwrap(), 16);
     }
 }
 
@@ -293,7 +299,7 @@ fn sub_ulp_offsets_survive_the_shift_and_invalidate_only_changed_previews() {
         };
         assert_eq!(g.crop_world_box(min, max), Ok(changed));
         if changed != 0 {
-            assert!(g.active().iter().eq([1]));
+            assert!(g.active().iter().unwrap().eq([1]));
         }
         let index = SelectionIndex::new(&scene, id, Domain::Gaussian).unwrap();
         if changed == 0 {
@@ -322,8 +328,8 @@ fn sh3_payload_and_original_row_order_survive_compaction() {
     doc.gaussians.delete(2).unwrap();
     let original = doc.clone();
     assert_eq!(doc.crop_world_box(LO, HI), Ok(2));
-    assert!(doc.gaussians.active().iter().eq([1, 3]));
-    assert!(original.gaussians.active().iter().eq([0, 1, 3, 4]));
+    assert!(doc.gaussians.active().iter().unwrap().eq([1, 3]));
+    assert!(original.gaussians.active().iter().unwrap().eq([0, 1, 3, 4]));
     let out = write_gaussian_ply_document_bytes(&doc, &Default::default()).unwrap();
     let actual = parse_raw_standard_records(&out, 45);
     let metrics = compare_raw_records(&[rows[1].clone(), rows[3].clone()], &actual);
@@ -350,7 +356,7 @@ fn frozen_g02_members_and_independent_readback() {
             &GaussianPlyImportOptions::default().with_frame(room_frame()),
         )
         .unwrap();
-        assert_eq!(doc.active_count(), 1_000_000);
+        assert_eq!(doc.active_count().unwrap(), 1_000_000);
         let original = doc.gaussians.clone();
         let start = std::time::Instant::now();
         assert_eq!(doc.crop_world_box(LO, HI), Ok(699_223));
@@ -361,18 +367,22 @@ fn frozen_g02_members_and_independent_readback() {
                 && (17..84).contains(&(n / 100 % 100))
                 && (17..84).contains(&(n / 10_000))
         }));
-        assert!(doc.gaussians.active().iter().eq(expected), "{case}");
+        assert!(
+            doc.gaussians.active().iter().unwrap().eq(expected),
+            "{case}"
+        );
         let bytes = write_gaussian_ply_document_bytes(&doc, &Default::default()).unwrap();
         let mut read = read_gaussian_ply_bytes(&bytes, &Default::default()).unwrap();
         assert_eq!(read.frame, doc.frame);
         assert_eq!(read.sh_degree(), ShDegree::Sh0);
-        assert_eq!(read.active_count(), 300_777);
+        assert_eq!(read.active_count().unwrap(), 300_777);
         assert_eq!(read.crop_world_box(LO, HI), Ok(0));
         for (new, old) in read
             .gaussians
             .active()
             .iter()
-            .zip(doc.gaussians.active().iter())
+            .unwrap()
+            .zip(doc.gaussians.active().iter().unwrap())
         {
             let a = original.center(old).unwrap().map(f64::from);
             let b = read.gaussians.center(new).unwrap().map(f64::from);

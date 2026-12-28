@@ -141,8 +141,8 @@ fn main() {
                 .collect::<Vec<_>>(),
             "explicit active mask must equal F5 hard crop for {path}"
         );
-        assert_eq!(committed.active_after, hard.active_count());
-        assert_eq!(committed.active, original.active_count());
+        assert_eq!(committed.active_after, hard.active_count().unwrap());
+        assert_eq!(committed.active, original.active_count().unwrap());
         assert_eq!(committed.removed, hard_removed);
         assert_eq!(committed.external, hard_removed);
         assert_eq!(
@@ -151,7 +151,7 @@ fn main() {
         );
         assert_eq!(
             committed.unchanged + committed.cross_boundary,
-            hard.active_count()
+            hard.active_count().unwrap()
         );
         let actual = &document.gaussians;
         check_fixed_columns(&original, &hard);
@@ -159,7 +159,7 @@ fn main() {
         let mut modified = 0;
         let mut max_overflow = 0.0_f64;
         check_rows(
-            original.active().iter(),
+            original.active().iter().unwrap(),
             committed.rows.iter().map(|r| (r.id, r)),
             |id, row| {
                 let (point, shift) = original.world_parts(id).unwrap();
@@ -212,7 +212,7 @@ fn main() {
             committed.active,
             committed.active_after,
             hard_removed,
-            hard.active_count(),
+            hard.active_count().unwrap(),
             committed.unchanged,
             committed.cross_boundary,
             committed.external,

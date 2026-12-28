@@ -416,7 +416,7 @@ impl Dispatcher {
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
             "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1 or gs-v1"}},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
-            "errors" => r#"{"ok":true,"topic":"errors","codes":["bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","undefined_metric","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","roundtrip_mismatch","history_conflict"]}"#.into(),
+            "errors" => r#"{"ok":true,"topic":"errors","codes":["bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","undefined_metric","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","roundtrip_mismatch","history_conflict"]}"#.into(),
             _ => format!("{{\"ok\":true,\"topic\":{:?},\"commands\":{}}}", topic, command_names(topic)),
         }
     }
@@ -432,26 +432,25 @@ impl Dispatcher {
             );
         };
         let root = store.snapshot();
-        let objects = root
-            .state()
-            .objects()
-            .iter()
-            .map(|(id, object)| {
-                let handle = root.state().objects().resolve(id).expect("live object");
-                let metadata = root.state().metadata(handle).expect("live metadata");
-                let count = root.state().active_count(handle).unwrap_or(0);
-                let kind = if matches!(object, Object::Mesh(_)) {
-                    "mesh"
-                } else {
-                    "gs"
-                };
-                format!(
-                    "{{\"id\":{:?},\"kind\":{:?},\"rev\":{},\"count\":{}}}",
-                    id, kind, metadata.rev, count
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
+        let mut objects = Vec::new();
+        for (id, object) in root.state().objects().iter() {
+            let handle = root.state().objects().resolve(id).expect("live object");
+            let metadata = root.state().metadata(handle).expect("live metadata");
+            let count = match live_count(&root, handle) {
+                Ok(n) => n,
+                Err(e) => return error_receipt(e, 1),
+            };
+            let kind = if matches!(object, Object::Mesh(_)) {
+                "mesh"
+            } else {
+                "gs"
+            };
+            objects.push(format!(
+                "{{\"id\":{:?},\"kind\":{:?},\"rev\":{},\"count\":{}}}",
+                id, kind, metadata.rev, count
+            ));
+        }
+        let objects = objects.join(",");
         let tx = root
             .tx_id()
             .map(|tx| format!("{tx:?}", tx = tx.to_string()))
@@ -636,7 +635,16 @@ impl Dispatcher {
                     .expect("resolved target");
                 let id = format!("s{}", self.next_selection + pending.len() as u64);
                 let n = frozen.members().len();
-                let active = root.state().active_count(handle).unwrap_or(0);
+                let active = match live_count(&root, handle) {
+                    Ok(n) => n,
+                    Err(code) => {
+                        return error_receipt_scene(
+                            Status::Rejected(batch.cancel()).scene().unwrap(),
+                            code,
+                            step_number,
+                        );
+                    }
+                };
                 let fraction = if active == 0 {
                     "null".into()
                 } else {
@@ -689,6 +697,7 @@ impl Dispatcher {
                     // distinction between a stale `use` and an ambiguous
                     // topology mapping.
                     let rebound = indexer.rebind(&entry.frozen).map_err(|error| match error {
+                        energon_domain::selection::SelectionError::Storage(e) => e.code(),
                         energon_domain::selection::SelectionError::AmbiguousMapping => {
                             "ambiguous_mapping"
                         }
@@ -782,7 +791,16 @@ impl Dispatcher {
             let no_overlap = if let [A::Point(lo), A::Point(hi)] = step.args.as_slice()
                 && step.command.op == Op::ClipBox
             {
-                mesh_clip_no_overlap(&root, handle, *lo, *hi)
+                match mesh_clip_no_overlap(&root, handle, *lo, *hi) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return error_receipt_scene(
+                            Status::Rejected(batch.cancel()).scene().unwrap(),
+                            e.code(),
+                            step_number,
+                        );
+                    }
+                }
             } else {
                 false
             };
@@ -875,7 +893,16 @@ impl Dispatcher {
                     {
                         n
                     } else {
-                        changed_count(step, selection.as_ref(), &root, handle)
+                        match changed_count(step, selection.as_ref(), &root, handle) {
+                            Ok(n) => n,
+                            Err(code) => {
+                                return error_receipt_scene(
+                                    Status::Rejected(batch.cancel()).scene().unwrap(),
+                                    code,
+                                    step_number,
+                                );
+                            }
+                        }
                     };
                     progress.changed += count;
                     if step.command.op == Op::Delete {
@@ -1261,6 +1288,9 @@ impl Dispatcher {
             &dir.path,
             Path::new("scene.ply"),
         );
+        if let Some((_, energon_domain::output::Cause::Storage(e))) = &receipt.error {
+            return error_receipt_scene("unchanged", e.code(), 1);
+        }
         if receipt.file != FileState::Published
             || receipt.staged_readback != Readback::Passed
             || receipt.readback != Readback::Passed
@@ -1436,6 +1466,11 @@ impl Dispatcher {
             &dir.path,
             Path::new("gaussian.ply"),
         );
+        for receipt in [&mesh_receipt, &gs_receipt] {
+            if let Some((_, energon_domain::output::Cause::Storage(e))) = &receipt.error {
+                return error_receipt_scene("unchanged", e.code(), 1);
+            }
+        }
         if mesh_receipt.file != FileState::Published
             || mesh_receipt.staged_readback != Readback::Passed
             || mesh_receipt.readback != Readback::Passed
@@ -1673,22 +1708,20 @@ fn mesh_clip_no_overlap(
     handle: energon_domain::selection::ObjectHandle,
     lo: [f64; 3],
     hi: [f64; 3],
-) -> bool {
+) -> Result<bool, energon_domain::StorageError> {
     let Ok(Object::Mesh(mesh)) = root.state().objects().get(handle) else {
-        return false;
+        return Ok(false);
     };
     let mut bounds = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-    for vertex in mesh.vertices().iter() {
-        let Ok(position) = mesh.position(vertex) else {
-            return false;
-        };
+    for vertex in mesh.vertices().iter()? {
+        let position = mesh.position(vertex)?;
         for (axis, coordinate) in position.iter().enumerate() {
             let value = f64::from(*coordinate);
             bounds.0[axis] = bounds.0[axis].min(value);
             bounds.1[axis] = bounds.1[axis].max(value);
         }
     }
-    (0..3).any(|axis| bounds.1[axis] < lo[axis] || bounds.0[axis] > hi[axis])
+    Ok((0..3).any(|axis| bounds.1[axis] < lo[axis] || bounds.0[axis] > hi[axis]))
 }
 
 /// Keep the child in the receipt directory in full. On success only
@@ -1728,7 +1761,7 @@ fn floaters(
         SelectionIndex::at(root, handle, SelectionDomain::Gaussian).map_err(|_| "bad_args")?;
     let protected = index
         .explicit(*start as u32..*end as u32)
-        .map_err(|_| "bad_args")?;
+        .map_err(selection_error_code)?;
     let preview = preview_floating_cleanup_at(
         &mut index,
         gs,
@@ -1737,6 +1770,8 @@ fn floaters(
         FloaterCleanupConfig::default(),
     )
     .map_err(|e| match e {
+        FloaterError::Storage(e) => e.code(),
+        FloaterError::Selection(e) => selection_error_code(e),
         FloaterError::DeleteLimitExceeded { .. } => "assert_failed",
         _ => "bad_args",
     })?;
@@ -1794,7 +1829,7 @@ fn make_selection(
     };
     index
         .preview(&Predicate::Compare(attribute, cmp, *value))
-        .map_err(|_| "bad_args")
+        .map_err(selection_error_code)
 }
 
 // D4 has one loaded object. A deletion counts only after every frozen
@@ -1835,7 +1870,7 @@ fn execute_real_step(
                 return Err(energon_domain::Fault::InvalidPlan);
             };
             let mesh = editor.mesh()?;
-            for row in mesh.vertices().iter() {
+            for row in mesh.vertices().iter()? {
                 let value = editor.read(energon_domain::Field::Position(Axis::X), row)?;
                 editor.write(
                     energon_domain::Field::Position(Axis::X),
@@ -1897,7 +1932,7 @@ fn execute_real_step(
                     .get(handle)
                     .map_err(energon_domain::Fault::Storage)?
                 {
-                    Object::Gaussians(g) => g.active().iter().collect(),
+                    Object::Gaussians(g) => g.active().iter()?.collect(),
                     Object::Mesh(_) => return Err(energon_domain::Fault::InvalidField),
                 }
             };
@@ -1958,12 +1993,16 @@ fn crop_rows(
         return Err("bad_args");
     };
     let mut cropped = source.clone();
-    cropped.crop_world_box(*min, *max).map_err(|_| "bad_args")?;
-    Ok(source
-        .active()
-        .iter()
-        .filter(|row| !cropped.active().is_active(*row).unwrap_or(false))
-        .collect())
+    cropped
+        .crop_world_box(*min, *max)
+        .map_err(selection_error_code)?;
+    let mut removed = Vec::new();
+    for row in source.active().iter().map_err(|e| e.code())? {
+        if !cropped.active().is_active(row).map_err(|e| e.code())? {
+            removed.push(row);
+        }
+    }
+    Ok(removed)
 }
 
 fn make_tint_preview(
@@ -1990,11 +2029,11 @@ fn make_tint_preview(
     // An explicit selection can only narrow the band.
     let candidates: Box<dyn Iterator<Item = u32> + '_> = match selected {
         Some(sel) => Box::new(sel.members().iter()),
-        None => Box::new(source.active().iter()),
+        None => Box::new(source.active().iter().map_err(|e| e.code())?),
     };
     let mut rows = Vec::new();
     for row in candidates {
-        let (p, shift) = source.world_parts(row).map_err(|_| "bad_args")?;
+        let (p, shift) = source.world_parts(row).map_err(|e| e.code())?;
         let y = p[1] + shift[1];
         if *lo <= y && y < *hi && p[2] + shift[2] > 0. {
             rows.push(row);
@@ -2003,7 +2042,7 @@ fn make_tint_preview(
     let selection = SelectionIndex::at(root, handle, SelectionDomain::Gaussian)
         .map_err(|_| "bad_args")?
         .explicit(rows)
-        .map_err(|_| "bad_args")?;
+        .map_err(selection_error_code)?;
     preview_local_tint(
         store,
         handle,
@@ -2017,6 +2056,9 @@ fn make_tint_preview(
         energon_domain::LocalTintError::InvalidGain
         | energon_domain::LocalTintError::InvalidAlpha { .. }
         | energon_domain::LocalTintError::InvalidValue { .. } => "bad_args",
+        energon_domain::LocalTintError::Selection(
+            energon_domain::selection::SelectionError::Storage(e),
+        ) => e.code(),
         energon_domain::LocalTintError::Selection(_) => "stale_selection",
         energon_domain::LocalTintError::Transaction(_) => "assert_failed",
     })
@@ -2025,8 +2067,8 @@ fn make_tint_preview(
 fn soft_clip_error_code(error: energon_domain::SoftClipError) -> &'static str {
     match error {
         energon_domain::SoftClipError::EmptyInput => "empty_selection",
-        energon_domain::SoftClipError::InvalidGaussian { .. }
-        | energon_domain::SoftClipError::Storage(_) => "assert_failed",
+        energon_domain::SoftClipError::InvalidGaussian { .. } => "assert_failed",
+        energon_domain::SoftClipError::Storage(e) => e.code(),
         energon_domain::SoftClipError::StalePlan | energon_domain::SoftClipError::StaleHistory => {
             "stale_rev"
         }
@@ -2052,7 +2094,11 @@ fn satisfies(
 ) -> Check<bool> {
     use plan::Code::{BadArgs, Unsupported};
     let object = root.state().objects().get(handle).map_err(|_| BadArgs)?;
-    let count = root.state().active_count(handle).ok_or(BadArgs)? as u64;
+    let count = root
+        .state()
+        .active_count(handle)
+        .map_err(plan::Code::Storage)?
+        .ok_or(BadArgs)? as u64;
     let expected = match *limit {
         A::Count(n) => Reading::Count(n),
         A::Ratio {
@@ -2069,26 +2115,35 @@ fn satisfies(
         let Object::Mesh(mesh) = object else {
             return Err(BadArgs);
         };
-        return mesh_deviation_evidence(mesh, mesh_baseline).satisfies(cmp, expected);
+        return mesh_deviation_evidence(mesh, mesh_baseline)
+            .map_err(plan::Code::Storage)?
+            .satisfies(cmp, expected);
     }
     let actual = match (name, object) {
         ("vertices", Object::Mesh(_)) => {
             Reading::Count(progress.mesh_counts.map_or(count, |v| v.0))
         }
         ("splats", Object::Gaussians(_)) => Reading::Count(count - progress.deleted),
-        ("faces", Object::Mesh(mesh)) => Reading::Count(
-            progress
-                .mesh_counts
-                .map_or_else(|| mesh.faces().iter().count() as u64, |v| v.1),
-        ),
+        ("faces", Object::Mesh(mesh)) => Reading::Count(match progress.mesh_counts {
+            Some(v) => v.1,
+            None => mesh.faces().count().map_err(plan::Code::Storage)? as u64,
+        }),
         ("volume_loss", Object::Mesh(mesh)) => {
             // V0 must be a valid solid even if the draft has since changed.
             // The signed integral alone cannot establish that condition.
             use energon_domain::mesh_diagnostics::{Metric, diagnose};
-            return Err(match diagnose(mesh).map_err(|_| BadArgs)?.volume_m3 {
-                Metric::Undefined(_) => plan::Code::UndefinedMetric,
-                Metric::Unchecked | Metric::Measured(_) => Unsupported,
-            });
+            return Err(
+                match diagnose(mesh)
+                    .map_err(|e| match e {
+                        energon_domain::ContractError::Storage(e) => plan::Code::Storage(e),
+                        _ => BadArgs,
+                    })?
+                    .volume_m3
+                {
+                    Metric::Undefined(_) => plan::Code::UndefinedMetric,
+                    Metric::Unchecked | Metric::Measured(_) => Unsupported,
+                },
+            );
         }
         ("changed", _) => Reading::Count(progress.changed),
         ("deleted_fraction", Object::Gaussians(_)) => Reading::Ratio {
@@ -2107,32 +2162,30 @@ fn satisfies(
 fn mesh_deviation_evidence(
     current: &energon_domain::Mesh,
     baseline: Option<&energon_domain::Mesh>,
-) -> Evidence {
+) -> Result<Evidence, energon_domain::StorageError> {
     let Some(baseline) = baseline else {
-        return Evidence::Unchecked;
+        return Ok(Evidence::Unchecked);
     };
     let source_vertices: Vec<[f64; 3]> = baseline
         .vertices()
-        .iter()
-        .filter_map(|row| baseline.position(row).ok())
-        .map(|p| p.map(f64::from))
-        .collect();
+        .iter()?
+        .map(|row| baseline.position(row).map(|p| p.map(f64::from)))
+        .collect::<Result<_, _>>()?;
     let result_vertices: Vec<[f64; 3]> = current
         .vertices()
-        .iter()
-        .filter_map(|row| current.position(row).ok())
-        .map(|p| p.map(f64::from))
-        .collect();
+        .iter()?
+        .map(|row| current.position(row).map(|p| p.map(f64::from)))
+        .collect::<Result<_, _>>()?;
     if source_vertices.is_empty() || result_vertices.is_empty() {
-        return Evidence::Undefined;
+        return Ok(Evidence::Undefined);
     }
     if source_vertices == result_vertices {
-        return Evidence::Exact(Reading::Metres(0.0));
+        return Ok(Evidence::Exact(Reading::Metres(0.0)));
     }
     // Large meshes use the production sampling path. A sampled maximum is
     // deliberately never promoted to a global bound by Evidence::satisfies.
     if source_vertices.len().max(result_vertices.len()) > 100_000 {
-        return Evidence::Sampled;
+        return Ok(Evidence::Sampled);
     }
     let directed = |from: &[[f64; 3]], to: &[[f64; 3]]| -> f64 {
         from.iter()
@@ -2150,33 +2203,44 @@ fn mesh_deviation_evidence(
     };
     let lower = directed(&source_vertices, &result_vertices)
         .max(directed(&result_vertices, &source_vertices));
-    let edge_bound = |mesh: &energon_domain::Mesh| -> f64 {
-        mesh.faces()
-            .iter()
-            .filter_map(|face| mesh.triangle(face).ok())
-            .map(|[a, b, c]| {
-                let points = [a, b, c]
-                    .into_iter()
-                    .filter_map(|row| mesh.position(row).ok())
-                    .map(|p| p.map(f64::from))
-                    .collect::<Vec<_>>();
-                let mut max_edge: f64 = 0.0;
-                for i in 0..points.len() {
-                    for j in i + 1..points.len() {
-                        let dx = points[i][0] - points[j][0];
-                        let dy = points[i][1] - points[j][1];
-                        let dz = points[i][2] - points[j][2];
-                        max_edge = max_edge.max((dx * dx + dy * dy + dz * dz).sqrt());
-                    }
+    let edge_bound = |mesh: &energon_domain::Mesh| -> Result<f64, energon_domain::StorageError> {
+        let mut max_edge: f64 = 0.0;
+        for face in mesh.faces().iter()? {
+            let [a, b, c] = mesh.triangle(face)?;
+            let points =
+                [mesh.position(a)?, mesh.position(b)?, mesh.position(c)?].map(|p| p.map(f64::from));
+            for i in 0..points.len() {
+                for j in i + 1..points.len() {
+                    let dx = points[i][0] - points[j][0];
+                    let dy = points[i][1] - points[j][1];
+                    let dz = points[i][2] - points[j][2];
+                    max_edge = max_edge.max((dx * dx + dy * dy + dz * dz).sqrt());
                 }
-                max_edge
-            })
-            .fold(0.0, f64::max)
+            }
+        }
+        Ok(max_edge)
     };
-    let upper = lower + edge_bound(baseline) + edge_bound(current);
-    Evidence::Bounded {
+    let upper = lower + edge_bound(baseline)? + edge_bound(current)?;
+    Ok(Evidence::Bounded {
         lower: Reading::Metres(lower),
         upper: Reading::Metres(upper.max(lower)),
+    })
+}
+
+fn live_count(
+    root: &SceneRoot,
+    handle: energon_domain::selection::ObjectHandle,
+) -> Result<usize, &'static str> {
+    root.state()
+        .active_count(handle)
+        .map_err(|e| e.code())?
+        .ok_or("stale_rev")
+}
+
+fn selection_error_code(error: energon_domain::selection::SelectionError) -> &'static str {
+    match error {
+        energon_domain::selection::SelectionError::Storage(e) => e.code(),
+        _ => "bad_args",
     }
 }
 
@@ -2185,10 +2249,10 @@ fn changed_count(
     selection: Option<&FrozenSelection>,
     root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
-) -> u64 {
-    match step.command.op {
+) -> Result<u64, &'static str> {
+    Ok(match step.command.op {
         Op::MoveSelectionX | Op::Delete => selection.map_or(0, |s| s.members().len() as u64),
-        Op::MoveX => root.state().active_count(handle).unwrap_or(0) as u64,
+        Op::MoveX => live_count(root, handle)? as u64,
         Op::Opacity => {
             if matches!(
                 step.args.first(),
@@ -2196,16 +2260,17 @@ fn changed_count(
             ) {
                 selection.map_or(0, |s| s.members().len() as u64)
             } else {
-                root.state().active_count(handle).unwrap_or(0) as u64
+                live_count(root, handle)? as u64
             }
         }
         Op::Rename => 1,
         _ => 0,
-    }
+    })
 }
 
 fn failure_code(failure: &energon_domain::Failure) -> (&'static str, usize) {
     let code = match failure.fault {
+        energon_domain::Fault::Storage(e) => e.code(),
         energon_domain::Fault::History(error) => error.protocol_code(),
         energon_domain::Fault::KeyConflict => "key_conflict",
         energon_domain::Fault::SessionExpired => "session_expired",
