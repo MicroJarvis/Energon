@@ -2,7 +2,7 @@
 //! physical rows. Deletion leaves gaps, and UV/normal seams never split edges.
 //! Topology uses vertex IDs, without welding or silently repairing the mesh.
 
-mod intersection;
+pub(crate) mod intersection;
 mod volume;
 
 use crate::{ContractError, Mesh};

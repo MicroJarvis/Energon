@@ -130,6 +130,10 @@ pub struct FrozenSelection {
 }
 
 impl FrozenSelection {
+    pub(crate) fn matches_mesh(&self, mesh: &Mesh) -> bool {
+        (self.binding.data, self.binding.topology_rev) == mesh.stamp.revisions()
+    }
+
     pub fn binding(&self) -> Binding {
         self.binding
     }

@@ -24,7 +24,7 @@ impl Bounds {
     }
 }
 
-pub(super) struct Face {
+pub(crate) struct Face {
     row: u32,
     ids: [u32; 3],
     points: Triangle,
@@ -33,7 +33,7 @@ pub(super) struct Face {
 }
 
 impl Face {
-    pub(super) fn new(row: u32, ids: [u32; 3], points: Triangle) -> Option<Self> {
+    pub(crate) fn new(row: u32, ids: [u32; 3], points: Triangle) -> Option<Self> {
         let [a, b, c] = points;
         let plane = PLANES.into_iter().find(|plane| plane.side(a, b, c) != 0)?;
         let mut bounds = Bounds {
@@ -96,32 +96,151 @@ fn build(nodes: &mut Vec<Node>, faces: &mut [Face], start: usize) {
     nodes[index].skip = nodes.len();
 }
 
-pub(super) fn pairs(mut faces: Vec<Face>) -> Vec<[u32; 2]> {
+pub(super) fn pairs(faces: Vec<Face>) -> Vec<[u32; 2]> {
     let mut hits = Vec::new();
-    if faces.len() < 2 {
-        return hits;
+    Tree::new(faces).visit_pairs(|a, b| {
+        hits.push([a.min(b), a.max(b)]);
+        true
+    });
+    hits.sort_unstable();
+    hits
+}
+
+/// Shared immutable R4 surface. Edit guards can terminate on the first hit
+/// without allocating a potentially quadratic witness list.
+pub(crate) struct Tree {
+    faces: Vec<Face>,
+    nodes: Vec<Node>,
+}
+
+impl Tree {
+    pub(crate) fn new(mut faces: Vec<Face>) -> Self {
+        let mut nodes = Vec::with_capacity(faces.len());
+        if !faces.is_empty() {
+            build(&mut nodes, &mut faces, 0);
+        }
+        Self { faces, nodes }
     }
-    let mut nodes = Vec::with_capacity(faces.len());
-    build(&mut nodes, &mut faces, 0);
-    for (i, a) in faces.iter().enumerate() {
-        let mut cursor = 0;
-        while cursor < nodes.len() {
-            let node = &nodes[cursor];
-            cursor += 1;
-            if node.end <= i + 1 || !node.bounds.overlaps(a.bounds) {
-                cursor = node.skip;
-            } else if cursor == node.skip {
-                // Each unordered pair belongs to exactly one query/leaf.
-                for b in &faces[node.start.max(i + 1)..node.end] {
-                    if a.bounds.overlaps(b.bounds) && intersects(a, b) {
-                        hits.push([a.row.min(b.row), a.row.max(b.row)]);
+
+    pub(crate) fn visit_pairs(&self, mut visit: impl FnMut(u32, u32) -> bool) -> bool {
+        let Self { faces, nodes } = self;
+        for (i, a) in faces.iter().enumerate() {
+            let mut cursor = 0;
+            while cursor < nodes.len() {
+                let node = &nodes[cursor];
+                cursor += 1;
+                if node.end <= i + 1 || !node.bounds.overlaps(a.bounds) {
+                    cursor = node.skip;
+                } else if cursor == node.skip {
+                    // Each unordered pair belongs to exactly one query/leaf.
+                    for b in &faces[node.start.max(i + 1)..node.end] {
+                        if a.bounds.overlaps(b.bounds) && intersects(a, b) && !visit(a.row, b.row) {
+                            return false;
+                        }
                     }
                 }
             }
         }
+
+        true
     }
-    hits.sort_unstable();
-    hits
+
+    /// The distance to a closed box is a conservative lower bound for
+    /// every triangle inside. Test all boxes in range, including other shells.
+    pub(crate) fn clear(
+        &self,
+        cover: Option<&Cover>,
+        p: [f64; 3],
+        radius: f64,
+        mut blocks: impl FnMut(u32) -> bool,
+    ) -> bool {
+        let close = |bounds: Bounds| {
+            (0..3).all(|i| {
+                f64::from(bounds.lo[i]) - p[i] <= radius && p[i] - f64::from(bounds.hi[i]) <= radius
+            })
+        };
+        let mut cursor = 0;
+        while cursor < self.nodes.len() {
+            let node = &self.nodes[cursor];
+            cursor += 1;
+            if !close(node.bounds) {
+                cursor = node.skip;
+            } else if cursor == node.skip
+                && (self.faces[node.start..node.end]
+                    .iter()
+                    .any(|f| (cover.is_some() || close(f.bounds)) && blocks(f.row))
+                    || cover.is_some_and(|c| c.extra[cursor - 1].iter().copied().any(&mut blocks)))
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Optional remeshing overlay. Children stay in the original leaf and
+/// every changed bound expands through the root before the next query.
+/// Stale space can only cost extra narrow-phase tests.
+pub(crate) struct Cover {
+    parent: Vec<usize>,
+    leaf: Vec<usize>,
+    extra: Vec<Vec<u32>>,
+}
+
+impl Tree {
+    pub(crate) fn cover(&self, rows: usize) -> Cover {
+        let mut parent = vec![0; self.nodes.len()];
+        let mut leaf = vec![0; rows];
+        for (i, n) in self.nodes.iter().enumerate() {
+            if n.skip == i + 1 {
+                for f in &self.faces[n.start..n.end] {
+                    leaf[f.row as usize] = i;
+                }
+            } else {
+                parent[i + 1] = i;
+                parent[self.nodes[i + 1].skip] = i;
+            }
+        }
+        Cover {
+            parent,
+            leaf,
+            extra: vec![Vec::new(); self.nodes.len()],
+        }
+    }
+
+    pub(crate) fn expand(
+        &mut self,
+        cover: &mut Cover,
+        row: usize,
+        original: usize,
+        points: Triangle,
+    ) {
+        let mut i = cover.leaf[original];
+        if row >= cover.leaf.len() {
+            cover.extra[i].push(row as u32);
+            cover.leaf.push(i);
+        }
+        let mut bounds = Bounds {
+            lo: points[0],
+            hi: points[0],
+        };
+        for p in points {
+            bounds.include(Bounds { lo: p, hi: p });
+        }
+        loop {
+            let node = &mut self.nodes[i];
+            let old = node.bounds;
+            node.bounds.include(bounds);
+            if i == 0 || (old.lo == node.bounds.lo && old.hi == node.bounds.hi) {
+                break;
+            }
+            i = cover.parent[i];
+        }
+    }
+}
+
+pub(crate) fn collinear(a: Point, b: Point, c: Point) -> bool {
+    PLANES.iter().all(|plane| plane.side(a, b, c) == 0)
 }
 
 // Certified sign filter. All nonzero intermediates for binary32 inputs
@@ -140,7 +259,7 @@ fn filtered(det: f64, magnitude: f64) -> Option<i8> {
     }
 }
 
-fn orient([a, b, c]: Triangle, d: Point) -> i8 {
+pub(crate) fn orient([a, b, c]: Triangle, d: Point) -> i8 {
     if (0..3).any(|i| a[i] == d[i] && b[i] == d[i] && c[i] == d[i]) {
         return 0;
     }
@@ -243,7 +362,7 @@ fn confined_to_adjacency(a: &Face, b: &Face) -> bool {
             || (0..3).all(|j| !right[j] || a.ids.contains(&b.ids[j])))
 }
 
-fn intersects(a: &Face, b: &Face) -> bool {
+pub(crate) fn intersects(a: &Face, b: &Face) -> bool {
     if confined_to_adjacency(a, b) {
         return false;
     }
