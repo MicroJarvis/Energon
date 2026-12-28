@@ -12,6 +12,7 @@ pub use importance::{
     GaussianImportance, IMPORTANCE_REDUCTION, ImportanceCameraSet, ImportanceError,
     ImportanceReport, ImportanceSet, ImportanceView, SpzPsnrReport, SpzPsnrView,
     compute_importance, compute_multiview_importance, verify_spz_psnr, verify_spz_psnr_14_view,
+    verify_spz_psnr_14_view_with_frames,
 };
 pub use mesh::{MeshFrame, MeshMode, MeshRequest};
 pub use target::Readback;

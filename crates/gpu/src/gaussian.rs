@@ -324,7 +324,7 @@ fn next_page<'a, const N: usize>(
     Ok(page)
 }
 
-fn prepare(
+pub(crate) fn prepare(
     g: &Gaussians,
     count: usize,
     camera: Camera,

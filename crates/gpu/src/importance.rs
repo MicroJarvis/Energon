@@ -6,15 +6,17 @@
 //! enter the importance reduction.
 
 use crate::{Camera, Failure, Projection};
-use energon_domain::{
-    Gaussians, Mat3, Mat4, QuaternionWxyz, linear_base_color_from_dc, read_spz_bytes, sigmoid,
-    write_spz_bytes,
-};
+use energon_domain::{Gaussians, Mat4};
+
+mod accumulation;
+mod verification;
 use std::fmt::Write as _;
+pub use verification::{
+    SpzPsnrReport, SpzPsnrView, verify_spz_psnr, verify_spz_psnr_14_view,
+    verify_spz_psnr_14_view_with_frames,
+};
 
 const MANIFEST_VERSION: u32 = 1;
-const TILE_SIGMA: f64 = 3.0;
-const STOP_TRANSMITTANCE: f64 = 1.0 / 255.0;
 const MAX_PIXELS: u64 = 16_777_216;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,22 +89,28 @@ impl ImportanceCameraSet {
         if self.statistical.is_empty() {
             return Err(ImportanceError::EmptyStatisticalSet);
         }
-        let mut ids = Vec::with_capacity(self.statistical.len() + self.holdout.len());
-        for (index, view) in self.statistical.iter().enumerate() {
-            validate_view_id(&view.id)?;
-            validate_camera(&view.camera, ImportanceSet::Statistical, index)?;
-            if ids.iter().any(|id: &String| id == &view.id) {
-                return Err(ImportanceError::DuplicateViewId(view.id.clone()));
+        let mut ids = std::collections::BTreeSet::new();
+        let mut poses = std::collections::BTreeSet::new();
+        for (set, group) in [
+            (ImportanceSet::Statistical, &self.statistical),
+            (ImportanceSet::Holdout, &self.holdout),
+        ] {
+            for (index, view) in group.iter().enumerate() {
+                validate_view_id(&view.id)?;
+                validate_camera(&view.camera, set, index)?;
+                if !ids.insert(&view.id) {
+                    return Err(ImportanceError::DuplicateViewId(view.id.clone()));
+                }
+                // Collapse signed zero so an alias cannot straddle the split.
+                let pose = view
+                    .camera
+                    .world_to_view
+                    .cols
+                    .map(|col| col.map(|x| if x == 0. { 0 } else { x.to_bits() }));
+                if !poses.insert(pose) {
+                    return Err(ImportanceError::DuplicatePose(view.id.clone()));
+                }
             }
-            ids.push(view.id.clone());
-        }
-        for (index, view) in self.holdout.iter().enumerate() {
-            validate_view_id(&view.id)?;
-            validate_camera(&view.camera, ImportanceSet::Holdout, index)?;
-            if ids.iter().any(|id: &String| id == &view.id) {
-                return Err(ImportanceError::DuplicateViewId(view.id.clone()));
-            }
-            ids.push(view.id.clone());
         }
         Ok(())
     }
@@ -180,22 +188,7 @@ pub struct ImportanceReport {
     pub reduction: &'static str,
 }
 
-pub const IMPORTANCE_REDUCTION: &str = "camera order, pixel rows, pixel columns, then front-to-back depth and physical row ID; f64 sum per row";
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SpzPsnrView {
-    pub id: String,
-    pub holdout: bool,
-    pub psnr_db: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SpzPsnrReport {
-    pub encoded_bytes: usize,
-    pub views: Vec<SpzPsnrView>,
-    pub mean_psnr_db: f64,
-    pub min_psnr_db: f64,
-}
+pub const IMPORTANCE_REDUCTION: &str = "manifest order, positive f32 depth then physical row ID, row-major pixels per splat, f64 per-view then per-row sums";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImportanceError {
@@ -203,6 +196,10 @@ pub enum ImportanceError {
     EmptyGaussianInput,
     InvalidViewId(String),
     DuplicateViewId(String),
+    DuplicatePose(String),
+    UnresolvedFrame,
+    Renderer(Failure),
+    InvalidImage(String),
     InvalidCamera {
         set: ImportanceSet,
         index: usize,
@@ -228,6 +225,10 @@ impl std::fmt::Display for ImportanceError {
             Self::EmptyGaussianInput => write!(f, "Gaussian input has no active rows"),
             Self::InvalidViewId(id) => write!(f, "invalid camera view ID {id:?}"),
             Self::DuplicateViewId(id) => write!(f, "duplicate camera view ID {id:?}"),
+            Self::DuplicatePose(id) => write!(f, "duplicate camera pose {id:?}"),
+            Self::UnresolvedFrame => write!(f, "unresolved Gaussian source frame"),
+            Self::Renderer(error) => write!(f, "Gaussian renderer: {error:?}"),
+            Self::InvalidImage(id) => write!(f, "empty or invalid image for {id:?}"),
             Self::InvalidCamera { set, index, detail } => {
                 write!(f, "invalid {} camera {index}: {detail}", set.name())
             }
@@ -260,43 +261,18 @@ pub fn compute_importance(
 ) -> Result<ImportanceReport, ImportanceError> {
     camera_set.validate()?;
     validate_gaussians(gaussians)?;
-    let rows: Vec<u32> = gaussians.active().iter().collect();
-    let mut values = rows
+    let mut values = gaussians
+        .active()
         .iter()
-        .map(|&row| GaussianImportance {
+        .map(|row| GaussianImportance {
             row,
             score: 0.,
             per_view: vec![0.; camera_set.statistical.len()],
         })
         .collect::<Vec<_>>();
 
-    for (view_index, view) in camera_set.statistical.iter().enumerate() {
-        let projected = project(gaussians, view.camera)?;
-        let pixels = rasterize(&projected, view.camera)?;
-        let mut per_row = vec![0.; rows.len()];
-        for (pixel_index, refs) in pixels.into_iter().enumerate() {
-            let x = pixel_index % camera_set.statistical[view_index].camera.width as usize;
-            let y = pixel_index / camera_set.statistical[view_index].camera.width as usize;
-            let point = [x as f64 + 0.5, y as f64 + 0.5];
-            let mut transmittance = 1.;
-            for index in refs {
-                let p = &projected[index];
-                let alpha = pixel_alpha(p, point);
-                if alpha <= 0. {
-                    continue;
-                }
-                let contribution = transmittance * alpha;
-                per_row[p.active_index] += contribution;
-                transmittance *= 1. - alpha;
-                if transmittance < STOP_TRANSMITTANCE {
-                    break;
-                }
-            }
-        }
-        for (value, contribution) in values.iter_mut().zip(per_row) {
-            value.per_view[view_index] = contribution;
-            value.score += contribution;
-        }
+    for (index, view) in camera_set.statistical.iter().enumerate() {
+        accumulation::accumulate(gaussians, view.camera, index, &mut values)?;
     }
 
     Ok(ImportanceReport {
@@ -306,316 +282,12 @@ pub fn compute_importance(
     })
 }
 
-/// Encode and decode pure SPZ v2, then compare deterministic CPU renders per view.
-pub fn verify_spz_psnr(
-    gaussians: &Gaussians,
-    camera_set: &ImportanceCameraSet,
-) -> Result<SpzPsnrReport, ImportanceError> {
-    camera_set.validate()?;
-    validate_gaussians(gaussians)?;
-    let encoded =
-        write_spz_bytes(gaussians).map_err(|error| ImportanceError::Spz(error.to_string()))?;
-    let decoded =
-        read_spz_bytes(&encoded).map_err(|error| ImportanceError::Spz(error.to_string()))?;
-    let mut views = Vec::with_capacity(camera_set.statistical.len() + camera_set.holdout.len());
-    let mut sum = 0.;
-    let mut min = f64::INFINITY;
-    for view in &camera_set.statistical {
-        let psnr = compare_view(gaussians, &decoded, view.camera)?;
-        sum += psnr;
-        min = min.min(psnr);
-        views.push(SpzPsnrView {
-            id: view.id.clone(),
-            holdout: false,
-            psnr_db: psnr,
-        });
-    }
-    for view in &camera_set.holdout {
-        let psnr = compare_view(gaussians, &decoded, view.camera)?;
-        sum += psnr;
-        min = min.min(psnr);
-        views.push(SpzPsnrView {
-            id: view.id.clone(),
-            holdout: true,
-            psnr_db: psnr,
-        });
-    }
-    let mean = sum / views.len() as f64;
-    Ok(SpzPsnrReport {
-        encoded_bytes: encoded.len(),
-        views,
-        mean_psnr_db: mean,
-        min_psnr_db: min,
-    })
-}
-
-/// Required 14-view verification entry point. It rejects any fixture that is not exactly
-/// six statistical plus eight holdout views, preserving the frozen evaluation contract.
-pub fn verify_spz_psnr_14_view(
-    gaussians: &Gaussians,
-    camera_set: &ImportanceCameraSet,
-) -> Result<SpzPsnrReport, ImportanceError> {
-    if camera_set.statistical.len() != 6 || camera_set.holdout.len() != 8 {
-        return Err(ImportanceError::Serialization(
-            "14-view verification requires 6 statistical and 8 holdout cameras",
-        ));
-    }
-    verify_spz_psnr(gaussians, camera_set)
-}
-
-#[derive(Clone, Debug)]
-struct ProjectedGaussian {
-    active_index: usize,
-    row: u32,
-    center: [f64; 2],
-    depth: f64,
-    alpha: f64,
-    inverse: [f64; 3],
-    bbox: [usize; 4],
-    color: [f64; 3],
-}
-
-fn project(
-    gaussians: &Gaussians,
-    camera: Camera,
-) -> Result<Vec<ProjectedGaussian>, ImportanceError> {
-    let projection = camera
-        .view_to_clip()
-        .map_err(|error| invalid_camera_from_failure(ImportanceSet::Statistical, 0, error))?;
-    let view = camera.world_to_view.linear();
-    let factors = [projection.cols[0][0], projection.cols[1][1]];
-    let perspective = matches!(camera.projection, Projection::Perspective { .. });
-    let pixel_count = u64::from(camera.width)
-        .checked_mul(u64::from(camera.height))
-        .ok_or(ImportanceError::ResourceLimit(
-            "camera pixel count overflow",
-        ))?;
-    if pixel_count > MAX_PIXELS {
-        return Err(ImportanceError::ResourceLimit(
-            "camera pixel count exceeds evaluator limit",
-        ));
-    }
-    let mut result = Vec::with_capacity(gaussians.active_count());
-    for (active_index, row) in gaussians.active().iter().enumerate() {
-        let (point, shift) = gaussians
-            .world_parts(row)
-            .map_err(|error| invalid_row(row, format!("center: {error:?}")))?;
-        let center3 = view_center(&camera.world_to_view, point, shift);
-        if !center3.iter().all(|value| value.is_finite()) {
-            return Err(ImportanceError::NonFiniteGaussian {
-                row,
-                field: "center",
-            });
-        }
-        let depth = -center3[2];
-        let w = if perspective { depth } else { 1. };
-        let clip = projection.mul_point3(center3);
-        if !clip.iter().all(|value| value.is_finite()) || !w.is_finite() || w <= 0. {
-            return Err(invalid_row(row, "projection is non-finite"));
-        }
-        if !(camera.near_m..camera.far_m).contains(&depth) {
-            continue;
-        }
-        let ndc = [clip[0] / w, clip[1] / w];
-        let center = [
-            (1. + ndc[0]) * f64::from(camera.width) * 0.5,
-            (1. - ndc[1]) * f64::from(camera.height) * 0.5,
-        ];
-        if !center.iter().all(|value| value.is_finite()) {
-            return Err(invalid_row(row, "projected center is non-finite"));
-        }
-        let logs = gaussians
-            .log_scale(row)
-            .map_err(|error| invalid_row(row, format!("log_scale: {error:?}")))?;
-        let scale = logs.map(f64::from).map(f64::exp);
-        if !scale.iter().all(|value| value.is_finite() && *value > 0.) {
-            return Err(ImportanceError::InvalidGaussian {
-                row,
-                detail: "log_scale must exponentiate to finite positive values".into(),
-            });
-        }
-        let q = QuaternionWxyz::from_raw(
-            gaussians
-                .rotation_wxyz(row)
-                .map_err(|error| invalid_row(row, format!("rotation: {error:?}")))?
-                .map(f64::from),
-        )
-        .map_err(|error| invalid_row(row, format!("rotation: {error:?}")))?;
-        let ray = if perspective {
-            [center3[0] / depth, center3[1] / depth]
-        } else {
-            [0.; 2]
-        };
-        let [basis_x, basis_y] = axes(&view, factors, ray, q, scale);
-        let a = basis_x.map(|value| value * 0.5 * f64::from(camera.width) / w);
-        let b = basis_y.map(|value| -value * 0.5 * f64::from(camera.height) / w);
-        let sigma = [length(a), length(b)];
-        if !sigma
-            .iter()
-            .all(|value| value.is_finite() && *value > 1e-12)
-        {
-            continue;
-        }
-        let axis = a.map(|value| value / sigma[0]);
-        let parallel = dot(axis, b);
-        let normal = length(cross(axis, b));
-        if !normal.is_finite() || normal <= 1e-6 * sigma[1] {
-            continue;
-        }
-        let inverse = [1. / sigma[0], -parallel / sigma[0] / normal, 1. / normal];
-        let lo = [
-            (center[0] - TILE_SIGMA * sigma[0]).floor().max(0.) as usize,
-            (center[1] - TILE_SIGMA * sigma[1]).floor().max(0.) as usize,
-        ];
-        let hi = [
-            (center[0] + TILE_SIGMA * sigma[0])
-                .ceil()
-                .min(f64::from(camera.width)) as usize,
-            (center[1] + TILE_SIGMA * sigma[1])
-                .ceil()
-                .min(f64::from(camera.height)) as usize,
-        ];
-        if lo[0] >= hi[0] || lo[1] >= hi[1] {
-            continue;
-        }
-        let alpha =
-            sigmoid(f64::from(gaussians.opacity_logit(row).map_err(
-                |error| invalid_row(row, format!("opacity: {error:?}")),
-            )?))
-            .map_err(|error| invalid_row(row, format!("opacity: {error:?}")))?;
-        let color = linear_base_color_from_dc(
-            gaussians
-                .sh_dc(row)
-                .map_err(|error| invalid_row(row, format!("sh_dc: {error:?}")))?
-                .map(f64::from),
-        )
-        .map_err(|error| invalid_row(row, format!("sh_dc: {error:?}")))?;
-        result.push(ProjectedGaussian {
-            active_index,
-            row,
-            center,
-            depth,
-            alpha,
-            inverse,
-            bbox: [lo[0], lo[1], hi[0], hi[1]],
-            color,
-        });
-    }
-    Ok(result)
-}
-
-fn rasterize(
-    projected: &[ProjectedGaussian],
-    camera: Camera,
-) -> Result<Vec<Vec<usize>>, ImportanceError> {
-    let pixel_count = u64::from(camera.width) * u64::from(camera.height);
-    let pixel_count = usize::try_from(pixel_count)
-        .map_err(|_| ImportanceError::ResourceLimit("camera pixel count does not fit usize"))?;
-    let mut pixels = vec![Vec::new(); pixel_count];
-    let mut order: Vec<usize> = (0..projected.len()).collect();
-    order.sort_by(|&a, &b| {
-        projected[a]
-            .depth
-            .total_cmp(&projected[b].depth)
-            .then_with(|| projected[a].row.cmp(&projected[b].row))
-    });
-    for index in order {
-        let p = &projected[index];
-        for y in p.bbox[1]..p.bbox[3] {
-            for x in p.bbox[0]..p.bbox[2] {
-                pixels[y * camera.width as usize + x].push(index);
-            }
-        }
-    }
-    Ok(pixels)
-}
-
-fn compare_view(
-    original: &Gaussians,
-    decoded: &Gaussians,
-    camera: Camera,
-) -> Result<f64, ImportanceError> {
-    let left = render(original, camera)?;
-    let right = render(decoded, camera)?;
-    if left.len() != right.len() || left.is_empty() {
-        return Err(ImportanceError::ResourceLimit("empty PSNR image"));
-    }
-    let mut mse = 0.;
-    for (a, b) in left.iter().zip(right.iter()) {
-        for channel in 0..3 {
-            let delta = a[channel] - b[channel];
-            mse += delta * delta;
-        }
-    }
-    mse /= (left.len() * 3) as f64;
-    if mse == 0. {
-        Ok(f64::INFINITY)
-    } else {
-        Ok(10. * (1. / mse).log10())
-    }
-}
-
-fn pixel_alpha(projected: &ProjectedGaussian, point: [f64; 2]) -> f64 {
-    let offset = [
-        point[0] - projected.center[0],
-        point[1] - projected.center[1],
-    ];
-    let uv = [
-        offset[0] * projected.inverse[0],
-        offset[0] * projected.inverse[1] + offset[1] * projected.inverse[2],
-    ];
-    let r2 = uv[0].mul_add(uv[0], uv[1] * uv[1]);
-    if r2 > 9. {
-        0.
-    } else {
-        projected.alpha * (-0.5 * r2).exp()
-    }
-}
-
-fn render(gaussians: &Gaussians, camera: Camera) -> Result<Vec<[f64; 3]>, ImportanceError> {
-    let projected = project(gaussians, camera)?;
-    let mut pixels = rasterize(&projected, camera)?;
-    let mut image = vec![[0.125; 3]; pixels.len()];
-    for (pixel_index, refs) in pixels.iter_mut().enumerate() {
-        let x = pixel_index % camera.width as usize;
-        let y = pixel_index / camera.width as usize;
-        let point = [x as f64 + 0.5, y as f64 + 0.5];
-        let mut transmittance = 1.;
-        let mut color = [0.; 3];
-        for &index in refs.iter() {
-            let p = &projected[index];
-            let offset = [point[0] - p.center[0], point[1] - p.center[1]];
-            let uv = [
-                offset[0] * p.inverse[0],
-                offset[0] * p.inverse[1] + offset[1] * p.inverse[2],
-            ];
-            let r2 = uv[0].mul_add(uv[0], uv[1] * uv[1]);
-            if r2 > 9. {
-                continue;
-            }
-            let alpha = p.alpha * (-0.5 * r2).exp();
-            if alpha <= 0. {
-                continue;
-            }
-            let contribution = transmittance * alpha;
-            for (channel, value) in color.iter_mut().enumerate() {
-                *value += contribution * p.color[channel];
-            }
-            transmittance *= 1. - alpha;
-            if transmittance < STOP_TRANSMITTANCE {
-                break;
-            }
-        }
-        for channel in 0..3 {
-            image[pixel_index][channel] = color[channel] + transmittance * 0.125;
-        }
-    }
-    Ok(image)
-}
-
 fn validate_gaussians(gaussians: &Gaussians) -> Result<(), ImportanceError> {
     if gaussians.active_count() == 0 {
         return Err(ImportanceError::EmptyGaussianInput);
+    }
+    if gaussians.origin_shift().is_none() {
+        return Err(ImportanceError::UnresolvedFrame);
     }
     for row in gaussians.active().iter() {
         let (point, shift) = gaussians
@@ -709,6 +381,13 @@ fn validate_camera(
     set: ImportanceSet,
     index: usize,
 ) -> Result<(), ImportanceError> {
+    if u64::from(camera.width) * u64::from(camera.height) > MAX_PIXELS
+        || camera.width.max(camera.height) > 65535
+    {
+        return Err(ImportanceError::ResourceLimit(
+            "camera dimensions exceed evaluator limit",
+        ));
+    }
     camera
         .view_to_clip()
         .map(|_| ())
@@ -733,55 +412,6 @@ fn invalid_row(row: u32, detail: impl Into<String>) -> ImportanceError {
         row,
         detail: detail.into(),
     }
-}
-
-fn view_center(view: &Mat4, point: [f64; 3], shift: [f64; 3]) -> [f64; 3] {
-    if shift == [0.; 3] {
-        return view.mul_point3(point);
-    }
-    let mut base = point;
-    let mut local = [0.; 3];
-    for i in 0..3 {
-        if shift[i] != 0. {
-            base[i] = shift[i];
-            local[i] = point[i];
-        }
-    }
-    let base = view.mul_point3(base);
-    let delta = view.mul_vec3(local);
-    std::array::from_fn(|i| base[i] + delta[i])
-}
-
-fn axes(
-    view: &Mat3,
-    factors: [f64; 2],
-    ray: [f64; 2],
-    q: QuaternionWxyz,
-    scale: [f64; 3],
-) -> [[f64; 3]; 2] {
-    let basis = view.mul_mat(&q.to_rotation_matrix());
-    std::array::from_fn(|i| {
-        std::array::from_fn(|j| {
-            let v = basis.cols[j];
-            (v[i] + ray[i] * v[2]) * factors[i] * scale[j]
-        })
-    })
-}
-
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0].mul_add(b[0], a[1].mul_add(b[1], a[2] * b[2]))
-}
-
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1].mul_add(b[2], -a[2] * b[1]),
-        a[2].mul_add(b[0], -a[0] * b[2]),
-        a[0].mul_add(b[1], -a[1] * b[0]),
-    ]
-}
-
-fn length(v: [f64; 3]) -> f64 {
-    dot(v, v).sqrt()
 }
 
 fn write_view(out: &mut String, view: &ImportanceView) -> Result<(), ImportanceError> {
@@ -1029,7 +659,7 @@ impl<'a> JsonCursor<'a> {
 mod tests {
     use super::*;
     use energon_core::Column;
-    use energon_domain::{GaussianColumns, Mat4};
+    use energon_domain::{GaussianColumns, Mat3, Mat4};
 
     fn cloud(logits: &[f32], centers: &[[f32; 3]]) -> Gaussians {
         let count = logits.len();
@@ -1081,76 +711,198 @@ mod tests {
         g.set_log_scale(1, [0.; 3]).unwrap();
         let set = ImportanceCameraSet::new(vec![camera("train-0", 0.)], vec![]).unwrap();
         let report = compute_importance(&g, &set).unwrap();
-        let alpha = sigmoid(0.).unwrap();
-        let expected = alpha + (1. - alpha) * alpha;
-        assert!(report.gaussians[0].score > report.gaussians[1].score);
-        assert!(
-            (report.gaussians[1].score - (1. - alpha) * report.gaussians[0].score).abs() < 1e-9
-        );
-        assert!(
-            (report.gaussians[0].score + report.gaussians[1].score
-                - expected * report.gaussians[0].score / alpha)
-                .abs()
-                < 1e-9
-        );
+        assert_eq!(report.gaussians[0].score, 0.5);
+        assert_eq!(report.gaussians[1].score, 0.25);
     }
 
     #[test]
-    fn holdout_changes_never_leak_into_scores() {
-        let g = cloud(&[0.], &[[0., 0., -2.]]);
-        let train = vec![camera("train-0", 0.)];
-        let a = ImportanceCameraSet::new(train.clone(), vec![camera("holdout-a", 0.)]).unwrap();
-        let b = ImportanceCameraSet::new(train, vec![camera("holdout-b", 4.)]).unwrap();
+    fn pixel_centers_include_three_sigma_and_exclude_the_next_sample() {
+        let mut g = cloud(&[0.], &[[0., 0., -2.]]);
+        g.set_log_scale(0, [0.; 3]).unwrap();
+        let mut view = camera("strip", 0.);
+        view.camera.width = 9;
+        view.camera.projection = Projection::Orthographic { height_m: 1. };
+        let set = ImportanceCameraSet::new(vec![view], vec![]).unwrap();
+        let report = compute_importance(&g, &set).unwrap();
+        let expected: f64 = (-3..=3)
+            .map(|x| 0.5 * (-0.5 * f64::from(x * x)).exp())
+            .sum();
+        assert!((report.gaussians[0].score - expected).abs() < 1e-6);
+    }
+
+    fn fixture() -> (Gaussians, ImportanceCameraSet) {
+        let g = cloud(
+            &[0., -1., 1.],
+            &[[0., 0., -2.], [0.2, 0., -3.], [-0.1, 0., -2.]],
+        );
+        let set = ImportanceCameraSet::new(
+            vec![camera("a", 0.), camera("b", -0.2), camera("c", 0.1)],
+            vec![camera("held", -0.1)],
+        )
+        .unwrap();
+        (g, set)
+    }
+
+    fn bits(g: &Gaussians, set: &ImportanceCameraSet) -> Vec<(u32, u64, Vec<u64>)> {
+        compute_importance(g, set)
+            .unwrap()
+            .gaussians
+            .into_iter()
+            .map(|v| {
+                assert_eq!(
+                    v.score.to_bits(),
+                    v.per_view.iter().fold(0_f64, |s, x| s + x).to_bits()
+                );
+                (
+                    v.row,
+                    v.score.to_bits(),
+                    v.per_view.into_iter().map(f64::to_bits).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn adding_removing_and_moving_holdouts_leave_all_score_bits_unchanged() {
+        let (g, mut set) = fixture();
+        let initial = bits(&g, &set);
+        set.holdout.push(camera("extra", 0.05));
+        assert_eq!(initial, bits(&g, &set));
+        set.holdout[0] = camera("held", 0.2);
+        assert_eq!(initial, bits(&g, &set));
+        set.holdout.clear();
+        assert_eq!(initial, bits(&g, &set));
+    }
+
+    #[test]
+    fn moving_only_a_statistical_pose_changes_scores_reproducibly() {
+        let (g, mut set) = fixture();
+        let initial = bits(&g, &set);
+        set.statistical[0] = camera("a", 0.25);
+        let changed = bits(&g, &set);
+        assert_eq!(changed, bits(&g, &set));
+        assert!(initial.iter().zip(changed).any(|(a, b)| a.1 != b.1));
+    }
+
+    #[test]
+    fn permutation_only_reorders_terms_and_each_order_replays_bitwise() {
+        let (g, mut set) = fixture();
+        let initial = bits(&g, &set);
+        for offset in 0..3 {
+            let ordered = bits(&g, &set);
+            assert_eq!(ordered, bits(&g, &set));
+            let replay = ImportanceCameraSet::from_json(&set.to_json().unwrap()).unwrap();
+            assert_eq!(ordered, bits(&g, &replay));
+            for ((id, _, terms), (row, _, values)) in initial.iter().zip(ordered) {
+                assert_eq!(*id, row);
+                let mut expected = terms.clone();
+                expected.rotate_left(offset);
+                assert_eq!(expected, values);
+            }
+            set.statistical.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn aliases_and_invalid_holdout_matrices_are_rejected_before_replay() {
+        let (g, mut set) = fixture();
+        set.holdout[0] = camera("alias", -0.);
+        assert!(matches!(
+            set.validate(),
+            Err(ImportanceError::DuplicatePose(_))
+        ));
+        set.holdout[0] = camera("a", 1.);
+        assert!(matches!(
+            set.validate(),
+            Err(ImportanceError::DuplicateViewId(_))
+        ));
+        set.holdout[0].camera.world_to_view.cols[0][0] = f64::NAN;
+        assert!(matches!(
+            compute_importance(&g, &set),
+            Err(ImportanceError::InvalidCamera {
+                set: ImportanceSet::Holdout,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn physical_ties_clipping_and_tombstones_preserve_row_identity() {
+        let mut g = cloud(
+            &[0.; 6],
+            &[
+                [0., 0., -1.],
+                [0., 0., -1.],
+                [0., 0., -1.],
+                [0., 0., -8.],
+                [0., 0., 1.],
+                [10., 0., -2.],
+            ],
+        );
+        g.delete(1).unwrap();
+        let mut view = camera("perspective", 0.);
+        view.camera.projection = Projection::Perspective { fov_y_radians: 1. };
+        let set = ImportanceCameraSet::new(vec![view], vec![]).unwrap();
+        let report = compute_importance(&g, &set).unwrap();
         assert_eq!(
-            compute_importance(&g, &a).unwrap().gaussians,
-            compute_importance(&g, &b).unwrap().gaussians
-        );
-    }
-
-    #[test]
-    fn camera_order_and_replay_are_deterministic() {
-        let g = cloud(&[0., -1.], &[[0., 0., -2.], [0.2, 0., -2.]]);
-        let a = ImportanceCameraSet::new(vec![camera("a", 0.), camera("b", 0.5)], vec![]).unwrap();
-        let b =
-            ImportanceCameraSet::new(vec![camera("b", 0.5), camera("a", 0.25)], vec![]).unwrap();
-        let first = compute_importance(&g, &a).unwrap();
-        let replay = compute_importance(&g, &a).unwrap();
-        assert_eq!(first.gaussians, replay.gaussians);
-        let changed = compute_importance(&g, &b).unwrap();
-        assert_ne!(
-            first
-                .gaussians
-                .iter()
-                .map(|value| value.score)
-                .collect::<Vec<_>>(),
-            changed
-                .gaussians
-                .iter()
-                .map(|value| value.score)
-                .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn psnr_path_reports_all_fourteen_views_without_threshold_fabrication() {
-        let g = cloud(&[0.], &[[0., 0., -2.]]);
-        let statistical = (0..6)
-            .map(|index| camera(&format!("train-{index}"), 0.))
-            .collect();
-        let holdout = (0..8)
-            .map(|index| camera(&format!("holdout-{index}"), 0.))
-            .collect();
-        let set = ImportanceCameraSet::new(statistical, holdout).unwrap();
-        let report = verify_spz_psnr_14_view(&g, &set).unwrap();
-        assert_eq!(report.views.len(), 14);
-        assert_eq!(report.views.iter().filter(|view| view.holdout).count(), 8);
-        assert!(
             report
-                .views
+                .gaussians
                 .iter()
-                .all(|view| view.psnr_db.is_finite() || view.psnr_db.is_infinite())
+                .map(|v| (v.row, v.score))
+                .collect::<Vec<_>>(),
+            [(0, 0.5), (2, 0.25), (3, 0.), (4, 0.), (5, 0.)]
         );
-        assert!(report.encoded_bytes > 0);
+    }
+
+    #[test]
+    #[ignore = "requires hardware Metal or Vulkan"]
+    fn weights_explain_g3_color_depth_and_occlusion() {
+        use crate::{GaussianMode, GaussianRequest, Headless};
+        use energon_domain::{Object, Scene, SceneSnapshot};
+        let mut gpu = Headless::open().unwrap();
+        let set = ImportanceCameraSet::new(vec![camera("center", 0.)], vec![]).unwrap();
+        // Reverse source depth order. A red front layer attenuates a green
+        // rear layer. The last case takes the renderer's early-stop branch.
+        for front in [0., 6.] {
+            let mut g = cloud(
+                &[0., front, 0.],
+                &[[0., 0., -3.], [0., 0., -2.], [1., 0., -1.]],
+            );
+            g.set_sh_dc(0, [-2., 2., -2.]).unwrap();
+            g.set_sh_dc(1, [2., -2., -2.]).unwrap();
+            let scores = compute_importance(&g, &set).unwrap().gaussians;
+            let (red, green) = (scores[1].score, scores[0].score);
+            assert_eq!(scores[2].score, 0.);
+            assert_eq!(green == 0., front == 6.);
+            let mut scene = Scene::default();
+            scene.insert(Object::Gaussians(g)).unwrap();
+            let frame = gpu
+                .render_gaussians(
+                    &SceneSnapshot::new(1, scene),
+                    GaussianRequest {
+                        camera: set.statistical[0].camera,
+                        revision: 1,
+                        object: "g1",
+                        mode: GaussianMode::Color,
+                        selection: None,
+                        heatmap: None,
+                        upload_budget: 4096,
+                        max_tile_references: 10,
+                    },
+                )
+                .unwrap();
+            let distance = (red * 2. + green * 3.) / (red + green);
+            assert!((f64::from(frame.expected_depth_m[0]) - distance).abs() < 1e-5);
+            for (code, contribution) in frame.pixels.rgba.iter().zip([red, green, 0.]) {
+                let linear = contribution + (1. - red - green) * 0.125;
+                let srgb = if linear <= 0.0031308 {
+                    12.92 * linear
+                } else {
+                    1.055 * linear.powf(1. / 2.4) - 0.055
+                };
+                assert!((f64::from(*code) - 255. * srgb).abs() <= 1.);
+            }
+        }
     }
 
     #[test]
