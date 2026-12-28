@@ -93,6 +93,7 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
         uv_ids: HashMap::new(),
         normal_ids: HashMap::new(),
         marked: mesh.marked.as_ref().map(|_| Column::default()),
+        repair_marked: mesh.repair_marked.as_ref().map(|_| Column::default()),
     };
     let mut intervals = topology::Intervals::default();
     let mut affected = vec![false; keep.len()];
@@ -141,6 +142,9 @@ pub fn clip_box(mesh: &Mesh, lo: [f64; 3], hi: [f64; 3]) -> Result<(Option<Mesh>
     result.marked = output
         .marked
         .filter(|m| m.chunks().flatten().any(|&bits| bits != 0));
+    result.repair_marked = output
+        .repair_marked
+        .filter(|m| m.chunks().flatten().any(|&bits| bits != 0));
     for (i, active) in keep.into_iter().enumerate() {
         if !active {
             result.vertices.delete(i as u32)?;
@@ -165,6 +169,7 @@ struct Builder<'a> {
     uv_ids: HashMap<AttributeKey<2>, u32>,
     normal_ids: HashMap<AttributeKey<3>, u32>,
     marked: Option<Column<u32>>,
+    repair_marked: Option<Column<u32>>,
 }
 
 fn append<const N: usize>(columns: &mut [Column<f32>; N], value: [f32; N]) {
@@ -219,6 +224,14 @@ impl Builder<'_> {
                     }
                 }
             }
+            out.extend_from_slice(&[marks]);
+        }
+        if let (Some(out), Some(src)) = (&mut self.repair_marked, &self.mesh.repair_marked) {
+            let marks = if tri.is_none() {
+                src.get(face as usize)?
+            } else {
+                0
+            };
             out.extend_from_slice(&[marks]);
         }
         let src = self.mesh.columns();

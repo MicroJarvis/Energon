@@ -1,22 +1,14 @@
 //! Conservative, deterministic M1 mesh repair.
-//!
-//! The repair keeps physical face rows stable. Removed faces become tombstones,
-//! merged vertices retain the lowest source row, and split vertices append a
-//! copy of their source row. Corner columns are copied in place, so UVs,
-//! normals, OBJ source references and material partitions remain attached to
-//! the corner that supplied them.
 
 use super::MeshSource;
 use super::{Mesh, MeshColumns, frame};
-use crate::{Fault, row_count};
-use std::collections::{HashMap, HashSet};
+use crate::{Fault, mesh_diagnostics, row_count};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RepairOptions {
     pub weld: bool,
-    /// Defaults to `1e-6 * bounding_diagonal`. A zero diagonal permits only
-    /// exact coincident positions.
     pub weld_tolerance: Option<f64>,
 }
 
@@ -83,19 +75,19 @@ pub struct RepairReport {
     pub split_vertices: Vec<u32>,
     pub output_faces: Vec<u32>,
     pub output_vertices: Vec<u32>,
+    pub removed_vertices: Vec<u32>,
 }
 
 impl RepairReport {
     pub fn changed_count(&self) -> usize {
+        if !self.changed {
+            return 0;
+        }
         self.removed_degenerate_faces.len()
             + self.removed_duplicate_faces.len()
             + self.welds.len()
             + self.split_vertices.len()
-            + self
-                .vertices
-                .iter()
-                .filter(|v| matches!(v.disposition, VertexDisposition::Removed))
-                .count()
+            + self.removed_vertices.len()
     }
 }
 
@@ -104,7 +96,6 @@ struct Face {
     id: u32,
     tri: [u32; 3],
 }
-
 #[derive(Clone, Copy)]
 struct EdgeIncidence {
     face: u32,
@@ -112,29 +103,19 @@ struct EdgeIncidence {
     from: u32,
     to: u32,
 }
-
-#[derive(Clone)]
-struct TopologyStats {
-    degenerate: bool,
-    non_manifold_edges: usize,
-    winding_edges: usize,
-}
-
 type CornerFans = HashMap<u32, (u32, usize)>;
-type FanOutputs = HashMap<u32, Vec<u32>>;
+type FanOutputs = BTreeMap<u32, Vec<u32>>;
 
 #[derive(Clone)]
 struct UnionFind {
     parent: Vec<u32>,
 }
-
 impl UnionFind {
     fn new(len: usize) -> Self {
         Self {
             parent: (0..len as u32).collect(),
         }
     }
-
     fn root(&mut self, mut value: u32) -> u32 {
         while self.parent[value as usize] != value {
             let next = self.parent[value as usize];
@@ -143,14 +124,12 @@ impl UnionFind {
         }
         value
     }
-
     fn root_const(&self, mut value: u32) -> u32 {
         while self.parent[value as usize] != value {
             value = self.parent[value as usize];
         }
         value
     }
-
     fn join(&mut self, a: u32, b: u32) -> u32 {
         let a = self.root(a);
         let b = self.root(b);
@@ -168,19 +147,18 @@ pub fn repair_mesh(
     options: RepairOptions,
 ) -> Result<(Option<Mesh>, RepairReport), Fault> {
     let vertex_count = mesh.columns.positions[0].len();
+    let source_faces: Vec<u32> = mesh.faces().iter().collect();
+    let source_vertices: Vec<u32> = mesh.vertices().iter().collect();
+    let source_diag = mesh_diagnostics::diagnose(mesh).map_err(|_| Fault::InvalidField)?;
+    let degenerate_set: HashSet<u32> = source_diag.degenerate_faces.iter().copied().collect();
     let mut faces = Vec::new();
-    let mut face_maps = Vec::with_capacity(mesh.faces().iter().count());
+    let mut face_maps = Vec::with_capacity(source_faces.len());
     let mut removed_degenerate_faces = Vec::new();
     let mut removed_duplicate_faces = Vec::new();
     let mut seen = HashMap::<[u32; 3], u32>::new();
-    for face in mesh.faces().iter() {
+    for face in source_faces.iter().copied() {
         let tri = mesh.triangle(face)?;
-        let points = [
-            mesh.position(tri[0])?.map(f64::from),
-            mesh.position(tri[1])?.map(f64::from),
-            mesh.position(tri[2])?.map(f64::from),
-        ];
-        if degenerate(tri, points) {
+        if degenerate_set.contains(&face) {
             removed_degenerate_faces.push(face);
             face_maps.push(FaceMap {
                 source: face,
@@ -205,19 +183,15 @@ pub fn repair_mesh(
             disposition: FaceDisposition::Retained { output: face },
         });
     }
-
-    let filtered_used = faces
-        .iter()
-        .flat_map(|face| face.tri)
-        .collect::<HashSet<_>>();
-    let filtered = build_mesh(mesh, &faces, &HashMap::new(), &[], &filtered_used)?;
+    let filtered_used: HashSet<u32> = faces.iter().flat_map(|face| face.tri).collect();
+    let filtered = build_mesh(mesh, &faces, &[], &filtered_used)?;
+    let baseline = mesh_diagnostics::diagnose(&filtered).map_err(|_| Fault::InvalidField)?;
+    if baseline.inconsistent_winding_edges != 0 {
+        return Err(Fault::AssertFailed);
+    }
     let mut vertex_union = UnionFind::new(vertex_count);
     let mut welds = Vec::new();
     let mut rejected_welds = Vec::new();
-    let initial_topology = topology_stats(&faces, &vertex_union);
-    if initial_topology.winding_edges != 0 {
-        return Err(Fault::AssertFailed);
-    }
     if options.weld {
         let tolerance = options
             .weld_tolerance
@@ -226,12 +200,24 @@ pub fn repair_mesh(
             return Err(Fault::InvalidField);
         }
         let index = filtered.weld_index()?;
-        let candidates = candidates(&filtered, tolerance)?;
-        let baseline = topology_stats(&faces, &vertex_union);
-        for (a, b, distance) in candidates {
+        let candidate_list = candidates(&filtered, tolerance)?;
+        let candidate_links: HashSet<(u32, u32)> = candidate_list
+            .iter()
+            .map(|&(a, b, _)| (a.min(b), a.max(b)))
+            .collect();
+        for (a, b, _) in candidate_list {
             let ra = vertex_union.root_const(a);
             let rb = vertex_union.root_const(b);
             if ra == rb {
+                continue;
+            }
+            let distance = distance_between(&filtered, ra, rb)?;
+            if distance > tolerance {
+                rejected_welds.push(WeldRejection {
+                    first: ra,
+                    second: rb,
+                    reason: "representative_distance_threshold".into(),
+                });
                 continue;
             }
             if let Err(reason) = index.check_vertices(ra, rb) {
@@ -242,7 +228,18 @@ pub fn repair_mesh(
                 });
                 continue;
             }
-            if !edge_attribute_gate(&filtered, &index, &faces, &vertex_union, ra, rb)? {
+            let mut trial = vertex_union.clone();
+            trial.join(ra, rb);
+            let mapped = map_faces(&faces, &trial);
+            if !edge_attribute_gate(
+                &index,
+                &faces,
+                &mapped,
+                &vertex_union,
+                &candidate_links,
+                ra,
+                rb,
+            )? {
                 rejected_welds.push(WeldRejection {
                     first: ra,
                     second: rb,
@@ -250,10 +247,41 @@ pub fn repair_mesh(
                 });
                 continue;
             }
-            let mut trial = vertex_union.clone();
-            trial.join(ra, rb);
-            let stats = topology_stats(&faces, &trial);
-            if stats.degenerate || stats.non_manifold_edges > baseline.non_manifold_edges {
+            if !orientation_is_preserved(&filtered, &faces, &trial)? {
+                rejected_welds.push(WeldRejection {
+                    first: ra,
+                    second: rb,
+                    reason: "winding_or_flip_defect".into(),
+                });
+                continue;
+            }
+            let used: HashSet<u32> = mapped.iter().flat_map(|f| f.tri).collect();
+            let trial_mesh = build_mesh(&filtered, &mapped, &[], &used)?;
+            let trial_diag =
+                mesh_diagnostics::diagnose(&trial_mesh).map_err(|_| Fault::InvalidField)?;
+            let exact_candidate = distance == 0.0;
+            let duplicate_equivalent =
+                exact_candidate && duplicate_faces_equivalent(&filtered, &mapped)?;
+            let creates_shared_edge = creates_shared_edge(&faces, &mapped);
+            let closes_boundary_loop = matches!(
+                (baseline.boundary_loops, trial_diag.boundary_loops),
+                (
+                    mesh_diagnostics::Metric::Measured(before),
+                    mesh_diagnostics::Metric::Measured(after),
+                ) if after < before
+            );
+            let point_fan_increase =
+                trial_diag.non_manifold_vertices.len() > baseline.non_manifold_vertices.len();
+            let invalid = !trial_diag.degenerate_faces.is_empty()
+                || (trial_diag.inconsistent_winding_edges > baseline.inconsistent_winding_edges
+                    && !exact_candidate)
+                || trial_diag.non_manifold_edges > baseline.non_manifold_edges
+                || (point_fan_increase && !exact_candidate)
+                || trial_diag.boundary_edges < baseline.boundary_edges
+                    && !exact_candidate
+                    && !duplicate_equivalent
+                    && (!creates_shared_edge || closes_boundary_loop);
+            if invalid {
                 rejected_welds.push(WeldRejection {
                     first: ra,
                     second: rb,
@@ -271,28 +299,31 @@ pub fn repair_mesh(
             });
         }
     }
-
-    let mapped_faces_all: Vec<Face> = faces
-        .iter()
-        .map(|face| Face {
-            id: face.id,
-            tri: face.tri.map(|v| vertex_union.root_const(v)),
-        })
-        .collect();
+    let mapped_faces_all = map_faces(&faces, &vertex_union);
     let (mapped_faces, welded_duplicates) = dedup_faces(&mapped_faces_all);
-    for [retained, duplicate] in welded_duplicates {
-        removed_duplicate_faces.push([retained, duplicate]);
+    removed_duplicate_faces.extend(welded_duplicates.iter().copied());
+    for &[retained, duplicate] in &welded_duplicates {
         if let Some(map) = face_maps.iter_mut().find(|map| map.source == duplicate) {
             map.disposition = FaceDisposition::RemovedDuplicate { retained };
         }
     }
-    let (corner_fans, mut fan_outputs) = split_fans(&mapped_faces)?;
-    let mut used = HashSet::new();
-    for tri in &mapped_faces {
-        used.extend(tri.tri);
+    let redirect = face_redirect(&removed_duplicate_faces);
+    for map in &mut face_maps {
+        if let FaceDisposition::RemovedDuplicate { retained } = &mut map.disposition {
+            *retained = resolve_face(&redirect, *retained);
+        }
     }
-    let mut output_vertices = used.iter().copied().collect::<Vec<_>>();
-    output_vertices.sort_unstable();
+    removed_duplicate_faces = removed_duplicate_faces
+        .into_iter()
+        .map(|[retained, duplicate]| [resolve_face(&redirect, retained), duplicate])
+        .collect();
+    removed_duplicate_faces.sort_unstable_by_key(|pair| (pair[1], pair[0]));
+    removed_duplicate_faces.dedup();
+    let (corner_fans, mut fan_outputs) = split_fans(&filtered, &mapped_faces)?;
+    let mut output_vertices = HashSet::new();
+    for face in &mapped_faces {
+        output_vertices.extend(face.tri);
+    }
     let mut appended = Vec::new();
     for (root, outputs) in &mut fan_outputs {
         outputs[0] = *root;
@@ -303,14 +334,14 @@ pub fn repair_mesh(
             let id = u32::try_from(id).map_err(|_| Fault::ResourceLimit)?;
             *output = id;
             appended.push(*root);
-            output_vertices.push(id);
+            output_vertices.insert(id);
         }
     }
     let mut corner_overrides = HashMap::new();
     for (corner, (root, fan)) in &corner_fans {
         corner_overrides.insert(*corner, fan_outputs[root][*fan]);
     }
-    let resolved_faces = mapped_faces
+    let resolved_faces: Vec<Face> = mapped_faces
         .iter()
         .map(|face| Face {
             id: face.id,
@@ -320,37 +351,38 @@ pub fn repair_mesh(
                 corner_overrides[&(face.id * 3 + 2)],
             ],
         })
-        .collect::<Vec<_>>();
-    let final_stats = topology_stats(
-        &resolved_faces,
-        &UnionFind::new(vertex_count + appended.len()),
-    );
-    if final_stats.degenerate
-        || final_stats.winding_edges != 0
-        || final_stats.non_manifold_edges != 0
+        .collect();
+    let mut final_mesh = build_mesh(mesh, &resolved_faces, &appended, &output_vertices)?;
+    // A split creates an intentional seam. Persist that barrier in the mesh so
+    // a later repair cannot immediately weld the two newly separated fans back
+    // together and oscillate between split and weld states.
+    for (&corner, &(root, fan)) in &corner_fans {
+        if fan_outputs[&root][fan] != root {
+            final_mesh.mark_repair_seam(corner)?;
+        }
+    }
+    let final_diag = mesh_diagnostics::diagnose(&final_mesh).map_err(|_| Fault::InvalidField)?;
+    if !final_diag.degenerate_faces.is_empty()
+        || final_diag.inconsistent_winding_edges != 0
+        || final_diag.non_manifold_edges != 0
+        || !final_diag.non_manifold_vertices.is_empty()
     {
         return Err(Fault::AssertFailed);
     }
-    let mut output_used = used.clone();
-    output_used.extend(corner_overrides.values().copied());
-    let result = build_mesh(
-        mesh,
-        &mapped_faces,
-        &corner_overrides,
-        &appended,
-        &output_used,
-    )?;
-
+    let mut removed_vertices = Vec::new();
     let mut vertex_maps = Vec::with_capacity(vertex_count);
     for source in 0..vertex_count as u32 {
         let root = vertex_union.root_const(source);
         let outputs = fan_outputs.get(&root).cloned().unwrap_or_default();
         let disposition = if outputs.is_empty() {
+            if source_vertices.contains(&source) {
+                removed_vertices.push(source);
+            }
             VertexDisposition::Removed
-        } else if root != source {
-            VertexDisposition::Merged { output: outputs[0] }
         } else if outputs.len() > 1 {
             VertexDisposition::Split { outputs }
+        } else if root != source {
+            VertexDisposition::Merged { output: outputs[0] }
         } else {
             VertexDisposition::Retained { output: outputs[0] }
         };
@@ -359,12 +391,20 @@ pub fn repair_mesh(
             disposition,
         });
     }
+    let split_vertices: Vec<u32> = fan_outputs
+        .iter()
+        .filter_map(|(&root, outputs)| (outputs.len() > 1).then_some(root))
+        .collect();
     let changed = !removed_degenerate_faces.is_empty()
         || !removed_duplicate_faces.is_empty()
         || !welds.is_empty()
-        || fan_outputs.values().any(|outputs| outputs.len() > 1)
-        || mesh.vertices().iter().any(|v| !output_used.contains(&v));
-    let mut report = RepairReport {
+        || !split_vertices.is_empty()
+        || !removed_vertices.is_empty();
+    let mut output_faces: Vec<u32> = mapped_faces.iter().map(|f| f.id).collect();
+    output_faces.sort_unstable();
+    let mut output_vertices: Vec<u32> = output_vertices.into_iter().collect();
+    output_vertices.sort_unstable();
+    let report = RepairReport {
         changed,
         faces: face_maps,
         vertices: vertex_maps,
@@ -372,30 +412,59 @@ pub fn repair_mesh(
         removed_duplicate_faces,
         welds,
         rejected_welds,
-        split_vertices: fan_outputs
-            .iter()
-            .filter_map(|(&root, outputs)| (outputs.len() > 1).then_some(root))
-            .collect(),
-        output_faces: mapped_faces.iter().map(|f| f.id).collect(),
+        split_vertices,
+        output_faces,
         output_vertices,
+        removed_vertices,
     };
-    report.split_vertices.sort_unstable();
-    report.split_vertices.dedup();
-    Ok((changed.then_some(result), report))
+    Ok((changed.then_some(final_mesh), report))
 }
 
-fn degenerate(tri: [u32; 3], p: [[f64; 3]; 3]) -> bool {
-    if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
-        return true;
-    }
+fn map_faces(faces: &[Face], union: &UnionFind) -> Vec<Face> {
+    faces
+        .iter()
+        .map(|face| Face {
+            id: face.id,
+            tri: face.tri.map(|v| union.root_const(v)),
+        })
+        .collect()
+}
+
+fn distance_between(mesh: &Mesh, a: u32, b: u32) -> Result<f64, Fault> {
+    let p = mesh.position(a)?.map(f64::from);
+    let q = mesh.position(b)?.map(f64::from);
+    Ok(((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt())
+}
+
+fn face_normal(mesh: &Mesh, tri: [u32; 3]) -> Result<[f64; 3], Fault> {
+    let p = [
+        mesh.position(tri[0])?.map(f64::from),
+        mesh.position(tri[1])?.map(f64::from),
+        mesh.position(tri[2])?.map(f64::from),
+    ];
     let a = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
     let b = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
-    let cross = [
+    Ok([
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
-    ];
-    cross == [0.; 3]
+    ])
+}
+fn norm(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+fn orientation_is_preserved(mesh: &Mesh, faces: &[Face], union: &UnionFind) -> Result<bool, Fault> {
+    for face in faces {
+        let old = face_normal(mesh, face.tri)?;
+        let next = face_normal(mesh, face.tri.map(|v| union.root_const(v)))?;
+        if norm(old) > 0.0
+            && norm(next) > 0.0
+            && old[0] * next[0] + old[1] * next[1] + old[2] * next[2] <= 0.0
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn diagonal(mesh: &Mesh) -> Option<f64> {
@@ -419,36 +488,44 @@ fn diagonal(mesh: &Mesh) -> Option<f64> {
 }
 
 fn candidates(mesh: &Mesh, tolerance: f64) -> Result<Vec<(u32, u32, f64)>, Fault> {
-    let vertices = mesh.vertices().iter().collect::<Vec<_>>();
+    let vertices: Vec<u32> = mesh.vertices().iter().collect();
     let mut pairs = Vec::new();
     if tolerance == 0.0 {
-        let mut exact = HashMap::<[u32; 3], Vec<u32>>::new();
+        let mut exact = BTreeMap::<[u32; 3], Vec<u32>>::new();
         for &id in &vertices {
-            let p = mesh.position(id)?.map(f32::to_bits);
-            exact.entry(p).or_default().push(id);
+            exact
+                .entry(mesh.position(id)?.map(f32::to_bits))
+                .or_default()
+                .push(id);
         }
         for ids in exact.values() {
             for i in 0..ids.len() {
                 for j in i + 1..ids.len() {
-                    pairs.push((ids[i], ids[j], 0.));
+                    pairs.push((ids[i], ids[j], 0.0));
                 }
             }
         }
     } else {
-        let mut buckets = HashMap::<[i64; 3], Vec<u32>>::new();
+        let mut buckets = BTreeMap::<[i64; 3], Vec<u32>>::new();
         for &id in &vertices {
             let p = mesh.position(id)?.map(f64::from);
-            let cell = p.map(|v| (v / tolerance).floor() as i64);
-            buckets.entry(cell).or_default().push(id);
+            let c = p.map(|v| (v / tolerance).floor() as i64);
+            buckets.entry(c).or_default().push(id);
         }
         for &id in &vertices {
             let p = mesh.position(id)?.map(f64::from);
-            let cell = p.map(|v| (v / tolerance).floor() as i64);
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        let key = [cell[0] + dx, cell[1] + dy, cell[2] + dz];
-                        let Some(other) = buckets.get(&key) else {
+            let c = p.map(|v| (v / tolerance).floor() as i64);
+            for dx in -1_i64..=1 {
+                for dy in -1_i64..=1 {
+                    for dz in -1_i64..=1 {
+                        let (Some(x), Some(y), Some(z)) = (
+                            c[0].checked_add(dx),
+                            c[1].checked_add(dy),
+                            c[2].checked_add(dz),
+                        ) else {
+                            continue;
+                        };
+                        let Some(other) = buckets.get(&[x, y, z]) else {
                             continue;
                         };
                         for &candidate in other {
@@ -456,12 +533,12 @@ fn candidates(mesh: &Mesh, tolerance: f64) -> Result<Vec<(u32, u32, f64)>, Fault
                                 continue;
                             }
                             let q = mesh.position(candidate)?.map(f64::from);
-                            let distance = ((p[0] - q[0]).powi(2)
+                            let d = ((p[0] - q[0]).powi(2)
                                 + (p[1] - q[1]).powi(2)
                                 + (p[2] - q[2]).powi(2))
                             .sqrt();
-                            if distance <= tolerance {
-                                pairs.push((id, candidate, distance));
+                            if d <= tolerance {
+                                pairs.push((id, candidate, d));
                             }
                         }
                     }
@@ -479,36 +556,46 @@ fn candidates(mesh: &Mesh, tolerance: f64) -> Result<Vec<(u32, u32, f64)>, Fault
 }
 
 fn edge_attribute_gate(
-    mesh: &Mesh,
     index: &super::WeldIndex<'_>,
-    faces: &[Face],
+    original: &[Face],
+    _mapped: &[Face],
     union: &UnionFind,
+    candidate_links: &HashSet<(u32, u32)>,
     a: u32,
     b: u32,
 ) -> Result<bool, Fault> {
-    let mapped = |v| {
-        let root = union.root_const(v);
-        if root == a || root == b {
-            a.min(b)
-        } else {
-            root
-        }
+    let matches = |left: u32, right: u32| {
+        let left = union.root_const(left);
+        let right = union.root_const(right);
+        left == right
+            || (left == a && right == b)
+            || (left == b && right == a)
+            || candidate_links.contains(&(left.min(right), left.max(right)))
     };
-    for left in faces {
-        for right in faces {
-            if left.id >= right.id {
-                continue;
-            }
+    for left in 0..original.len() {
+        for right in left + 1..original.len() {
             for i in 0..3 {
-                let la = [mapped(left.tri[i]), mapped(left.tri[(i + 1) % 3])];
                 for j in 0..3 {
-                    let rb = [mapped(right.tri[(j + 1) % 3]), mapped(right.tri[j])];
-                    if la == rb && mesh.weld_index().is_ok() {
-                        let lc = left.id * 3 + i as u32;
-                        let rc = right.id * 3 + j as u32;
-                        if index.check_edges(lc, rc).is_err() {
-                            return Ok(false);
-                        }
+                    let old_left = [original[left].tri[i], original[left].tri[(i + 1) % 3]];
+                    let old_right = [original[right].tri[j], original[right].tri[(j + 1) % 3]];
+                    let changed = old_left.iter().chain(old_right.iter()).any(|&v| {
+                        let r = union.root_const(v);
+                        r == a || r == b
+                    });
+                    let potential = (matches(old_left[0], old_right[1])
+                        && matches(old_left[1], old_right[0]))
+                        || (matches(old_left[0], old_right[0])
+                            && matches(old_left[1], old_right[1]));
+                    if changed
+                        && potential
+                        && index
+                            .check_edges(
+                                original[left].id * 3 + i as u32,
+                                original[right].id * 3 + j as u32,
+                            )
+                            .is_err()
+                    {
+                        return Ok(false);
                     }
                 }
             }
@@ -517,151 +604,217 @@ fn edge_attribute_gate(
     Ok(true)
 }
 
-fn topology_stats(faces: &[Face], union: &UnionFind) -> TopologyStats {
-    let (faces, _) = dedup_faces_with_union(faces, union);
-    let mut edges = HashMap::<[u32; 2], Vec<(u32, u32)>>::new();
-    let mut degenerate = false;
-    for face in faces {
-        let tri = face.tri.map(|v| union.root_const(v));
-        if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
-            degenerate = true;
-        }
-        for i in 0..3 {
-            let from = tri[i];
-            let to = tri[(i + 1) % 3];
-            let key = [from.min(to), from.max(to)];
-            edges.entry(key).or_default().push((from, to));
+fn duplicate_faces_equivalent(mesh: &Mesh, faces: &[Face]) -> Result<bool, Fault> {
+    let (_, duplicates) = dedup_faces(faces);
+    if duplicates.is_empty() {
+        return Ok(false);
+    }
+    for [a, b] in duplicates {
+        let left = faces
+            .iter()
+            .find(|f| f.id == a)
+            .ok_or(Fault::InvalidField)?;
+        let right = faces
+            .iter()
+            .find(|f| f.id == b)
+            .ok_or(Fault::InvalidField)?;
+        let mut used = [false; 3];
+        for &lv in &left.tri {
+            let lp = mesh.position(lv)?;
+            let mut found = false;
+            for (i, &rv) in right.tri.iter().enumerate() {
+                if !used[i] && mesh.position(rv)? == lp {
+                    used[i] = true;
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Ok(false);
+            }
         }
     }
-    let mut non_manifold_edges = 0;
-    let mut winding_edges = 0;
-    for incidences in edges.values() {
-        if incidences.len() > 2 {
-            non_manifold_edges += 1;
-        } else if incidences.len() == 2 && incidences[0].0 == incidences[1].0 {
-            winding_edges += 1;
+    Ok(true)
+}
+
+fn creates_shared_edge(original: &[Face], mapped: &[Face]) -> bool {
+    let edge = |tri: [u32; 3], local: usize| [tri[local], tri[(local + 1) % 3]];
+    for left in 0..mapped.len() {
+        for right in left + 1..mapped.len() {
+            for i in 0..3 {
+                for j in 0..3 {
+                    let before_left = edge(original[left].tri, i);
+                    let before_right = edge(original[right].tri, j);
+                    let after_left = edge(mapped[left].tri, i);
+                    let after_right = edge(mapped[right].tri, j);
+                    if after_left == [after_right[1], after_right[0]]
+                        && before_left.iter().copied().collect::<HashSet<_>>()
+                            != before_right.iter().copied().collect::<HashSet<_>>()
+                    {
+                        return true;
+                    }
+                }
+            }
         }
     }
-    TopologyStats {
-        degenerate,
-        non_manifold_edges,
-        winding_edges,
-    }
+    false
 }
 
 fn dedup_faces(faces: &[Face]) -> (Vec<Face>, Vec<[u32; 2]>) {
-    let identity = UnionFind::new(
-        faces
-            .iter()
-            .flat_map(|face| face.tri)
-            .max()
-            .map_or(0, |v| v as usize + 1),
-    );
-    dedup_faces_with_union(faces, &identity)
+    dedup_faces_with_union(
+        faces,
+        &UnionFind::new(
+            faces
+                .iter()
+                .flat_map(|f| f.tri)
+                .max()
+                .map_or(0, |v| v as usize + 1),
+        ),
+    )
 }
-
 fn dedup_faces_with_union(faces: &[Face], union: &UnionFind) -> (Vec<Face>, Vec<[u32; 2]>) {
-    let mut seen = HashMap::<[u32; 3], u32>::new();
+    let mut seen = BTreeMap::<[u32; 3], u32>::new();
     let mut kept = Vec::new();
-    let mut removed = Vec::new();
+    let mut rem = Vec::new();
     for face in faces {
         let tri = face.tri.map(|v| union.root_const(v));
         let mut key = tri;
         key.sort_unstable();
-        if let Some(&retained) = seen.get(&key) {
-            removed.push([retained, face.id]);
+        if let Some(&r) = seen.get(&key) {
+            rem.push([r, face.id]);
         } else {
             seen.insert(key, face.id);
             kept.push(Face { id: face.id, tri });
         }
     }
-    (kept, removed)
+    (kept, rem)
+}
+fn face_redirect(pairs: &[[u32; 2]]) -> HashMap<u32, u32> {
+    let mut m = HashMap::new();
+    for &[r, d] in pairs {
+        m.insert(d, r);
+    }
+    m
+}
+fn resolve_face(m: &HashMap<u32, u32>, mut f: u32) -> u32 {
+    let mut seen = HashSet::new();
+    while let Some(&n) = m.get(&f) {
+        if !seen.insert(f) {
+            break;
+        }
+        f = n;
+    }
+    f
 }
 
-fn split_fans(faces: &[Face]) -> Result<(CornerFans, FanOutputs), Fault> {
-    let corners = faces
+fn split_fans(mesh: &Mesh, faces: &[Face]) -> Result<(CornerFans, FanOutputs), Fault> {
+    let corners: Vec<(u32, u32)> = faces
         .iter()
-        .flat_map(|face| (0..3).map(move |local| (face.id * 3 + local as u32, face.tri[local])))
-        .collect::<Vec<_>>();
-    let mut corner_union = UnionFind::new(
+        .flat_map(|f| (0..3).map(move |l| (f.id * 3 + l as u32, f.tri[l])))
+        .collect();
+    let mut cu = UnionFind::new(
         corners
             .iter()
-            .map(|(corner, _)| *corner as usize + 1)
+            .map(|(c, _)| *c as usize + 1)
             .max()
             .unwrap_or(0),
     );
-    let mut edges = HashMap::<[u32; 2], Vec<EdgeIncidence>>::new();
-    for face in faces {
-        for local in 0..3 {
-            let from = face.tri[local];
-            let to = face.tri[(local + 1) % 3];
+    let mut edges = BTreeMap::<[u32; 2], Vec<EdgeIncidence>>::new();
+    for f in faces {
+        for l in 0..3 {
+            let from = f.tri[l];
+            let to = f.tri[(l + 1) % 3];
             edges
                 .entry([from.min(to), from.max(to)])
                 .or_default()
                 .push(EdgeIncidence {
-                    face: face.id,
-                    local,
+                    face: f.id,
+                    local: l,
                     from,
                     to,
                 });
         }
     }
-    for incidences in edges.values_mut() {
-        incidences.sort_unstable_by_key(|edge| (edge.face, edge.local));
-        let mut pair = None;
-        'outer: for i in 0..incidences.len() {
-            for j in i + 1..incidences.len() {
-                if incidences[i].from == incidences[j].to && incidences[i].to == incidences[j].from
-                {
-                    pair = Some((incidences[i], incidences[j]));
-                    break 'outer;
+    for inc in edges.values_mut() {
+        inc.sort_unstable_by_key(|e| (e.face, e.local));
+        let mut opts = Vec::new();
+        for i in 0..inc.len() {
+            for j in i + 1..inc.len() {
+                if inc[i].from == inc[j].to && inc[i].to == inc[j].from {
+                    let a = faces
+                        .iter()
+                        .find(|f| f.id == inc[i].face)
+                        .ok_or(Fault::InvalidField)?;
+                    let b = faces
+                        .iter()
+                        .find(|f| f.id == inc[j].face)
+                        .ok_or(Fault::InvalidField)?;
+                    let na = face_normal(mesh, a.tri)?;
+                    let nb = face_normal(mesh, b.tri)?;
+                    let den = norm(na) * norm(nb);
+                    let score = if den == 0.0 {
+                        0.0
+                    } else {
+                        (na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2]).abs() / den
+                    };
+                    opts.push((score, inc[i], inc[j]));
                 }
             }
         }
-        if let Some((a, b)) = pair {
+        opts.sort_unstable_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.face.cmp(&b.1.face))
+                .then_with(|| a.1.local.cmp(&b.1.local))
+                .then_with(|| a.2.face.cmp(&b.2.face))
+                .then_with(|| a.2.local.cmp(&b.2.local))
+        });
+        let mut paired = HashSet::new();
+        for (_, a, b) in opts {
+            if paired.contains(&(a.face, a.local)) || paired.contains(&(b.face, b.local)) {
+                continue;
+            }
+            paired.insert((a.face, a.local));
+            paired.insert((b.face, b.local));
             let ac0 = a.face * 3 + a.local as u32;
             let ac1 = a.face * 3 + ((a.local + 1) % 3) as u32;
             let bc0 = b.face * 3 + b.local as u32;
             let bc1 = b.face * 3 + ((b.local + 1) % 3) as u32;
-            corner_union.join(ac0, bc1);
-            corner_union.join(ac1, bc0);
+            cu.join(ac0, bc1);
+            cu.join(ac1, bc0);
         }
     }
-    let mut by_key = HashMap::<(u32, u32), usize>::new();
-    let mut fan_outputs = HashMap::<u32, Vec<u32>>::new();
-    let mut corner_fans = HashMap::new();
-    for (corner, vertex) in corners {
-        let fan = corner_union.root_const(corner);
-        let key = (vertex, fan);
-        let index = *by_key.entry(key).or_insert_with(|| {
-            let outputs = fan_outputs.entry(vertex).or_default();
-            let index = outputs.len();
-            outputs.push(u32::MAX);
-            index
+    let mut by = BTreeMap::<(u32, u32), usize>::new();
+    let mut outputs = BTreeMap::<u32, Vec<u32>>::new();
+    let mut cf = HashMap::new();
+    for (c, v) in corners {
+        let fan = cu.root_const(c);
+        let idx = *by.entry((v, fan)).or_insert_with(|| {
+            let o = outputs.entry(v).or_default();
+            let i = o.len();
+            o.push(u32::MAX);
+            i
         });
-        corner_fans.insert(corner, (vertex, index));
+        cf.insert(c, (v, idx));
     }
-    Ok((corner_fans, fan_outputs))
+    Ok((cf, outputs))
 }
 
 fn build_mesh(
     mesh: &Mesh,
     faces: &[Face],
-    corner_overrides: &HashMap<u32, u32>,
     appended: &[u32],
     used: &HashSet<u32>,
 ) -> Result<Mesh, Fault> {
     let mut columns: MeshColumns = mesh.columns.clone();
     let mut source: MeshSource = (*mesh.source).clone();
-    for &parent in appended {
-        append_vertex(mesh, &mut columns, &mut source, parent)?;
+    for &p in appended {
+        append_vertex(mesh, &mut columns, &mut source, p)?;
     }
-    for face in faces {
-        for local in 0..3 {
-            let corner = face.id * 3 + local as u32;
-            if let Some(&value) = corner_overrides.get(&corner) {
-                columns.corner_vertices.set(corner as usize, value)?;
-            }
+    for f in faces {
+        for l in 0..3 {
+            columns
+                .corner_vertices
+                .set((f.id * 3 + l as u32) as usize, f.tri[l])?;
         }
     }
     let mut result = Mesh::new(columns).map_err(|_| Fault::InvalidField)?;
@@ -670,24 +823,20 @@ fn build_mesh(
     result.nodes = mesh.nodes.clone();
     result.normals_edited = mesh.normals_edited;
     result.marked = mesh.marked.clone();
-    let keep = faces.iter().map(|f| f.id).collect::<HashSet<_>>();
-    for face in mesh.faces().iter() {
-        if !keep.contains(&face) {
-            result.delete_face(face)?;
+    result.repair_marked = mesh.repair_marked.clone();
+    let keep: HashSet<u32> = faces.iter().map(|f| f.id).collect();
+    for f in 0..(mesh.columns.corner_vertices.len() / 3) as u32 {
+        if !keep.contains(&f) {
+            result.delete_face(f)?;
         }
     }
-    let total = result.columns.positions[0].len() as u32;
-    for vertex in 0..total {
-        if vertex < mesh.columns.positions[0].len() as u32
-            && mesh.vertices().is_active(vertex)?
-            && !used.contains(&vertex)
-        {
-            result.delete_vertex(vertex)?;
+    for v in 0..result.columns.positions[0].len() as u32 {
+        if !used.contains(&v) {
+            result.delete_vertex(v)?;
         }
     }
     Ok(result)
 }
-
 fn append_vertex(
     mesh: &Mesh,
     columns: &mut MeshColumns,
@@ -695,19 +844,18 @@ fn append_vertex(
     parent: u32,
 ) -> Result<(), Fault> {
     let position = mesh.position(parent)?;
-    for (column, value) in columns.positions.iter_mut().zip(position) {
-        column.extend_from_slice(&[value]);
+    for (c, v) in columns.positions.iter_mut().zip(position) {
+        c.extend_from_slice(&[v]);
     }
     if let Some(normals) = &mut columns.vertex_normals {
         let value = mesh.vertex_normal(parent)?.ok_or(Fault::InvalidField)?;
-        for (column, value) in normals.iter_mut().zip(value) {
-            column.extend_from_slice(&[value]);
+        for (c, v) in normals.iter_mut().zip(value) {
+            c.extend_from_slice(&[v]);
         }
     }
     if let Some(rgb) = &mut columns.vertex_rgb {
         let value = mesh.vertex_rgb(parent)?.ok_or(Fault::InvalidField)?;
-        let packed = u32::from_le_bytes([value[0], value[1], value[2], 0]);
-        rgb.extend_from_slice(&[packed]);
+        rgb.extend_from_slice(&[u32::from_le_bytes([value[0], value[1], value[2], 0])]);
     }
     let tx = &source.transform;
     if source.obj.is_some() || source.positions.is_some() {
@@ -724,13 +872,13 @@ fn append_vertex(
         if let Some(obj) = &mut source.obj {
             obj.append_position(xyz);
         }
-        if let Some(positions) = &mut source.positions {
+        if let Some(pos) = &mut source.positions {
             let stored = xyz.map(|x| x as f32);
             if !stored.iter().all(|v| v.is_finite()) {
                 return Err(Fault::InvalidField);
             }
-            for (column, value) in positions.iter_mut().zip(stored) {
-                column.extend_from_slice(&[value]);
+            for (c, v) in pos.iter_mut().zip(stored) {
+                c.extend_from_slice(&[v]);
             }
         }
     }
@@ -739,8 +887,8 @@ fn append_vertex(
         let value = tx
             .world_to_source_normal(value.map(f64::from))
             .map_err(|_| Fault::InvalidField)?;
-        for (column, value) in normals.iter_mut().zip(value.map(|v| v as f32)) {
-            column.extend_from_slice(&[value]);
+        for (c, v) in normals.iter_mut().zip(value.map(|v| v as f32)) {
+            c.extend_from_slice(&[v]);
         }
     }
     let _ = row_count(columns.positions[0].len()).map_err(|_| Fault::ResourceLimit)?;

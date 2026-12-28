@@ -19,7 +19,7 @@ fn mcp_json_and_pipe_repair_share_transaction_and_history() {
     )
     .unwrap();
     let request = format!(
-        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"session\":\"repair\",\"name\":\"eval\",\"arguments\":{{\"key\":\"load\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}}]}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"session\":\"repair\",\"name\":\"eval\",\"arguments\":{{\"key\":\"fix\",\"p\":\"m1@1 | mesh.repair()\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"session\":\"repair\",\"name\":\"inspect\",\"arguments\":{{\"topic\":\"mesh.repair\",\"id\":\"fix\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"session\":\"repair\",\"name\":\"tx\",\"arguments\":{{\"key\":\"undo\",\"action\":\"undo\",\"head\":\"t1\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"session\":\"repair\",\"name\":\"tx\",\"arguments\":{{\"key\":\"redo\",\"action\":\"redo\",\"head\":\"t2\"}}}}}}\n",
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"session\":\"repair\",\"name\":\"eval\",\"arguments\":{{\"key\":\"load\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}}]}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"session\":\"repair\",\"name\":\"eval\",\"arguments\":{{\"key\":\"bad\",\"p\":\"m1@1 | mesh.repair() | assert(\\\"faces\\\",\\\"==\\\",2)\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"session\":\"repair\",\"name\":\"eval\",\"arguments\":{{\"key\":\"fix\",\"p\":\"m1@1 | mesh.repair()\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"session\":\"repair\",\"name\":\"inspect\",\"arguments\":{{\"topic\":\"mesh.repair\",\"id\":\"fix\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"session\":\"repair\",\"name\":\"tx\",\"arguments\":{{\"key\":\"undo\",\"action\":\"undo\",\"head\":\"t1\"}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"session\":\"repair\",\"name\":\"tx\",\"arguments\":{{\"key\":\"redo\",\"action\":\"redo\",\"head\":\"t2\"}}}}}}\n",
         path.display()
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_energon-mcp"))
@@ -34,6 +34,7 @@ fn mcp_json_and_pipe_repair_share_transaction_and_history() {
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(text.matches("\"scene\":\"committed\"").count(), 3);
+    assert!(text.contains("\"scene\":\"rolled_back\""));
     assert!(text.contains("\"repairs\":"));
     assert!(text.contains("\"faces\":"));
 }

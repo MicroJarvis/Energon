@@ -136,7 +136,7 @@ fn explicit_marked_seam_blocks_coincident_weld() {
     );
     source.mark_seam(0).unwrap();
     let (repaired, report) = repair_mesh(&source, RepairOptions::default()).unwrap();
-    assert!(repaired.is_some());
+    assert!(repaired.is_none());
     assert!(
         report
             .welds
@@ -149,4 +149,203 @@ fn explicit_marked_seam_blocks_coincident_weld() {
             .iter()
             .any(|rejection| { rejection.reason.contains("Marked") })
     );
+}
+
+#[test]
+fn f1_degeneracy_is_axis_and_corner_order_invariant() {
+    let base = [[0., 0., 0.], [2., 2., 0.], [1., 1., 2_f32.powi(-40)]];
+    for axis in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        for corners in [
+            [0, 1, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [0, 2, 1],
+            [2, 1, 0],
+            [1, 0, 2],
+        ] {
+            let positions = base.map(|p| [p[axis[0]], p[axis[1]], p[axis[2]]]);
+            let source = mesh(&positions, &corners);
+            let (_, report) = repair_mesh(
+                &source,
+                RepairOptions {
+                    weld: false,
+                    weld_tolerance: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(report.removed_degenerate_faces, vec![0]);
+        }
+    }
+}
+
+#[test]
+fn old_tombstones_stay_deleted_on_a_second_repair() {
+    let source = mesh(
+        &[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 0.]],
+        &[0, 1, 2, 3, 2, 1],
+    );
+    let (first, first_report) = repair_mesh(&source, RepairOptions::default()).unwrap();
+    let first = first.unwrap();
+    assert!(first_report.changed);
+    assert_eq!(first.faces().iter().collect::<Vec<_>>(), vec![0]);
+    assert!(!first.faces().is_active(1).unwrap());
+    let (second, second_report) = repair_mesh(&first, RepairOptions::default()).unwrap();
+    assert!(second.is_none());
+    assert!(!second_report.changed);
+    assert_eq!(second_report.changed_count(), 0);
+    assert!(!first.faces().is_active(1).unwrap());
+}
+
+#[test]
+fn single_corner_attribute_barriers_are_checked_before_any_weld() {
+    let positions = [
+        [0., 0., 0.],
+        [1., 0., 0.],
+        [0., 1., 0.],
+        [1., 0., 0.],
+        [0., 0., 0.],
+        [1., -1., 0.],
+    ];
+    let mut source = Mesh::new(MeshColumns {
+        positions: std::array::from_fn(|axis| {
+            Column::from_slice(&positions.iter().map(|p| p[axis]).collect::<Vec<_>>())
+        }),
+        corner_vertices: Column::from_slice(&[0, 1, 2, 3, 4, 5]),
+        uv_sets: vec![[Column::filled(6, 0.), Column::filled(6, 0.)]],
+        ..MeshColumns::default()
+    })
+    .unwrap();
+    source.set_corner_uv(0, 3, [1., 1.]).unwrap();
+    let (repaired, report) = repair_mesh(&source, RepairOptions::default()).unwrap();
+    assert!(repaired.is_none());
+    assert!(report.welds.is_empty());
+    assert!(
+        report
+            .rejected_welds
+            .iter()
+            .any(|r| r.reason.contains("Uv"))
+    );
+}
+
+#[test]
+fn representative_distance_blocks_chain_welding() {
+    let e = 2_f32.powi(-20);
+    let source = mesh(
+        &[
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [e, 0., 0.],
+            [0., -1., 0.],
+            [2. * e, 0., 0.],
+            [-1., 0., 0.],
+        ],
+        &[0, 1, 2, 1, 3, 4, 4, 5, 6],
+    );
+    let (_, report) = repair_mesh(
+        &source,
+        RepairOptions {
+            weld: true,
+            weld_tolerance: Some(f64::from(e)),
+        },
+    )
+    .unwrap();
+    assert_eq!(report.welds.len(), 1);
+    assert!(
+        report
+            .rejected_welds
+            .iter()
+            .any(|r| r.reason.contains("representative_distance"))
+    );
+}
+
+#[test]
+fn dangerous_welds_preserve_openings_and_reject_pinches() {
+    let e = 2_f32.powi(-20);
+    let close = mesh(
+        &[
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [0., 0., 1.],
+            [0., 0., -e],
+        ],
+        &[0, 2, 1, 4, 1, 3, 4, 3, 2, 1, 2, 3],
+    );
+    let (close_out, close_report) = repair_mesh(&close, RepairOptions::default()).unwrap();
+    assert!(close_out.is_none());
+    assert!(close_report.welds.is_empty());
+
+    let pinch = mesh(
+        &[
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [e, 0., 0.],
+            [-1., 0., 0.],
+            [0., -1., 0.],
+        ],
+        &[0, 1, 2, 3, 4, 5],
+    );
+    let (pinch_out, pinch_report) = repair_mesh(&pinch, RepairOptions::default()).unwrap();
+    assert!(pinch_out.is_none());
+    assert!(pinch_report.welds.is_empty());
+}
+
+#[test]
+fn split_outputs_and_ids_are_deterministic() {
+    let source = mesh(
+        &[
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [0., -1., 0.],
+            [0., 0., 1.],
+        ],
+        &[0, 1, 2, 1, 0, 3, 0, 1, 4],
+    );
+    let mut expected = None;
+    for _ in 0..16 {
+        let (repaired, report) = repair_mesh(
+            &source,
+            RepairOptions {
+                weld: false,
+                weld_tolerance: None,
+            },
+        )
+        .unwrap();
+        let repaired = repaired.unwrap();
+        let value = (
+            repaired
+                .faces()
+                .iter()
+                .filter_map(|f| repaired.triangle(f).ok())
+                .collect::<Vec<_>>(),
+            report.vertices,
+        );
+        if let Some(expected) = &expected {
+            assert_eq!(expected, &value);
+        } else {
+            expected = Some(value);
+        }
+    }
+    let (first, _) = repair_mesh(
+        &source,
+        RepairOptions {
+            weld: false,
+            weld_tolerance: None,
+        },
+    )
+    .unwrap();
+    let first = first.unwrap();
+    let (second, second_report) = repair_mesh(&first, RepairOptions::default()).unwrap();
+    assert!(second.is_none());
+    assert!(!second_report.changed);
 }

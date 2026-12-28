@@ -864,6 +864,11 @@ impl Dispatcher {
                                 energon_domain::mesh_repair::RepairOptions::default(),
                             )
                         })?;
+                        let draft = editor.mesh()?;
+                        progress.mesh_counts = Some((
+                            draft.vertices().iter().count() as u64,
+                            draft.faces().iter().count() as u64,
+                        ));
                         progress.changed += report.changed_count() as u64;
                         repairs.push(step_number, report);
                         Ok(())

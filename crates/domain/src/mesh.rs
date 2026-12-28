@@ -55,6 +55,10 @@ pub struct Mesh {
     nodes: Option<Arc<MeshNodes>>,
     // Bit i protects the half-edge from corner i to (i + 1) % 3.
     marked: Option<Column<u32>>,
+    // Repair-derived fan boundaries. These are internal topology barriers and
+    // must not make an otherwise exportable mesh look like it has protected
+    // user metadata.
+    repair_marked: Option<Column<u32>>,
     // M0 OBJ can reuse normal IDs without transforming or hashing each row.
     pub(crate) normals_edited: bool,
 }
@@ -88,6 +92,7 @@ impl Asset for Mesh {
         .chain(&c.face_materials)
         .chain(&c.face_groups)
         .chain(&self.marked)
+        .chain(&self.repair_marked)
         {
             pages.extend(col.page_ids());
         }
@@ -173,6 +178,7 @@ impl Mesh {
             materials: None,
             nodes: None,
             marked: None,
+            repair_marked: None,
             normals_edited: false,
         })
     }
@@ -284,7 +290,7 @@ impl Mesh {
         }
         self.stamp.topology_changed();
         for (corner, &index) in self.columns.corner_vertices.chunks().flatten().enumerate() {
-            if index == vertex {
+            if index == vertex && self.faces.is_active(corner as u32 / 3)? {
                 self.faces.delete(corner as u32 / 3)?;
             }
         }

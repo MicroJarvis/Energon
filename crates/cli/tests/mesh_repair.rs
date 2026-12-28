@@ -36,15 +36,16 @@ fn json_and_pipe_repair_share_transaction_and_history() {
     )
     .unwrap();
     let input = format!(
-        "{{\"session\":\"repair\",\"tool\":\"eval\",\"args\":{{\"key\":\"load\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}}]}}}}\n{{\"session\":\"repair\",\"tool\":\"eval\",\"args\":{{\"key\":\"fix\",\"p\":\"m1@1 | mesh.repair()\"}}}}\n{{\"session\":\"repair\",\"tool\":\"inspect\",\"args\":{{\"topic\":\"mesh.repair\",\"id\":\"fix\"}}}}\n{{\"session\":\"repair\",\"tool\":\"tx\",\"args\":{{\"key\":\"undo\",\"action\":\"undo\",\"head\":\"t1\"}}}}\n{{\"session\":\"repair\",\"tool\":\"tx\",\"args\":{{\"key\":\"redo\",\"action\":\"redo\",\"head\":\"t2\"}}}}\n",
+        "{{\"session\":\"repair\",\"tool\":\"eval\",\"args\":{{\"key\":\"load\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}}]}}}}\n{{\"session\":\"repair\",\"tool\":\"eval\",\"args\":{{\"key\":\"bad\",\"p\":\"m1@1 | mesh.repair() | assert(\\\"faces\\\",\\\"==\\\",2)\"}}}}\n{{\"session\":\"repair\",\"tool\":\"eval\",\"args\":{{\"key\":\"fix\",\"p\":\"m1@1 | mesh.repair()\"}}}}\n{{\"session\":\"repair\",\"tool\":\"inspect\",\"args\":{{\"topic\":\"mesh.repair\",\"id\":\"fix\"}}}}\n{{\"session\":\"repair\",\"tool\":\"tx\",\"args\":{{\"key\":\"undo\",\"action\":\"undo\",\"head\":\"t1\"}}}}\n{{\"session\":\"repair\",\"tool\":\"tx\",\"args\":{{\"key\":\"redo\",\"action\":\"redo\",\"head\":\"t2\"}}}}\n",
         path.display()
     );
     let lines = run(&input);
     let _ = fs::remove_file(path);
     assert!(lines[0].contains("\"scene\":\"unchanged\""));
-    assert!(lines[1].contains("\"scene\":\"committed\""));
-    assert!(lines[1].contains("\"repairs\":"));
-    assert!(lines[2].contains("\"faces\":"));
-    assert!(lines[3].contains("\"scene\":\"committed\""));
+    assert!(lines[1].contains("\"scene\":\"rolled_back\""));
+    assert!(lines[2].contains("\"scene\":\"committed\""));
+    assert!(lines[2].contains("\"repairs\":"));
+    assert!(lines[3].contains("\"faces\":"));
     assert!(lines[4].contains("\"scene\":\"committed\""));
+    assert!(lines[5].contains("\"scene\":\"committed\""));
 }

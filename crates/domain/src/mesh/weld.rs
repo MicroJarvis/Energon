@@ -62,6 +62,21 @@ impl Mesh {
             != 0)
     }
 
+    pub(crate) fn mark_repair_seam(&mut self, corner: u32) -> Result<(), StorageError> {
+        let face = corner / 3;
+        self.faces.require_active(face)?;
+        let marks = self
+            .repair_marked
+            .get_or_insert_with(|| Column::filled(self.columns.corner_vertices.len() / 3, 0));
+        let old = marks.get(face as usize)?;
+        let new = old | (1 << (corner % 3));
+        if new != old {
+            marks.set(face as usize, new)?;
+            self.stamp.edit();
+        }
+        Ok(())
+    }
+
     // Compare source identity AND current values: equal numbers can belong
     // to different OBJ islands, and one shared vt/vn can split on edit.
     fn difference(&self, a: u32, b: u32) -> Result<Option<WeldBlock>, StorageError> {
@@ -100,12 +115,7 @@ impl Mesh {
             self.columns.positions[0].len()
         ];
         for face in self.faces.iter() {
-            let marks = self
-                .marked
-                .as_ref()
-                .map(|m| m.get(face as usize))
-                .transpose()?
-                .unwrap_or(0);
+            let marks = self.seam_bits(face)?;
             for (i, v) in self.triangle(face)?.into_iter().enumerate() {
                 let fan = &mut fans[v as usize];
                 let corner = face * 3 + i as u32;
@@ -122,6 +132,21 @@ impl Mesh {
             }
         }
         Ok(WeldIndex { mesh: self, fans })
+    }
+
+    fn seam_bits(&self, face: u32) -> Result<u32, StorageError> {
+        Ok(self
+            .marked
+            .as_ref()
+            .map(|m| m.get(face as usize))
+            .transpose()?
+            .unwrap_or(0)
+            | self
+                .repair_marked
+                .as_ref()
+                .map(|m| m.get(face as usize))
+                .transpose()?
+                .unwrap_or(0))
     }
 }
 
