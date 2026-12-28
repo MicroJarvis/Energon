@@ -19,9 +19,11 @@ import threading
 import time
 import zlib
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 
 sys.dont_write_bytecode = True
-BASE = 'ef29540731d7b8236b4149f73a2ae10e6e6fa4d1'
+BASE = '9606823b8afe1d6247d2963f247c61cb42e2652f'
 PY = [sys.executable, '-B']
 CARGO = ['--locked', '--offline']
 COLORS = [(128, 32, 8), (8, 32, 128)]
@@ -296,6 +298,10 @@ def validate_mesh(path, pictures, rgb, oracle=None):
     max_normal = 0.
     for face, other in zip(glb, obj, strict=True):
         total += 1
+        if not oracle and total > 299998:
+            layer, half = divmod(total-299999, 2)
+            require(tuple(point[:3] for point in face) == patch_vertices(layer)[half],
+                    'GLB/OBJ patch geometry')
         a, b, c = face
         counts[a[-1]] += 1
         if oracle:
@@ -477,6 +483,8 @@ def cli(label, path, calls, rejects=None):
         require(row['ok'] is True and 'code' not in row, row)
         args = call['args']
         if call['tool'] == 'output':
+            require(type(row['scene_rev']) is int and row['scene_rev'] == args['scene_rev'],
+                    'output scene_rev')
             M0.check_output(row)
             require(row['file'] == 'published' and row['at'] == args['at']
                     and row['path'] == args['q']['path'] and row['verify'] == args['q']['verify'], row)
@@ -493,31 +501,66 @@ def cli(label, path, calls, rejects=None):
     return rows
 
 
+def patch_vertices(layer):
+    # The missing quad is at (100, 100). The middle plate has reverse winding.
+    a, b, c, d = [(x/256, y/256, -layer/8) for x, y in
+                  [(100, 101), (100, 100), (101, 100), (101, 101)]]
+    if layer == 1:
+        a, c = c, a
+    return [(a, b, c), (a, c, d)]
+
+
+def source_vertex(layer, source):
+    # Invert m01's physical face layout before tombstones are compacted.
+    require(type(source) is int, 'M01 corner index')
+    face, corner = divmod(source, 3)
+    local = face - (0, 100000, 199998)[layer]
+    require(0 <= local < 99998, 'M01 corner layer')
+    cell, half = divmod(local, 2)
+    y, x = divmod(cell + (cell >= 25100), 250)
+    if layer == 1:
+        corner = (-corner) % 3
+    dx, dy = (((0, 0), (1, 0), (1, 1)), ((0, 0), (1, 1), (0, 1)))[half][corner]
+    return ((x+dx)/256, (y+dy)/256, -layer/8)
+
+
+def check_steps(tx, expected):
+    steps = tx['repairs']
+    require(type(tx['changed']) is int and len(steps) == len(expected)
+            and all(type(step['changed']) is int for step in steps)
+            and sum(step['changed'] for step in steps) == tx['changed'], 'M01 changed sum')
+    for i, (step, spec) in enumerate(zip(steps, expected, strict=True)):
+        # Compare JSON types too. In Python, False and 0.0 both equal 0.
+        fields = {k: v for k, v in step.items() if k != 'boundaries'}
+        require(json.dumps(fields, sort_keys=True) == json.dumps(spec, sort_keys=True)
+                and ('boundaries' in step) == (i == len(steps)-1), 'M01 repair step')
+
+
 def panel_checks(rows):
-    _, initial, first, fill, health, wall, distance, _ = rows
-    require(initial['faces'] == 300000 and initial['duplicate_faces'] == initial['degenerate_faces'] == 1,
-            initial)
-    repair, orientation, inventory = first['repairs']
-    require(repair['duplicates'] == repair['degenerate'] == repair['welds'] == 1
-            and repair['rejected_welds'] == repair['split_vertices'] == 0
-            and first['changed'] == 7 and orientation['changed'] == 4
-            and orientation['unrepaired'] == dict(non_orientable=0, insufficient_evidence=299994), first)
-    before = inventory['boundaries']
-    patches, = fill['repairs']
-    after = patches['boundaries']
-    require(len({v['id'] for v in before}) == len(before) == len(after) == 6
-            and patches['changed'] == fill['changed'] == 6, fill)
-    for a, b in zip(before, after):
+    _, initial, first, fill, health, wall, distance, output = rows
+    for row, rev in [(initial, 0), (health, 2), (wall, 2), (distance, 2), (output, 2)]:
+        require(type(row['scene_rev']) is int and row['scene_rev'] == rev, 'M01 scene_rev')
+    require(initial['src'] == 'm1@1' and initial['faces'] == 300000
+            and initial['duplicate_faces'] == initial['degenerate_faces'] == 1, initial)
+    check_steps(first, [
+        dict(step=2, changed=3, duplicates=1, degenerate=1, welds=1, rejected_welds=0, split_vertices=0),
+        dict(step=3, changed=4, unrepaired=dict(non_orientable=0, insufficient_evidence=299994)),
+        dict(step=4, changed=0)])
+    check_steps(fill, [dict(step=3, changed=6)])
+    before = first['repairs'][-1]['boundaries']
+    after = fill['repairs'][0]['boundaries']
+    require(len({v['id'] for v in before}) == len(before) == len(after) == 6, fill)
+    for i, (a, b) in enumerate(zip(before, after)):
         require(a['status'] == 'preserved' and all(a[k] == b[k] for k in ('id', 'bounds_bits', 'edges')),
                 (a, b))
-        if a['edges'] == 900:
-            require(a == b, b)
+        if i < 3:
+            require(a['edges'] == 900 and a == b, b)
         else:
-            require(a['edges'] == 4 and b['status'] == 'closed' and b['faces'][1]-b['faces'][0] == 2
-                    and len(b['corner_sources']) == 2
-                    and all(len(t) == 3 and all(0 <= v < 900000 for v in t)
-                            for t in b['corner_sources']), b)
-    require(sum(b['status'] == 'preserved' for b in after) == 3, after)
+            layer = i-3
+            start = 300000 + 2*layer
+            require(a['edges'] == 4 and b['status'] == 'closed' and b['faces'] == [start, start+2], b)
+            corners = [tuple(source_vertex(layer, v) for v in tri) for tri in b['corner_sources']]
+            require(corners == patch_vertices(layer), 'M01 corner geometry')
     M0.check_health(health, 'm1@3', 300004, 2700, 3, 3*250*200/256**2+1.5+math.sqrt(3)/2)
     require(health['self_intersections'] == dict(quality='measured', value=0)
             and health['self_intersection_pairs'] == [] and health['volume_m3']['reason'] == 'open', health)
@@ -534,7 +577,9 @@ def panel_checks(rows):
         require(v['samples'] == n and v['uncovered'] == 0 and s['p95_m'] == 0
                 and 0 <= s['rms_m'] <= s['max_m'] and
                 abs(s['max_m']-(0 if key == 'a_to_b' else 1/768)) < 1e-12, v)
-    return dict(boundaries=after, distance=d, wall=w, repair=first['repairs'][:2])
+    return dict(boundaries=after, distance=d, wall=w, repair=first['repairs'][:2],
+                steps=[[{k: v for k, v in step.items() if k != 'boundaries'} for step in tx['repairs']]
+                       for tx in (first, fill)], changed=[first['changed'], fill['changed']])
 
 
 def repair_plan(source, output):
@@ -543,6 +588,24 @@ def repair_plan(source, output):
                       ('mesh.fill_holes', 'list')),
             eval_plan('fill', ('on', 'm1', 2), ('select', 'vertex', 'x<0.5m'), ('mesh.fill_holes',)),
             inspect('mesh.health'), inspect('mesh.wall'), inspect('mesh.distance'), output]
+
+
+def check_ply(raw, points):
+    header, payload = raw.split(b'end_header\n', 1)
+    n = len(points)
+    require(header == (f'ply\nformat binary_little_endian 1.0\nelement vertex {n}\n'
+                       'property float x\nproperty float y\nproperty float z\nelement face 300004\n'
+                       'property list uchar int vertex_indices\n').encode()
+            and len(payload) == n*12+300004*13
+            and set(struct.iter_unpack('<fff', payload[:n*12])) == points, 'PLY position drift')
+    faces = struct.iter_unpack('<Biii', memoryview(payload)[n*12:])
+    for row, (arity, a, b, c) in enumerate(faces):
+        require(arity == 3 and 0 <= a < n and 0 <= b < n and 0 <= c < n, 'PLY face index')
+        if row >= 299998:
+            layer, half = divmod(row-299998, 2)
+            xyz = tuple(struct.unpack_from('<fff', payload, 12*i) for i in (a, b, c))
+            require(xyz == patch_vertices(layer)[half], 'PLY patch geometry')
+    return dict(vertices=n, max_drift=0, payload_sha=digest(payload))
 
 
 def ply_repair(blob):
@@ -556,13 +619,7 @@ def ply_repair(blob):
     output['args']['q']['path'] = 'out.ply'
     rows = cli('M01-ply', WORK, repair_plan(eval_plan('load', ('load', 'in.ply', 'mesh')), output))
     proof = panel_checks(rows)
-    header, payload = (WORK/'out.ply').read_bytes().split(b'end_header\n', 1)
-    points = set(struct.iter_unpack('<fff', pos))
-    n = len(points)
-    require(f'element vertex {n}\n'.encode() in header and b'element face 300004\n' in header
-            and len(payload) == n*12+300004*13
-            and set(struct.iter_unpack('<fff', payload[:n*12])) == points, 'PLY position drift')
-    proof.update(vertices=n, max_drift=0, payload_sha=digest(payload))
+    proof.update(check_ply((WORK/'out.ply').read_bytes(), set(struct.iter_unpack('<fff', pos))))
     return proof
 
 
@@ -599,7 +656,8 @@ def mesh_run(name, blob, pictures, rgb, oracle=None):
         result['controls'] = mesh_controls(path)
     else:
         result['ply'] = ply_repair(blob)
-        require(result['ply']['boundaries'] == result['M01-glb']['boundaries'], 'PLY rim provenance')
+        for key in ('boundaries', 'steps', 'changed'):
+            require(result['ply'][key] == result['M01-glb'][key], 'PLY repair '+key)
     return result
 
 
@@ -717,6 +775,162 @@ def rust_test(label, package, target, *filters, **env):
                    WORK, **env)
 
 
+SIDE = 768
+STAGES = ('original', 'pruned', 'decoded')
+PAIRS = (('prune', 0, 1), ('spz', 1, 2), ('total', 0, 2))
+
+
+def frame_scores(images):
+    # Peak-one linear RGB, full frame including mirrored borders. Share the
+    # first/second moments across the three pairs, keeping only 11 scanlines.
+    lut = [c/12.92 if c <= .04045 else ((c+.055)/1.055)**2.4
+           for c in (i/255 for i in range(256))]
+    weights = [math.exp(-.5*(i/1.5)**2) for i in range(-5, 6)]
+    norm = sum(weights)
+    w0, w1, w2, w3, w4, w5 = [w/norm for w in weights[:6]]
+
+    def blur(lines):
+        # Each pair of taps has the same weight.
+        return [w0*(a+k) + w1*(b+j) + w2*(c+i) + w3*(d+h) + w4*(e+g) + w5*f
+                for a, b, c, d, e, f, g, h, i, j, k in zip(*lines)]
+
+    def horizontal(row):
+        padded = row[5:0:-1] + row + row[-2:-7:-1]
+        return blur([padded[i:i+SIDE] for i in range(11)])
+
+    def mirror(y):
+        return min(abs(y), 2*(SIDE-1)-y)
+
+    sse, scores = [0.]*3, [0.]*3
+    for channel in range(3):
+        @lru_cache(maxsize=11)
+        def scan(y):
+            start = y*SIDE*4+channel
+            rgb = [[lut[v] for v in im[start:start+SIDE*4:4]] for im in images]
+            products = [[v*v for v in row] for row in rgb]
+            products.extend([a*b for a, b in zip(rgb[i], rgb[j])] for _, i, j in PAIRS)
+            return [horizontal(row) for row in rgb+products]
+
+        for y in range(SIDE):
+            rows = [scan(mirror(t)) for t in range(y-5, y+6)]
+            planes = [blur(lines) for lines in zip(*rows)]
+            for k, (_, i, j) in enumerate(PAIRS):
+                total = scores[k]
+                for a, b, aa, bb, ab in zip(planes[i], planes[j], planes[i+3],
+                                            planes[j+3], planes[k+6]):
+                    lum = (2*a*b+.0001)/(a*a+b*b+.0001)
+                    contrast = (2*(ab-a*b)+.0009)/((aa-a*a)+(bb-b*b)+.0009)
+                    total += lum*contrast
+                scores[k] = total
+        scan.cache_clear()
+        for k, (_, i, j) in enumerate(PAIRS):
+            error = sse[k]
+            for a, b in zip(images[i][channel::4], images[j][channel::4]):
+                delta = lut[a]-lut[b]
+                error += delta*delta
+            sse[k] = error
+    result = {}
+    n = 3*SIDE*SIDE
+    for k, (name, _, _) in enumerate(PAIRS):
+        result[name+'_psnr'] = -10*math.log10(sse[k]/n) if sse[k] else math.inf
+        result[name+'_ssim'] = min(1., max(-1., scores[k]/n))
+    return result
+
+
+def read_view(job):
+    path, view_id = job
+    images = [(path/f'{view_id}-{stage}.rgba').read_bytes() for stage in STAGES]
+    require(all(len(im) == SIDE*SIDE*4 for im in images), 'GPU frame size')
+    return frame_scores(images), [digest(im) for im in images]
+
+
+def check_scores(view, measured):
+    errors = {}
+    for group, _, _ in PAIRS:
+        for metric, floor, tolerance in [('psnr', 32, 1e-10), ('ssim', .97, 1e-12)]:
+            key = group+'_'+metric
+            actual, reported = measured[key], float(view[key])
+            require(math.isfinite(actual) and actual >= floor, f"{view['view']} {key} pixels")
+            require(math.isfinite(reported) and reported >= floor
+                    and (metric != 'ssim' or reported <= 1), f"{view['view']} {key} CSV")
+            errors[key] = abs(actual-reported)
+            require(errors[key] <= tolerance, f"{view['view']} {key} mismatch")
+    return errors
+
+
+def verify_frames(path, views, frames):
+    start = time.monotonic()
+    independent, errors = [], []
+    jobs = [(path, v['view']) for v in views]
+    with ProcessPoolExecutor(max_workers=min(6, os.cpu_count() or 1)) as pool:
+        for view, (scores, hashes) in zip(views, pool.map(read_view, jobs), strict=True):
+            errors.append(check_scores(view, scores))
+            independent.append(dict(view=view['view'], **scores))
+            for stage, sha in zip(STAGES, hashes, strict=True):
+                frames[view['view']+'-'+stage]['rgba'] = sha
+    # Scores exclude alpha and are subject to rounding. Bind every byte too:
+    # SHA-256 over the sorted frame names' binary digests on the reference Mac.
+    fingerprint = digest(b''.join(bytes.fromhex(frames[key]['rgba']) for key in sorted(frames)))
+    require(fingerprint == 'd732ad12bed8c1f0196c42f7fea23b41b6524afc5e8566c120fc5df1bd7a2571',
+            'G04 frame fingerprint')
+    worst = {m: max(v for row in errors for k, v in row.items() if k.endswith('_'+m))
+             for m in ('psnr', 'ssim')}
+    return dict(views=independent, max_abs_error=worst, fingerprint=fingerprint,
+                seconds=time.monotonic()-start)
+
+
+def inject_fault(case, out, work, repo):
+    # Only touch private copies. An unguarded validator exception must reach
+    # the subprocess exit, exactly as it would in a normal replay.
+    out, work = Path(out), Path(work)
+    if case == 'black':
+        view = next(v for v in csv.DictReader((out/'views.csv').read_text().splitlines())
+                    if v['view'] == 'nz')
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            for stage in STAGES:
+                name = f'nz-{stage}.rgba'
+                shutil.copyfile(work/'g04'/name, Path(tmp)/name)
+            (Path(tmp)/'nz-decoded.rgba').write_bytes(bytes([0, 0, 0, 255])*SIDE**2)
+            scores, _ = read_view((Path(tmp), 'nz'))
+            print(scores, flush=True)
+            check_scores(view, scores)
+    elif case == 'index':
+        raw = bytearray((work/'out.ply').read_bytes())
+        start = raw.index(b'end_header\n') + len(b'end_header\n')
+        n = 151357
+        points = set(struct.iter_unpack('<fff', raw[start:start+12*n]))
+        check_ply(raw, points)
+        struct.pack_into('<i', raw, start+12*n+1, n)
+        check_ply(raw, points)
+    else:
+        global M0
+        M0 = module(Path(repo)/'benchmarks/m0/replay_m0_h2.py')
+        rows = [json.loads(line) for line in (out/'M01-ply.log').read_text().splitlines()]
+        panel_checks(rows)
+        if case == 'count':
+            rows[2]['repairs'][0]['changed'] = 0
+        elif case == 'scene':
+            rows[-1]['scene_rev'] = 99
+        elif case == 'source':
+            rows[3]['repairs'][0]['boundaries'][3]['corner_sources'][0][0] = 0
+        panel_checks(rows)
+
+
+def delivery_controls():
+    faults = dict(count='M01 changed sum', scene='M01 scene_rev', source='M01 corner geometry',
+                  index='PLY face index', black='nz spz_psnr pixels')
+    exits = {}
+    for case, message in faults.items():
+        cmd = [*PY, '-c', 'import runpy,sys; runpy.run_path(sys.argv[1])["inject_fault"](*sys.argv[2:])',
+               Path(__file__).resolve(), case, OUT, WORK, ROOT]
+        proc = subprocess.run(cmd, cwd=WORK, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        (OUT/f'fault-{case}.log').write_text(proc.stdout)
+        require(proc.returncode == 1 and proc.stdout.rstrip().endswith('ValueError: '+message),
+                (case, proc.returncode, proc.stdout))
+        exits[case] = dict(exit=proc.returncode, error=message)
+    return exits
+
+
 def gpu():
     path = WORK/'g04'
     log = rust_test('G04', 'energon-gpu', 'pruning', ENERGON_L5='1', ENERGON_L2_EVIDENCE_DIR=str(path))
@@ -745,26 +959,22 @@ def gpu():
                                                 for _, p, s in audit), audit)
     views = list(csv.DictReader((path/'views.csv').read_text().splitlines()))
     require([v['view'] for v in views] == ids, views)
-    for v in views:
-        require(v['backend'] == 'Metal', v)
-        for group in ['prune', 'spz', 'total']:
-            p, s = float(v[group+'_psnr']), float(v[group+'_ssim'])
-            require(math.isfinite(p) and p >= 32 and .97 <= s <= 1, v)
+    require(all(v['backend'] == 'Metal' for v in views), 'G04 backend')
     frames = {}
     for view_id, stage, count, refs, upload in re.findall(r'frame (\w+) (\w+) (\d+) (\d+) (\d+)', log):
         count, refs, upload = map(int, (count, refs, upload))
-        image = (path/f'{view_id}-{stage}.rgba').read_bytes()
-        require(len(image) == 768*768*4 and count == (1000000 if stage == 'original' else 800000)
+        require(view_id+'-'+stage not in frames and count == (1000000 if stage == 'original' else 800000)
                 and upload == count*64+80+4*(48*48+1+refs), 'GPU frame')
         # Gaussian compute project: input + ellipse + bounds + staging + uniform.
         # Blend: ellipses + indices + output + staging + uniform, excluding driver caches.
         buffers = max(count*(64+48+16+16)+80, 48*count+upload-count*64+2*768*768*12)
-        frames[view_id+'-'+stage] = dict(upload=upload, buffers=buffers, refs=refs, rgba=digest(image))
-    require(set(frames) == {i+'-'+s for i in ids for s in ('original', 'pruned', 'decoded')}, 'frames')
+        frames[view_id+'-'+stage] = dict(upload=upload, buffers=buffers, refs=refs)
+    require(set(frames) == {i+'-'+s for i in ids for s in STAGES}, 'frames')
+    independent = verify_frames(path, views, frames)
     codec = spz(path)
     size = src.stat().st_size
     require(codec['bytes']*10 <= size*3 and codec['rows'] <= 800000, codec)
-    return dict(views=views, batches=batches, rotated=audit, frames=frames,
+    return dict(views=views, independent=independent, batches=batches, rotated=audit, frames=frames,
                 seconds=number(log, 'prune elapsed '), codec=codec, ply_bytes=size,
                 source_sha=digest(src.read_bytes()), ratio=codec['bytes']/size)
 
@@ -929,6 +1139,7 @@ def run(corpus, generate):
     one = m01(pictures)
     require(digest(one) == 'dc4533dd40b5927d375ead06bee463df58b436fd8bacc522153470f35ed74d26', 'M01 fixture')
     report['M01'] = mesh_run('M01', one, pictures, rgb)
+    report['delivery_controls'] = delivery_controls()
     two = m02(generator)
     require(digest(two) == '8c91bea650ff3c13c44d69694ad83a54907f7974f821a2bdce9e253a4f1ff1c8', 'M02 fixture')
     (WORK/'qem.glb').write_bytes(two)
