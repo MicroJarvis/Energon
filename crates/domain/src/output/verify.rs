@@ -8,8 +8,8 @@ use crate::{
     gaussian_ply::GaussianImport,
     mesh::frame::{affine_difference, length},
     parse_ply_header, read_gaussian_ply_bytes, read_mesh_obj_bytes, read_mesh_ply_bytes,
-    read_spz_bytes, read_spz_header, write_gaussian_ply_document_bytes, write_mesh_obj_bytes,
-    write_mesh_ply_bytes, write_spz_bytes,
+    spz::decode_spz,
+    write_gaussian_ply_document_bytes, write_mesh_obj_bytes, write_mesh_ply_bytes, write_spz_bytes,
 };
 use energon_core::{Handle, transaction::Root};
 use std::collections::HashMap;
@@ -109,8 +109,7 @@ impl<'a> Manifest<'a> {
                 check_gaussians(g, &doc.gaussians, import.diagonal_m)?;
             }
             Expected::GaussianSpz(g) => {
-                let live = read_spz_bytes(actual).map_err(|_| Mismatch("SPZ"))?;
-                let header = read_spz_header(actual).map_err(|_| Mismatch("SPZ header"))?;
+                let (header, live) = decode_spz(actual).map_err(|_| Mismatch("SPZ"))?;
                 if live.sh_degree() != g.sh_degree() || live.active_count() != g.active_count() {
                     return Err(Mismatch("SPZ layout"));
                 }

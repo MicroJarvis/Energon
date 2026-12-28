@@ -6,6 +6,7 @@ mod json;
 mod mesh_clip;
 mod mesh_health;
 mod soft_clip;
+mod spz;
 
 use json::{Reader, Value};
 use std::{

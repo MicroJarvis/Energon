@@ -414,7 +414,7 @@ impl Dispatcher {
         match topic {
             "core" => self.core_json(),
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
-            "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1 or gs-v1"}},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
+            "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1 or gs-spz-v1"}},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
             "errors" => r#"{"ok":true,"topic":"errors","codes":["bad_args","unsupported","non_atomic","stale_rev","stale_selection","stale_view","empty_selection","assert_failed","undefined_metric","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","roundtrip_mismatch","history_conflict"]}"#.into(),
             _ => format!("{{\"ok\":true,\"topic\":{:?},\"commands\":{}}}", topic, command_names(topic)),
@@ -998,13 +998,16 @@ impl Dispatcher {
                 if path.extension().and_then(|ext| ext.to_str()) == Some("spz") {
                     let gaussians = energon_domain::read_spz_path(path).map_err(|e| match e {
                         energon_domain::SpzError::Io(_) => "io_failed",
+                        energon_domain::SpzError::UnsupportedVersion { .. } => "unsupported",
+                        energon_domain::SpzError::ExcessiveCount { .. } => "resource_limit",
                         _ => "bad_args",
                     })?;
                     scene
                         .insert(Object::Gaussians(gaussians))
                         .map_err(|_| "resource_limit")?
                 } else {
-                    let mut options = GaussianPlyImportOptions::default();
+                    let mut options = GaussianPlyImportOptions::default()
+                        .with_sh_policy(energon_domain::PlyShPolicy::CompleteSh0ToSh3);
                     if world {
                         options =
                             options.with_frame(energon_domain::FrameMetadata::canonical_world());
