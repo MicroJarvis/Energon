@@ -103,11 +103,6 @@ impl Mesh {
         Ok(())
     }
 
-    pub(crate) fn set_nodes_from_glb(&mut self, nodes: MeshNodes) {
-        self.nodes = Some(Arc::new(nodes));
-        self.stamp.edit();
-    }
-
     pub fn nodes(&self) -> Option<&MeshNodes> {
         self.nodes.as_deref()
     }
@@ -150,6 +145,7 @@ impl Mesh {
             return Err(Fault::InvalidField);
         }
         self.columns.face_materials = Some(ids);
+        self.glb_resources = None;
         self.materials = Some(Arc::new(library));
         self.stamp.edit();
         Ok(())
@@ -159,8 +155,9 @@ impl Mesh {
         self.materials.as_deref()
     }
 
+    /// Embedded image payloads in glTF image index order.
     pub fn texture_bytes(&self) -> Option<&[Vec<u8>]> {
-        self.texture_bytes.as_deref().map(Vec::as_slice)
+        self.glb_resources.as_ref().map(|r| r.images.as_slice())
     }
 
     pub fn face_material(&self, face: u32) -> Result<Option<u32>, StorageError> {

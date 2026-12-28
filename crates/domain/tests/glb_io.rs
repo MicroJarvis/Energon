@@ -36,7 +36,6 @@ fn glb_roundtrip_preserves_corner_uv_and_material_partition() {
     )
     .unwrap();
     let bytes = write_mesh_glb_bytes(&mesh).unwrap();
-    std::fs::write("/private/tmp/energon-glb-cli.glb", &bytes).unwrap();
     let copy = read_mesh_glb_bytes(&bytes).unwrap();
     assert_eq!(copy.faces().iter().count(), 2);
     assert_eq!(copy.corner_uv(0, 4).unwrap(), [1.0, 1.0]);
@@ -67,7 +66,7 @@ fn glb_roundtrip_preserves_corner_uv_and_material_partition() {
 }
 
 #[test]
-fn glb_rejects_truncated_header_and_non_triangle_mode() {
+fn glb_rejects_truncated_header_and_empty_export() {
     assert!(read_mesh_glb_bytes(&[0, 1, 2]).is_err());
     let mut mesh = Mesh::new(MeshColumns {
         positions: std::array::from_fn(|_| Column::from_slice(&[0.0, 1.0, 0.0])),
@@ -77,5 +76,95 @@ fn glb_rejects_truncated_header_and_non_triangle_mode() {
     .unwrap();
     let bytes = write_mesh_glb_bytes(&mesh).unwrap();
     mesh.delete_face(0).unwrap();
+    assert!(write_mesh_glb_bytes(&mesh).is_err());
     assert!(read_mesh_glb_bytes(&bytes).is_ok());
+}
+
+#[path = "support/glb.rs"]
+mod samples;
+
+#[test]
+fn interleaved_attributes_and_shared_references_survive_edits() {
+    let mut mesh = read_mesh_glb_bytes(&samples::fixture("", "")).unwrap();
+    assert_eq!(mesh.vertices().iter().count(), 3);
+    assert_eq!(mesh.nodes().unwrap().nodes[2].parent, Some(1));
+    let lib = mesh.materials().unwrap();
+    assert_eq!(lib.materials[0].name.as_deref(), Some("材质🎨"));
+    assert_eq!(lib.textures.len(), 3);
+    assert_eq!(
+        lib.materials
+            .iter()
+            .map(|m| m.base_color.unwrap().texture)
+            .collect::<Vec<_>>(),
+        [1, 0, 1]
+    );
+    assert_eq!(mesh.texture_bytes().unwrap(), [samples::PNG, samples::JPEG]);
+    let world = |m: &Mesh, i| {
+        let p = m.position(m.corner_vertex(i).unwrap()).unwrap();
+        let shift = m.source_transform().origin_shift();
+        std::array::from_fn::<_, 3, _>(|j| shift[j] + f64::from(p[j]))
+    };
+    for (i, p) in [[4., 22., 42.], [4., 24., 42.], [1., 22., 42.]]
+        .iter()
+        .enumerate()
+    {
+        for (a, b) in world(&mesh, i as u32).iter().zip(p) {
+            assert!((a - b).abs() < 1e-6)
+        }
+    }
+    assert_eq!(mesh.corner_uv(0, 0).unwrap(), [0., 1.]);
+    assert_eq!(mesh.corner_uv(0, 3).unwrap(), [1., 0.]);
+    assert_eq!(mesh.corner_normal(0).unwrap().unwrap(), [0., 0., 1.]);
+    assert!((mesh.corner_normal(3).unwrap().unwrap()[1] - 1.).abs() < 1e-6);
+    mesh.set_corner_uv(0, 0, [0.25, 0.75]).unwrap();
+    mesh.set_corner_normal(0, [1., 0., 0.]).unwrap();
+    mesh.set_face_material(2, Some(2)).unwrap();
+    mesh.set_position(0, [1., 0., 0.]).unwrap();
+    let copy = read_mesh_glb_bytes(&write_mesh_glb_bytes(&mesh).unwrap()).unwrap();
+    assert_eq!(copy.nodes(), mesh.nodes());
+    assert_eq!(copy.materials(), mesh.materials());
+    assert_eq!(copy.texture_bytes(), mesh.texture_bytes());
+    for i in 0..9 {
+        assert_eq!(copy.face_material(i / 3), mesh.face_material(i / 3));
+        assert_eq!(copy.corner_uv(0, i), mesh.corner_uv(0, i));
+        for (a, b) in world(&copy, i).into_iter().zip(world(&mesh, i)) {
+            assert!((a - b).abs() < 1e-6)
+        }
+        for (a, b) in copy
+            .corner_normal(i)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .zip(mesh.corner_normal(i).unwrap().unwrap())
+        {
+            assert!((a - b).abs() < 1e-6)
+        }
+    }
+}
+#[test]
+fn reflected_node_swaps_whole_corners_once() {
+    let input = samples::fixture("[2,3,4]", "[-2,3,4]");
+    let mesh = read_mesh_glb_bytes(&input).unwrap();
+    assert_eq!(mesh.triangle(0).unwrap(), [0, 2, 1]);
+    let copy = read_mesh_glb_bytes(&write_mesh_glb_bytes(&mesh).unwrap()).unwrap();
+    for i in 0..9 {
+        assert_eq!(mesh.corner_uv(0, i), copy.corner_uv(0, i));
+        assert_eq!(
+            mesh.position(mesh.corner_vertex(i).unwrap()),
+            copy.position(copy.corner_vertex(i).unwrap())
+        );
+    }
+}
+#[test]
+fn invalid_profiles_and_corrupt_references_are_rejected() {
+    for (i, (expected, bytes)) in samples::invalid().into_iter().enumerate() {
+        let err = read_mesh_glb_bytes(&bytes)
+            .err()
+            .unwrap_or_else(|| panic!("accepted case {i}"));
+        assert_eq!(
+            matches!(err, energon_domain::GlbIoError::Unsupported(_)),
+            expected == "unsupported",
+            "case {i} {err}"
+        );
+    }
 }

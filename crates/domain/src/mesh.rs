@@ -51,8 +51,8 @@ pub struct Mesh {
     vertices: ActiveRows,
     faces: ActiveRows,
     materials: Option<Arc<MaterialLibrary>>,
-    /// Embedded image payloads aligned with `materials.textures`, when loaded from GLB.
-    pub(crate) texture_bytes: Option<Arc<Vec<Vec<u8>>>>,
+    /// Immutable GLB image and sampling tables, invalidated on rebinding.
+    pub(crate) glb_resources: Option<Arc<crate::glb::Resources>>,
     nodes: Option<Arc<MeshNodes>>,
     // Bit i protects the half-edge from corner i to (i + 1) % 3.
     marked: Option<Column<u32>>,
@@ -172,7 +172,7 @@ impl Mesh {
             vertices: ActiveRows::new(vertex_count),
             faces: ActiveRows::new(faces as u32),
             materials: None,
-            texture_bytes: None,
+            glb_resources: None,
             nodes: None,
             marked: None,
             normals_edited: false,
