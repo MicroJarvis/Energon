@@ -16,14 +16,28 @@ fn fault(e: ContractError) -> Code {
     }
 }
 
-pub(super) fn identity(mesh: &Mesh, baseline: Option<&Mesh>) -> Check<Evidence> {
-    let Some(a) = baseline else {
-        return Ok(Evidence::Unchecked);
-    };
-    Ok(match sampling::identical_surface(a, mesh).map_err(fault)? {
-        Some(true) => Evidence::Exact(Reading::Metres(0.)),
-        Some(false) => Evidence::Unchecked,
-        None => Evidence::Undefined,
+// The second field identifies the certificate, or why one is unavailable.
+pub(super) fn deviation(mesh: &Mesh, baseline: Option<&Mesh>) -> Check<(Evidence, &'static str)> {
+    use sampling::deviation::{self, Deviation};
+    Ok(match deviation::bounds(baseline, mesh).map_err(fault)? {
+        Deviation::MissingBaseline => (Evidence::Unchecked, "missing_baseline"),
+        Deviation::Bounded {
+            lower_m,
+            upper_m,
+            corresponding_faces,
+        } => (
+            Evidence::Bounded {
+                lower: Reading::Metres(lower_m),
+                upper: Reading::Metres(upper_m),
+            },
+            if corresponding_faces {
+                "axis_extrema_barycentric_l1_v1"
+            } else {
+                "axis_extrema_cross_box_l1_v1"
+            },
+        ),
+        Deviation::Undefined => (Evidence::Undefined, "empty_or_degenerate"),
+        Deviation::Overflow => (Evidence::Unchecked, "bound_overflow"),
     })
 }
 
@@ -46,7 +60,7 @@ pub(super) fn guard(
             }
         }
         "hausdorff_max" => {
-            let a = baseline.ok_or(Code::Indeterminate)?;
+            let a = baseline.ok_or(Code::Unsupported)?;
             if sampling::distance(a, mesh)
                 .map_err(fault)?
                 .symmetric
@@ -58,10 +72,7 @@ pub(super) fn guard(
                 Evidence::Sampled
             }
         }
-        "deviation_max" => match identity(mesh, baseline)? {
-            Evidence::Unchecked => return Err(Code::Indeterminate),
-            proof => proof,
-        },
+        "deviation_max" => deviation(mesh, baseline)?.0,
         _ => return Err(Code::Unsupported),
     };
     evidence.satisfies(cmp, Reading::Metres(m))

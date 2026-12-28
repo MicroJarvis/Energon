@@ -308,3 +308,39 @@ fn changed_connectivity_and_ambiguous_exit_are_not_identity_or_thickness() -> Te
     assert_eq!((r.ambiguous, r.minimum), (24, None));
     Ok(())
 }
+
+#[test]
+fn deviation_certificates_use_only_live_triangles_and_check_connectivity() -> Test {
+    use energon_domain::mesh_diagnostics::sampling::deviation::{Deviation, bounds};
+    let p = [
+        [0., 0., 0.],
+        [2., 0., 0.],
+        [2., 2., 2.],
+        [0., 2., 0.],
+        [0., 0., 3.],
+    ];
+    let ac = mesh(&p, &[[0, 1, 2], [0, 2, 3]])?;
+    let bd = mesh(&p, &[[0, 1, 3], [1, 2, 3]])?;
+    let cert = |lower_m, upper_m, corresponding_faces| Deviation::Bounded {
+        lower_m,
+        upper_m,
+        corresponding_faces,
+    };
+    // (1,1,1) on AC is at least 1/sqrt(3) from either plane of BD.
+    for (a, b) in [(&ac, &bd), (&bd, &ac)] {
+        assert_eq!(ok(bounds(Some(a), b))?, cert(0., 6., false));
+    }
+    let mut moved = mesh(&p, &[[0, 4, 2], [2, 3, 0], [1, 2, 0]])?;
+    ok(moved.delete_face(0))?;
+    ok(moved.set_position(4, [100., 100., 100.]))?;
+    assert_eq!(ok(bounds(Some(&ac), &moved))?, cert(0., 0., true));
+    ok(moved.set_position(2, [3., 4., 2.]))?;
+    assert_eq!(ok(bounds(Some(&ac), &moved))?, cert(2., 3., true));
+    ok(moved.delete_face(1))?;
+    assert_eq!(ok(bounds(Some(&ac), &moved))?, cert(2., 9., false));
+    ok(moved.delete_face(2))?;
+    assert_eq!(ok(bounds(Some(&ac), &moved))?, Deviation::Undefined);
+    let partial = mesh(&p, &[[0, 1, 2], [0, 0, 3]])?;
+    assert_eq!(ok(bounds(Some(&partial), &ac))?, Deviation::Undefined);
+    Ok(())
+}

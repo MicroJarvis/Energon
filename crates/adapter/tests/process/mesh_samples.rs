@@ -43,12 +43,22 @@ fn samples_cannot_authorize_plate_edits_or_reuse_old_receipts() {
         for (key, args) in [
             ("wall", r#""wall_min_m",">=","1mm""#),
             ("distance", r#""hausdorff_max","<=","20m""#),
-            ("legacy", r#""deviation_max","<=","20m""#),
         ] {
             let ops = [on.clone(), edit.clone(), ("assert", args.into())];
             reject(c.eval(key, &ops, SAVE), "indeterminate", 3, "rolled_back");
             reject(c.receipt(key), "indeterminate", 3, "rolled_back");
         }
+        // Only the independent global proof can decide this translation.
+        reject(
+            c.eval(
+                "legacy",
+                &[on.clone(), edit.clone(), identity.clone()],
+                SAVE,
+            ),
+            "assert_failed",
+            3,
+            "rolled_back",
+        );
         let when = (
             "when",
             r#""wall_min_m",">=",0,[{"op":"move_x","args":[2]}]"#.into(),
@@ -90,7 +100,12 @@ fn samples_cannot_authorize_plate_edits_or_reuse_old_receipts() {
         assert_eq!(c.transcript[start..start + 2], c.transcript[end - 2..]);
         let r = c.eval(
             "positive",
-            &[on, edit, ("assert", r#""faces","==",12"#.into())],
+            &[
+                on,
+                edit,
+                ("assert", r#""faces","==",12"#.into()),
+                ("assert", r#""deviation_max","<=","20m""#.into()),
+            ],
             "",
         );
         assert_eq!(at(r, "tx"), Some(&parse(r#""t1""#)));
@@ -124,10 +139,13 @@ fn spike_favorable_samples_fail_and_preserve_redo() {
         c.call("tx", r#"{"key":"back","action":"undo","head":"t1"}"#);
         let before = c.transcript.len();
         c.call("inspect", "{}");
-        for name in ["deviation_max", "hausdorff_max"] {
+        for (name, code) in [
+            ("deviation_max", "assert_failed"),
+            ("hausdorff_max", "indeterminate"),
+        ] {
             let mut ops = edit(3).to_vec();
             ops.push(("assert", format!(r#""{name}","<=","1.5m""#)));
-            reject(c.eval(name, &ops, SAVE), "indeterminate", 4, "rolled_back");
+            reject(c.eval(name, &ops, SAVE), code, 4, "rolled_back");
         }
         c.call("inspect", "{}");
         assert_eq!(c.transcript[before], c.transcript[c.transcript.len() - 1]);
@@ -215,6 +233,200 @@ fn uncovered_surfaces_fail_before_publication() {
         assert_eq!(at(wall, "value.minimum"), Some(&Value::Null));
         assert_eq!(at(wall, "src"), Some(&parse(r#""m1@1""#)));
         assert!(!c.dir.join("old.obj").exists());
+        c.finish()
+    });
+}
+
+const HEALTH: &str = r#"{"topic":"mesh.health","id":"m1"}"#;
+
+#[test]
+fn closed_dent_full_hits_miss_a_real_subthreshold_wall() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        let dent = PLATE
+            .replace("f 1 3 2", "v 3 3 0.125\nf 1 3 2")
+            .replace("f 5 6 7\nf 5 7 8", "f 5 6 9\nf 6 7 9\nf 7 8 9\nf 8 5 9");
+        assert!(fs::write(c.dir.join("dent.obj"), dent).is_ok());
+        c.eval("load", &[("load", r#""dent.obj","mesh""#.into())], "");
+        let h = c.call("inspect", HEALTH);
+        for key in [
+            "boundary_edges",
+            "inconsistent_winding_edges",
+            "degenerate_faces",
+            "non_manifold_vertices",
+            "non_manifold_edges",
+            "self_intersections.value",
+        ] {
+            assert_eq!(at(h, key), Some(&parse("0")));
+        }
+        let before = c.transcript.len();
+        let w = c.call("inspect", WALL);
+        assert_eq!(at(w, "quality"), Some(&parse(r#""sampled""#)));
+        assert_eq!(at(w, "bounds"), Some(&Value::Null));
+        for key in ["value.live", "value.rays", "value.hits"] {
+            assert_eq!(at(w, key), Some(&parse("14")));
+        }
+        assert_eq!(at(w, "value.direction"), Some(&parse("[0.0,0.0,1.0]")));
+        assert_eq!(
+            at(w, "value.minimum.source_m"),
+            Some(&parse("[2.0,4.0,0.0]"))
+        );
+        // h=1/8 + (7/24) max(|x-3|,|y-3|). At (13/4,25/8) the
+        // vertical segment INSIDE faces 0 and 3 has length 19/96.
+        let h = |x: f64, y: f64| 0.125 + (7. / 24.) * (x - 3.).abs().max((y - 3.).abs());
+        assert!(h(3.25, 3.125) < 0.25 && h(2., 4.) > 0.25);
+        assert_eq!(
+            at(w, "value.minimum.distance_m"),
+            Some(&parse(&(5_f64 / 12.).to_string()))
+        );
+        let ops = [
+            ("on", r#""m1",1"#.into()),
+            ("move_x", "1".into()),
+            ("assert", r#""wall_min_m",">=","0.25m""#.into()),
+        ];
+        reject(
+            c.eval("thin", &ops, SAVE),
+            "indeterminate",
+            3,
+            "rolled_back",
+        );
+        c.call("inspect", WALL);
+        assert_eq!(c.transcript[before], c.transcript[c.transcript.len() - 1]);
+        assert!(!c.dir.join("old.obj").exists());
+        c.finish()
+    });
+}
+
+#[test]
+fn translated_surface_bounds_are_shared_by_inspect_assert_and_when() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        let tetra = "v 0 0 0\nv 0 3 0\nv 0 0 4\nv 1 0 0\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+        assert!(fs::write(c.dir.join("tetra.obj"), tetra).is_ok());
+        c.eval("load", &[("load", r#""tetra.obj","mesh""#.into())], "");
+        let on = |rev| ("on", format!(r#""m1",{rev}"#));
+        let edit = ("move_x", "1".into());
+        let check = |cmp, limit| ("assert", format!(r#""deviation_max","{cmp}",{limit}"#));
+        let when = |limit| {
+            (
+                "when",
+                format!(
+                    r#""deviation_max","<=",{limit},[{{"op":"assert","args":["faces","==",0]}}]"#
+                ),
+            )
+        };
+        for (i, t) in ["0", "0.2", "0.5", "0.9999999999999999"]
+            .into_iter()
+            .enumerate()
+        {
+            reject(
+                c.eval(
+                    &format!("draft{i}"),
+                    &[on(1), edit.clone(), check("<=", t)],
+                    SAVE,
+                ),
+                "assert_failed",
+                3,
+                "rolled_back",
+            );
+        }
+        assert!(!c.dir.join("old.obj").exists());
+        // A true branch runs the deliberately false face assertion.
+        reject(
+            c.eval("body", &[on(1), edit.clone(), when("1")], ""),
+            "assert_failed",
+            4,
+            "rolled_back",
+        );
+        let r = c.eval(
+            "commit",
+            &[
+                on(1),
+                edit.clone(),
+                when("0.5"),
+                check("<=", "11"),
+                check("==", "1"),
+            ],
+            "",
+        );
+        assert_eq!(at(r, "tx"), Some(&parse(r#""t1""#)));
+        let before = c.transcript.len();
+        let h = c.call("inspect", HEALTH);
+        assert_eq!(at(h, "deviation_max.bounds"), Some(&parse("[1,1]")));
+        assert_eq!(
+            at(h, "deviation_max.witness"),
+            Some(&parse(r#""axis_extrema_barycentric_l1_v1""#))
+        );
+        for (i, t) in ["0.2", "0.5"].into_iter().enumerate() {
+            reject(
+                c.eval(&format!("published{i}"), &[on(2), check("<=", t)], ""),
+                "assert_failed",
+                2,
+                "aborted",
+            );
+        }
+        reject(
+            c.eval("publishedWhen", &[on(2), when("1")], ""),
+            "assert_failed",
+            3,
+            "aborted",
+        );
+        let r = c.eval(
+            "positive",
+            &[on(2), when("0.2"), check("<=", "11"), check("==", "1")],
+            "",
+        );
+        assert_eq!(at(r, "scene"), Some(&parse(r#""unchanged""#)));
+        reject(
+            c.eval(
+                "invalidate",
+                &[on(2), edit.clone(), check("<=", "2"), on(2), edit],
+                SAVE,
+            ),
+            "indeterminate",
+            5,
+            "rolled_back",
+        );
+        c.call("inspect", HEALTH);
+        assert_eq!(c.transcript[before], c.transcript[c.transcript.len() - 1]);
+        c.finish()
+    });
+}
+
+#[test]
+fn moving_an_interior_vertex_does_not_prove_surface_separation() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        let fan =
+            "v 0 0 0\nv 4 0 0\nv 4 4 0\nv 0 4 0\nv 2 2 0\nf 1 2 5\nf 2 3 5\nf 3 4 5\nf 4 1 5\n";
+        assert!(fs::write(c.dir.join("fan.obj"), fan).is_ok());
+        c.eval("load", &[("load", r#""fan.obj","mesh""#.into())], "");
+        let mut ops = vec![
+            ("on", r#""m1",1"#.into()),
+            ("select", r#""vertex","y==2m""#.into()),
+            ("move_x", r#""selection",1"#.into()),
+        ];
+        for (key, op) in [
+            ("zero", ("assert", r#""deviation_max","<=",0"#.into())),
+            (
+                "cross",
+                (
+                    "when",
+                    r#""deviation_max","<=",0.5,[{"op":"move_x","args":[2]}]"#.into(),
+                ),
+            ),
+        ] {
+            ops.push(op);
+            reject(c.eval(key, &ops, SAVE), "indeterminate", 4, "rolled_back");
+            ops.pop();
+        }
+        ops.push(("assert", r#""deviation_max","<=",1"#.into()));
+        assert_eq!(
+            at(c.eval("positive", &ops, ""), "tx"),
+            Some(&parse(r#""t1""#))
+        );
+        let h = c.call("inspect", HEALTH);
+        assert_eq!(at(h, "deviation_max.bounds"), Some(&parse("[0,1]")));
         c.finish()
     });
 }

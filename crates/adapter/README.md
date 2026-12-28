@@ -203,6 +203,8 @@ CLI 与 MCP 共用 `obj-bundle-v1`，可用 `inspect` 的 `export` 主题发现�
 
 ## M1-R5　薄壁与双向表面距离
 
-见[协议第 04 节](../../docs/03-agent-protocol-v1.md)的 mesh.wall、mesh.distance、断言和回执。R5 复用 R4 活面 BVH，额外空间 O(V + F)，通常 O(F log F)，大量重叠包围盒时查询可退化至平方复杂度。单根法向射线便于直接核实局部厚度。算法草案的五射线锥中位数尚未实现。真实进程反例的尖端距参考平面 3 m，两向重心观测最大值只有 1 m，1.5 m 硬上限必须拒绝。
+见[协议第 04 节](../../docs/03-agent-protocol-v1.md)的 mesh.wall、mesh.distance、断言和回执。R5 复用 R4 活面 BVH，额外空间 O(V + F)，通常 O(F log F)，大量重叠包围盒时查询可退化至平方复杂度。单根法向射线便于直接核实局部厚度。算法草案的五射线锥中位数尚未实现。真实进程反例的尖端距参考平面 3 m，两向重心观测最大值只有 1 m，1.5 m 硬上限必须拒绝。`hausdorff_max` 只能报告证据不足，独立的 `deviation_max` 可用轴极值和对应角点位移证得 [3,3] m 并明确判假。闭合尖凹板的 14 条射线均命中，最薄样本 5/12 m，但面内可取厚度 19/96 m 的垂直线段，因此 1/4 m 的严格下限也必须拒绝。
+
+`mesh.health.deviation_max` 与生产 guard 共用协议第 04 节的连续表面界，保留旧方法名，以 witness 区分重心坐标对应或跨包围盒上界。相同面序的对应检查为线性，重排核对最坏 O(F log F)，没有十万顶点的采样切换。`cargo test --locked --offline -p energon-domain --lib world_offsets` 验证不同原点、极值、次正规数和向外舍入。
 
 按前文预建两个入口并设置 ENERGON_D5_BIN_DIR。执行 `cargo test --locked --offline --workspace mesh_samples -- --include-ignored --test-threads=1` 检查适配器和进程，再执行 `cargo test --locked --offline -p energon-domain --test mesh_samples` 检查几何。用 `python3 -B tools/check_mesh_samples.py "$ENERGON_D5_BIN_DIR/energon"` 跑 M01 规模的确定性合成 PLY，两个输入各 15 万顶点、30 万面，含三个开口、重复面和零面积面。脚本校验已知厚度、平移、样本数及覆盖，标准输出为可跨构建比较的结果，标准错误为单次进程内请求耗时。

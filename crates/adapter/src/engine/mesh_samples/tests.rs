@@ -57,9 +57,9 @@ fn failed_draft_preserves_root_stamp_history_and_selection_counter() -> Result<(
     for (metric, code) in [
         ("wall_min_m", "undefined_metric"),
         ("hausdorff_max", "indeterminate"),
-        ("deviation_max", "indeterminate"),
+        ("deviation_max", "assert_failed"),
     ] {
-        let r=d.dispatch("eval",&format!(r#"{{"key":"{metric}","p":[{{"op":"on","args":["m1",4]}},{{"op":"select","args":["vertex","x>=0m"]}},{{"op":"move_x","args":["selection",3]}},{{"op":"assert","args":["{metric}",">=",0]}}]}}"#));
+        let r=d.dispatch("eval",&format!(r#"{{"key":"{metric}","p":[{{"op":"on","args":["m1",4]}},{{"op":"select","args":["vertex","x>=0m"]}},{{"op":"move_x","args":["selection",3]}},{{"op":"assert","args":["{metric}","<=",0]}}]}}"#));
         assert_eq!(r, super::super::error_receipt_scene("rolled_back", code, 4));
         let after = snapshot(&d)?;
         assert!(Arc::ptr_eq(&root, &after));
@@ -141,6 +141,7 @@ fn cold_pages_reach_inspect_and_guards() -> Result<(), String> {
             }
             for (id, rev, name) in [
                 ("m2", 2, "wall_min_m"),
+                ("m2", 2, "deviation_max"),
                 ("m2", 2, "hausdorff_max"),
                 ("m3", 1, "hausdorff_max"),
                 ("m3", 1, "deviation_max"),
@@ -150,13 +151,15 @@ fn cold_pages_reach_inspect_and_guards() -> Result<(), String> {
                 );
                 assert_eq!(d.dispatch("eval", &args), error_receipt(code, 2));
             }
-            let staged = format!(
-                r#"{{"key":"staged-{cases}","p":[{{"op":"on","args":["m3",1]}},{{"op":"move_x","args":[1]}},{{"op":"assert","args":["hausdorff_max","<=",10]}}]}}"#
-            );
-            assert_eq!(
-                d.dispatch("eval", &staged),
-                super::super::error_receipt_scene("rolled_back", code, 3)
-            );
+            for metric in ["deviation_max", "hausdorff_max"] {
+                let staged = format!(
+                    r#"{{"key":"staged-{cases}-{metric}","p":[{{"op":"on","args":["m3",1]}},{{"op":"move_x","args":[1]}},{{"op":"assert","args":["{metric}","<=",10]}}]}}"#
+                );
+                assert_eq!(
+                    d.dispatch("eval", &staged),
+                    super::super::error_receipt_scene("rolled_back", code, 3)
+                );
+            }
             let after = d.store.as_ref().ok_or("no store")?.snapshot();
             assert!(Arc::ptr_eq(&after, &root));
             ok(fs::write(&path, &bytes))?;
@@ -165,4 +168,44 @@ fn cold_pages_reach_inspect_and_guards() -> Result<(), String> {
     assert_eq!(cases, 12);
     drop((root, d, cold, pins));
     ok(fs::remove_dir(dir))
+}
+
+#[test]
+fn absent_baseline_and_different_diagonals_reach_generic_comparison() -> Result<(), String> {
+    let read = |faces: &str| {
+        ok(energon_domain::read_mesh_obj_bytes(
+            format!("v 0 0 0\nv 2 0 0\nv 2 2 2\nv 0 2 0\n{faces}").as_bytes(),
+            &energon_domain::SourceTransform::identity(),
+        ))
+    };
+    let mut scene = Scene::default();
+    ok(scene.insert(Object::Mesh(read("f 1 2 4\nf 2 3 4\n")?)))?;
+    let mut d = Dispatcher::new("diagonals");
+    d.store = Some(ok(SceneStore::new(scene, 0, usize::MAX, metadata))?);
+    let health = r#"{"topic":"mesh.health","id":"m1"}"#;
+    let h = d.dispatch("inspect", health);
+    assert!(
+        h.contains(
+            r#""quality":"unchecked","value":null,"witness":"none","reason":"missing_baseline""#
+        ),
+        "{h}"
+    );
+    let request =
+        |key| format!(r#"{{"key":"{key}","p":"m1@1|assert(\"deviation_max\",\"<=\",0)"}}"#);
+    assert_eq!(
+        d.dispatch("eval", &request("absent")),
+        error_receipt("unsupported", 2)
+    );
+    d.mesh_baselines
+        .insert("m1".into(), read("f 1 2 3\nf 1 3 4\n")?);
+    let h = d.dispatch("inspect", health);
+    assert!(
+        h.contains(r#""bounds":[0,6],"witness":"axis_extrema_cross_box_l1_v1""#),
+        "{h}"
+    );
+    assert_eq!(
+        d.dispatch("eval", &request("changed")),
+        error_receipt("indeterminate", 2)
+    );
+    Ok(())
 }
