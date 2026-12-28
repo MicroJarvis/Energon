@@ -128,6 +128,13 @@ pub struct Step {
     pub args: Vec<Argument>,
 }
 
+impl Step {
+    pub(crate) fn lists_boundaries(&self) -> bool {
+        self.command.op == registry::Op::FillById
+            && matches!(&self.args[..], [Argument::Text(id)] if id == "list")
+    }
+}
+
 /// Flattened in protocol order, including when and its body. Index + 1 is
 /// the diagnostic step. Only the compiler can construct a Plan.
 #[derive(Clone, Debug, PartialEq)]

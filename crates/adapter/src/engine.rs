@@ -699,6 +699,7 @@ impl Dispatcher {
         let mut progress = Progress::default();
         let mut clips = mesh_clip::Receipts::default();
         let mut repairs = mesh_repair::Receipts::default();
+        let mut measurements = Vec::new();
         let mut clamped = None;
         for (index, (step, target)) in plan.steps().iter().zip(effective).enumerate() {
             let step_number = index + 1;
@@ -722,30 +723,55 @@ impl Dispatcher {
                 continue;
             }
             let handle = current.expect("preflight requires an active target");
-            // Evaluate both guards here so typed metric errors survive the
-            // transaction boundary (Editor faults cannot express undefined).
-            if let [A::Metric(metric), A::Compare(cmp), limit, tail @ ..] = step.args.as_slice() {
-                let baseline = root
-                    .state()
-                    .objects()
-                    .short_id(handle)
-                    .ok()
-                    .and_then(|id| self.mesh_baselines.get(id))
-                    .or_else(|| {
+            // Measure once at the actual step. Editor::mesh includes both the
+            // latest topology replacement and any subsequent scalar patches.
+            let mut deviation = None;
+            if matches!(step.args.first(), Some(A::Metric(m)) if m.name == "deviation_max") {
+                let mut evidence = Evidence::Unchecked;
+                batch = match batch.step(|editor| {
+                    let id = root.state().objects().short_id(handle)?;
+                    let baseline = self.mesh_baselines.get(id).or_else(|| {
                         loaded
-                            .as_ref()
-                            .and_then(|asset| asset.mesh_baseline.as_ref())
+                            .as_ref()?
+                            .mesh_baselines
+                            .iter()
+                            .find(|(name, _)| name == id)
+                            .map(|(_, mesh)| mesh)
                     });
-                let result = satisfies(
-                    &root,
-                    handle,
-                    metric.name,
-                    selection.as_ref(),
-                    baseline,
-                    progress,
-                    *cmp,
-                    limit,
-                );
+                    evidence = mesh_health::mesh_deviation_evidence(&editor.mesh()?, baseline)?;
+                    Ok(())
+                }) {
+                    Ok(next) => next,
+                    Err(failure) => {
+                        return self.status_body(Status::Rejected(failure), step_number);
+                    }
+                };
+                if step.command.op == Op::Measure {
+                    measurements.push(format!(
+                        r#"{{"step":{step_number},"deviation_max":{}}}"#,
+                        mesh_health::deviation_json(evidence)
+                    ));
+                    continue;
+                }
+                deviation = Some(evidence);
+            }
+            if let [A::Metric(metric), A::Compare(cmp), limit, tail @ ..] = step.args.as_slice() {
+                let result = if let Some(evidence) = deviation {
+                    match limit {
+                        A::Metres(limit) => evidence.satisfies(*cmp, Reading::Metres(*limit)),
+                        _ => Err(plan::Code::BadArgs),
+                    }
+                } else {
+                    satisfies(
+                        &root,
+                        handle,
+                        metric.name,
+                        selection.as_ref(),
+                        progress,
+                        *cmp,
+                        limit,
+                    )
+                };
                 let error = match (result, tail) {
                     (Ok(false), [A::Body(body)]) => {
                         skip = *body;
@@ -759,9 +785,14 @@ impl Dispatcher {
                     let scene = if progress.changed == 0 {
                         "aborted"
                     } else {
-                        Status::Rejected(batch.cancel()).scene().unwrap()
+                        Status::Rejected(batch.cancel())
+                            .scene()
+                            .unwrap_or("rolled_back")
                     };
                     return error_receipt_scene(scene, code.as_str(), step_number);
+                }
+                if deviation.is_some() {
+                    continue;
                 }
             }
             // Re-evaluate spatial predicates on the materialized working mesh.
@@ -927,8 +958,10 @@ impl Dispatcher {
             if let Some(active) = &selection
                 && (matches!(
                     step.command.op,
-                    Op::ClipBox | Op::CropWorldBox | Op::SoftClip | Op::Repair | Op::FillById
-                ) || (step.command.op == Op::Delete && active.members().is_empty()))
+                    Op::ClipBox | Op::CropWorldBox | Op::SoftClip | Op::Repair
+                ) || (step.command.op == Op::FillById && !step.lists_boundaries())
+                    || (matches!(step.command.op, Op::Delete | Op::FillHoles)
+                        && active.members().is_empty()))
             {
                 let code = if active.members().is_empty() {
                     plan::Code::EmptySelection
@@ -1059,7 +1092,7 @@ impl Dispatcher {
                     } else if matches!(step.command.op, Op::FillHoles | Op::FillById) {
                         use energon_domain::mesh_repair::{FillScope, fill_holes};
                         let scope = match (step.args.as_slice(), selection.as_ref()) {
-                            ([A::Text(id)], None) if id == "list" => FillScope::List,
+                            _ if step.lists_boundaries() => FillScope::List,
                             ([A::Text(id)], None) => FillScope::Id(id.clone()),
                             ([], Some(s)) => {
                                 if progress.mesh_counts.is_some() && !draft_selection {
@@ -1173,7 +1206,7 @@ impl Dispatcher {
                     if step.command.op == Op::Delete {
                         progress.deleted += count;
                     }
-                    if crate::snapshot::consumes_selection(step.command.op) {
+                    if crate::snapshot::consumes_selection(step) {
                         selection = None;
                     }
                 }
@@ -1221,21 +1254,32 @@ impl Dispatcher {
         if let Some(map) = repairs.mapping() {
             self.repair_maps.insert(key.into(), map);
         }
+        let attach = |body| {
+            let mut body = repairs.attach(clips.attach(body));
+            if !measurements.is_empty() {
+                body.pop();
+                body.push_str(&format!(
+                    r#","measurements":[{}]}}"#,
+                    measurements.join(",")
+                ));
+            }
+            body
+        };
         let Some(commit) = status.committed() else {
             if let Some(preview) = preview {
-                return repairs.attach(preview);
+                return attach(preview);
             }
             if output.is_some()
                 && let Status::Unchanged(reason) = status
             {
-                return repairs.attach(clips.attach(format!(
+                return attach(format!(
                     r#"{{"ok":true,"scene":"unchanged","changed":0,"why":"{reason:?}"}}"#
-                )));
+                ));
             }
-            return repairs.attach(clips.attach(self.status_body(status, 1)));
+            return attach(self.status_body(status, 1));
         };
         let Some(child) = output else {
-            let mut body = repairs.attach(clips.attach(self.status_body(status, 1)));
+            let mut body = attach(self.status_body(status, 1));
             if let Some(count) = clamped {
                 body.insert_str(body.len() - 1, &format!(r#","clamped_red":{count}"#));
             }
@@ -1267,7 +1311,7 @@ impl Dispatcher {
                 verify: child.verify,
             },
         });
-        repairs.attach(clips.attach(combine(self.status_body(status, 1), result)))
+        attach(combine(self.status_body(status, 1), result))
     }
 
     fn load_asset(
@@ -2142,7 +2186,6 @@ fn floaters(
         handle,
         "fraction",
         Some(preview.selection()),
-        None,
         Progress::default(),
         Comparison::Le,
         limit,
@@ -2226,6 +2269,7 @@ fn execute_real_step(
         | Op::Select
         | Op::Use
         | Op::Rebind
+        | Op::Measure
         | Op::Assert
         | Op::When => Ok(()),
         Op::Rename => {
@@ -2458,13 +2502,11 @@ fn soft_clip_error_code(error: energon_domain::SoftClipError) -> &'static str {
 
 type SceneRoot = energon_domain::Root<energon_domain::Mesh, energon_domain::Gaussians>;
 
-#[allow(clippy::too_many_arguments)]
 fn satisfies(
     root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
     name: &str,
     selection: Option<&FrozenSelection>,
-    mesh_baseline: Option<&energon_domain::Mesh>,
     progress: Progress,
     cmp: Comparison,
     limit: &A,
@@ -2488,14 +2530,6 @@ fn satisfies(
         A::Metres(v) => Reading::Metres(v),
         _ => return Err(BadArgs),
     };
-    if name == "deviation_max" {
-        let Object::Mesh(mesh) = object else {
-            return Err(BadArgs);
-        };
-        return mesh_deviation_evidence(mesh, mesh_baseline)
-            .map_err(plan::Code::Storage)?
-            .satisfies(cmp, expected);
-    }
     let actual = match (name, object) {
         ("vertices", Object::Mesh(_)) => {
             Reading::Count(progress.mesh_counts.map_or(count, |v| v.0))
@@ -2542,74 +2576,6 @@ fn satisfies(
         _ => return Err(Unsupported),
     };
     Evidence::Exact(actual).satisfies(cmp, expected)
-}
-
-fn mesh_deviation_evidence(
-    current: &energon_domain::Mesh,
-    baseline: Option<&energon_domain::Mesh>,
-) -> Result<Evidence, energon_domain::StorageError> {
-    let Some(baseline) = baseline else {
-        return Ok(Evidence::Unchecked);
-    };
-    let source_vertices: Vec<[f64; 3]> = baseline
-        .vertices()
-        .iter()?
-        .map(|row| baseline.position(row).map(|p| p.map(f64::from)))
-        .collect::<Result<_, _>>()?;
-    let result_vertices: Vec<[f64; 3]> = current
-        .vertices()
-        .iter()?
-        .map(|row| current.position(row).map(|p| p.map(f64::from)))
-        .collect::<Result<_, _>>()?;
-    if source_vertices.is_empty() || result_vertices.is_empty() {
-        return Ok(Evidence::Undefined);
-    }
-    if source_vertices == result_vertices {
-        return Ok(Evidence::Exact(Reading::Metres(0.0)));
-    }
-    // Large meshes use the production sampling path. A sampled maximum is
-    // deliberately never promoted to a global bound by Evidence::satisfies.
-    if source_vertices.len().max(result_vertices.len()) > 100_000 {
-        return Ok(Evidence::Sampled);
-    }
-    let directed = |from: &[[f64; 3]], to: &[[f64; 3]]| -> f64 {
-        from.iter()
-            .map(|a| {
-                to.iter()
-                    .map(|b| {
-                        let dx = a[0] - b[0];
-                        let dy = a[1] - b[1];
-                        let dz = a[2] - b[2];
-                        (dx * dx + dy * dy + dz * dz).sqrt()
-                    })
-                    .fold(f64::INFINITY, f64::min)
-            })
-            .fold(0.0, f64::max)
-    };
-    let lower = directed(&source_vertices, &result_vertices)
-        .max(directed(&result_vertices, &source_vertices));
-    let edge_bound = |mesh: &energon_domain::Mesh| -> Result<f64, energon_domain::StorageError> {
-        let mut max_edge: f64 = 0.0;
-        for face in mesh.faces().iter()? {
-            let [a, b, c] = mesh.triangle(face)?;
-            let points =
-                [mesh.position(a)?, mesh.position(b)?, mesh.position(c)?].map(|p| p.map(f64::from));
-            for i in 0..points.len() {
-                for j in i + 1..points.len() {
-                    let dx = points[i][0] - points[j][0];
-                    let dy = points[i][1] - points[j][1];
-                    let dz = points[i][2] - points[j][2];
-                    max_edge = max_edge.max((dx * dx + dy * dy + dz * dz).sqrt());
-                }
-            }
-        }
-        Ok(max_edge)
-    };
-    let upper = lower + edge_bound(baseline)? + edge_bound(current)?;
-    Ok(Evidence::Bounded {
-        lower: Reading::Metres(lower),
-        upper: Reading::Metres(upper.max(lower)),
-    })
 }
 
 fn selection_count(

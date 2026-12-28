@@ -182,3 +182,239 @@ fn fill_holes_inventory_exact_id_and_partial_selection() {
         c.finish()
     });
 }
+
+const GAP: &[u8] = b"v 0 0 0\nv 3 0 0\nv 0 3 0\nv 0 0 -3\nf 1 4 2\nf 2 4 3\nf 3 4 1\n";
+
+#[test]
+fn fill_holes_deviation_uses_draft_and_committed_triangles() {
+    compare_routes(|bin, pipe| {
+        let mut c = open(bin, pipe, GAP);
+        let on = ("on", r#""m1",1"#.into());
+        let select = ("select", r#""vertex","z>-1m""#.into());
+        let fill = ("mesh.fill_holes", String::new());
+        let guard = ("assert", r#""deviation_max","<=","1mm""#.into());
+        let measure = ("measure", r#""deviation_max""#.into());
+        reject(
+            c.eval(
+                "cap-guard",
+                &[on.clone(), select.clone(), fill.clone(), guard.clone()],
+                CHILD,
+            ),
+            "indeterminate",
+            4,
+            "rolled_back",
+        );
+        assert!(!c.dir.join("out.obj").exists());
+        loops(&mut c, 1);
+        reject(
+            c.call("inspect", r#"{"topic":"mesh.fill_holes","id":"cap-guard"}"#),
+            "bad_args",
+            1,
+            "aborted",
+        );
+        reject(
+            c.eval(
+                "move-guard",
+                &[on.clone(), ("move_x", "1".into()), guard.clone()],
+                "",
+            ),
+            "assert_failed",
+            3,
+            "rolled_back",
+        );
+        reject(
+            c.eval(
+                "when-guard",
+                &[
+                    on.clone(),
+                    select.clone(),
+                    fill.clone(),
+                    (
+                        "when",
+                        r#""deviation_max","<=","1mm",[{"op":"move_x","args":[1]}]"#.into(),
+                    ),
+                ],
+                "",
+            ),
+            "indeterminate",
+            4,
+            "rolled_back",
+        );
+        loops(&mut c, 1);
+        let i = c.transcript.len();
+        c.eval(
+            "cap",
+            &[
+                on,
+                guard.clone(),
+                select,
+                measure.clone(),
+                fill,
+                measure.clone(),
+            ],
+            "",
+        );
+        c.call("inspect", HEALTH);
+        let r = c.transcript[i].object().unwrap();
+        assert_eq!(r["changed"], parse("1"));
+        let values = r["measurements"].array().unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(
+            values[0].object().unwrap()["deviation_max"]
+                .object()
+                .unwrap()["bounds"],
+            parse("[0,0]")
+        );
+        let after = values[1].object().unwrap();
+        assert_eq!(after["step"], parse("6"));
+        let health = c.transcript[i + 1].object().unwrap();
+        assert_eq!(health["deviation_max"], after["deviation_max"]);
+        let bounds = health["deviation_max"].object().unwrap()["bounds"]
+            .array()
+            .unwrap();
+        // The cap centroid is 1/sqrt(3) m from the old surface.
+        assert_eq!(bounds[0], parse("0"));
+        assert!(bounds[1].number().unwrap().parse::<f64>().unwrap() >= 1. / 3f64.sqrt());
+        reject(
+            c.eval("later", &[("on", r#""m1",2"#.into()), guard.clone()], ""),
+            "indeterminate",
+            2,
+            "aborted",
+        );
+        loops(&mut c, 0);
+        c.call("tx", r#"{"key":"undo","action":"undo","head":"t1"}"#);
+        loops(&mut c, 1);
+        let result = c
+            .eval(
+                "restored",
+                &[("on", r#""m1",3"#.into()), measure, guard],
+                "",
+            )
+            .object()
+            .unwrap();
+        assert_eq!(result["scene"].text().unwrap(), "unchanged");
+        c.finish()
+    });
+}
+
+#[test]
+fn fill_holes_list_keeps_frozen_and_current_selection_valid() {
+    compare_routes(|bin, pipe| {
+        let mut c = open(bin, pipe, GAP);
+        let on = ("on", r#""m1",1"#.into());
+        let list = ("mesh.fill_holes", r#""list""#.into());
+        let fill = ("mesh.fill_holes", String::new());
+        let pick = ("select", r#""vertex","z>-1m""#.into());
+        let use_s1 = ("use", r#""s1""#.into());
+        let r = c
+            .eval("pick", &[on.clone(), pick.clone()], "")
+            .object()
+            .unwrap();
+        assert_eq!(r["n"], parse("3"));
+        assert_eq!(r["sel"].text().unwrap(), "s1");
+        reject(
+            c.eval(
+                "typo",
+                &[on.clone(), ("mesh.fill_holes", r#""List""#.into())],
+                "",
+            ),
+            "bad_args",
+            2,
+            "aborted",
+        );
+        reject(
+            c.eval(
+                "dirty",
+                &[
+                    on.clone(),
+                    ("move_x", "1".into()),
+                    list.clone(),
+                    use_s1.clone(),
+                ],
+                "",
+            ),
+            "stale_selection",
+            4,
+            "aborted",
+        );
+        let r = c
+            .eval("reuse", &[on, list.clone(), use_s1, fill.clone()], "")
+            .object()
+            .unwrap();
+        assert_eq!(r["scene"].text().unwrap(), "committed");
+        assert_eq!(r["changed"], parse("1"));
+        let steps = r["repairs"].array().unwrap();
+        assert_eq!(steps[0].object().unwrap()["changed"], parse("0"));
+        assert_eq!(steps[1].object().unwrap()["changed"], parse("1"));
+        loops(&mut c, 0);
+        c.call("tx", r#"{"key":"undo","action":"undo","head":"t1"}"#);
+        let r = c
+            .eval(
+                "active",
+                &[("on", r#""m1",3"#.into()), pick, list, fill],
+                "",
+            )
+            .object()
+            .unwrap();
+        assert_eq!(r["changed"], parse("1"));
+        loops(&mut c, 0);
+        c.finish()
+    });
+}
+
+#[test]
+fn fill_holes_empty_selection_rejects_dynamic_frozen_and_moved_drafts() {
+    compare_routes(|bin, pipe| {
+        let mut c = open(bin, pipe, GAP);
+        let on = ("on", r#""m1",1"#.into());
+        let fill = ("mesh.fill_holes", String::new());
+        let empty = ("select", r#""vertex","z>1m""#.into());
+        let r = c
+            .eval("pick", &[on.clone(), empty.clone()], "")
+            .object()
+            .unwrap();
+        assert_eq!(r["n"], parse("0"));
+        for (key, selection) in [
+            ("frozen", ("use", r#""s1""#.into())),
+            ("direct", empty.clone()),
+            ("faces", ("select", r#""face","z>1m""#.into())),
+        ] {
+            reject(
+                c.eval(key, &[on.clone(), selection, fill.clone()], ""),
+                "empty_selection",
+                3,
+                "aborted",
+            );
+        }
+        reject(
+            c.eval(
+                "draft",
+                &[on.clone(), ("move_x", "1".into()), empty, fill.clone()],
+                CHILD,
+            ),
+            "empty_selection",
+            4,
+            "rolled_back",
+        );
+        assert!(!c.dir.join("out.obj").exists());
+        loops(&mut c, 1);
+        let r = c
+            .eval(
+                "partial",
+                &[
+                    on,
+                    ("select", r#""vertex","x>2m""#.into()),
+                    fill,
+                    ("assert", r#""deviation_max","==",0"#.into()),
+                ],
+                "",
+            )
+            .object()
+            .unwrap();
+        assert_eq!(r["n"], parse("1"));
+        assert_eq!(r["changed"], parse("0"));
+        assert_eq!(r["scene"].text().unwrap(), "unchanged");
+        assert_eq!(c.call("inspect", "{}").object().unwrap()["rev"], parse("0"));
+        c.finish()
+    });
+}

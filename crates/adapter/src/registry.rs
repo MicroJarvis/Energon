@@ -179,6 +179,7 @@ commands! {
     Simplify, "mesh.simplify", Object, Mesh, "mesh.simplify", true, [PositiveU32];
     Opacity, "gs.opacity", Object, Gaussian, "gs", true, [EditScope, NormalizedOpacity];
     Tint, "tint", Object, Gaussian, "gs", true, [Distance, Distance, NonnegativeGain, NonnegativeGain];
+    Measure, "measure", Object, Mesh, "metrics", true, [Metric];
     Assert, "assert", Object, Mixed, "metrics", true, [Metric, Comparator, MetricLimit];
     When, "when", Object, Mixed, "metrics", true, [Metric, Comparator, MetricLimit, Body];
     PublishFile, "publish_file", Scene, Mixed, "export", false, [];

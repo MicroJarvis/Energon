@@ -8,7 +8,7 @@ pub(super) const HELP: &str = r#"{"ok":true,"topic":"mesh.repair","args":[],"sco
 
 pub(super) const ORIENT_HELP: &str = r#"{"ok":true,"topic":"mesh.orient","args":[],"scope":"whole mesh or selected faces or all three vertices selected","changed":"flipped faces","mapping":"inspect mesh.orient with eval key as id"}"#;
 
-pub(super) const FILL_HELP: &str = r#"{"ok":true,"topic":"mesh.fill_holes","args":"select all loop vertices or boundary faces, or pass list or one boundary id without a selection","changed":"appended faces","mapping":"inspect mesh.fill_holes with eval key as id"}"#;
+pub(super) const FILL_HELP: &str = r#"{"ok":true,"topic":"mesh.fill_holes","args":"list preserves selection. To fill, select all loop vertices or boundary faces, or pass one boundary id without a selection","changed":"appended faces","mapping":"inspect mesh.fill_holes with eval key as id"}"#;
 
 #[derive(Default)]
 pub(super) struct Receipts {
