@@ -345,6 +345,22 @@ impl Gaussians {
         Ok(())
     }
 
+    /// For private COW drafts only. Discard the draft on any write error.
+    pub(crate) fn write_sh_page(
+        &mut self,
+        start: usize,
+        planes: &[Vec<f32>],
+    ) -> Result<(), StorageError> {
+        if planes.len() != self.columns.sh_rest.len() {
+            return Err(StorageError::OutOfBounds);
+        }
+        for (column, values) in self.columns.sh_rest.iter_mut().zip(planes) {
+            column.write(start, values)?;
+        }
+        self.stamp.edit();
+        Ok(())
+    }
+
     pub fn delete(&mut self, row: u32) -> Result<bool, StorageError> {
         let changed = self.active.delete(row)?;
         if changed {
