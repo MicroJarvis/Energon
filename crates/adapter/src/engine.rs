@@ -1,6 +1,7 @@
 //! Shared process adapters for the four-entry protocol.
 //! The transport is deliberately small and dependency-free. Both the CLI JSONL
 //! loop and the MCP JSON-RPC loop call the same Dispatcher.
+mod arap;
 mod mesh_clip;
 mod mesh_health;
 mod mesh_repair;
@@ -135,6 +136,7 @@ pub struct Dispatcher {
     remesh_reports: HashMap<String, String>,
     repair_maps: HashMap<String, String>,
     simplify_maps: HashMap<String, String>,
+    arap: energon_domain::arap::Solver,
     next_selection: u64,
     controls: Arc<ControlRegistry>,
     budget_bytes: usize,
@@ -332,6 +334,7 @@ impl Dispatcher {
             remesh_reports: HashMap::new(),
             repair_maps: HashMap::new(),
             simplify_maps: HashMap::new(),
+            arap: Default::default(),
             next_selection: 1,
             controls,
             budget_bytes,
@@ -549,8 +552,9 @@ impl Dispatcher {
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
             "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1, gs-spz-v1 or obj-bundle-v1"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
+            "mesh.arap" => arap::HELP.into(),
             "weight.field" => weight_field::HELP.into(),
-            "errors" => r#"{"ok":true,"topic":"errors","codes":["constraint_conflict","invalid_radius","invalid_surface","non_finite","missing_binding","target_conflict","bad_args","unsupported","non_atomic","stale_rev","stale_selection","ambiguous_mapping","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","cold_quota","cancelled","roundtrip_mismatch","history_conflict"]}"#.into(),
+            "errors" => r#"{"ok":true,"topic":"errors","codes":["underconstrained","ill_conditioned","fold","self_intersection","not_converged","precision_loss","constraint_conflict","invalid_radius","invalid_surface","non_finite","missing_binding","target_conflict","bad_args","unsupported","non_atomic","stale_rev","stale_selection","ambiguous_mapping","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","cold_quota","cancelled","roundtrip_mismatch","history_conflict"]}"#.into(),
             _ => format!("{{\"ok\":true,\"topic\":{:?},\"commands\":{}}}", topic, command_names(topic)),
         }
     }
@@ -742,6 +746,8 @@ impl Dispatcher {
         let mut clips = mesh_clip::Receipts::default();
         let mut remeshes = Vec::new();
         let mut repairs = mesh_repair::Receipts::default();
+        // Stage factor and counters with the draft. No cache publication on rollback.
+        let mut arap = self.arap.clone();
         let mut simplifications = mesh_simplify::Receipts::default();
         let mut conflict = false;
         let mut measurements = Vec::new();
@@ -891,7 +897,8 @@ impl Dispatcher {
                 && !step.lists_boundaries()
                 && matches!(
                     step.command.op,
-                    Op::MoveX
+                    Op::Arap
+                        | Op::MoveX
                         | Op::MoveSelectionX
                         | Op::ClipBox
                         | Op::Repair
@@ -1081,7 +1088,7 @@ impl Dispatcher {
             if let Some(active) = &selection
                 && (matches!(
                     step.command.op,
-                    Op::ClipBox | Op::CropWorldBox | Op::SoftClip | Op::Repair
+                    Op::Arap | Op::ClipBox | Op::CropWorldBox | Op::SoftClip | Op::Repair
                 ) || (step.command.op == Op::MoveSelectionX
                     && active.binding().domain != SelectionDomain::Vertex)
                     || (step.command.op == Op::FillById && !step.lists_boundaries())
@@ -1142,7 +1149,22 @@ impl Dispatcher {
                 None
             };
             let mut mesh_changes = None;
-            let result = if step.command.op == Op::ClipBox
+            let mut arap_error = None;
+            let result = if step.command.op == Op::Arap {
+                batch.step(|editor| {
+                    match arap::edit(editor, &mut arap, step_number, &step.args)? {
+                        Ok((count, report)) => {
+                            mesh_changes = Some(count);
+                            if count != 0 {
+                                local.update_mesh(editor.mesh()?)?;
+                            }
+                            measurements.push(report);
+                        }
+                        Err(error) => arap_error = Some(error),
+                    }
+                    Ok(())
+                })
+            } else if step.command.op == Op::ClipBox
                 && let [A::Point(lo), A::Point(hi)] = step.args.as_slice()
             {
                 batch.step(|editor| {
@@ -1331,6 +1353,12 @@ impl Dispatcher {
             match result {
                 Ok(next) => {
                     batch = next;
+                    if let Some(error) = arap_error {
+                        let scene = Status::Rejected(batch.cancel())
+                            .scene()
+                            .unwrap_or("aborted");
+                        return arap::failure(scene, error, step_number);
+                    }
                     if let Some(mesh) = local.draft.as_ref() {
                         lineage.record(mesh);
                     }
@@ -1406,6 +1434,7 @@ impl Dispatcher {
                 self.mesh_baselines.insert(name, mesh);
             }
         }
+        self.arap = arap;
         self.lineage.publish(lineage);
         let published = self.store.as_ref().map(SceneStore::snapshot);
         for (id, object, mut frozen, step) in pending {
@@ -1687,7 +1716,7 @@ impl Dispatcher {
         })
     }
 
-    fn tx(&self, key: &str, redo: bool, head: &str) -> String {
+    fn tx(&mut self, key: &str, redo: bool, head: &str) -> String {
         let Some(store) = &self.store else {
             return error_receipt("history_conflict", 1);
         };
@@ -1713,6 +1742,9 @@ impl Dispatcher {
             .committed()
             .and_then(|c| c.recovery)
             .unwrap_or_else(|| store.history_stats().last);
+        if status.committed().is_some() {
+            self.arap.invalidate();
+        }
         let mut body = self.status_body(status, 1);
         body.pop();
         body.push_str(&format!(
@@ -2625,7 +2657,8 @@ fn execute_real_step(
             }
             Ok(())
         }
-        Op::ClipBox
+        Op::Arap
+        | Op::ClipBox
         | Op::Remesh
         | Op::Repair
         | Op::Orient
@@ -3505,7 +3538,7 @@ mod output_state_tests {
         let core = parse_value(&hub.dispatch("s", "inspect", "{}")).unwrap();
         let core = core.object().unwrap();
         assert_eq!(core["tools"].array().unwrap(), tools);
-        assert_eq!(core["registry"].text(), Ok("1.3"));
+        assert_eq!(core["registry"].text(), Ok("1.4"));
         assert_eq!(
             core["protocol"],
             parse_value(r#"{"major":1,"minor":1}"#).unwrap()
@@ -3522,7 +3555,7 @@ mod output_state_tests {
         let q = child["properties"].object().unwrap()["q"].object().unwrap();
         assert_eq!(q["required"], parse_value(r#"["path","verify"]"#).unwrap());
         assert_eq!(q["additionalProperties"], parse_value("false").unwrap());
-        for topic in ["gs", "export", "errors", "weight.field"] {
+        for topic in ["gs", "export", "errors", "weight.field", "mesh.arap"] {
             let result = hub.dispatch("s", "inspect", &format!(r#"{{"topic":"{topic}"}}"#));
             assert_eq!(
                 parse_value(&result).unwrap().object().unwrap()["topic"]

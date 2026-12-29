@@ -110,6 +110,7 @@ pub enum Argument {
     Scope(Scope),
     Metres(f64),
     Point([f64; 3]),
+    Displacements(Vec<[f64; 3]>),
     Scalar(f64),
     Count(u64),
     Metric(&'static Metric),
@@ -308,6 +309,17 @@ fn parameter(p: Parameter, v: &Value, prior: &[Argument]) -> Check<Argument> {
         ))
     };
     Ok(match p {
+        Displacements => A::Displacements(
+            v.array()?
+                .iter()
+                .map(|point| {
+                    let [x, y, z] = point.array()? else {
+                        return Err(BadArgs);
+                    };
+                    Ok([metres(x)?, metres(y)?, metres(z)?].map(|x| if x == 0. { 0. } else { x }))
+                })
+                .collect::<Check<_>>()?,
+        ),
         WeightMode => A::WeightMode(match v.text()? {
             "euclidean" => energon_domain::weight_field::Mode::Euclidean,
             "geodesic" => energon_domain::weight_field::Mode::Geodesic,
@@ -588,7 +600,10 @@ impl<'a> Builder<'a> {
                 .ok_or(BadArgs)?;
             args.push(match param {
                 Parameter::Body => self.body(r.take_array()?),
-                Parameter::Point | Parameter::Predicate | Parameter::Rows => r.value(0)?,
+                Parameter::Displacements
+                | Parameter::Point
+                | Parameter::Predicate
+                | Parameter::Rows => r.value(0)?,
                 _ if r.0.starts_with(['[', '{']) => return Err(BadArgs),
                 _ => r.value(0)?,
             });
