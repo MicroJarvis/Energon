@@ -131,14 +131,13 @@ impl Pose {
         let offset = factor.ln();
         // A signed axis permutation followed by positive diagonal stretch
         // is already an SVD. Preserve the frame even for tied singular values.
-        let r = self.rotation.to_rotation_matrix();
+        let q = self.rotation.homogeneous();
         let diagonal = [0, 1, 2].map(|i| d.f.at(i, i));
         if d.f == Mat3::from_diagonal(diagonal)
             && diagonal.iter().all(|&x| x > 0.)
-            && r.cols
-                .iter()
-                .all(|col| col.iter().filter(|&&x| x != 0.).count() == 1)
+            && is_axis_permutation(q)
         {
+            let r = self.rotation.to_rotation_matrix();
             let scale = LogScale::new(from_fn(|i| {
                 let col = r.col(i);
                 let j = if col[0] != 0. {
@@ -158,12 +157,34 @@ impl Pose {
         // Use the ordinary product only when det(F / max_abs(F)) has at
         // most eight leading zero bits. Otherwise even a unit-length input
         // column can lose decisive bits in F R. This only selects precision.
-        if volume - 3. * offset > -8. * std::f64::consts::LN_2 {
+        let norm_sq = q.iter().map(|x| x * x).sum::<f64>();
+        if volume - 3. * offset > -8. * std::f64::consts::LN_2 && norm_sq < f64::MAX / 8. {
+            // Multiply before dividing by the common norm, just as in the
+            // Wide path. A small determinant or an unresolved column goes
+            // straight to the original coefficients, never a rounded R.
             let f = Mat3::from_cols(d.f.cols.map(|v| v.map(|x| x / factor)));
-            let m = f.mul_mat(&r);
-            let axis = |i| Axis::new(m.col(i), 0.);
-            let axes = [axis(0)?, axis(1)?, axis(2)?];
-            if let Ok(pose) = solve(axes, log, offset, volume) {
+            let r = QuaternionWxyz::rotation_numerator(q);
+            let product = f.mul_mat(&r);
+            // Even well-conditioned stretches can nearly cancel individual
+            // dot products. Recompute when at least 22 leading bits may
+            // be lost, including one-ulp f32 neighbours. This selects the
+            // solver only. Similarities preserve the input principal axes.
+            let cancellation = (0..3).any(|i| {
+                (0..3).any(|j| {
+                    let bound = dot3(f.row(i).map(f64::abs), r.col(j).map(f64::abs));
+                    product.at(i, j).abs() < bound * 2. * f64::from(f32::EPSILON)
+                })
+            });
+            let m = if !cancellation {
+                Some(product.scale(norm_sq.recip()))
+            } else {
+                f.extract_similarity(32. * f64::EPSILON)
+                    .map(|_| precise::unpivoted(self, d.f, factor))
+            };
+            if let Some(m) = m
+                && let [Ok(a), Ok(b), Ok(c)] = m.cols.map(|v| Axis::new(v, 0.))
+                && let Ok(pose) = solve([a, b, c], log, offset, volume)
+            {
                 return Ok(pose);
             }
         }
@@ -175,6 +196,15 @@ impl Pose {
             volume + log.iter().sum::<f64>(),
         )
     }
+}
+
+// The signed coordinate permutations in SO(3) have one, two or four
+// equal-magnitude nonzero quaternion components. Test those bits directly:
+// a zero in a rounded rotation matrix is not evidence of an exact zero.
+fn is_axis_permutation(q: [f64; 4]) -> bool {
+    let max = q.into_iter().map(f64::abs).fold(0., f64::max);
+    q.iter().all(|&x| x == 0. || x.abs() == max)
+        && matches!(q.iter().filter(|&&x| x != 0.).count(), 1 | 2 | 4)
 }
 
 fn solve(mut axes: [Axis; 3], log: Point, offset: f64, expected_gain: f64) -> Result<Pose, Error> {
@@ -252,16 +282,23 @@ impl Page {
         if !finite(p) {
             return Err(Error::NonFinite);
         }
-        let raw = from_fn(|i| f64::from(self.rotations[i][k]));
-        let pose = Pose {
-            rotation: QuaternionWxyz::from_raw(raw)?,
-            scale: LogScale::new(from_fn(|i| f64::from(self.scales[i][k])))?,
-        };
-        // Validate the stored bits before normalization can hide invalid
-        // input. Keep the same rounding allowance for every gradient.
+        let raw: [f64; 4] = from_fn(|i| f64::from(self.rotations[i][k]));
+        if !raw.iter().all(|x| x.is_finite()) {
+            return Err(ContractError::NonFiniteValue {
+                field: "rot",
+                index: None,
+            }
+            .into());
+        }
+        // Reject all finite non-unit storage, including zero, before any
+        // normalization. The same f32 rounding allowance applies to every F.
         if (raw.iter().map(|x| x * x).sum::<f64>() - 1.).abs() > 2. * f64::from(f32::EPSILON) {
             return Err(Error::NonUnitRotation);
         }
+        let pose = Pose {
+            rotation: QuaternionWxyz::from_raw_preserve_sign(raw)?,
+            scale: LogScale::new(from_fn(|i| f64::from(self.scales[i][k])))?,
+        };
         let d = sample(p).map_err(Error::Field)?;
         let next = pose.transformed(d)?;
         for (i, col) in self.centers.iter_mut().enumerate() {

@@ -408,3 +408,106 @@ fn compressed_shears_preserve_the_smallest_axis_and_volume() {
         assert!((gain - 2. * e.ln()).abs() < 5e-13);
     }
 }
+
+#[test]
+fn oblique_stretch_preserves_raw_ratios_and_one_ulp_neighbours() {
+    let w = (4. / 41f64.sqrt()) as f32;
+    let z = (5. / 41f64.sqrt()) as f32;
+    assert_eq!(5. * f64::from(w), 4. * f64::from(z));
+    let mut peak = [0f64; 2];
+    let mut count = 0;
+    for i in 0..3 {
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        for (n, l) in [(25, 21.), (15, 14.), (10, 10.), (-5, 2.)] {
+            let a = 2f64.powi(n);
+            let b = 2f64.powi(-10 - n);
+            let mut logs = [0f32; 3];
+            logs[i] = l;
+            logs[j] = -l;
+            for sign in [-1., 1.] {
+                let mut f = Mat3::IDENTITY;
+                f.cols[i][i] = 40. * a;
+                f.cols[j][i] = sign * 9. * a;
+                f.cols[i][j] = -sign * 9. * b;
+                f.cols[j][j] = 40. * b;
+                let d = jet(f);
+                assert_eq!(d.f, f);
+                for v in [z.next_down(), z, z.next_up()] {
+                    // Independent planar product. The cancellation-prone
+                    // 40(w²-v²)+18wv factors exactly on the f32 inputs.
+                    let (u, t) = (f64::from(w), f64::from(v));
+                    let norm = u * u + t * t;
+                    let h = (5. * u - 4. * t) * (8. * u + 10. * t) / norm;
+                    let g = sign * (80. * u * t - 9. * (u * u - t * t)) / norm;
+                    let s = f64::from(l).exp();
+                    let mut m = Mat3::IDENTITY;
+                    m.cols[i][i] = a * h * s;
+                    m.cols[i][j] = b * g * s;
+                    m.cols[j][i] = -a * g / s;
+                    m.cols[j][j] = b * h / s;
+                    let reference = m.mul_mat(&m.transpose());
+                    let mut q = [w, 0., 0., 0.];
+                    q[1 + k] = sign as f32 * v;
+                    if a == b && v == z {
+                        // Scale the last axis too. With a spherical input
+                        // and a similarity the principal frame must follow F.
+                        let mut similarity = f;
+                        similarity.cols[k][k] = 41. * a;
+                        let p = pose(q.map(f64::from), [0.; 3])
+                            .transformed(jet(similarity))
+                            .unwrap();
+                        let r = p.rotation.to_rotation_matrix();
+                        assert_eq!([r.at(i, i), r.at(j, j)], [0.; 2]);
+                        assert!((r.at(j, i) - sign).abs() < 5e-16);
+                        assert!((r.at(i, j) + sign).abs() < 5e-16);
+                    }
+                    for raw in [q, q.map(|x| -x)] {
+                        let mut src = splats(1);
+                        src.set_rotation_wxyz(0, raw).unwrap();
+                        src.set_log_scale(0, logs).unwrap();
+                        let p = stored(&src, 0).transformed(d).unwrap();
+                        let out = deform(&src, |_, _| Ok(d)).unwrap();
+                        for (stage, actual, unit, tol) in [
+                            (0, p, p.rotation.as_array(), 1e-12),
+                            (
+                                1,
+                                stored(&out, 0),
+                                out.rotation_wxyz(0).unwrap().map(f64::from),
+                                1e-5,
+                            ),
+                        ] {
+                            let r = actual.rotation.to_rotation_matrix();
+                            assert!((unit.iter().map(|x| x * x).sum::<f64>() - 1.).abs() < tol);
+                            assert!(
+                                r.orthogonality_error() < 4e-15
+                                    && (r.determinant() - 1.).abs() < 4e-15
+                            );
+                            let sigma = actual.scale.to_linear();
+                            assert!(sigma.iter().all(|x| x.is_finite() && *x > 0.));
+                            assert!(
+                                (sigma.into_iter().product::<f64>() / (1681. * a * b) - 1.).abs()
+                                    < tol
+                            );
+                            let c = covariance(actual);
+                            let rel = c.max_abs_diff(&reference) / reference.max_abs();
+                            assert!(rel < tol, "{raw:?} {n} {stage} {rel:e}");
+                            peak[stage] = peak[stage].max(rel);
+                            if v == z {
+                                assert_eq!(c.at(i, j), 0.);
+                            } else {
+                                assert!(
+                                    (c.at(i, j) / reference.at(i, j) - 1.).abs() < tol,
+                                    "{raw:?} {n} {stage} {} {}",
+                                    c.at(i, j),
+                                    reference.at(i, j)
+                                );
+                            }
+                        }
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!("oblique_cases={count} max_relative_covariance={peak:?}");
+}

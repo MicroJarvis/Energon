@@ -105,7 +105,11 @@ fn no_op_translation_tombstones_and_late_bad_rows() {
         .err()
         .unwrap();
         assert_eq!(err.row, tail);
-        assert!(matches!(err.cause, Error::Attribute(_) | Error::NonFinite));
+        match which {
+            1 => assert_eq!(err.cause, Error::NonUnitRotation),
+            2..=4 => assert!(matches!(err.cause, Error::Attribute(_))),
+            _ => assert_eq!(err.cause, Error::NonFinite),
+        }
         assert_eq!(bad.rotation_wxyz(0), g.rotation_wxyz(0));
         assert_eq!(bad.log_scale(0), g.log_scale(0));
     }
@@ -350,7 +354,6 @@ fn nonunit_rotations_and_unrepresentable_f32_scales_abort_on_the_last_page() {
     let row = PAGE_LEN as u32;
     let g = splats(PAGE_LEN + 1);
     let mut bad = g.clone();
-    bad.set_rotation_wxyz(row, [2., 0., 0., 0.]).unwrap();
     let stretch = jet(Mat3::from_diagonal([2., 1., 1.]));
     let check = |src: &Gaussians, tail| {
         let err = deform(src, |i, _| Ok(if i == row { tail } else { stretch }))
@@ -369,7 +372,11 @@ fn nonunit_rotations_and_unrepresentable_f32_scales_abort_on_the_last_page() {
         stretch,
         jet(SHEAR),
     ] {
-        assert_eq!(check(&bad, d), Error::NonUnitRotation);
+        for q in [[2., 0., 0., 0.], [0.; 4], [1e-9; 4]] {
+            bad.set_rotation_wxyz(row, q).unwrap();
+            assert_eq!(check(&bad, d), Error::NonUnitRotation);
+            assert_eq!(bad.rotation_wxyz(row), Ok(q));
+        }
     }
     bad.set_rotation_wxyz(row, [1., 0., 0., 0.]).unwrap();
     // The true upper boundary is below the nearest f32 log. Neighboring
@@ -404,5 +411,5 @@ fn nonunit_rotations_and_unrepresentable_f32_scales_abort_on_the_last_page() {
     bad.set_log_scale(row, valid).unwrap();
     let out = deform(&bad, |_, _| Ok(Differential::IDENTITY)).unwrap();
     assert_eq!(out.log_scale(row), Ok(valid));
-    println!("nonunit_rejections=4 late_scale_rejections=5 original_unchanged=true");
+    println!("nonunit_rejections=12 late_scale_rejections=5 original_unchanged=true");
 }
