@@ -9,8 +9,17 @@ use energon_domain::{Gaussians, Mesh, Object, Scene, SceneSnapshot};
 use std::{str::FromStr, sync::OnceLock};
 use wgpu::*;
 
+mod exact;
 mod plane;
+mod refine;
 use plane::{Expansion, Rays, area_vector};
+pub use refine::DepthStats;
+
+#[derive(Debug, PartialEq)]
+struct Prepared {
+    data: Vec<f32>,
+    pending: Vec<refine::Pending>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeshMode {
@@ -93,7 +102,7 @@ fn corners(
     rays: Option<&Rays>,
     budget: u64,
     max_buffer: u64,
-) -> Result<Vec<f32>, Failure> {
+) -> Result<Prepared, Failure> {
     let stride = if rays.is_some() {
         FACE_FLOATS
     } else {
@@ -110,6 +119,7 @@ fn corners(
     let mut out = Vec::new();
     out.try_reserve_exact(count)
         .map_err(|_| Failure::ResourceLimit)?;
+    let mut pending = Vec::new();
     for face in mesh.faces().iter()? {
         let invalid = |reason: &str| Failure::InvalidMesh(format!("face {face}: {reason}"));
         let ids = mesh.triangle(face)?;
@@ -167,21 +177,30 @@ fn corners(
         if let Some(rays) = rays {
             // One instance per triangle. Preserve the residual of each
             // coefficient so an off-axis tie survives cancellation.
-            let plane = rays
-                .plane(&area, points, view_points)
-                .ok_or_else(|| invalid("plane coefficients exceed representable range"))?;
+            let plane = match rays.plane(&area, points, view_points) {
+                Some(p) => p,
+                None => plane::Plane::uncertain(),
+            };
             out.extend(positions.into_iter().flatten());
             out.extend(normals[0]);
             out.extend(plane.high);
             out.extend(plane.low);
             out.extend(plane.origin);
+            if plane.needs_check(rays.perspective) {
+                pending.try_reserve(1).map_err(|_| Failure::ResourceLimit)?;
+                pending.push(refine::Pending {
+                    index: (out.len() / FACE_FLOATS - 1) as u32,
+                    points,
+                    plane,
+                });
+            }
             continue;
         }
         for ([x, y, z], [nx, ny, nz]) in positions.into_iter().zip(normals) {
             out.extend([x, y, z, nx, ny, nz]);
         }
     }
-    Ok(out)
+    Ok(Prepared { data: out, pending })
 }
 
 #[derive(Default)]
@@ -190,6 +209,8 @@ pub(crate) struct Pipelines {
     shaded: OnceLock<Pipeline>,
     wire: OnceLock<Pipeline>,
     hybrid: OnceLock<Pipeline>,
+    collect: OnceLock<Pipeline>,
+    corrected: OnceLock<Pipeline>,
 }
 
 struct Pipeline {
@@ -217,17 +238,20 @@ impl Pipelines {
 
 impl Pipeline {
     fn new(device: &Device, mode: MeshMode) -> Self {
-        Self::build(device, mode, false)
+        Self::build(device, mode, None)
     }
-    fn build(device: &Device, mode: MeshMode, hybrid: bool) -> Self {
-        let entry = if hybrid {
-            "opaque"
-        } else {
-            match mode {
+    fn hybrid(device: &Device, entry: &str) -> Self {
+        Self::build(device, MeshMode::Flat, Some(entry))
+    }
+    fn build(device: &Device, mode: MeshMode, mixed: Option<&str>) -> Self {
+        let hybrid = mixed.is_some();
+        let entry = match mixed {
+            Some(entry) => entry,
+            None => match mode {
                 MeshMode::Flat => "flat_face",
                 MeshMode::Shaded => "shaded",
                 MeshMode::Wire => "wire",
-            }
+            },
         };
         const CORNER: [VertexAttribute; 2] = vertex_attr_array![0 => Float32x3, 1 => Float32x3];
         const FACE: [VertexAttribute; 7] = vertex_attr_array![
@@ -263,8 +287,12 @@ impl Pipeline {
             },
             depth_stencil: Some(DepthStencilState {
                 format: target::DEPTH,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(CompareFunction::Less),
+                depth_write_enabled: Some(entry != "collect"),
+                depth_compare: Some(if entry == "collect" {
+                    CompareFunction::Always
+                } else {
+                    CompareFunction::Less
+                }),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -318,7 +346,7 @@ impl Headless {
         request: MeshRequest<'_>,
         camera_relative: bool,
     ) -> Result<MeshFrame, Failure> {
-        let (target, encoder, upload_bytes) =
+        let (target, encoder, upload_bytes, _) =
             self.draw_mesh(scene, request, camera_relative, false)?;
         let pixels = target.read(self, encoder)?;
         Ok(MeshFrame {
@@ -335,11 +363,15 @@ impl Headless {
         &self,
         scene: &Scene,
         request: MeshRequest<'_>,
-    ) -> Result<(TextureView, u64), Failure> {
-        let (target, encoder, upload_bytes) = self.draw_mesh(scene, request, true, true)?;
+    ) -> Result<(TextureView, u64, DepthStats), Failure> {
+        let (target, encoder, upload_bytes, stats) = self.draw_mesh(scene, request, true, true)?;
         self.queue.submit([encoder.finish()]);
         self.check()?;
-        Ok((target.color.create_view(&Default::default()), upload_bytes))
+        Ok((
+            target.color.create_view(&Default::default()),
+            upload_bytes,
+            stats,
+        ))
     }
 
     fn draw_mesh(
@@ -348,7 +380,7 @@ impl Headless {
         request: MeshRequest<'_>,
         camera_relative: bool,
         hybrid: bool,
-    ) -> Result<(target::Target, CommandEncoder, u64), Failure> {
+    ) -> Result<(target::Target, CommandEncoder, u64, DepthStats), Failure> {
         self.check()?;
         let Ok(Object::Mesh(mesh)) = scene.get(request.object) else {
             return Err(Failure::InvalidMesh(format!(
@@ -362,7 +394,7 @@ impl Headless {
         } else {
             camera.uniform(mesh.source_transform().origin_shift())?
         };
-        let data = corners(
+        let Prepared { data, pending } = corners(
             mesh,
             request.mode,
             &parameters,
@@ -375,14 +407,6 @@ impl Headless {
             self.device.limits().max_buffer_size,
         )?;
         let target = target::Target::new(self, camera, hybrid)?;
-        let pipeline = if hybrid {
-            self.mesh_pipelines
-                .hybrid
-                .get_or_init(|| Pipeline::build(&self.device, MeshMode::Flat, true))
-        } else {
-            self.mesh_pipelines.get(&self.device, request.mode)?
-        };
-        self.check()?;
         let vertices = self.upload_buffer(
             data.len(),
             std::iter::once(data.as_slice()),
@@ -396,13 +420,42 @@ impl Headless {
             std::iter::once(parameters.as_slice()),
             BufferUsages::UNIFORM,
         )?;
+        let mut stats = DepthStats::default();
+        let patches = refine::Query {
+            gpu: self,
+            target: &target,
+            vertices: &vertices,
+            uniform: &uniform,
+            faces: &pending,
+            camera,
+            shift: mesh.source_transform().origin_shift(),
+        }
+        .corrections(request.upload_budget - upload_bytes, &mut stats)?;
+        let pipeline = if patches.is_some() {
+            self.mesh_pipelines
+                .corrected
+                .get_or_init(|| Pipeline::hybrid(&self.device, "corrected"))
+        } else if hybrid {
+            self.mesh_pipelines
+                .hybrid
+                .get_or_init(|| Pipeline::hybrid(&self.device, "opaque"))
+        } else {
+            self.mesh_pipelines.get(&self.device, request.mode)?
+        };
+        let mut entries = vec![BindGroupEntry {
+            binding: 0,
+            resource: uniform.as_entire_binding(),
+        }];
+        if let Some(patches) = &patches {
+            entries.push(BindGroupEntry {
+                binding: 2,
+                resource: patches.as_entire_binding(),
+            });
+        }
         let group = self.device.create_bind_group(&BindGroupDescriptor {
             label: None,
             layout: &pipeline.render.get_bind_group_layout(0),
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
+            entries: &entries,
         });
         self.check()?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -454,7 +507,7 @@ impl Headless {
                 pass.draw(0..count, 0..1);
             }
         }
-        Ok((target, encoder, upload_bytes))
+        Ok((target, encoder, upload_bytes + stats.patch_bytes, stats))
     }
 }
 

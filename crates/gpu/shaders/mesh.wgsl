@@ -104,11 +104,13 @@ struct OpaqueVertex {
     @location(2) @interpolate(flat) center: vec2f,
     @location(3) @interpolate(flat) residual: vec4f,
     @location(4) @interpolate(flat) band: u32,
+    @location(5) @interpolate(flat) face: u32,
 }
 
 @vertex fn opaque_vs(@location(0) a: vec3f, @location(1) b: vec3f, @location(2) c: vec3f,
                      @location(3) normal: vec3f, @location(4) plane: vec4f,
                      @location(5) residual: vec4f, @location(6) center: vec2f,
+                     @builtin(instance_index) face: u32,
                      @builtin(vertex_index) index: u32) -> OpaqueVertex {
     let p = vec4f(array(a, b, c)[index % 3u], 1);
     let perspective = camera.planes.w != 0.0;
@@ -117,7 +119,7 @@ struct OpaqueVertex {
     // snapping a sloping plane's intersection with a clip plane to the grid.
     let z = select(0.0, 0.5 * camera.planes.x, perspective);
     let clip = vec4f(dot(camera.clip_x, p), dot(camera.clip_y, p), z, w);
-    return OpaqueVertex(clip, normal, plane, center, residual, index / 3u);
+    return OpaqueVertex(clip, normal, plane, center, residual, index / 3u, face);
 }
 
 // Each coefficient is a sum of two binary32 values. Pixel offsets are
@@ -247,6 +249,10 @@ fn plane_depth(p: vec4f, r: vec4f, xy: vec2i, perspective: bool) -> u32 {
 @fragment fn opaque(v: OpaqueVertex) -> Surface {
     let xy = vec2i(v.position.xy - v.center);
     let bits = plane_depth(v.plane, v.residual, xy, camera.planes.w != 0.0);
+    return resolve_surface(v, bits);
+}
+
+fn resolve_surface(v: OpaqueVertex, bits: u32) -> Surface {
     let d = bitcast<f32>(bits);
     if bits < bitcast<u32>(camera.planes.x) || bits >= bitcast<u32>(camera.planes.y) { discard; }
 
@@ -258,4 +264,57 @@ fn plane_depth(p: vec4f, r: vec4f, xy: vec2i, perspective: bool) -> u32 {
     let key = bitcast<f32>(rank + 0x00800000u);
     let rgb = 0.5 * (v.normal + 1.0);
     return Surface(bitcast<vec4u>(vec4f(rgb, d)), key);
+}
+
+// Only planes whose packing is not lossless enter this pass. No depth
+// test, near/far rejection or Gaussian termination precedes this append.
+struct Sample {
+    face: u32,
+    pixel: u32,
+    bits: u32,
+}
+struct Queries {
+    count: atomic<u32>,
+    overflow: atomic<u32>,
+    samples: array<Sample>,
+}
+@group(0) @binding(1) var<storage, read_write> queries: Queries;
+@group(0) @binding(2) var<storage, read> patches: array<Sample>;
+
+fn address(v: OpaqueVertex) -> u32 {
+    return (u32(v.position.y) << 16u) | u32(v.position.x);
+}
+
+@fragment fn collect(v: OpaqueVertex) -> Surface {
+    let index = atomicAdd(&queries.count, 1u);
+    if index < arrayLength(&queries.samples) {
+        let xy = vec2i(v.position.xy - v.center);
+        let bits = plane_depth(v.plane, v.residual, xy, camera.planes.w != 0.0);
+        queries.samples[index] = Sample(v.face, address(v), bits);
+    } else {
+        atomicStore(&queries.overflow, 1u);
+    }
+    return Surface(vec4u(0u), 0.5);
+}
+
+// Re-run all faces in submission order. Substitute a corrected distance
+// before clipping, band selection, hardware depth and Gaussian blending.
+@fragment fn corrected(v: OpaqueVertex) -> Surface {
+    let pixel = address(v);
+    var lo = 0u;
+    var hi = arrayLength(&patches);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u;
+        let p = patches[mid];
+        if p.face == v.face && p.pixel == pixel {
+            return resolve_surface(v, p.bits);
+        }
+        if p.face < v.face || (p.face == v.face && p.pixel < pixel) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    let xy = vec2i(v.position.xy - v.center);
+    return resolve_surface(v, plane_depth(v.plane, v.residual, xy, camera.planes.w != 0.0));
 }

@@ -1002,3 +1002,227 @@ fn depth_midpoint_rounds_once_to_even() -> Result<(), String> {
     }
     Ok(())
 }
+
+fn front_camera(scale: f32) -> Camera {
+    let s = f64::from(scale);
+    Camera {
+        width: 384,
+        height: 384,
+        near_m: s,
+        far_m: 17. * s,
+        world_to_view: Mat4::from_linear_translation(
+            energon_domain::Mat3::IDENTITY,
+            [0., 0., -8. * s],
+        ),
+        projection: Projection::Orthographic { height_m: 6. * s },
+    }
+}
+
+fn thin_face(r: f32, power: i32) -> [[f32; 3]; 3] {
+    let a = 1. / 64. + 2_f32.powi(-24);
+    let k = 1.234567_f32 * 2_f32.powi(power);
+    let h = 1. / 1024.;
+    [
+        [a, -r * a + h, -k * h],
+        [-2., 2. * r + h, -k * h],
+        [a, -r * a - h, k * h],
+    ]
+}
+
+#[test]
+#[ignore = "requires hardware Metal or Vulkan"]
+fn lost_gradient_ratio_is_recovered_before_gaussians() -> Result<(), String> {
+    let mut gpu = ok(Headless::open())?;
+    let mut req = request();
+    for (r, power) in [(5., 32), (7., 29)] {
+        let y = 192 + (r as usize - 1) / 2;
+        let i = 384 * y + 192;
+        for sign in [1., -1.] {
+            for scale in [1_f32, 2_f32.powi(-23)] {
+                req.camera = front_camera(scale);
+                let mut face =
+                    thin_face(r, power).map(|[x, y, z]| [x * scale, y * scale, sign * z * scale]);
+                // The ray has r*X + Y = 0, so both slopes have d=8s.
+                for _ in 0..3 {
+                    for g in [8_f32.next_down(), 8., 8_f32.next_up(), 16.] {
+                        let scene = store(
+                            triangles(&face, &[0, 1, 2])?,
+                            green(
+                                [scale / 128., -r * scale / 128., (8. - g) * scale],
+                                scale.ln() - 3.,
+                            )?,
+                        )?;
+                        let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+                        let stats = f.depth_stats;
+                        assert!(
+                            stats.exact > 0
+                                && stats.corrected > 0
+                                && stats.corrected <= stats.exact
+                        );
+                        assert_eq!(stats.patch_bytes, stats.corrected as u64 * 12);
+                        assert_eq!(
+                            (f.owner[i], f.depth_m[i]),
+                            (if g < 8. { 2 } else { 1 }, g.min(8.) * scale)
+                        );
+                        let k = f64::from(sign * 1.234567_f32 * 2_f32.powi(power));
+                        let normal = [k * f64::from(r), k, 1.];
+                        let length = normal[0].hypot(k).hypot(1.);
+                        for (j, n) in normal.into_iter().enumerate() {
+                            let mesh = 0.5 * (1. + n / length);
+                            let linear = if g < 8. {
+                                0.5 * (mesh + f64::from(j == 1))
+                            } else {
+                                mesh
+                            };
+                            assert_eq!(f.pixels.rgba[4 * i + j], srgb(linear));
+                        }
+                        assert_eq!(f.pixels.rgba[4 * i + 3], 255);
+                    }
+                    face.rotate_left(1);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Metal or Vulkan"]
+fn original_midpoint_and_both_perturbations_round_once() -> Result<(), String> {
+    let mut gpu = ok(Headless::open())?;
+    let mut req = request();
+    for perspective in [false, true] {
+        req.camera = front_camera(1.);
+        let mut x = 1. / 128.;
+        if perspective {
+            req.camera.width = 385;
+            req.camera.height = 385;
+            req.camera.projection = Projection::Perspective {
+                fov_y_radians: 2. * 0.375_f64.atan(),
+            };
+            x = 0.;
+        }
+        let i = 192 * req.camera.width as usize + 192;
+        let (a, b) = (0.7301, 0.9);
+        for left in [8_f32, 8_f32.next_up()] {
+            req.camera.world_to_view = Mat4::from_linear_translation(
+                energon_domain::Mat3::IDENTITY,
+                [0., 0., -f64::from(left)],
+            );
+            for side in [-1, 0, 1] {
+                // All three rays have half their weight on A. Depth
+                // is left + 2^-21 - side*2^-51, before any rounding.
+                let face = [
+                    [x - a, -b / 2., side as f32 * 2_f32.powi(-50)],
+                    [x + a, -b, -2_f32.powi(-20)],
+                    [x + a, b, -2_f32.powi(-20)],
+                ];
+                let want = if side < 0 || (side == 0 && left.to_bits() & 1 != 0) {
+                    left.next_up()
+                } else {
+                    left
+                };
+                for g in [left, 16.] {
+                    let scene = store(
+                        triangles(&face, &[0, 1, 2])?,
+                        green([x, -x, left - g], -3.)?,
+                    )?;
+                    let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+                    let hit = g < want;
+                    assert!(f.depth_stats.exact > 0);
+                    assert_eq!(
+                        (f.owner[i], f.depth_m[i]),
+                        (if hit { 2 } else { 1 }, want.min(g))
+                    );
+                    assert_eq!(
+                        f.pixels.rgba[4 * i..4 * i + 4],
+                        if hit {
+                            [137, 225, 188, 255]
+                        } else {
+                            [188, 188, 255, 255]
+                        }
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Metal or Vulkan"]
+fn exact_candidates_reenter_clip_order_and_transmittance() -> Result<(), String> {
+    let mut gpu = ok(Headless::open())?;
+    let mut req = request();
+    let i = 384 * 194 + 192;
+    let tri = thin_face(5., 32);
+    let flat = [[-1., -1., 0.], [1., -1., 0.], [0., 1., 0.]];
+    let points = [tri, flat].concat();
+    let at = |g: f32| green([1. / 128., -5. / 128., 8. - g], -3.);
+    for (indices, rgb) in [
+        ([0, 1, 2, 3, 4, 5], [254, 203, 188]),
+        ([3, 4, 5, 0, 1, 2], [188, 188, 255]),
+    ] {
+        req.camera = front_camera(1.);
+        let scene = store(triangles(&points, &indices)?, at(8.)?)?;
+        // The uncorrected sliver would be clipped and lose even if
+        // submitted first. Both faces now compete at exactly 8.
+        req.camera.far_m = f64::from(8_f32.next_up());
+        let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+        assert_eq!((f.owner[i], f.depth_m[i]), (1, 8.));
+        assert_eq!(f.pixels.rgba[4 * i..4 * i + 3], rgb);
+        req.camera.near_m = 8.;
+        req.camera.far_m = 17.;
+        let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+        assert_eq!(f.pixels.depth[i], 0.);
+        assert_eq!(f.pixels.rgba[4 * i..4 * i + 3], rgb);
+    }
+    req.camera = front_camera(1.);
+    let scene = store(triangles(&tri, &[0, 1, 2])?, at(16.)?)?;
+    let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+    let total = f.upload_bytes;
+    assert!(f.depth_stats.patch_bytes > 0);
+    req.upload_budget = total - 1;
+    assert!(matches!(
+        gpu.render_hybrid_root(&scene.snapshot(), req),
+        Err(energon_gpu::Failure::ResourceLimit)
+    ));
+    req.upload_budget = total;
+    assert_eq!(
+        ok(gpu.render_hybrid_root(&scene.snapshot(), req))?.upload_bytes,
+        total
+    );
+    req = request();
+    req.camera = front_camera(1.);
+    req.camera.near_m = f64::from(8_f32.next_up());
+    let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+    assert_eq!((f.owner[i], f.depth_m[i]), (2, 16.));
+    // Red and green ahead, blue at a tie, then the sliver's normal.
+    let gs = ok(Gaussians::new(
+        0,
+        GaussianColumns {
+            centers: columns(&[2., 1., 0.].map(|z| [1. / 128., -5. / 128., z])),
+            log_scales: std::array::from_fn(|_| Column::filled(3, -3.)),
+            rotations_wxyz: [1., 0., 0., 0.].map(|x| Column::filled(3, x)),
+            opacity_logits: Column::filled(3, 0.),
+            sh_dc: columns(&[[2., -2., -2.], [-2., 2., -2.], [-2., -2., 2.]]),
+            sh_rest: vec![],
+        },
+    ))?;
+    req.camera = front_camera(1.);
+    let scene = store(triangles(&[tri, tri].concat(), &[0, 1, 2, 3, 4, 5])?, gs)?;
+    let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+    assert_eq!(f.depth_stats.exact, 2 * f.depth_stats.unique_pixels);
+    assert_eq!((f.owner[i], f.depth_m[i]), (2, 6.));
+    let n = 26_f64.sqrt();
+    assert_eq!(
+        f.pixels.rgba[4 * i..4 * i + 4],
+        [
+            srgb(0.5 + 0.125 * (1. + 5. / n)),
+            srgb(0.25 + 0.125 * (1. + 1. / n)),
+            srgb(0.125),
+            255
+        ]
+    );
+    Ok(())
+}

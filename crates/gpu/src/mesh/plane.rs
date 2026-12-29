@@ -77,11 +77,18 @@ impl Expansion {
         self.tail.iter().sum::<f64>() + self.head
     }
 
-    fn split(mut self, scale: f64) -> Option<(f32, f32)> {
+    fn magnitude(&self) -> f64 {
+        self.tail
+            .iter()
+            .fold(self.head.abs(), |s, x| (s + x.abs()).next_up())
+    }
+
+    fn split(&mut self, scale: f64) -> Option<(f32, f32)> {
         let high = (self.value() / scale) as f32;
         // Subtract from the expansion, not its rounded f64 approximation.
         self.add(-f64::from(high) * scale);
         let low = (self.value() / scale) as f32;
+        self.add(-f64::from(low) * scale);
         (high.is_finite() && low.is_finite()).then_some((high, low))
     }
 }
@@ -104,10 +111,12 @@ pub(super) fn area_vector(points: [[f32; 3]; 3]) -> Vector {
     })
 }
 
+#[derive(Debug, PartialEq)]
 pub(super) struct Plane {
     pub high: [f32; 4],
     pub low: [f32; 4],
     pub origin: [f32; 2],
+    error: [f64; 2],
 }
 
 pub(super) struct Rays {
@@ -115,9 +124,11 @@ pub(super) struct Rays {
     neg_translation: Vector,
     cofactors: [Vector; 3],
     step: f64,
+    step_error: f64,
+    trusted: bool,
     center: [f64; 2],
     clip: [f64; 2],
-    perspective: bool,
+    pub(super) perspective: bool,
 }
 
 impl Rays {
@@ -147,11 +158,31 @@ impl Rays {
                 c
             })
         });
+        let h = f64::from(camera.height);
+        let step = 2. / (h * projection.cols[1][1]);
+        let loss = step.mul_add(h, -super::exact::span(camera)).abs();
+        let step_error = if loss == 0. {
+            0.
+        } else {
+            (loss.next_up() / h).next_up()
+        };
+        // Below these bounds the products of two view coefficients, two
+        // f32 coordinates and a transformed point have no bit below
+        // 2^(-4*142-298). Outside them use arbitrary exponent arithmetic.
+        let trusted = linear
+            .cols
+            .iter()
+            .flatten()
+            .chain(&t)
+            .chain(&shift)
+            .all(|v| *v == 0. || (2_f64.powi(-90)..=2_f64.powi(150)).contains(&v.abs()));
         Ok(Self {
             linear,
             neg_translation,
             cofactors,
-            step: 2. / (camera.height as f64 * projection.cols[1][1]),
+            step,
+            step_error,
+            trusted,
             center: [camera.width as f64 * 0.5, camera.height as f64 * 0.5],
             clip: [camera.near_m, camera.far_m].map(|d| f64::from(d as f32)),
             perspective: matches!(camera.projection, Projection::Perspective { .. }),
@@ -279,6 +310,9 @@ impl Rays {
         points: [[f32; 3]; 3],
         view: [[f64; 3]; 3],
     ) -> Option<Plane> {
+        if !self.trusted {
+            return Some(Plane::uncertain());
+        }
         let mut n = Vector::default();
         for (i, ni) in n.iter_mut().enumerate() {
             for (col, a) in self.cofactors.iter().zip(area) {
@@ -320,6 +354,7 @@ impl Rays {
             k.add_mul(ni, &neg_p);
         }
         let nz = gradient[2].abs();
+        let slope = [n[0].magnitude(), n[1].magnitude()];
         let [_, _, mut den] = n;
         // d*nz = k + w*(dx*u + dy*v), w=1 or d. Apply the local
         // translation in the expansion before splitting any coefficient.
@@ -354,17 +389,194 @@ impl Rays {
             high: [0.; 4],
             low: [0.; 4],
             origin,
+            error: [0.; 2],
         };
-        for (i, t) in [dx, dy, den, k].into_iter().enumerate() {
+        let mut residual = [0.; 4];
+        for (i, mut t) in [dx, dy, den, k].into_iter().enumerate() {
             (plane.high[i], plane.low[i]) = t.split(scale)?;
+            residual[i] = upper(t.magnitude(), scale);
+            if [plane.high[i], plane.low[i]]
+                .iter()
+                .any(|x| x.is_subnormal())
+            {
+                residual[i] = f64::INFINITY;
+            }
         }
+        // The entire viewport bounds hardware coverage even when a
+        // clipped or subpixel edge lies outside the f64 polygon. Split
+        // errors use local offsets. The ray step error uses the distance
+        // to the optical axis (translation and gradient combined).
+        let mut spread = 0.;
+        for i in 0..2 {
+            let half = self.center[i];
+            let max_offset = (half - 0.5) + (f64::from(origin[i]) - half).abs();
+            let projection = upper(product(slope[i], self.step_error), scale);
+            spread = plus(
+                spread,
+                plus(product(residual[i], max_offset), product(projection, half)),
+            );
+        }
+        plane.error = [residual[3], residual[2]];
+        let side = usize::from(self.perspective);
+        plane.error[side] = plus(plane.error[side], spread);
         Some(plane)
+    }
+}
+
+// Outward bounds on nonnegative quantities, preserving exact zeros.
+fn product(a: f64, b: f64) -> f64 {
+    if a == 0. || b == 0. {
+        0.
+    } else {
+        (a * b).next_up()
+    }
+}
+fn plus(a: f64, b: f64) -> f64 {
+    if a == 0. && b == 0. {
+        0.
+    } else {
+        (a + b).next_up()
+    }
+}
+fn upper(x: f64, scale: f64) -> f64 {
+    if x == 0. { 0. } else { (x / scale).next_up() }
+}
+
+impl Plane {
+    pub(super) fn uncertain() -> Self {
+        Self {
+            high: [0.; 4],
+            low: [0.; 4],
+            origin: [0.5; 2],
+            error: [f64::INFINITY; 2],
+        }
+    }
+
+    pub(super) fn needs_check(&self, perspective: bool) -> bool {
+        if self.error == [0.; 2] {
+            return false;
+        }
+        // A nonpositive constant divisor (or perspective numerator)
+        // cannot contribute. Account for both the pack and the residual.
+        let fixed = usize::from(!perspective);
+        let constant = |i: usize| f64::from(self.high[i]) + f64::from(self.low[i]);
+        if (constant(3 - fixed).next_up() + self.error[fixed]).next_up() <= 0.
+            || (self.error[fixed] == 0. && self.high[3 - fixed] == 0. && self.low[3 - fixed] == 0.)
+        {
+            return false;
+        }
+        // When both packed gradients vanish, this single interval already
+        // encloses every ray. A rounded estimate only proposes the bin.
+        if self.high[..2] == [0.; 2] && self.low[..2] == [0.; 2] {
+            let bits = ((constant(3) / constant(2)) as f32).to_bits();
+            if self.certified(0, 0, perspective, bits) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn certified(&self, x: u32, y: u32, perspective: bool, bits: u32) -> bool {
+        // Re-evaluate the packed terms in intervals, including the CPU
+        // filter's own rounding. Division is monotone only on this branch.
+        let mut lo = self.error.map(|e| -e);
+        let mut hi = self.error;
+        let offsets = [
+            f64::from(x) + 0.5 - f64::from(self.origin[0]),
+            f64::from(y) + 0.5 - f64::from(self.origin[1]),
+        ];
+        for t in [self.high, self.low] {
+            for i in 0..2 {
+                lo[i] = (lo[i] + f64::from(t[3 - i])).next_down();
+                hi[i] = (hi[i] + f64::from(t[3 - i])).next_up();
+            }
+            let j = usize::from(perspective);
+            for i in 0..2 {
+                let k = if perspective { -offsets[i] } else { offsets[i] };
+                lo[j] = f64::from(t[i]).mul_add(k, lo[j]).next_down();
+                hi[j] = f64::from(t[i]).mul_add(k, hi[j]).next_up();
+            }
+        }
+        if !(lo[0] > 0. && lo[1] > 0. && hi[0].is_finite() && hi[1].is_finite()) {
+            return false;
+        }
+        let lower = (lo[0] / hi[1]).next_down();
+        let upper = (hi[0] / lo[1]).next_up();
+        // Test the actual rounding cell, including its parity at ties.
+        (lower as f32).to_bits() == bits && (upper as f32).to_bits() == bits
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificate_never_accepts_a_neighbor_or_an_unknown_divisor() -> Result<(), String> {
+        use crate::mesh::exact::Intersection;
+        let mut safe = 0;
+        let mut uncertain = 0;
+        for perspective in [false, true] {
+            for shift in [[0.; 3], [0.125, 0., -0.25], [f64::from_bits(1), 0., 0.]] {
+                let camera = Camera {
+                    width: 129,
+                    height: 97,
+                    near_m: 1.,
+                    far_m: 17.,
+                    projection: if perspective {
+                        Projection::Perspective {
+                            fov_y_radians: 0.71,
+                        }
+                    } else {
+                        Projection::Orthographic { height_m: 5.3 }
+                    },
+                    world_to_view: energon_domain::Mat4::from_linear_translation(
+                        Mat3::IDENTITY,
+                        [0., 0., -8.],
+                    ),
+                };
+                let rays = Rays::new(camera, shift).map_err(|e| format!("{e:?}"))?;
+                let a = 0.7301;
+                for z in [-2_f32.powi(-50), 0., 2_f32.powi(-50), 0.13] {
+                    let points = [
+                        [-a, -0.45, z],
+                        [a, -0.9, -2_f32.powi(-20)],
+                        [a, 0.9, -2_f32.powi(-20)],
+                    ];
+                    let view = points.map(|p| {
+                        crate::camera::view_center(&camera.world_to_view, p.map(f64::from), shift)
+                    });
+                    let packed = rays
+                        .plane(&area_vector(points), points, view)
+                        .ok_or("pack")?;
+                    let exact = Intersection::new(points, camera, shift);
+                    for x in [0, 1, 63, 64, 65, 127, 128] {
+                        for y in [0, 48, 96] {
+                            let bits = exact.depth(x, y);
+                            assert!(bits > 0);
+                            assert!(!packed.certified(x, y, perspective, bits - 1));
+                            assert!(!packed.certified(x, y, perspective, bits + 1));
+                            if packed.certified(x, y, perspective, bits) {
+                                safe += 1;
+                            } else {
+                                assert!(packed.needs_check(perspective));
+                                uncertain += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(safe > 0 && uncertain > 0);
+        let p = Plane {
+            high: [1., 0., 1., 8.],
+            low: [0.; 4],
+            origin: [0.5; 2],
+            error: [0., f64::EPSILON],
+        };
+        assert!(!p.certified(1, 0, true, 0));
+        Ok(())
+    }
 
     #[test]
     fn products_and_area_keep_terms_below_one_f64_ulp() {
@@ -378,7 +590,7 @@ mod tests {
         let mut points = [[-2., -2., -4.], [w / 2., 0., -w], [-2., 2., -4.]];
         let w = f64::from(w);
         for _ in 0..3 {
-            let [nx, _, nz] = area_vector(points);
+            let [mut nx, _, mut nz] = area_vector(points);
             // -n·B must survive even if evaluated at the distant vertex.
             let mut k = Expansion::default();
             k.add_scaled(&nx, -w / 2.);

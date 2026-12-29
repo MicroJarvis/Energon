@@ -189,6 +189,7 @@ impl Plan {
             |bytes| {
                 let (pixels, depth_m, owner) = unpack(request.camera, Mask::Owner, cast(bytes)?)?;
                 Ok(super::HybridFrame {
+                    depth_stats: Default::default(),
                     revision: request.revision,
                     camera: request.camera,
                     backend: gpu.backend,

@@ -15,7 +15,7 @@ pub use importance::{
     compute_importance, compute_multiview_importance, verify_spz_psnr, verify_spz_psnr_14_view,
     verify_spz_psnr_14_view_with_frames,
 };
-pub use mesh::{MeshFrame, MeshMode, MeshRequest};
+pub use mesh::{DepthStats, MeshFrame, MeshMode, MeshRequest};
 pub use target::Readback;
 
 use energon_core::{Column, transaction::Root};

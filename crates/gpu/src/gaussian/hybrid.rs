@@ -1,5 +1,5 @@
-//! One pinned scene and one camera. Only the final pixels cross the
-//! readback boundary. The opaque color/distance texture stays on the GPU.
+//! One pinned scene and camera. The opaque texture stays on the GPU.
+//! Uncertain planes can request sparse coverage records before selection.
 use super::{compute::Plan, prepare, shade};
 use crate::{
     Camera, Failure, GaussianMode, GaussianRequest, Headless, MeshMode, MeshRequest, Readback,
@@ -32,6 +32,7 @@ pub struct HybridFrame {
     pub projected_rows: u32,
     pub tile_references: u32,
     pub upload_bytes: u64,
+    pub depth_stats: crate::DepthStats,
 }
 
 impl Headless {
@@ -71,7 +72,7 @@ impl Headless {
         // Reject a viewport that cannot be read back before allocating attachments.
         let limits = self.device.limits();
         Plan::new(gaussian, count, &limits)?;
-        let (surface, mesh_bytes) = self.opaque(
+        let (surface, mesh_bytes, depth_stats) = self.opaque(
             scene,
             MeshRequest {
                 revision: request.revision,
@@ -92,6 +93,7 @@ impl Headless {
         }
         let mut frame = plan.hybrid(self, gaussian, uniform, rows, &surface)?;
         frame.upload_bytes += mesh_bytes;
+        frame.depth_stats = depth_stats;
         Ok(frame)
     }
 }
