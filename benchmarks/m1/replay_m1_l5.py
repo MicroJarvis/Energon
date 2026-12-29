@@ -23,7 +23,7 @@ from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 
 sys.dont_write_bytecode = True
-BASE = '8052d7cb81890b6ad5996890de42cbf94e968742'
+BASE = 'ef84827082ba14d52a7fd4b87a7d3eb2b559100c'
 PY = [sys.executable, '-B']
 CARGO = ['--locked', '--offline']
 COLORS = [(128, 32, 8), (8, 32, 128)]
@@ -615,7 +615,7 @@ def execute(label, command, cwd=None, requests=None, **env):
             try:
                 _, status, usage = os.wait4(child.pid, 0)
                 child.returncode = os.waitstatus_to_exitcode(status)
-                elapsed = (time.monotonic_ns()-start)/1e6
+                elapsed_ns = time.monotonic_ns()-start
             finally:
                 done.set()
                 probe.join()
@@ -623,7 +623,9 @@ def execute(label, command, cwd=None, requests=None, **env):
         raw = capture.read()
         CAPTURES[log] = digest(raw)
         log.write_bytes(raw)
-    METRICS[label] = dict(pid=child.pid, elapsed_ms=elapsed, tree_kib=peak, wait4_bytes=usage.ru_maxrss)
+    METRICS[label] = dict(pid=child.pid, elapsed_ns=elapsed_ns, elapsed_ms=elapsed_ns/1e6,
+                          tree_kib=peak, wait4_bytes=usage.ru_maxrss)
+    process_ns(METRICS[label])
     require(child.returncode == 0, (label, child.returncode, log.read_text()[-1000:]))
     return log.read_text()
 
@@ -779,6 +781,8 @@ def panel_checks(rows):
                 and abs(s['max_m']-(0 if key == 'a_to_b' else 1/768)) < 1e-12, 'M01 distance stats')
     for k in ('live', 'degenerate', 'samples', 'uncovered'):
         require(d['symmetric'][k] == d['a_to_b'][k]+d['b_to_a'][k], 'M01 distance pool')
+    pooled(*[(d[k]['statistics']['max_m'], d[k]['statistics']['p95_m'])
+             for k in ('a_to_b', 'b_to_a', 'symmetric')])
     require(stamp(rows[:-1]) == PANEL_STAMP, 'M01 complete diagnostic receipts')
     return dict(boundaries=after, distance=d, wall=w, repair=first['repairs'][:2],
                 steps=[[{k: v for k, v in step.items() if k != 'boundaries'} for step in tx['repairs']]
@@ -1037,20 +1041,60 @@ def check_cut(edit):
             and edit['changed'] == 10000, 'M03 clip counts')
 
 
+def process_ns(row):
+    # ps can miss a short child, or include descendants absent from wait4.
+    ns = row['elapsed_ns']
+    require(all(type(row[k]) is int and row[k] > 0 for k in ('pid', 'elapsed_ns', 'wait4_bytes'))
+            and type(row['tree_kib']) is int and row['tree_kib'] >= 0
+            and row['elapsed_ms'] == ns/1e6, 'process measurements')
+    return ns
+
+
+def mesh_times(name, log, outer_ns):
+    fields = re.findall(r'^(simplify|clip|clip_remesh)_ns=([^\n]*)$', log, re.M)
+    expected = ['simplify'] if name == 'M02' else ['clip', 'clip_remesh']
+    require([key for key, _ in fields] == expected and all(
+        re.fullmatch(r'[1-9][0-9]{0,19}', v) and int(v) < 2**64 for _, v in fields), 'mesh timing')
+    times = [int(v) for _, v in fields]
+    # Both clip readings use the same Instant. Compare before rounding to ms.
+    require(times[0] <= times[-1], 'M03 cumulative timing')
+    require(times[-1] <= outer_ns, 'mesh process duration')
+    return times
+
+
+def statistics(n, maximum, rms, p95):
+    require(n > 0 and 0 <= p95 <= maximum < math.inf and 0 <= rms <= maximum
+            and (n >= 20 or p95 == maximum), 'sample order statistics')
+
+
+def pooled(a, b, total):
+    # A pooled nearest-rank quantile lies between the two directional ones.
+    require(total[0] == max(a[0], b[0]) and min(a[1], b[1]) <= total[1] <= max(a[1], b[1]),
+            'pooled maximum or P95')
+
+
 def topology(name, asset, **env):
     log = execute(name, [BIN/'examples/topology_evidence', asset], **env)
+    times = mesh_times(name, log, process_ns(METRICS[name]))
     d = number(log, 'D=')
+    uv_stats = []
     result = dict(D=d)
     for direction in ['AB', 'BA', 'pool']:
         line, = [s for s in log.splitlines() if s.startswith(direction+' Coverage')]
         dist, uv = line.split(' Observations ')
         r = dict(samples=int(number(dist, 'samples: ')), maximum=number(dist, 'distance_m: '),
                  rms=number(dist, 'rms_m: '), p95=number(dist, 'p95_m: '), uv95=number(uv, 'p95: '))
+        statistics(r['samples'], r['maximum'], r['rms'], r['p95'])
+        uv_max = number(uv, 'texels: ')
+        statistics(r['samples'], uv_max, number(uv, 'rms: '), r['uv95'])
+        uv_stats.append((uv_max, r['uv95']))
         r['pct'] = 100*r['p95']/d
         require(r['samples'] > 0 and r['samples'] == number(dist, 'live: ') == number(uv, 'samples: ')
                 == number(uv, 'live: ') and number(uv, 'missing: ') == number(uv, 'ambiguous: ') == 0
                 and 0 <= r['pct'] <= .15 and 0 <= r['uv95'] <= 1 and 0 <= r['rms'] <= r['maximum'], r)
         result[direction] = r
+    pooled(*uv_stats)
+    pooled(*[(result[k]['maximum'], result[k]['p95']) for k in ('AB', 'BA', 'pool')])
     require('self_intersections: Measured(0)' in log and 'non_manifold_edges: 0' in log
             and 'non_manifold_vertices: []' in log and 'inconsistent_winding_edges: 0' in log, name)
     if name == 'M02':
@@ -1058,20 +1102,18 @@ def topology(name, asset, **env):
         require(len(controls) == 3 and 'input=1000000 output=250000' in log and 'marked: 1500' in log
                 and 'uv_flips=0' in log and 'target=1 reachable=' in log and 'conflict=true' in log, name)
         result.update(offset_m=number(controls[1], 'p95_m: '), offset_uv=number(controls[2], 'p95: '),
-                      simplify_ms=number(log, 'simplify_ns=')/1e6)
+                      simplify_ms=times[0]/1e6)
         require(result['offset_m'] > .0015*d and result['offset_uv'] > 1, 'offset controls')
     else:
         good, total = map(int, re.search(r'exterior=6000 strict=(\d+)/(\d+)', log).groups())
         result.update(good=good, total=total, ratio=good/total, drift=number(log, 'drift_pct='),
-                      clip_ms=number(log, 'clip_ns=')/1e6, remesh_ms=number(log, 'clip_remesh_ns=')/1e6)
+                      clip_ms=times[0]/1e6, remesh_ms=times[1]/1e6)
         require(name+' h=' in log and 0.9 <= good/total <= 1 and 0 <= result['drift'] <= .05, result)
         remesh_delivery(name, asset, result, log)
     require(result['pool']['samples'] == result['AB']['samples']+result['BA']['samples']
             and result['AB']['samples'] == (1000000 if name == 'M02' else 202000)
             and (name != 'M02' or result['BA']['samples'] == 250000), 'sample totals')
     # Keep every witness, lock, direction and bucket. Only timing varies by run.
-    require(all(0 < int(t) < 2**64 for t in re.findall(
-            r'^(?:simplify|clip|clip_remesh)_ns=([0-9]+)$', log, flags=re.M)), 'mesh timing')
     stable = re.sub(r'^(simplify|clip|clip_remesh)_ns=[0-9]+$', r'\1_ns=*', log, flags=re.M)
     require(digest(stable.encode()) == TOPOLOGY[name], name+' complete topology receipt')
     return result
@@ -1164,7 +1206,7 @@ def check_scores(view, measured):
         for metric, floor, tolerance in [('psnr', 32, 1e-10), ('ssim', .97, 1e-12)]:
             key = group+'_'+metric
             actual, reported = measured[key], float(view[key])
-            require(math.isfinite(actual) and actual >= floor, f"{view['view']} {key} pixels")
+            require(math.isfinite(actual) and actual >= floor and (metric != 'ssim' or actual <= 1), f"{view['view']} {key} pixels")
             require(math.isfinite(reported) and reported >= floor
                     and (metric != 'ssim' or reported <= 1), f"{view['view']} {key} CSV")
             errors[key] = abs(actual-reported)
@@ -1193,11 +1235,137 @@ def verify_frames(path, views, frames):
                 seconds=time.monotonic()-start)
 
 
+def gpu_envelope(gpu):
+    uploads = [row['upload'] for row in gpu['frames'].values()]
+    views = gpu['independent']['views']
+    require(len(uploads) == 18 and all(type(n) is int and n > 0 for n in uploads)
+            and [v['view'] for v in views] == HOLDOUT, 'GPU population')
+    bounds = {}
+    for pair, _, _ in PAIRS:
+        for metric in ('psnr', 'ssim'):
+            key = pair+'_'+metric
+            scores = [view[key] for view in views]
+            bounds[key] = [min(scores), max(scores)]
+    return dict(total=sum(uploads), maximum=max(uploads), ranges=bounds)
+
+
+def check_envelope(gpu, envelope):
+    maximum, total = envelope['maximum'], envelope['total']
+    require(0 < maximum <= total <= 18*maximum, 'GPU upload bounds')
+    require(envelope == gpu_envelope(gpu), 'GPU frame aggregates')
+
+
+def check_observations(report, out):
+    metrics = report['metrics']
+    labels = [exact_json(line)[0] for line in (out/'commands.jsonl').read_text().splitlines()]
+    require(set(labels) == set(metrics) and len(labels) == len(metrics), 'process inventory')
+    for row in metrics.values():
+        process_ns(row)
+    for name in ('M02', *report['M03']):
+        times = mesh_times(name, (out/(name+'.log')).read_text(), process_ns(metrics[name]))
+        data = report['QEM'] if name == 'M02' else report['M03'][name]
+        keys = ['simplify_ms'] if name == 'M02' else ['clip_ms', 'remesh_ms']
+        require([data[k] for k in keys] == [ns/1e6 for ns in times], 'mesh timing report')
+    gpu = report['G04']
+    check_envelope(gpu, report['gpu_summary'])
+    log = (out/'G04.log').read_text()
+    check_gpu_log(log, (out/'views.csv').read_text(), process_ns(metrics['G04']))
+    require(gpu['seconds'] == number(log, 'prune elapsed '), 'G04 prune time')
+    require(report['M0']['protocol_seconds'] == check_protocol(
+        (out/'protocol.log').read_text(), process_ns(metrics['protocol'])), 'protocol time')
+    check_l3((out/'L3.log').read_text(), process_ns(metrics['L3']))
+    check_quota((out/'L4.log').read_text(), pid=metrics['L4']['pid'], outer_ns=process_ns(metrics['L4']))
+    routes = {}
+    with gzip.open(out/'m0.jsonl.gz') as stream:
+        for line in stream:
+            record = exact_json(line)
+            render = record['case'].startswith('X02')
+            serial_calls(record, render)
+            routes.setdefault(record['case'], {})[record['route']] = route_metrics(record)
+    require(routes == report['routes'], 'M0 process report')
+
+
+CROSS_FAULTS = {
+    'duration': 'L3 serial duration', 'redo-duration': 'L3 serial duration',
+    'empty': 'empty latency group', 'singleton': 'L3 latency',
+    'reverse': 'M03 cumulative timing', 'mesh-outer': 'mesh process duration',
+    'history-clock': 'nested clock duration', 'quota-clock': 'outer process duration',
+    'gpu-clock': 'nested clock duration', 'protocol-clock': 'outer process duration',
+    'serial': 'M0 serial duration', 'monitor': 'M0 RSS monitor',
+    'upload': 'GPU upload bounds', 'score-range': 'GPU frame aggregates',
+    'process-clock': 'process measurements', 'route-peak': 'M0 process report',
+    'quantile': 'sample order statistics', 'pool': 'pooled maximum or P95',
+}
+
+
+def cross_fault(case, out, work):
+    # Each probe changes only its private inputs. Never compare with a capture.
+    if case in ('duration', 'redo-duration', 'history-clock'):
+        text = (out/'L3.log').read_text()
+        result = check_l3(text)
+        if case == 'history-clock':
+            text = re.sub(r'finished in [0-9.]+s', 'finished in 0.01s', text)
+        else:
+            direction = 'undo' if case == 'duration' else 'redo'
+            cap = result['lower_ns'][direction]//1_000_000
+            require(cap > 1, 'latency control setup')
+            prefix = 'redo='+('false' if direction == 'undo' else 'true')+' checked_steps=1000 ms='
+            text = re.sub(prefix+r'\d+', prefix+str(cap-1), text)
+        print(text, flush=True)
+        check_l3(text)
+    elif case in ('singleton', 'empty'):
+        latency_floor(int(case == 'singleton'), 1, 2)
+    elif case in ('reverse', 'mesh-outer'):
+        name = 'M03-1' if case == 'reverse' else 'M02'
+        text = (out/(name+'.log')).read_text()
+        end = mesh_times(name, text, 2**64)[-1]
+        if case == 'reverse':
+            equal = re.sub(r'clip_ns=\d+', 'clip_ns='+str(end), text)
+            require(mesh_times(name, equal, end) == [end, end], 'M03 equality')
+            text = re.sub(r'clip_ns=\d+', 'clip_ns='+str(end+1), text)
+        print(text, flush=True)
+        mesh_times(name, text, end if case == 'reverse' else end-1)
+    elif case == 'quota-clock':
+        check_quota((out/'L4.log').read_text(), outer_ns=1)
+    elif case == 'protocol-clock':
+        check_protocol((out/'protocol.log').read_text(), 1)
+    elif case == 'gpu-clock':
+        text = re.sub(r'finished in [0-9.]+s', 'finished in 0.01s', (out/'G04.log').read_text())
+        check_gpu_log(text, (out/'views.csv').read_text())
+    elif case in ('serial', 'monitor'):
+        with gzip.open(out/'m0.jsonl.gz') as stream:
+            sample = exact_json(next(stream))
+        serial_calls(sample, True)
+        if case == 'serial':
+            sample['elapsed_ms'] = max(sample['call_ms'])
+        else:
+            sample['sampled_tree_peak_kib'] = None
+        serial_calls(sample, True)
+    elif case == 'quantile':
+        statistics(20, 1, .5, 1.01)
+    elif case == 'pool':
+        pooled((2, 1), (3, 2), (3, 2.1))
+    else:
+        report = exact_json((work/'observed.json').read_bytes())
+        envelope = report['gpu_summary']
+        if case == 'upload':
+            envelope['total'] = envelope['maximum']-1
+        elif case == 'score-range':
+            envelope['ranges']['total_psnr'][0] += .01
+        elif case == 'process-clock':
+            report['metrics']['M01-ply']['elapsed_ns'] += 1
+        elif case == 'route-peak':
+            next(iter(next(iter(report['routes'].values())).values()))['rss_kib'] += 1
+        check_observations(report, out)
+
+
 def inject_fault(case, out, work, repo):
     # Only touch private copies. An unguarded validator exception must reach
     # the subprocess exit, exactly as it would in a normal replay.
     out, work = Path(out), Path(work)
-    if case in ('peak', 'early', 'postcapture'):
+    if case in CROSS_FAULTS:
+        cross_fault(case, out, work)
+    elif case in ('peak', 'early', 'postcapture'):
         ledger_fault(case, out)
     elif case in ('hotcase', 'coldcase'):
         history_fault(case, out, work, repo)
@@ -1271,6 +1439,10 @@ def delivery_controls():
                   identity='M01 distance identity', reference='M01 distance identity',
                   samples='M01 distance samples', direction='M01 distance stats',
                   live='M01 wall live', bucket='M01 wall buckets', key='output key', absent='output key')
+    return run_faults(faults)
+
+
+def run_faults(faults):
     exits = {}
     for case, message in faults.items():
         cmd = [*PY, '-c', 'import runpy,sys; runpy.run_path(sys.argv[1])["inject_fault"](*sys.argv[2:])',
@@ -1329,7 +1501,7 @@ def check_cameras(manifest, rotated):
                         for a, b in zip(u, v, strict=True)), 'camera transform')
 
 
-def check_gpu_log(log, table):
+def check_gpu_log(log, table, outer_ns=None):
     lines = log.split('\n')
     cases = ['alias_or_reduced_resolution_never_reaches_hardware',
              'corrupt_cold_page_is_a_storage_error_before_render',
@@ -1343,9 +1515,11 @@ def check_gpu_log(log, table):
             and lines[2:4]+lines[39:45] == [f'test {x} ... ok' for x in cases]
             and lines[38] == 'ok' and lines[45] == lines[47] == lines[48] == ''
             and lines[4].startswith('test g04_million ... frame '), 'G04 tests')
-    elapsed = harness_time(lines[46], 9, 0)
-    require(lines[22].startswith('prune elapsed ') and lines[22].endswith('s')
-            and 0 < duration(lines[22][14:-1]) <= elapsed+.005, 'G04 elapsed')
+    timing = re.fullmatch(r'prune elapsed ([0-9]+)(?:\.([0-9]{1,9}))?s', lines[22])
+    require(timing, 'G04 elapsed')
+    prune_ns = int(timing[1])*10**9+int((timing[2] or '').ljust(9, '0'))
+    require(prune_ns > 0, 'G04 elapsed')
+    harness_time(lines[46], 9, 0, prune_ns, outer_ns)
     require(table == '\n'.join(lines[23:31]) and lines[30] == '', 'G04 CSV vs process')
     views = list(csv.DictReader(table.splitlines()))
     columns = ['view', 'backend']+[x+'_covered' for x in STAGES]+[
@@ -1385,7 +1559,7 @@ def check_gpu_log(log, table):
 def gpu():
     path = WORK/'g04'
     log = rust_test('G04', 'energon-gpu', 'pruning', ENERGON_L5='1', ENERGON_L2_EVIDENCE_DIR=str(path))
-    views, batches, audit, frames = check_gpu_log(log, (path/'views.csv').read_text())
+    views, batches, audit, frames = check_gpu_log(log, (path/'views.csv').read_text(), process_ns(METRICS['G04']))
     captured('G04', log)
     src = path/'source.ply'
     require(digest(src.read_bytes()) == '0f12030444a189b240f88746ff50381487a7ed6fe27c46e07e7b8d039fe27fc2',
@@ -1409,11 +1583,11 @@ def gpu():
 def history():
     log = rust_test('L3', 'energon-domain', 'unique_page_spill',
                     'async_thousand_gaussian_edits_with_visibility_undo_redo')
-    result = check_l3(log)
+    result = check_l3(log, process_ns(METRICS['L3']))
     captured('L3', log)
     quota = rust_test('L4', 'energon-core', None, 'l4_', '::l4::', 'async_exact_watermark',
                       'async_failures_retain_retry')
-    result.update(check_quota(quota, WORK, METRICS['L4']['pid']))
+    result.update(check_quota(quota, WORK, METRICS['L4']['pid'], process_ns(METRICS['L4'])))
     captured('L4', quota)
     cold = execute('cold', [*PY, ROOT/'tools/test_cold_history.py', BIN, OUT/'cold'])
     routes = [exact_json(s) for s in captured('cold', cold).splitlines()]
@@ -1506,7 +1680,7 @@ def frozen(corpus):
     judge = exact_json(execute('judge', [*PY, 'judge.py', 'example.json', '--inputs', corpus], protocol))
     check_judge(judge, protocol)
     tests = execute('protocol', [*PY, '-m', 'unittest', '-v'], protocol)
-    seconds = check_protocol(tests)
+    seconds = check_protocol(tests, process_ns(METRICS['protocol']))
     wrong = WORK/'wrong'
     wrong.mkdir()
     name = 'M03-1.obj'
@@ -1544,13 +1718,30 @@ def check_deliveries():
     return proofs
 
 
+def serial_calls(sample, render):
+    # H2 records integer perf_counter_ns deltas divided by 1e6. Recover
+    # those integers rather than adding the rounded binary64 millisecond values.
+    def ns(ms):
+        require(type(ms) in (int, float) and 0 < ms < 2**64/1e6, 'M0 time range')
+        value = round(ms*1e6)
+        require(value/1e6 == ms, 'M0 clock precision')
+        return value
+
+    total = ns(sample['elapsed_ms'])
+    spent = sum(ns(v) for v in sample['call_ms'])
+    require(spent <= total, 'M0 serial duration')
+    tree = sample['sampled_tree_peak_kib']
+    require((type(tree) is int and tree >= 0) if render else tree is None, 'M0 RSS monitor')
+    rss = sample['peak_rss_kib']
+    require(type(rss) in (int, float) and 0 < rss < math.inf, 'M0 RSS')
+    return total-spent
+
+
 def check_wire(sample, calls, route):
     n = len(calls)
-    require(type(sample['rounds']) is type(sample['tool_calls']) is int and
-            0 < sample['elapsed_ms'] < math.inf and 0 < sample['peak_rss_kib'] < math.inf
-            and (sample['sampled_tree_peak_kib'] is None or 0 <= sample['sampled_tree_peak_kib'] < math.inf)
-            and sample['rounds'] == sample['tool_calls'] == len(sample['call_ms']) == n
-            and all(0 < ms <= sample['elapsed_ms'] for ms in sample['call_ms']), 'M0 calls')
+    require(type(sample['rounds']) is type(sample['tool_calls']) is int
+            and sample['rounds'] == sample['tool_calls'] == len(sample['call_ms']) == n, 'M0 calls')
+    serial_calls(sample, any(args.get('kind') == 'render' for _, args in calls))
     for i, ((tool, args), req, response, row) in enumerate(zip(
             calls, sample['requests'], sample['responses'], sample['receipts'], strict=True), 1):
         require(req == M0.wire(route, i, tool, args), 'M0 request')
@@ -1575,8 +1766,9 @@ def check_wire(sample, calls, route):
                 require(stamp(row) == stamp(expected), 'M0 export')
             else:
                 path = Path(row['path'])
-                require(path.name == 'render.png' and row['upload_bytes'] == sum(
-                        row[k+'_upload_bytes'] for k in ('mesh', 'gaussian', 'marker')), 'M0 upload total')
+                parts = [row[k+'_upload_bytes'] for k in ('mesh', 'gaussian', 'marker')]
+                require(path.name == 'render.png' and all(type(x) is int and x >= 0 for x in parts)
+                        and 0 < row['upload_bytes'] == sum(parts), 'M0 upload total')
                 require(path.parent.parent == WORK and re.fullmatch(
                     r'energon-render-\d+-0-render', path.parent.name), 'M0 render path')
 
@@ -1660,7 +1852,36 @@ def duration(text):
     return float(text)
 
 
-def check_l3(log):
+def latency_floor(n, p95, maximum):
+    # ceil(0.95*n) is n - floor(n/20). The final observation is the max.
+    if n == 0:
+        require(p95 == maximum == 0, 'empty latency group')
+        return 0
+    require(0 < n <= 1000 and 0 < p95 <= maximum and (n >= 20 or p95 == maximum),
+            'L3 latency')
+    return maximum+(n//20)*p95
+
+
+def traversal_floor(ms, groups):
+    floor = sum(latency_floor(*group) for group in groups)
+    # Duration::as_millis truncates. Equality at this upper bound is impossible.
+    require(floor < (ms+1)*1_000_000, 'L3 serial duration')
+    return floor
+
+
+def rounded_clock(text, places, inner_ns=0, outer_ns=None):
+    # libtest rounds to centiseconds, unittest to milliseconds. Include both
+    # half-unit ties. The actual interval is inside the parent process.
+    require(re.fullmatch(r'(?:0|[1-9][0-9]*)\.[0-9]{'+str(places)+'}', text), 'clock precision')
+    unit = 10**(9-places)
+    shown = int(text.replace('.', ''))*unit
+    require(inner_ns <= shown+unit//2, 'nested clock duration')
+    if outer_ns is not None:
+        require(max(inner_ns, shown-unit//2) <= outer_ns, 'outer process duration')
+    return duration(text)
+
+
+def check_l3(log, outer_ns=None):
     # Parse every byte of the harness output before consulting any saved SHA.
     lines = log.split('\n')
     require(len(lines) == 17 and lines[:2] == ['', 'running 1 test']
@@ -1668,7 +1889,7 @@ def check_l3(log):
     footer = re.fullmatch(r'test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; '
                           r'9 filtered out; finished in ([0-9.]+)s', lines[14])
     require(footer, 'L3 outcome')
-    elapsed = duration(footer[1])
+    lower = {}
 
     def values(n, pattern):
         match = re.fullmatch(pattern, lines[n-1], re.ASCII)
@@ -1685,6 +1906,8 @@ def check_l3(log):
         limit, reserved, live, peak = fields
         require(limit == QUOTA and 0 <= live <= live+reserved <= peak <= limit,
                 'L3 disk quota')
+        # At most the full fixture plus one restore batch can have leases.
+        require(peak <= total+base+14*PAGE, 'L3 fixture disk bound')
         require(reserved == 0 and live % PAGE == peak % PAGE == 0 and
                 (not disks or peak >= disks[-1]['peak']), 'L3 disk watermark')
         disks.append(dict(limit=limit, reserved=reserved, live=live, peak=peak))
@@ -1716,17 +1939,26 @@ def check_l3(log):
         ms, *stats = values(n, 'redo='+redo+r' checked_steps=1000 ms=(\d+) stats='+SPILL)
         ledger(stats)
         times[direction] = ms
+        groups = []
         for offset, kind in enumerate(('hot', 'cold'), 1):
             count, p95, maximum = values(n+offset, 'latency redo='+redo+' '+kind+
                                          r' n=(\d+) p95_ns=(\d+) max_ns=(\d+)')
-            require(0 < count <= 1000 and 0 < p95 <= maximum < (ms+1)*10**6, 'L3 latency')
-            latency[kind+'_'+direction] = dict(n=count, p95_ms=p95/1e6, max_ms=maximum/1e6)
+            # Rust omits empty groups. This fixture must exhibit both paths.
+            require(count > 0, 'missing latency samples')
+            groups.append((count, p95, maximum))
+            latency[kind+'_'+direction] = dict(n=count, p95_ns=p95, max_ns=maximum,
+                                              p95_ms=p95/1e6, max_ms=maximum/1e6)
+        lower[direction] = traversal_floor(ms, groups)
         cold = latency['cold_'+direction]['n']
         restored = ledgers[-1]['restores']-ledgers[-2]['restores']
         require(cold+latency['hot_'+direction]['n'] == 1000 and cold <= restored <= 14*cold,
                 'L3 recovery counts')
         histories.append(values(n+3, HISTORY+' expected=1000 actual=1000'))
-    require(sum(times.values()) <= elapsed*1000+5, 'L3 cumulative duration')
+        attempted = histories[-1][4]
+        require(attempted <= restored and (not attempted or
+                cold-1 <= restored-attempted <= 14*(cold-1)), 'L3 last recovery')
+    serial_ns = sum(max(ms*1_000_000, lower[k]) for k, ms in times.items())
+    elapsed = rounded_clock(footer[1], 2, serial_ns, outer_ns)
     final = values(12, r'fork_live=573440 redo=0 files=\[\] '+HISTORY+' disk='+DISK)
     disk(final[6:])
     require(disks[-1]['live'] == disks[-1]['reserved'] == 0, 'L3 fork cleanup')
@@ -1744,7 +1976,7 @@ def check_l3(log):
                     'L3 redo counts')
     return dict(latency=latency, cold_files=files, peak=max(v['peak_charged'] for v in ledgers),
                 disks=disks, ledgers=ledgers, histories=list(map(list, histories)),
-                traversal_ms=times, seconds=elapsed)
+                traversal_ms=times, lower_ns=lower, seconds=elapsed)
 
 
 def check_history_report(result):
@@ -1781,20 +2013,20 @@ def ledger_fault(case, out):
         check_l3(''.join(rows))
 
 
-def harness_time(line, passed, filtered):
+def harness_time(line, passed, filtered, inner_ns=0, outer_ns=None):
     prefix = (f'test result: ok. {passed} passed; 0 failed; 0 ignored; 0 measured; '
               f'{filtered} filtered out; finished in ')
     require(line.startswith(prefix) and line.endswith('s'), 'test totals')
-    return duration(line[len(prefix):-1])
+    return rounded_clock(line[len(prefix):-1], 2, inner_ns, outer_ns)
 
 
-def check_quota(log, work=None, pid=None):
+def check_quota(log, work=None, pid=None, outer_ns=None):
     # Ledger order follows the single-threaded L4 scenarios. Disk columns are
     # limit, reserved, live, peak in pages (the contention limit is one byte shy).
     lines = log.split('\n')
     require(len(lines) == 53 and lines[:2] == ['', 'running 12 tests']
             and lines[49] == '' and lines[51:] == ['', ''], 'L4 harness')
-    elapsed = harness_time(lines[50], 12, 16)
+    elapsed = harness_time(lines[50], 12, 16, outer_ns=outer_ns)
     limit = QUOTA//PAGE
     empty, held = (1, 0, 0, 1), (1, 1, 0, 1)
     released = (limit, 0, 0, 1)
@@ -1911,7 +2143,7 @@ def check_quota(log, work=None, pid=None):
     return dict(quota=QUOTA, quota_seconds=elapsed)
 
 
-def check_protocol(tests):
+def check_protocol(tests, outer_ns=None):
     lines = tests.split('\n')
     names = [
         'test_bad_json_and_unbound_run',
@@ -1934,7 +2166,7 @@ def check_protocol(tests):
             and lines[17:] == ['', 'OK', ''], 'protocol test identities and results')
     prefix = 'Ran 14 tests in '
     require(lines[16].startswith(prefix) and lines[16].endswith('s'), 'protocol count')
-    return duration(lines[16][len(prefix):-1])
+    return rounded_clock(lines[16][len(prefix):-1], 3, outer_ns=outer_ns)
 
 
 def check_inventory(text, manifest):
@@ -1981,6 +2213,11 @@ def check_gpu_report(result):
 
 def check_record(record, expected):
     require(stamp(record) == expected, 'M0 archived session')
+
+
+def route_metrics(record):
+    return dict(ms=record['elapsed_ms'], rss_kib=record['peak_rss_kib'],
+                tree_kib=record['sampled_tree_peak_kib'], upload=record['readback'].get('upload_bytes', 0))
 
 
 def regression(corpus):
@@ -2037,9 +2274,7 @@ def regression(corpus):
                         record = dict(case=key, route=route, readback=checked, **sample)
                         sessions.append(stamp(record))
                         print(json.dumps(record, allow_nan=False), file=stream)
-                        runs[route] = dict(ms=sample['elapsed_ms'], rss_kib=sample['peak_rss_kib'],
-                                           tree_kib=sample['sampled_tree_peak_kib'],
-                                           upload=checked.get('upload_bytes', 0))
+                        runs[route] = route_metrics(record)
     require(len(summary) == 35 and len(instances) == 40
             and all(len(v) == 4 for v in summary.values()), 'M0 coverage')
     for family, expected in M0_PROOFS.items():
@@ -2094,8 +2329,10 @@ def run(corpus, generate):
         require(file_sha(path) == sha, 'changed subprocess log '+path.name)
     check_history_report(report['history'])
     check_gpu_report(report['G04'])
-    require(report['G04']['seconds'] == number((OUT/'G04.log').read_text(), 'prune elapsed '),
-            'G04 prune time')
+    report['gpu_summary'] = gpu_envelope(report['G04'])
+    check_observations(report, OUT)
+    dump(WORK/'observed.json', report)
+    report['delivery_controls'].update(run_faults(CROSS_FAULTS))
     draft = WORK/'validated.json'
     dump(draft, report)
     require(stamp(exact_json(draft.read_bytes())) == stamp(report), 'results readback')
