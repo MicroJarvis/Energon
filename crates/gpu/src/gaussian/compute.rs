@@ -7,6 +7,10 @@ use super::{
 use crate::{Camera, Failure, Headless, Projection, Readback, camera::CameraUniform};
 use wgpu::*;
 
+#[cfg(all(test, target_vendor = "apple"))]
+#[path = "sh_rotation/probe.rs"]
+pub(super) mod probe;
+
 type Parameters = [[f32; 4]; 5];
 type Pixel = [u32; 3];
 

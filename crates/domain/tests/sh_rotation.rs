@@ -319,3 +319,56 @@ fn late_errors_and_tombstones() {
     assert_eq!(bits(&out, 1), bits(&g, 1));
     assert!(!out.active().is_active(1).unwrap());
 }
+
+#[test]
+fn spectral_cutoff_uses_the_exact_binary_input() {
+    // The left block is five times an orthogonal matrix. The exact
+    // singular values are therefore (x,5,5) times a common power of two.
+    for power in [-970, 0, 950] {
+        let scale = 2_f64.powi(power);
+        let edge = 5e12_f64;
+        for x in [edge.next_down(), edge, edge.next_up()] {
+            let f = Mat3::from_rows([[3., 4., 0.], [-4., 3., 0.], [0., 0., x]]).scale(scale);
+            for matrix in [
+                f,
+                f.transpose(),
+                Mat3::from_cols([f.col(2), f.col(0), f.col(1)]),
+            ] {
+                let result = right_polar(&gradient(matrix));
+                if x < edge {
+                    let (r, s) = result.unwrap();
+                    assert!(r.is_orthogonal(1e-13));
+                    assert!(r.mul_mat(&s).max_abs_diff(&matrix) / matrix.max_abs() < 1e-13);
+                } else {
+                    assert_eq!(result, Err(PolarError::IllConditioned));
+                }
+            }
+        }
+        // For the SPD block the exact ratio is λmax²/(b-t²).
+        // Decimal evaluation at 80 digits gives 1000015392276.73 and
+        // 999980940254.25 respectively. Rounded Jacobi norms reversed both.
+        for (t, b, above) in [
+            (0.7314453125, 0.5350122451805789, true),
+            (0.7138671875, 0.5096063613914391, false),
+        ] {
+            let f = Mat3::from_rows([[1., t, 0.], [t, b, 0.], [0., 0., 1.]]).scale(scale);
+            let d = Field::Affine(Affine::new(f, [0.; 3]).unwrap())
+                .weighted(
+                    [0.; 3],
+                    Sample {
+                        weight: 1.,
+                        gradient: [0.; 3],
+                        distance: None,
+                    },
+                )
+                .unwrap();
+            assert_eq!(d.orientation, Orientation::Positive);
+            assert_eq!(d.f, f);
+            if above {
+                assert_eq!(right_polar(&d), Err(PolarError::IllConditioned));
+            } else {
+                assert!(right_polar(&d).unwrap().0.max_abs_diff(&Mat3::IDENTITY) < 1e-13);
+            }
+        }
+    }
+}

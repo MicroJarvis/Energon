@@ -1,5 +1,6 @@
 //! Transport radiance by the right polar rotation of the full P1 gradient,
 //! independently of the Gaussian's ellipsoid eigenframe.
+mod condition;
 use super::{Differential, LocalField, Orientation};
 use crate::{Gaussians, Mat3, ShRotation, StorageError};
 use energon_core::PAGE_LEN;
@@ -61,13 +62,9 @@ fn rotation(mut a: Mat3) -> Result<Mat3, PolarError> {
         }
         if converged {
             let sigma = a.cols.map(|p| dot(p, p).sqrt());
-            let largest = sigma.into_iter().fold(0., f64::max);
             for (col, s) in a.cols.iter_mut().zip(sigma) {
                 if s == 0. {
                     return Err(PolarError::Singular);
-                }
-                if s <= 1e-12 * largest {
-                    return Err(PolarError::IllConditioned);
                 }
                 *col = col.map(|x| x / s);
             }
@@ -108,6 +105,7 @@ pub fn right_polar(d: &Differential) -> Result<(Mat3, Mat3), PolarError> {
         return Err(PolarError::Singular);
     }
     let f = divide(d.f, scale);
+    condition::check(d.f, f)?;
     let r = rotation(f)?;
     if r.determinant() < 0. {
         return Err(PolarError::Folded);
