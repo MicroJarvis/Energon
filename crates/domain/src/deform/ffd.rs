@@ -2,10 +2,12 @@
 //! displacements are in canonical metres. No object or row handles are cached.
 use crate::{
     Mat3,
-    expansion::Exact,
+    expansion::wide::Number as N,
     weight_field::{self, Point},
 };
 use std::array::from_fn;
+mod orientation;
+pub use orientation::{Deformation, FaceChange};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -47,10 +49,19 @@ impl Sample {
         if w.weight == 0. {
             return Ok(Self::ZERO);
         }
-        Self::checked(
-            self.u.map(|d| d * w.weight),
-            from_fn(|j| from_fn(|i| w.weight * self.ju.at(i, j) + self.u[i] * w.gradient[j])),
-        )
+        if !finite(self.u) || !self.ju.is_finite() {
+            return Err(Error::NonFinite);
+        }
+        if w.weight == 1. && w.gradient == [0.; 3] {
+            return Ok(self);
+        }
+        Jet {
+            u: self.u.map(N::new),
+            cols: self.ju.cols.map(|c| c.map(N::new)),
+            den: N::new(1.),
+        }
+        .weighted(w)
+        .sample()
     }
 }
 
@@ -67,6 +78,7 @@ pub struct Lattice {
     min: Point,
     max: Point,
     offsets: Vec<Point>,
+    varying: [bool; 3],
 }
 
 impl Lattice {
@@ -107,7 +119,15 @@ impl Lattice {
             }
             *p = canonical(*p);
         }
+        // A constant direction contracts to one control and zero derivative.
+        let [nx, ny, _] = resolution;
+        let varying = from_fn(|axis| {
+            let stride = [1, nx, nx * ny][axis];
+            (stride..count)
+                .any(|i| (i / stride) % resolution[axis] != 0 && offsets[i] != offsets[i - stride])
+        });
         Ok(Self {
+            varying,
             resolution,
             min: canonical(min),
             max: canonical(max),
@@ -122,122 +142,204 @@ impl Lattice {
     }
 
     /// Evaluate a local point relative to an origin in the cage frame.
-    /// Test the exact sum against both bounds before rounding its distance
-    /// from the lower bound. A rounded world point can hide a small local
-    /// offset, and a rounded translated bound can admit an exterior point.
+    /// Retain the exact sum through the closed-box test and spline evaluation.
+    /// Only the returned displacement and Jacobian round to binary64.
     pub fn eval_local(&self, p: Point, origin: Point) -> Result<Sample, Error> {
+        self.evaluate(p, origin)?.sample()
+    }
+
+    /// Preserve the unrounded tensor result through the weight product and
+    /// addition of I. Use this path for decisions about orientation or volume.
+    pub fn deformation(
+        &self,
+        p: Point,
+        origin: Point,
+        w: weight_field::Sample,
+    ) -> Result<Deformation, Error> {
+        if !finite(p) || !finite(origin) || !w.weight.is_finite() || !finite(w.gradient) {
+            return Err(Error::NonFinite);
+        }
+        if w.weight == 0. {
+            return Ok(Deformation::identity());
+        }
+        self.evaluate(p, origin)?.weighted(w).deformation()
+    }
+
+    fn evaluate(&self, p: Point, origin: Point) -> Result<Jet, Error> {
         if !finite(p) || !finite(origin) {
             return Err(Error::NonFinite);
         }
-        let mut t = [0.; 3];
+        let mut axes = from_fn::<_, 3, _>(|_| Basis::constant());
         for i in 0..3 {
-            let (lo, hi) = (self.min[i], self.max[i]);
-            let world = origin[i] + p[i];
-            // Monotone rounding cannot move an interior sum outside the box.
-            // This also excludes overflow before constructing expansions.
-            if world < lo || world > hi {
-                return Ok(Sample::ZERO);
+            let world = N::new(origin[i]).add(&N::new(p[i]));
+            let lo = N::new(self.min[i]);
+            let hi = N::new(self.max[i]);
+            let distance = world.clone().sub(&lo);
+            if distance.sign().is_lt() || world.sub(&hi).sign().is_gt() {
+                return Ok(Jet::constant([0.; 3]));
             }
-            let distance = if origin[i] == 0. {
-                p[i] - lo
-            } else {
-                let sum = Exact::new(origin[i]).add(&Exact::new(p[i]));
-                if world == hi && sum.clone().sub(&Exact::new(hi)).sign().is_gt() {
-                    return Ok(Sample::ZERO);
-                }
-                let lower = sum.sub(&Exact::new(lo));
-                if lower.sign().is_lt() {
-                    return Ok(Sample::ZERO);
-                }
-                lower.rounded()
-            };
-            t[i] = (distance / (hi - lo)).clamp(0., 1.);
+            if self.varying[i] {
+                axes[i] = Basis::new(self.resolution[i] - 3, distance, hi.sub(&lo));
+            }
         }
-        let [x, y, z] =
-            from_fn(|i| Basis::new(self.resolution[i] - 3, t[i], self.max[i] - self.min[i]));
+        if self.varying == [false; 3] {
+            return Ok(Jet::constant(self.offsets[0]));
+        }
+        let [x, y, z] = &axes;
         let [nx, ny, _] = self.resolution;
         let at = |i: usize, j: usize, k: usize| {
-            self.offsets[((z.first + k) * ny + y.first + j) * nx + x.first + i]
+            self.offsets[((z.first + k) * ny + y.first + j) * nx + x.first + i].map(N::new)
         };
-        // Each derivative must start with raw adjacent controls on its own
-        // axis. Blending first can erase a thin cage's tiny differences.
-        let mut planes = [[0.; 3]; 4];
-        let mut dx = planes;
-        for k in 0..4 {
-            let mut slopes = [[0.; 3]; 4];
-            let lines = from_fn(|j| {
-                let points = from_fn(|i| at(i, j, k));
-                slopes[j] = x.derivative(points);
-                x.blend(points)
-            });
-            planes[k] = y.blend(lines);
-            dx[k] = y.blend(slopes);
+        // Start each derivative with raw adjacent control differences. All
+        // contractions share the product of the three positive denominators.
+        let u = z.blend(|k| y.blend(|j| x.blend(|i| at(i, j, k))));
+        let mut cols = from_fn(|_| zero());
+        if self.varying[0] {
+            cols[0] = z.blend(|k| y.blend(|j| x.derivative(|i| at(i, j, k))));
         }
-        let dy = z.blend(from_fn(|k| {
-            x.blend(from_fn(|i| y.derivative(from_fn(|j| at(i, j, k)))))
-        }));
-        let dz = y.blend(from_fn(|j| {
-            x.blend(from_fn(|i| z.derivative(from_fn(|k| at(i, j, k)))))
-        }));
-        Sample::checked(z.blend(planes), [z.blend(dx), dy, dz])
+        if self.varying[1] {
+            cols[1] = z.blend(|k| x.blend(|i| y.derivative(|j| at(i, j, k))));
+        }
+        if self.varying[2] {
+            cols[2] = y.blend(|j| x.blend(|i| z.derivative(|k| at(i, j, k))));
+        }
+        Ok(Jet {
+            u,
+            cols,
+            den: x.den.mul(&y.den).mul(&z.den),
+        })
     }
+}
+
+type Vector = [N; 3];
+
+fn zero() -> Vector {
+    [0.; 3].map(N::new)
 }
 
 struct Basis {
     first: usize,
-    b: [f64; 4],
-    differences: [f64; 3],
-    scale: f64,
+    b: [N; 4],
+    differences: Vector,
+    den: N,
 }
 
 impl Basis {
-    fn new(spans: usize, t: f64, width: f64) -> Self {
-        // Knot vector 0,0,0,0,1,...,s-1,s,s,s,s in span units.
-        let knot = |i: usize| i.saturating_sub(3).min(spans) as f64;
-        let u = t * spans as f64;
-        let first = (u as usize).min(spans - 1);
-        let mut b = [1., 0., 0., 0.];
-        let mut differences = [0.; 3];
-        for degree in 1..=3 {
-            let mut saved = 0.;
+    fn constant() -> Self {
+        Self {
+            first: 0,
+            b: [1., 0., 0., 0.].map(N::new),
+            differences: zero(),
+            den: N::new(1.),
+        }
+    }
+
+    fn new(spans: usize, distance: N, width: N) -> Self {
+        // Clamped knots in span units. Locate the piece using exact comparisons
+        // so a rounded quotient at an interior knot cannot extrapolate a piece.
+        let n = N::new(spans as f64);
+        let u = distance.mul(&n);
+        let knot = |i: usize| i.saturating_sub(3).min(spans);
+        let position = |k: usize| width.mul(&N::new(k as f64));
+        let (mut first, mut end) = (0, spans);
+        while end - first > 1 {
+            let mid = first + (end - first) / 2;
+            if u.clone().sub(&position(mid)).sign().is_lt() {
+                end = mid;
+            } else {
+                first = mid;
+            }
+        }
+        let mut basis = Self::constant();
+        basis.first = first;
+        // At degree d, nonzero knot gaps are integers 1..=d. Multiply
+        // through by their LCM times width instead of dividing. At degree
+        // three, dB/dx thus has the same denominator (12 * width^3) as B.
+        for (degree, lcm) in [(1, 1), (2, 2), (3, 6)] {
+            basis.den = basis.den.mul(&width).mul(&N::new(lcm as f64));
+            let mut saved = N::new(0.);
             for j in 0..degree {
                 let right = knot(first + 4 + j);
                 let left = knot(first + 4 + j - degree);
-                let q = b[j] / (right - left);
-                // The quadratic terms in the last Cox-de Boor step
-                // multiply consecutive control differences in the derivative.
+                let q = basis.b[j].mul(&N::new((lcm / (right - left)) as f64));
                 if degree == 3 {
-                    differences[j] = 3. * q;
+                    basis.differences[j] = q.mul(&n).mul(&N::new(3.));
                 }
-                b[j] = saved + (right - u) * q;
-                saved = (u - left) * q;
+                basis.b[j] = saved.add(&position(right).sub(&u).mul(&q));
+                saved = u.clone().sub(&position(left)).mul(&q);
             }
-            b[degree] = saved;
+            basis.b[degree] = saved;
         }
-        Self {
-            first,
-            b,
-            differences,
-            scale: spans as f64 / width,
-        }
+        basis
     }
 
-    fn blend(&self, p: [Point; 4]) -> Point {
-        // Preserve even non-binary constant translations exactly.
-        if p[1..].iter().all(|&v| v == p[0]) {
-            return p[0];
+    fn blend(&self, at: impl Fn(usize) -> Vector) -> Vector {
+        if self.differences.iter().all(|v| v.sign().is_eq()) {
+            return at(0);
         }
-        from_fn(|i| (0..4).map(|j| self.b[j] * p[j][i]).sum())
+        contract(&self.b, at)
     }
 
-    fn derivative(&self, p: [Point; 4]) -> Point {
-        from_fn(|i| {
-            self.scale
-                * (0..3)
-                    .filter(|&j| self.differences[j] != 0.)
-                    .map(|j| self.differences[j] * (p[j + 1][i] - p[j][i]))
-                    .sum::<f64>()
+    fn derivative(&self, at: impl Fn(usize) -> Vector) -> Vector {
+        contract(&self.differences, |j| {
+            let left = at(j);
+            let right = at(j + 1);
+            from_fn(|i| right[i].clone().sub(&left[i]))
         })
+    }
+}
+
+fn contract(weights: &[N], at: impl Fn(usize) -> Vector) -> Vector {
+    let mut sum = zero();
+    for (i, w) in weights.iter().enumerate() {
+        if !w.sign().is_eq() {
+            let v = at(i);
+            for (total, component) in sum.iter_mut().zip(v) {
+                *total = w.mul(&component).add(total);
+            }
+        }
+    }
+    sum
+}
+
+// Value and first spatial derivatives with one common denominator.
+struct Jet {
+    u: Vector,
+    cols: [Vector; 3],
+    den: N,
+}
+
+impl Jet {
+    fn constant(u: Point) -> Self {
+        Self {
+            u: u.map(N::new),
+            cols: from_fn(|_| zero()),
+            den: N::new(1.),
+        }
+    }
+
+    fn sample(&self) -> Result<Sample, Error> {
+        let round = |v: &Vector| from_fn(|i| v[i].ratio(&self.den));
+        Sample::checked(round(&self.u), from_fn(|j| round(&self.cols[j])))
+    }
+
+    fn weighted(self, w: weight_field::Sample) -> Self {
+        if w.weight == 1. && w.gradient == [0.; 3] {
+            return self;
+        }
+        let weight = N::new(w.weight);
+        let cols = from_fn(|j| {
+            from_fn(|i| {
+                self.cols[j][i]
+                    .mul(&weight)
+                    .add(&self.u[i].mul(&N::new(w.gradient[j])))
+            })
+        });
+        Self {
+            u: self.u.map(|v| v.mul(&weight)),
+            cols,
+            den: self.den,
+        }
     }
 }
 
@@ -250,9 +352,12 @@ mod tests {
         let mut worst = 0f64;
         for s in [1, 2, 3, 5, 11, 128] {
             for j in 0..=s * 37 {
-                let axis = Basis::new(s, j as f64 / (s * 37) as f64, 1.);
-                assert!(axis.b.iter().all(|&v| v >= 0.));
-                worst = worst.max((axis.b.iter().sum::<f64>() - 1.).abs());
+                let axis = Basis::new(s, N::new(j as f64), N::new((s * 37) as f64));
+                assert!(axis.b.iter().all(|v| !v.sign().is_lt()));
+                let sum = axis.b.iter().fold(N::new(0.), |sum, v| sum.add(v));
+                assert!(sum.sub(&axis.den).sign().is_eq());
+                worst =
+                    worst.max((axis.b.iter().map(|v| v.ratio(&axis.den)).sum::<f64>() - 1.).abs());
             }
         }
         eprintln!("partition max={worst:e}");

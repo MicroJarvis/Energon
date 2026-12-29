@@ -504,20 +504,24 @@ const STATE: [&str; 4] = [
 ];
 
 fn reject_and_check(c: &mut Client, key: &str, steps: &[Op]) {
+    let mut ops = vec![on("m2", 1), ("move_x", "0.25".into()), on("m1", 1)];
+    ops.extend_from_slice(steps);
+    check_conflict(c, key, &ops, "rolled_back");
+}
+
+fn check_conflict(c: &mut Client, key: &str, ops: &[Op], scene: &str) {
     let snapshot = c.transcript.len();
     for q in STATE {
         c.call("inspect", q);
     }
-    let mut ops = vec![on("m2", 1), ("move_x", "0.25".into()), on("m1", 1)];
-    ops.extend_from_slice(steps);
     let receipt = c.transcript.len();
     reject(
-        c.eval(key, &ops, ""),
+        c.eval(key, ops, ""),
         "constraint_conflict",
         ops.len(),
-        "rolled_back",
+        scene,
     );
-    c.eval(key, &ops, "");
+    c.eval(key, ops, "");
     assert_eq!(c.transcript.get(receipt), c.transcript.last());
     for (i, q) in STATE.into_iter().enumerate() {
         c.call("inspect", q);
@@ -641,6 +645,79 @@ fn world_box_excludes_one_ulp_outside_rebased_obj() {
                 }
                 c.finish()
             });
+        }
+    }
+}
+
+#[test]
+fn cancelling_derivatives_abort_before_writes_and_roll_back_after_writes() {
+    for named in [false, true] {
+        compare_routes(|bin, pipe| {
+            let mut c = mesh_pair(bin, pipe, "v 0.5 0 0.5\nv 1 1 0.5\nv 0 1 0.5\nf 1 2 3\n");
+            let deform = |eps: f64, end: f64| {
+                let h = 9. * 2f64.powi(-64);
+                let d = [end, -2f64.powi(-61), -eps * 2f64.powi(-61), -end];
+                let offsets = (0..64)
+                    .map(|k| {
+                        let y = if k / 4 % 4 == 1 { d[k % 4] } else { 0. };
+                        format!("[0.125,{y:e},0]")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                world_edit(
+                    named,
+                    "whole",
+                    &format!("[[4,4,4],[0,0,0],[1,{h:e},1],[{offsets}]]"),
+                    "[0]",
+                )
+            };
+            for (i, eps) in [1., 2f64.powi(-10), 2f64.powi(-56), 0., -2f64.powi(-56)]
+                .into_iter()
+                .enumerate()
+            {
+                for end in [0., 1.] {
+                    let step = deform(eps, end);
+                    check_conflict(
+                        &mut c,
+                        &format!("abort{i}{end}"),
+                        &[on("m1", 1), step.clone()],
+                        "aborted",
+                    );
+                    reject_and_check(&mut c, &format!("batch{i}{end}"), &[step]);
+                }
+            }
+            let r = c.eval("positive", &[on("m1", 1), deform(-0.5, 1.)], "");
+            assert_eq!(r.object().unwrap()["changed"], parse("1"));
+            c.finish()
+        });
+    }
+}
+
+#[test]
+fn signed_face_alignment_is_independent_of_starting_corner() {
+    for named in [false, true] {
+        for tri in ["1 2 3", "2 3 1", "3 1 2"] {
+            for s in [2f64.powi(-56), 0., -2f64.powi(-56)] {
+                compare_routes(|bin, pipe| {
+                    let mut c = mesh_pair(
+                        bin,
+                        pipe,
+                        &format!("v 0 0 0\nv 0 {s:e} 1\nv 1 1 0\nf {tri}\n"),
+                    );
+                    let offsets = vec!["[0,-2,1]"; 64].join(",");
+                    let cage = format!("[[4,4,4],[-1,-1,-1],[2,2,2],[{offsets}]]");
+                    let op = world_edit(named, "selection", &cage, "[0,1,2]");
+                    let ops = [on("m1", 1), ("select", r#""vertex",[2]"#.into()), op];
+                    // The exact normal dot product is -s+s², even when 1+s rounds to 1.
+                    if s >= 0. {
+                        check_conflict(&mut c, "flip", &ops, "rolled_back");
+                    } else {
+                        let r = c.eval("positive", &ops, "");
+                        assert_eq!(r.object().unwrap()["changed"], parse("1"));
+                    }
+                    c.finish()
+                });
+            }
         }
     }
 }

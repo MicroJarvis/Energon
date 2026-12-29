@@ -2,6 +2,8 @@
 //! products so neither overflow nor underflow destroys a residual.
 use std::cmp::Ordering;
 
+pub(crate) mod wide;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Exact {
     hi: f64,

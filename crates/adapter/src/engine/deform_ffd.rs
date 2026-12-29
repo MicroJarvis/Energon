@@ -6,11 +6,10 @@ use super::{
 };
 use energon_domain::{
     Axis, Fault, Field, Gaussians, Mat3, Mesh, StorageError,
-    coord::{cross3, dot3},
-    deform::ffd::{Lattice, Sample},
+    deform::ffd::{Deformation, FaceChange, Lattice},
     weight_field::{Constraints, Error, Point, WeightField},
 };
-use std::{array::from_fn, collections::HashSet};
+use std::collections::HashSet;
 
 pub(super) const HELP: &str = r#"{"ok":true,"topic":"deform.ffd","args":["whole | selection","world | local","[[nx,ny,nz], min_xyz, max_xyz, offsets_xyz]","euclidean | geodesic (mesh)","radius","control rows","fixed rows"],"cage":"closed box, cubic clamped, >=4 per axis, x fastest, lengths in metres or unit strings, outside zero","scope":"vertex or world splat positions only, same rows as weight.field","reversible":true}"#;
 
@@ -42,38 +41,24 @@ struct Edit<'a> {
 }
 
 impl Edit<'_> {
-    fn sample(&self, row: u32, p: Point) -> Result<Sample, Error> {
-        let w = self.weights.sample(row)?;
-        if w.weight == 0. {
-            return Ok(Sample::ZERO);
-        }
+    fn sample(&self, row: u32, p: Point) -> Result<Deformation, Error> {
         self.cage
-            .eval_local(p, self.origin)
-            .and_then(|s| s.weighted(w))
+            .deformation(p, self.origin, self.weights.sample(row)?)
             .map_err(|_| Error::NonFinite)
     }
 }
 
-fn gradient(s: Sample) -> Mat3 {
-    let mut f = s.ju;
-    for j in 0..3 {
-        f.cols[j][j] += 1.;
+fn guard(s: &Deformation, row: u32) -> Result<f64, Error> {
+    if !s.above_minimum_determinant() {
+        return Err(Error::Conflict(row));
     }
-    f
-}
-
-fn guard(s: Sample, row: u32) -> Result<f64, Error> {
-    let f = gradient(s);
+    let f = s.gradient().map_err(|_| Error::NonFinite)?;
     if f == Mat3::IDENTITY {
         return Ok(1.);
     }
-    let det = f.determinant();
-    if !det.is_finite() {
-        return Err(Error::NonFinite);
-    }
     let (_, sigma, _) = f.svd_3x3().map_err(|_| Error::NonFinite)?;
     let stretch = sigma[0] / sigma[2].max(1e-6);
-    if det <= 0.05 || stretch > 10. {
+    if stretch > 10. {
         return Err(Error::Conflict(row));
     }
     Ok(stretch)
@@ -90,10 +75,9 @@ fn guard_faces(
 ) -> Result<(), Failure> {
     let mut mask = None;
     let points = |m: &Mesh, tri: [u32; 3]| -> Result<_, StorageError> {
-        let [a, b, c] = tri.map(|row| m.position(row).map(|p| p.map(f64::from)));
+        let [a, b, c] = tri.map(|row| m.position(row));
         Ok([a?, b?, c?])
     };
-    let edges = |[a, b, c]: [Point; 3]| [b, c].map(|p| from_fn(|i| p[i] - a[i]));
     for face in before.faces().iter()? {
         let tri = before.triangle(face)?;
         let old = points(before, tri)?;
@@ -101,13 +85,9 @@ fn guard_faces(
         if old == new {
             continue;
         }
-        let [u, v] = edges(old);
-        let [a, b] = edges(new);
-        let normal = cross3(a, b);
-        let original = cross3(u, v);
-        if original == [0.; 3] || dot3(original, normal) > 0. {
+        let Some(change) = FaceChange::reversed(old, new).map_err(|_| Error::NonFinite)? else {
             continue;
-        }
+        };
         for (row, p) in tri.into_iter().zip(old) {
             // Only rows in this step's scope underwent the local map. Include
             // stationary points of a rotation, even if they needed no write.
@@ -116,13 +96,11 @@ fn guard_faces(
                     .contains(&row)
             });
             let f = if in_scope {
-                gradient(edit.sample(row, p)?)
+                edit.sample(row, p.map(f64::from))?
             } else {
-                Mat3::IDENTITY
+                Deformation::identity()
             };
-            let expected = cross3(f.mul_vec3(u), f.mul_vec3(v));
-            let alignment = dot3(expected, normal);
-            if !alignment.is_finite() || alignment <= 0. {
+            if !change.transported_alignment(&f).is_gt() {
                 return Err(Error::Conflict(row).into());
             }
         }
@@ -210,7 +188,7 @@ pub(super) fn apply(
             Object::Gaussians(g) => g.center(row)?,
         };
         let sample = edit.sample(row, p.map(f64::from))?;
-        report.max_stretch = report.max_stretch.max(guard(sample, row)?);
+        report.max_stretch = report.max_stretch.max(guard(&sample, row)?);
         let mut moved = false;
         for (i, axis) in [Axis::X, Axis::Y, Axis::Z].into_iter().enumerate() {
             let value = (f64::from(p[i]) + sample.u[i]) as f32;

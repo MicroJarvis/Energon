@@ -535,3 +535,155 @@ fn exact_world_box_keeps_both_boundary_residuals() {
         assert_eq!(at(sign * 0.25).u[0] - at(0.).u[0], sign * 0.1875);
     }
 }
+
+fn control() -> energon_domain::weight_field::Sample {
+    energon_domain::weight_field::Sample {
+        distance: None,
+        weight: 1.,
+        gradient: [0.; 3],
+    }
+}
+
+#[test]
+fn cancellation_survives_weighting_and_identity_addition() {
+    let p = [0.5, 0., 0.5];
+    for power in [-64, -964] {
+        let h = 9. * 2f64.powi(power);
+        let scale = 2f64.powi(power + 3);
+        for eps in [2f64.powi(-10), 2f64.powi(-56), 0., -2f64.powi(-56), -0.5] {
+            for end in [0., 1.] {
+                let d = [end, -scale, -eps * scale, -end];
+                let net = (0..64)
+                    .map(|k| [0.125, if k / 4 % 4 == 1 { d[k % 4] } else { 0. }, 0.])
+                    .collect();
+                let cage = Lattice::new([4; 3], [0.; 3], [1., h, 1.], net).unwrap();
+                let sample = cage.eval_and_jacobian(p).unwrap();
+                let f = cage.deformation(p, [0.; 3], control()).unwrap();
+                assert_eq!(sample.ju.at(1, 1), -1. - eps);
+                assert_eq!(f.gradient().unwrap().at(1, 1), -eps);
+                assert_eq!(f.determinant_sign(), (-eps).partial_cmp(&0.).unwrap());
+                assert_eq!(f.above_minimum_determinant(), -eps > 0.05);
+                eprintln!(
+                    "blend power={power} eps={eps:e} end={end} Jyy={} Fyy={} det={:?}",
+                    sample.ju.at(1, 1),
+                    f.gradient().unwrap().at(1, 1),
+                    f.determinant_sign()
+                );
+                let mut w = control();
+                w.weight = 0.5;
+                w.gradient = [-8., 0., 0.];
+                // u_x = 1/8. The product-rule term cancels the x identity.
+                let g = cage.deformation(p, [0.; 3], w).unwrap();
+                assert!(g.determinant_sign().is_eq());
+                w.gradient[0] = 0.;
+                assert!(
+                    cage.deformation(p, [0.; 3], w)
+                        .unwrap()
+                        .above_minimum_determinant()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn product_rule_uses_unrounded_displacement() {
+    // At y=1/2 the four control values blend to (1+eps)/8, which
+    // rounds to 1/8. The exact gradient contribution is -1-eps.
+    for eps in [2f64.powi(-56), 0., -2f64.powi(-56)] {
+        let values = [1., -1., 1., eps];
+        let net = (0..64).map(|k| [values[k / 4 % 4], 0., 0.]).collect();
+        let cage = Lattice::new([4; 3], [0.; 3], [1.; 3], net).unwrap();
+        let mut w = control();
+        w.weight = 0.5;
+        w.gradient[0] = -8.;
+        let f = cage.deformation([0.5; 3], [0.; 3], w).unwrap();
+        assert_eq!(f.u, [0.0625, 0., 0.]);
+        assert_eq!(f.determinant_sign(), (-eps).partial_cmp(&0.).unwrap());
+        assert_eq!(f.gradient().unwrap().at(0, 0), -eps);
+    }
+}
+
+#[test]
+fn determinant_sign_and_strict_volume_threshold() {
+    let n = 2f64.powi(27);
+    for eps in [2f64.powi(-10), 2f64.powi(-56), 0., -2f64.powi(-56)] {
+        let cols = [[1., eps, -1.], [n, n + 1., 1.], [n - 1., n, 1.]];
+        let net = (0..64)
+            .map(|k| {
+                from_fn(|i| {
+                    let j = [k % 4, k / 4 % 4, k / 16];
+                    (0..3)
+                        .map(|axis| j[axis] as f64 * (cols[axis][i] - f64::from(axis == i)))
+                        .sum()
+                })
+            })
+            .collect();
+        let cage = Lattice::new([4; 3], [0.; 3], [3.; 3], net).unwrap();
+        let f = cage.deformation([0.; 3], [0.; 3], control()).unwrap();
+        let naive = f.gradient().unwrap().determinant();
+        assert!(naive > 0.);
+        assert_eq!(f.determinant_sign(), (-eps).partial_cmp(&0.).unwrap());
+        eprintln!(
+            "direct eps={eps:e} naive={naive} exact={:?}",
+            f.determinant_sign()
+        );
+    }
+    // F = diag(1/2,1/2,1+d/5). At d=-4, det=1/20 exactly.
+    for d in [(-4f64).next_down(), -4., (-4f64).next_up()] {
+        let net = (0..64)
+            .map(|k| {
+                [
+                    -((k % 4) as f64),
+                    -((k / 4 % 4) as f64),
+                    d * (k / 16) as f64,
+                ]
+            })
+            .collect();
+        let cage = Lattice::new([4; 3], [0.; 3], [6., 6., 15.], net).unwrap();
+        let f = cage.deformation([0.; 3], [0.; 3], control()).unwrap();
+        assert_eq!(f.above_minimum_determinant(), d > -4.);
+    }
+}
+
+#[test]
+fn face_alignment_is_cyclic_with_no_epsilon_dead_zone() {
+    use energon_domain::deform::ffd::{Deformation, FaceChange};
+    let net = (0..64)
+        .map(|k| [0., -2. * (k / 4 % 4) as f64, -2. * (k / 16) as f64])
+        .collect();
+    let rotation = Lattice::new([4; 3], [0.; 3], [3.; 3], net)
+        .unwrap()
+        .deformation([0.; 3], [0.; 3], control())
+        .unwrap();
+    for s in [
+        2f32.powi(-56),
+        0.,
+        -2f32.powi(-56),
+        f32::from_bits(1),
+        -f32::from_bits(1),
+    ] {
+        let mut old = [[0.; 3], [0., s, 1.], [1., 1., 0.]];
+        let mut new = [old[0], old[1], [1., -1., 1.]];
+        for _ in 0..3 {
+            let change = FaceChange::reversed(old, new).unwrap();
+            assert_eq!(change.is_some(), s >= 0.);
+            if let Some(change) = change {
+                assert_eq!(
+                    change.transported_alignment(&Deformation::identity()),
+                    (-s).partial_cmp(&0.).unwrap()
+                );
+            }
+            // Rotate the destination by 180 degrees about x. Its dot with
+            // the transported source normal still has sign(-s+s²).
+            let rotated = new.map(|[x, y, z]| [x, -y, -z]);
+            let change = FaceChange::reversed(old, rotated).unwrap().unwrap();
+            assert_eq!(
+                change.transported_alignment(&rotation),
+                (-s).partial_cmp(&0.).unwrap()
+            );
+            old.rotate_left(1);
+            new.rotate_left(1);
+        }
+    }
+}
