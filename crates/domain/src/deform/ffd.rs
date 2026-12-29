@@ -47,7 +47,7 @@ impl Sample {
         if !w.weight.is_finite() || !finite(w.gradient) {
             return Err(Error::NonFinite);
         }
-        if w.weight == 0. {
+        if w.is_fixed() {
             return Ok(Self::ZERO);
         }
         if !finite(self.u) || !self.ju.is_finite() {
@@ -154,7 +154,7 @@ impl Lattice {
         if !finite(p) || !finite(origin) || !w.weight.is_finite() || !finite(w.gradient) {
             return Err(Error::NonFinite);
         }
-        if w.weight == 0. {
+        if w.is_fixed() {
             return Ok(Deformation::identity());
         }
         self.evaluate(p, origin)?.weighted(w).deformation()

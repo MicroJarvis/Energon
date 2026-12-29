@@ -150,12 +150,17 @@ impl Field<'_> {
         if !w.weight.is_finite() || !finite(w.gradient) {
             return Err(Error::NonFinite);
         }
+        // An unreachable mask cannot carry a slope. A reachable interior
+        // sample may have rounded to zero while its derivative did not.
+        let reachable = w
+            .distance
+            .is_some_and(|d| d.metres.is_finite() && d.metres > 0.);
         if !(0. ..=1.).contains(&w.weight)
-            || ((w.weight == 0. || w.weight == 1.) && w.gradient != [0.; 3])
+            || ((w.weight == 1. || (w.weight == 0. && !reachable)) && w.gradient != [0.; 3])
         {
             return Err(Error::InvalidWeight);
         }
-        if w.weight == 0. {
+        if w.is_fixed() {
             return Ok(Differential::IDENTITY);
         }
         let d = self

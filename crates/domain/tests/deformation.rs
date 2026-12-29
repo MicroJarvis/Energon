@@ -664,3 +664,6 @@ fn x01_full_gradient_on_bound_centers() {
 
 #[path = "deformation/registered.rs"]
 mod registered;
+
+#[path = "deformation/fronts.rs"]
+mod fronts;

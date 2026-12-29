@@ -1,10 +1,12 @@
 //! Read-only soft selection on the current edit columns, in local metres.
 //! No cache survives a change of geometry, active rows, seam data or generation.
 mod graph;
+mod kernel;
 mod position;
 use crate::expansion::wide::Number as N;
 use crate::{Gaussians, Mesh, Object, Scene, StorageError, selection::ObjectHandle};
 use energon_core::ActiveRows;
+pub(crate) use kernel::{Kernel, Scaled};
 pub(crate) use position::{Offset, Position};
 use std::array::from_fn;
 
@@ -84,11 +86,19 @@ pub struct Sample {
 
 impl Sample {
     pub fn region(self) -> Region {
-        match self.weight {
-            0. => Region::Fixed,
-            1. => Region::Control,
-            _ => Region::Transition,
+        if self.is_fixed() {
+            Region::Fixed
+        } else if self.weight == 1. {
+            Region::Control
+        } else {
+            Region::Transition
         }
+    }
+
+    // A positive interior weight can round to zero while its spatial
+    // derivative is still representable. Only the zero jet is fixed.
+    pub(crate) fn is_fixed(self) -> bool {
+        self.weight == 0. && self.gradient == [0.; 3]
     }
 
     fn checked(distance: Option<Distance>, weight: f64, gradient: Point) -> Result<Self> {
@@ -102,7 +112,7 @@ impl Sample {
             1.
         };
         let weight = weight.clamp(0., upper);
-        let gradient = if weight == 0. || weight == 1. {
+        let gradient = if weight == 1. {
             [0.; 3]
         } else {
             finite(gradient)?
@@ -149,23 +159,6 @@ fn radial(x: Point, centre: Point) -> Result<Distance> {
 // Switch to the squared residual before cancellation costs more than ten bits.
 pub(crate) fn near_cutoff(t: f64) -> bool {
     (1. - t).abs() <= 1. / 1024.
-}
-
-// The normalized distance and its complement can round independently.
-// A positive gap is meaningful even when t has already rounded to one.
-pub(crate) fn kernel_value(t: f64, gap: f64) -> f64 {
-    if t < 0.25 {
-        1. - t * t * (10. - t * (20. - t * (15. - 4. * t)))
-    } else {
-        gap.powi(4) * (1. + 4. * t)
-    }
-}
-
-fn kernel(t: f64, gap: f64) -> (f64, f64) {
-    if gap <= 0. {
-        return (0., 0.);
-    }
-    (kernel_value(t, gap), -20. * t * gap.powi(3))
 }
 
 struct Ball {
@@ -344,36 +337,38 @@ impl<'a> WeightField<'a> {
             }
             Metric::Balls(balls) => {
                 let mut distance = None;
-                let mut odds = 0.;
-                let mut gradient = [0.; 3];
+                let mut odds = Scaled::default();
+                let mut gradient = [Scaled::default(); 3];
                 for ball in balls {
                     let radius = x.distance(ball.centre, None, ball.radius)?;
                     let d = radius.distance;
-                    if distance.is_none_or(|old: Distance| d.metres < old.metres) {
-                        distance = Some(d);
-                    }
-                    let (k, dk) = radius.kernel(ball.radius, ball.fixed_square.as_ref());
-                    // For a single support the normalized odds reduce to K.
-                    // Avoid overflowing the unnormalized derivative near its centre.
-                    if balls.len() == 1 {
-                        return Sample::checked(
-                            Some(d),
-                            k,
-                            d.gradient.map(|a| a * (dk / ball.radius)),
-                        );
-                    }
-                    // Sum K/(1-K) then normalize. Unlike a product of
-                    // complements this retains contrast in dense handle sets.
                     if d.metres == 0. {
                         return Sample::checked(Some(d), 1., [0.; 3]);
                     }
-                    let complement = (1. - k).max(f64::EPSILON / 2.);
-                    odds += k / complement;
-                    let factor = (dk / ball.radius) / complement.powi(2);
-                    gradient = from_fn(|i| gradient[i] + factor * d.gradient[i]);
+                    if distance.is_none_or(|old: Distance| d.metres < old.metres) {
+                        distance = Some(d);
+                    }
+                    let k = radius.kernel(ball.radius, ball.fixed_square.as_ref());
+                    let slope = k.slope / Scaled::new(ball.radius);
+                    if balls.len() == 1 {
+                        return Sample::checked(
+                            Some(d),
+                            k.value.rounded(),
+                            d.gradient.map(|a| (Scaled::new(a) * slope).rounded()),
+                        );
+                    }
+                    // Differentiate S = sum K/C before normalizing by (1+S)².
+                    // C is evaluated analytically, even for K rounded to one.
+                    odds = odds + k.value / k.complement;
+                    let factor = slope / (k.complement * k.complement);
+                    gradient = from_fn(|i| gradient[i] + factor * Scaled::new(d.gradient[i]));
                 }
-                let scale = 1. / (1. + odds);
-                Sample::checked(distance, odds * scale, gradient.map(|a| a * scale.powi(2)))
+                let den = Scaled::ONE + odds;
+                Sample::checked(
+                    distance,
+                    (odds / den).rounded(),
+                    gradient.map(|a| (a / (den * den)).rounded()),
+                )
             }
         }
     }

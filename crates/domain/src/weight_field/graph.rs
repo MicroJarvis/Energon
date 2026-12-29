@@ -223,27 +223,26 @@ impl Graph {
             return Sample::checked(None, 0., [0.; 3]);
         };
         let d = radius.distance;
-        let (w, dw) = radius.kernel(self.radius, None);
-        let g = d.gradient.map(|a| a * (dw / self.radius));
-        let Some(f) = self.distance(&self.fixed, x, v)? else {
-            return Sample::checked(Some(d), w, g);
+        let radial = radius.kernel(self.radius, None);
+        let slope = radial.slope / Scaled::new(self.radius);
+        let g = d.gradient.map(|a| Scaled::new(a) * slope);
+        let Some(fixed) = self.distance(&self.fixed, x, v)? else {
+            return Sample::checked(Some(d), radial.value.rounded(), g.map(Scaled::rounded));
         };
-        let f = f.distance;
-        // A second front tends to zero at explicit fixed anchors, even
-        // inside the support. Differentiate the normalized ratio as well.
-        let sum = d.metres + f.metres;
-        if sum == 0. || !sum.is_finite() {
+        let f = fixed.distance;
+        let m = d.metres.max(f.metres);
+        if m == 0. {
             return Err(Error::InvalidSurface);
         }
-        let t = d.metres / sum;
-        // The small ratio survives even when the large one rounds to 1.
-        let complement = f.metres / sum;
-        let (k, dk) = kernel(t, complement);
-        let gradient = from_fn(|i| {
-            let dt = (complement * d.gradient[i] - t * f.gradient[i]) / sum;
-            k * g[i] + w * dk * dt
-        });
-        Sample::checked(Some(d), w * k, gradient)
+        // Normalize before adding. The sum of finite distances may overflow,
+        // but their scaled sum lies in [1,2]. Never form 1-t by subtraction.
+        let sum = d.metres / m + f.metres / m;
+        let scale = Scaled::new(m) * Scaled::new(sum);
+        let front = Kernel::new(Scaled::new(d.metres) / scale, Scaled::new(f.metres) / scale);
+        let dt = radius.ratio_gradient(&fixed, x, m, sum);
+        let gradient =
+            from_fn(|i| (front.value * g[i] + radial.value * front.slope * dt[i]).rounded());
+        Sample::checked(Some(d), (radial.value * front.value).rounded(), gradient)
     }
 }
 

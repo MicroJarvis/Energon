@@ -7,7 +7,7 @@ use crate::{
         integer::{Int, Unit},
         sub,
     },
-    weight_field::{self, Offset, Point, Position, Sample, WeightField},
+    weight_field::{self, Kernel, Offset, Point, Position, Sample, Scaled, WeightField},
 };
 use std::{array::from_fn, cmp::Ordering, collections::BTreeMap};
 
@@ -134,9 +134,9 @@ impl Evaluation {
     }
 }
 
-// Return K(r), 1-r and the normalized offset. Use the same support
+// Return the kernel and normalized offset. Use the same support
 // predicate for the interpolation matrix, residuals and field queries.
-fn query_support(x: &Position, centre: Point, radius: f64) -> Option<(f64, f64, Point)> {
+fn query_support(x: &Position, centre: Point, radius: f64) -> Option<(Kernel, Point)> {
     let offset = match x {
         Position::Local(p) => {
             // Opposite finite extremes may overflow subtraction. A distant
@@ -164,8 +164,8 @@ fn query_support(x: &Position, centre: Point, radius: f64) -> Option<(f64, f64, 
     support_value(r, gap, d)
 }
 
-fn support_value(r: f64, gap: f64, d: Point) -> Option<(f64, f64, Point)> {
-    (gap > 0.).then(|| (weight_field::kernel_value(r, gap), gap, d))
+fn support_value(r: f64, gap: f64, d: Point) -> Option<(Kernel, Point)> {
+    (gap > 0.).then(|| (Kernel::new(Scaled::new(r), Scaled::new(gap)), d))
 }
 
 fn norm([x, y, z]: Point) -> f64 {
@@ -183,7 +183,7 @@ fn solve(controls: &[Control], radius: f64) -> Result<Vec<Point>> {
         for j in 0..=i {
             let mut entry =
                 query_support(&Position::Local(control.centre), controls[j].centre, radius)
-                    .map_or(0., |(value, _, _)| value);
+                    .map_or(0., |(k, _)| k.value.rounded());
             for k in 0..j {
                 entry -= lower[i * n + k] * lower[j * n + k];
             }
@@ -367,18 +367,17 @@ impl CompactRbf {
     ) -> Point {
         let mut value = [0.; 3];
         for i in ids {
-            let Some((phi, gap, d)) = query_support(x, self.controls[i].centre, self.radius) else {
+            let Some((kernel, d)) = query_support(x, self.controls[i].centre, self.radius) else {
                 continue;
             };
             for (v, coefficient) in value.iter_mut().zip(self.coefficients[i]) {
-                *v += coefficient * phi;
+                *v += (Scaled::new(coefficient) * kernel.value).rounded();
             }
             if let Some(rows) = jacobian.as_deref_mut() {
-                let factor = -20. * gap.powi(3);
-                let gradient = d.map(|v| (factor * v) / self.radius);
+                let gradient = d.map(|v| kernel.radial * Scaled::new(v) / Scaled::new(self.radius));
                 for (row, coefficient) in rows.iter_mut().zip(self.coefficients[i]) {
                     for (entry, derivative) in row.iter_mut().zip(gradient) {
-                        *entry += coefficient * derivative;
+                        *entry += (Scaled::new(coefficient) * derivative).rounded();
                     }
                 }
             }
@@ -395,7 +394,7 @@ impl CompactRbf {
         chart: Option<u32>,
     ) -> Result<Evaluation> {
         let sample = weights.evaluate(x, chart).map_err(Error::Weight)?;
-        if sample.weight == 0. {
+        if sample.is_fixed() {
             return Ok(Evaluation::default());
         }
         self.evaluate(x)?.weighted(sample)
