@@ -1,6 +1,6 @@
 use super::{
-    Error, MAX_LINE, MaterialLibrary, Mesh, Path, Result, Textures, invalid, material_name, record,
-    reference, resource,
+    Error, MAX_LINE, MaterialLibrary, Mesh, Result, Textures, invalid, material_name, record,
+    reference,
 };
 use crate::{Material, TextureRef, obj::decimal};
 use energon_core::Column;
@@ -68,9 +68,8 @@ impl Table {
             .ok_or_else(|| invalid(line, "undefined material"))
     }
 
-    pub(super) fn load(&mut self, root: &Path, path: &str) -> Result<()> {
-        let bytes = resource(root, path)?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| invalid(1, "MTL UTF-8"))?;
+    pub(super) fn load(&mut self, bytes: &[u8], path: &str) -> Result<()> {
+        let text = std::str::from_utf8(bytes).map_err(|_| invalid(1, "MTL UTF-8"))?;
         let prefix = path
             .rsplit_once('/')
             .map_or("", |(dir, _)| &path[..=dir.len()]);

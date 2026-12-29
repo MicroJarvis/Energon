@@ -3,6 +3,7 @@
 //! single-file link uses the core commit lock. Directory exports require
 //! a stable parent and serialized edits (as provided by the dispatcher).
 mod bundle;
+mod render;
 #[cfg(test)]
 mod tests;
 mod verify;
@@ -27,6 +28,10 @@ pub struct At {
 #[derive(Debug, Clone, Copy)]
 pub enum Format<'a> {
     MeshPly,
+    /// Private diagnostic geometry. Never an export profile.
+    RenderMesh {
+        shaded: bool,
+    },
     MeshObj,
     MeshGlb,
     /// Publish a whole directory at a fresh leaf.
@@ -69,6 +74,7 @@ pub enum Cause {
     Storage(energon_core::StorageError),
     StaleRev,
     BadArgs,
+    ResourceLimit,
     Unsupported(String),
     Io(ErrorKind),
     Mismatch(&'static str),
@@ -79,6 +85,7 @@ impl Cause {
         match self {
             Self::Storage(e) => e.code(),
             Self::StaleRev => "stale_rev",
+            Self::ResourceLimit => "resource_limit",
             Self::BadArgs => "bad_args",
             Self::Unsupported(_) => "unsupported",
             Self::Io(_) => "io_failed",

@@ -1,5 +1,6 @@
-//! Little-endian triangle PLY. The caller supplies the source frame separately.
+//! ASCII and little-endian triangle PLY. The caller supplies the source frame separately.
 //! Input must be stable and seekable so counts and indices can be checked first.
+mod input;
 use super::{
     PlyAssetKind, PlyElement, PlyHeader, PlyProperty, PlyScalarType as Ty, PlyShPolicy,
     classify_ply_header, find_scalar_offset, parse_ply_header, read_f32_le, read_int_le,
@@ -20,6 +21,7 @@ pub enum MeshPlyError {
     Contract(ContractError),
     Io(io::Error),
     Unsupported(&'static str),
+    ResourceLimit,
 }
 
 impl From<ContractError> for MeshPlyError {
@@ -40,6 +42,7 @@ impl fmt::Display for MeshPlyError {
             Self::Contract(e) => e.fmt(f),
             Self::Storage(e) => write!(f, "storage: {e:?}"),
             Self::Io(e) => e.fmt(f),
+            Self::ResourceLimit => f.write_str("vertex or corner count exceeds u32"),
             Self::Unsupported(detail) => write!(f, "unsupported Mesh PLY: {detail}"),
         }
     }
@@ -50,7 +53,7 @@ impl std::error::Error for MeshPlyError {
         match self {
             Self::Contract(e) => Some(e),
             Self::Io(e) => Some(e),
-            Self::Storage(_) | Self::Unsupported(_) => None,
+            Self::Storage(_) | Self::ResourceLimit | Self::Unsupported(_) => None,
         }
     }
 }
@@ -94,7 +97,7 @@ impl Layout {
             return Err(Unsupported("vertex must precede face"));
         }
         if vertex.count > u32::MAX as usize || face.count > u32::MAX as usize / 3 {
-            return Err(Unsupported("vertex or corner count exceeds u32"));
+            return Err(MeshPlyError::ResourceLimit);
         }
         let mut normals = false;
         let mut rgb = false;
@@ -188,7 +191,7 @@ impl Layout {
     }
 }
 
-fn read_header(input: &mut impl BufRead) -> Result<PlyHeader> {
+fn read_header(input: &mut impl BufRead) -> Result<(PlyHeader, bool)> {
     let mut bytes = Vec::new();
     let mut limited = input.take(1024 * 1024);
     loop {
@@ -196,7 +199,7 @@ fn read_header(input: &mut impl BufRead) -> Result<PlyHeader> {
         if limited.read_until(b'\n', &mut bytes)? == 0
             || matches!(&bytes[start..], b"end_header\n" | b"end_header\r\n")
         {
-            return Ok(parse_ply_header(&bytes)?);
+            return input::header(&bytes);
         }
     }
 }
@@ -231,8 +234,21 @@ pub fn read_mesh_ply_bytes(bytes: &[u8], transform: &SourceTransform) -> Result<
 /// Use Mesh::source_transform to recover the actual origin after import.
 pub fn read_mesh_ply_reader(input: impl Read + Seek, transform: &SourceTransform) -> Result<Mesh> {
     let mut input = BufReader::new(input);
-    let header = read_header(&mut input)?;
-    let layout = Layout::parse(&header)?;
+    let (header, ascii) = read_header(&mut input)?;
+    let (attributes, layout) = input::Attributes::parse(&header)?;
+    if ascii {
+        let binary = input::ascii(input, &header, layout)?;
+        return decode(Cursor::new(binary), transform, attributes, layout);
+    }
+    decode(input, transform, attributes, layout)
+}
+
+fn decode(
+    mut input: impl Read + Seek,
+    transform: &SourceTransform,
+    attributes: input::Attributes,
+    layout: Layout,
+) -> Result<Mesh> {
     let start = input.stream_position()?;
     let end = input.seek(SeekFrom::End(0))?;
     let actual = end
@@ -266,17 +282,33 @@ pub fn read_mesh_ply_reader(input: impl Read + Seek, transform: &SourceTransform
         anchor_source: [0.; 3],
         anchor_local: [0.; 3],
         obj: None,
-        ply_layout: Some(layout),
+        ply_layout: (attributes.uv.is_none() && attributes.doubles.is_empty()).then_some(layout),
         positions: converted.then(Default::default),
         normals: (layout.normals.is_some() && transform.linear() != Mat3::IDENTITY)
             .then(Default::default),
     };
     let mut precision = Precision::new();
-    let mut record = [0; 27];
+    let mut record = [0; 67]; // 8 doubles and RGB
+    let mut uv = Vec::new();
+    let mut source_precision = Precision::new();
     for row in 0..layout.vertices {
         input.read_exact(&mut record[..layout.stride])?;
-        let read = |offset| read_f32_le(&record, offset);
+        let read = |offset| attributes.scalar(&record, offset) as f32;
         let xyz = finite(layout.xyz.map(read), XYZ, row)?;
+        if !attributes.doubles.is_empty() {
+            source_precision.observe(
+                layout.xyz.map(|o| attributes.scalar(&record, o)),
+                [0.; 3],
+                xyz,
+            );
+        }
+        if let Some(offsets) = attributes.uv {
+            let pair = offsets.map(read);
+            if !pair.iter().all(|v| v.is_finite()) {
+                return Err(Unsupported("invalid UV"));
+            }
+            uv.push(pair);
+        }
         let stored = if converted {
             if row == 0 {
                 source.anchor_source = xyz.map(f64::from);
@@ -311,6 +343,21 @@ pub fn read_mesh_ply_reader(input: impl Read + Seek, transform: &SourceTransform
             let [r, g, b] = offsets.map(|i| record[i]);
             rgb.extend_from_slice(&[u32::from_le_bytes([r, g, b, 0])])?;
         }
+    }
+    if !attributes.doubles.is_empty()
+        && layout.vertices > 0
+        && source_precision.checked_diagonal().is_none()
+    {
+        return Err(Unsupported("double positions exceed float32 precision"));
+    }
+    if attributes.uv.is_some() {
+        let mut set: [Column<f32>; 2] = Default::default();
+        for id in columns.corner_vertices.values() {
+            for (col, value) in set.iter_mut().zip(uv[id? as usize]) {
+                col.extend_from_slice(&[value])?;
+            }
+        }
+        columns.uv_sets.push(set);
     }
     if converted && layout.vertices > 0 {
         source.diagonal_m = precision.checked_diagonal().ok_or(Unsupported(

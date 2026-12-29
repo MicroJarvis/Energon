@@ -62,6 +62,11 @@ struct Book {
     waiting: Option<std::sync::mpsc::Sender<()>>,
 }
 
+pub(super) struct Visibility {
+    active: HashSet<usize>,
+    hidden: HashSet<usize>,
+}
+
 impl Book {
     fn retained(&self, total: usize) -> usize {
         total - self.active.len() * PAGE_BYTES
@@ -172,6 +177,37 @@ impl Spill {
         Ok(Some(self.queue()))
     }
 
+    // No existing object changes during admission. Save the old visibility
+    // sets so abort can restore them without I/O or a second allocation.
+    pub(super) fn admit_import<M: Asset, G: Asset>(
+        &mut self,
+        state: &State<M, G>,
+    ) -> Result<Visibility, Fault> {
+        let before = {
+            let book = self
+                .queue
+                .book
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Visibility {
+                active: book.active.clone(),
+                hidden: book.hidden.clone(),
+            }
+        };
+        self.switch_inner(state, 0, None, true, |_| Ok(()))?;
+        Ok(before)
+    }
+
+    pub(super) fn abort_import(&mut self, before: Visibility) {
+        let mut book = self
+            .queue
+            .book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        book.active = before.active;
+        book.hidden = before.hidden;
+    }
+
     // Build the two disjoint sets from the current scene only. Historical
     // pages are already registered, with last-owner refunds even after a fork.
     pub fn switch<M: Asset, G: Asset, T>(
@@ -179,6 +215,17 @@ impl Spill {
         state: &State<M, G>,
         reserved: usize,
         history: Option<(&[Handle], &mut Recovery)>,
+        prepare: impl FnOnce(Recovery) -> Result<T, Fault>,
+    ) -> Result<T, Fault> {
+        self.switch_inner(state, reserved, history, false, prepare)
+    }
+
+    fn switch_inner<M: Asset, G: Asset, T>(
+        &mut self,
+        state: &State<M, G>,
+        reserved: usize,
+        history: Option<(&[Handle], &mut Recovery)>,
+        importing: bool,
         prepare: impl FnOnce(Recovery) -> Result<T, Fault>,
     ) -> Result<T, Fault> {
         let mut active = HashSet::new();
@@ -225,10 +272,16 @@ impl Spill {
             let total = self.resident();
             let growth = (new.len() + cold.len()) * PAGE_BYTES;
             let projected = total.saturating_add(growth).saturating_add(reserved);
-            let transient = b
-                .retained(total)
-                .saturating_add(growth)
-                .saturating_add(reserved);
+            // New baseline objects add active bytes, just like Store::new.
+            // They replace no pages. Charge all growth to the store limit,
+            // but only actual retained pages to the history ceiling.
+            let transient = if importing {
+                projected.saturating_sub(active.len() * PAGE_BYTES)
+            } else {
+                b.retained(total)
+                    .saturating_add(growth)
+                    .saturating_add(reserved)
+            };
             if projected > self.limit
                 || projected.saturating_sub(active.len() * PAGE_BYTES) > HISTORY_SPILL_LIMIT
                 || (!b.pages.is_empty() && transient > HISTORY_SPILL_LIMIT)

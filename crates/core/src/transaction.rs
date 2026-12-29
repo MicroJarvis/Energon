@@ -16,6 +16,8 @@ mod spill;
 pub use spill::SpillStats;
 mod edit;
 mod history;
+mod import;
+pub use import::Imports;
 mod versions;
 
 pub use crate::column::PagePatch;

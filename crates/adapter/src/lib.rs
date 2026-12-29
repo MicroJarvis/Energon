@@ -22,11 +22,16 @@ pub fn run(name: &str) -> ExitCode {
         match (std::env::args().nth(1).as_deref(), std::env::args().nth(2)) {
             (Some("--version"), None) => println!("{name} {}", env!("CARGO_PKG_VERSION")),
             (Some("--self-check"), None) => println!("rev=0 mesh_vertices=0 gaussians=0"),
-            (None, None) => return engine::run_mcp(),
+            (None, None) => return engine::run_mcp(None),
+            (Some("--session-dir"), Some(path))
+                if !path.is_empty() && env::args_os().nth(3).is_none() =>
+            {
+                return engine::run_mcp(Some(std::path::Path::new(&path)));
+            }
             _ => {
                 let _ = writeln!(
                     io::stderr(),
-                    "Usage: {name} --version | --self-check | MCP JSON-RPC on stdin"
+                    "Usage: {name} --version | --self-check | [--session-dir DIR] MCP JSON-RPC on stdin"
                 );
                 return ExitCode::FAILURE;
             }

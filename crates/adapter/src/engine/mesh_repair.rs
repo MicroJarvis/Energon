@@ -290,7 +290,7 @@ mod tests {
                 .step(|e| e.edit_mesh::<()>(|_| Err(Fault::Storage(fault))))
                 .err()
                 .ok_or("expected storage failure")?;
-            let text = Dispatcher::default().status_body(Status::Rejected(failure), 1);
+            let text = Dispatcher::status_body(None, Status::Rejected(failure), 1);
             let value = parse_value(&text).map_err(error)?;
             let body = value.object().map_err(error)?;
             assert_eq!(body["code"].text().map_err(error)?, code);

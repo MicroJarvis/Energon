@@ -10,9 +10,16 @@ fn upload_size(snapshot: &DisplaySnapshot<'_>, revision: u64) -> Option<usize> {
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    if args.next().as_deref() == Some("--render-mesh".as_ref()) {
+    let flag = args.next();
+    if matches!(
+        flag.as_ref().and_then(|s| s.to_str()),
+        Some("--render-mesh" | "--render-gaussians")
+    ) {
         let args = args.collect::<Vec<_>>();
-        return match render_mesh_process(&args) {
+        return match render_single(
+            &args,
+            flag.as_deref() == Some("--render-gaussians".as_ref()),
+        ) {
             Ok(()) => ExitCode::SUCCESS,
             Err((code, detail)) => {
                 println!(r#"{{"ok":false,"code":{code:?},"detail":{detail:?}}}"#);
@@ -279,7 +286,38 @@ fn render_four_view_process(args: &[std::ffi::OsString]) -> Result<(), (&'static
     Ok(())
 }
 
-fn render_mesh_process(args: &[std::ffi::OsString]) -> Result<(), (&'static str, String)> {
+fn single_camera(name: &str) -> Result<energon_gpu::Camera, (&'static str, String)> {
+    let cameras = energon_gpu::four_view::x02_cameras();
+    if let Some(index) = ["front", "right", "back", "left"]
+        .iter()
+        .position(|preset| *preset == name)
+    {
+        return Ok(cameras[index]);
+    }
+    let mut camera = cameras[0];
+    // Keep X02's scale and clipping planes. Columns contain the right,
+    // up and eye basis components for each world axis.
+    let basis = match name {
+        "top" | "bottom" => {
+            let y = if name == "top" { 1. } else { -1. };
+            [[1., 0., 0., 0.], [0., 0., y, 0.], [0., -y, 0., 0.]]
+        }
+        "iso" => {
+            let a = 1. / 2_f64.sqrt();
+            let b = 1. / 6_f64.sqrt();
+            let c = 1. / 3_f64.sqrt();
+            [[a, -b, c, 0.], [0., 2. * b, c, 0.], [-a, -b, c, 0.]]
+        }
+        _ => return Err(("bad_args", "unknown view".into())),
+    };
+    camera.world_to_view.cols[..3].copy_from_slice(&basis);
+    Ok(camera)
+}
+
+fn render_single(
+    args: &[std::ffi::OsString],
+    gaussian: bool,
+) -> Result<(), (&'static str, String)> {
     if args.len() != 5 {
         return Err((
             "bad_args",
@@ -292,66 +330,97 @@ fn render_mesh_process(args: &[std::ffi::OsString]) -> Result<(), (&'static str,
         .to_str()
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(|| ("bad_args", "invalid scene revision".into()))?;
-    let mode = args[3]
+    let mode_name = args[3]
         .to_str()
-        .ok_or_else(|| ("bad_args", "invalid mode".into()))?
-        .parse::<energon_gpu::MeshMode>()
-        .map_err(|e| (e.code(), format!("{e:?}")))?;
+        .ok_or_else(|| ("bad_args", "invalid mode".into()))?;
+    let mode = if gaussian {
+        if mode_name != "color" {
+            return Err(("bad_args", "expected color".into()));
+        }
+        None
+    } else {
+        Some(
+            mode_name
+                .parse::<energon_gpu::MeshMode>()
+                .map_err(|e| (e.code(), format!("{e:?}")))?,
+        )
+    };
     let views = args[4]
         .to_str()
         .ok_or_else(|| ("bad_args", "invalid view list".into()))?
         .split(',')
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    if views.is_empty()
-        || views.len() > 4
-        || views
-            .iter()
-            .any(|v| !matches!(v.as_str(), "front" | "right" | "back" | "left"))
-    {
-        return Err(("bad_args", "expected one to four X02 views".into()));
+    if views.is_empty() || views.len() > 4 {
+        return Err(("bad_args", "expected one to four views".into()));
     }
+    let cameras = views
+        .iter()
+        .map(|name| single_camera(name))
+        .collect::<Result<Vec<_>, _>>()?;
     let bytes = fs::read(input).map_err(|e| ("io_failed", e.to_string()))?;
-    let mesh =
-        energon_domain::read_mesh_ply_bytes(&bytes, &energon_domain::SourceTransform::identity())
-            .map_err(|e| ("bad_args", format!("mesh decode: {e:?}")))?;
+    let object = if gaussian {
+        let doc = energon_domain::read_gaussian_ply_bytes(&bytes, &Default::default())
+            .map_err(|e| ("bad_args", format!("gaussian decode: {e:?}")))?;
+        energon_domain::Object::Gaussians(doc.gaussians)
+    } else {
+        let mesh = energon_domain::read_mesh_ply_bytes(
+            &bytes,
+            &energon_domain::SourceTransform::identity(),
+        )
+        .map_err(|e| ("bad_args", format!("mesh decode: {e:?}")))?;
+        energon_domain::Object::Mesh(mesh)
+    };
     let mut scene = energon_domain::Scene::default();
     scene
-        .insert(energon_domain::Object::Mesh(mesh))
-        .map_err(|e| ("bad_args", format!("mesh insert: {e:?}")))?;
+        .insert(object)
+        .map_err(|e| ("bad_args", format!("insert: {e:?}")))?;
     let snapshot = energon_domain::SceneSnapshot::new(scene_rev, scene);
     let mut gpu = energon_gpu::Headless::open().map_err(|e| (e.code(), format!("{e:?}")))?;
-    let all_cameras = energon_gpu::four_view::x02_cameras();
-    let names = ["front", "right", "back", "left"];
     let mut rgba = vec![0u8; energon_gpu::four_view::SIDE * energon_gpu::four_view::SIDE * 4];
     let tile = energon_gpu::four_view::TILE;
-    let mode_name = format!("{mode:?}").to_ascii_lowercase();
+
     let mut backend = None;
-    for (slot, name) in views.iter().enumerate() {
-        let index = names
-            .iter()
-            .position(|candidate| candidate == name)
-            .unwrap();
-        let camera = all_cameras[index];
-        let frame = gpu
-            .render_mesh(
-                &snapshot,
-                energon_gpu::MeshRequest {
-                    revision: scene_rev,
-                    object: "m1",
-                    camera,
-                    mode,
-                    upload_budget: 256 * 1024 * 1024,
-                },
-            )
-            .map_err(|e| (e.code(), format!("{e:?}")))?;
-        backend = Some(format!("{:?}", frame.backend));
+    for (slot, camera) in cameras.into_iter().enumerate() {
+        let (device, pixels) = if let Some(mode) = mode {
+            let frame = gpu
+                .render_mesh(
+                    &snapshot,
+                    energon_gpu::MeshRequest {
+                        revision: scene_rev,
+                        object: "m1",
+                        camera,
+                        mode,
+                        upload_budget: 256 * 1024 * 1024,
+                    },
+                )
+                .map_err(|e| (e.code(), format!("{e:?}")))?;
+            (frame.backend, frame.pixels)
+        } else {
+            let frame = gpu
+                .render_gaussians(
+                    &snapshot,
+                    energon_gpu::GaussianRequest {
+                        revision: scene_rev,
+                        object: "g1",
+                        camera,
+                        mode: energon_gpu::GaussianMode::Color,
+                        selection: None,
+                        heatmap: None,
+                        upload_budget: 256 * 1024 * 1024,
+                        max_tile_references: 16 * 1024 * 1024,
+                    },
+                )
+                .map_err(|e| (e.code(), format!("{e:?}")))?;
+            (frame.backend, frame.pixels)
+        };
+        backend = Some(format!("{device:?}"));
         let col = slot % 2;
         let row = slot / 2;
         for y in 0..tile {
             let src = y * tile * 4;
             let dst = ((row * tile + y) * energon_gpu::four_view::SIDE + col * tile) * 4;
-            rgba[dst..dst + tile * 4].copy_from_slice(&frame.pixels.rgba[src..src + tile * 4]);
+            rgba[dst..dst + tile * 4].copy_from_slice(&pixels.rgba[src..src + tile * 4]);
         }
     }
     let backend = backend.unwrap_or_else(|| "unknown".into());

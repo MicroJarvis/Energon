@@ -448,3 +448,145 @@ fn modified_document_cannot_relax_world_precision_or_hide_lost_edits() {
         assert_eq!(fs::read_dir(&case.dir).unwrap().count(), 0);
     }
 }
+
+#[test]
+fn render_uses_only_live_edited_corners_without_relaxing_export()
+-> Result<(), Box<dyn std::error::Error>> {
+    let obj = b"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nv -1 0 0\nvn 0 0 1\nf 1//1 2//1 3//1\nf 1//1 3//1 4//1\nf 1//1 4//1 5//1\n";
+    let frame = SourceTransform::identity();
+    let mut mesh = read_mesh_obj_bytes(obj, &frame)?;
+    assert_eq!(mesh.delete_vertex(1), Ok(true));
+    assert_eq!(mesh.delete_face(2), Ok(true));
+    assert_eq!(mesh.set_position(0, [-0.5, 0., 0.]), Ok(()));
+    let case = Case::new(Object::Mesh(mesh));
+    let receipt = publish(
+        &case.store,
+        case.at,
+        Format::MeshPly,
+        &case.dir,
+        Path::new("export.ply"),
+    );
+    assert_eq!(receipt.code(), Some("unsupported"));
+    let receipt = publish(
+        &case.store,
+        case.at,
+        Format::RenderMesh { shaded: true },
+        &case.dir,
+        Path::new("render.ply"),
+    );
+    assert_eq!(receipt.code(), None);
+    assert_eq!(receipt.readback, Readback::Passed);
+    let live = read_mesh_ply_bytes(&fs::read(case.dir.join("render.ply"))?, &frame)?;
+    assert_eq!(live.faces().count(), Ok(1));
+    assert_eq!(live.vertices().count(), Ok(3));
+    assert_eq!(live.position(0), Ok([-0.5, 0., 0.]));
+    assert_eq!(live.vertex_normal(2), Ok(Some([0., 0., 1.])));
+    Ok(())
+}
+
+#[test]
+fn ascii_and_binary_double_uv_color_have_identical_validated_geometry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let frame = SourceTransform::identity();
+    let h = "ply\nformat ascii 1.0\nelement vertex 3\nproperty double x\nproperty uchar blue\nproperty float texture_v\nproperty double y\nproperty uchar red\nproperty float texture_u\nproperty uchar green\nproperty double z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n";
+    let rows = "0 3 0 0 1 0 2 0\n1 3 0 0 1 1 2 0\n0 3 1 1 1 0 2 0\n3 0 1 2\n";
+    let ascii = format!("{h}{rows}");
+    let mut binary = h.replace("ascii", "binary_little_endian").into_bytes();
+    for (x, y) in [(0_f64, 0_f64), (1., 0.), (0., 1.)] {
+        binary.extend(x.to_le_bytes());
+        binary.push(3);
+        binary.extend((y as f32).to_le_bytes());
+        binary.extend(y.to_le_bytes());
+        binary.push(1);
+        binary.extend((x as f32).to_le_bytes());
+        binary.push(2);
+        binary.extend(0_f64.to_le_bytes());
+    }
+    binary.push(3);
+    for i in 0_i32..3 {
+        binary.extend(i.to_le_bytes());
+    }
+    for bytes in [ascii.as_bytes(), &binary] {
+        let mesh = read_mesh_ply_bytes(bytes, &frame)?;
+        assert_eq!(mesh.vertex_rgb(1), Ok(Some([1, 2, 3])));
+        assert_eq!(mesh.position(2), Ok([0., 1., 0.]));
+        assert_eq!(mesh.corner_uv(0, 1), Ok([1., 0.]));
+        assert_eq!(mesh.corner_uv(0, 2), Ok([0., 1.]));
+        let case = Case::new(Object::Mesh(mesh));
+        let receipt = publish(
+            &case.store,
+            case.at,
+            Format::RenderMesh { shaded: false },
+            &case.dir,
+            Path::new("mesh.ply"),
+        );
+        assert_eq!(receipt.readback, Readback::Passed);
+    }
+    binary.pop();
+    assert!(read_mesh_ply_bytes(&binary, &frame).is_err());
+    for bad in [
+        ascii.replace("3 0 1 2", "3 0 1 -1"),
+        ascii.replace("0 3 1", "0 3 NaN"),
+        ascii.replace("texture_v", "u"),
+        ascii.replace("0 3 0", "0 256 0"),
+        format!("{ascii}0\n"),
+    ] {
+        assert!(read_mesh_ply_bytes(bad.as_bytes(), &frame).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn staged_import_accounts_for_undo_pages_and_refunds_aborts() -> Result<(), String> {
+    let mesh = || {
+        read_mesh_ply_bytes(TRI, &SourceTransform::identity())
+            .map(Object::Mesh)
+            .map_err(|e| e.to_string())
+    };
+    let mut case = Case::new(mesh()?);
+    let before = case.store.spill_stats();
+    let pinned = case.store.snapshot();
+    {
+        let provisional = case
+            .store
+            .stage_imports(vec![mesh()?])
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(provisional.names(), ["m2"]);
+        assert_eq!(
+            provisional.store().spill_stats().active_bytes,
+            2 * before.active_bytes
+        );
+        assert!(pinned.state().objects().resolve("m2").is_err());
+    }
+    assert_eq!(case.store.spill_stats().active_bytes, before.active_bytes);
+    assert_eq!(case.store.usage(), (before.active_bytes, 0));
+    assert!(
+        case.store
+            .snapshot()
+            .state()
+            .objects()
+            .resolve("m2")
+            .is_err()
+    );
+    let append = case
+        .store
+        .stage_imports(vec![mesh()?])
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(append.names(), ["m3"]);
+    append.finish().map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        case.store.spill_stats().active_bytes,
+        2 * before.active_bytes
+    );
+    let mut limited = SceneStore::new(Scene::default(), 0, PAGE_BYTES, |id| Metadata {
+        name: id.into(),
+        rev: 1,
+    })
+    .map_err(|e| format!("{e:?}"))?;
+    assert!(matches!(
+        limited.stage_imports(vec![mesh()?]),
+        Err(energon_domain::Fault::ResourceLimit)
+    ));
+    assert_eq!(limited.usage(), (0, 0));
+    Ok(())
+}
