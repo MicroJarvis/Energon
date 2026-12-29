@@ -116,6 +116,7 @@ pub(super) struct Rays {
     cofactors: [Vector; 3],
     step: f64,
     center: [f64; 2],
+    clip: [f64; 2],
     perspective: bool,
 }
 
@@ -152,18 +153,124 @@ impl Rays {
             cofactors,
             step: 2. / (camera.height as f64 * projection.cols[1][1]),
             center: [camera.width as f64 * 0.5, camera.height as f64 * 0.5],
+            clip: [camera.near_m, camera.far_m].map(|d| f64::from(d as f32)),
             perspective: matches!(camera.projection, Projection::Perspective { .. }),
         })
     }
 
-    fn origin(&self, point: [f64; 3]) -> [f32; 2] {
-        let w = if self.perspective { -point[2] } else { 1. };
-        std::array::from_fn(|i| {
-            let c = self.center[i];
-            let axis = if i == 0 { point[0] } else { -point[1] };
-            let delta = if w > 0. { axis / (self.step * w) } else { 0. };
-            ((c + delta).floor().clamp(0., 2. * c - 1.) + 0.5) as f32
-        })
+    // Clip in view space before dividing by w. This polygon is used only
+    // to condition the plane; coverage and clipping remain GPU decisions.
+    fn visible_bounds(&self, mut view: [[f64; 3]; 3]) -> Option<[[f64; 2]; 2]> {
+        let [cx, cy] = self.center;
+        let [near, far] = self.clip;
+        let w = |p: [f64; 3]| if self.perspective { -p[2] } else { 1. };
+        // Canonical clipping order even at a shared edge or an exact tie.
+        view.sort_unstable_by(|a, b| {
+            a[0].total_cmp(&b[0])
+                .then(a[1].total_cmp(&b[1]))
+                .then(a[2].total_cmp(&b[2]))
+        });
+        // A half-space can add at most one vertex to a convex polygon.
+        let mut polygon = [[0.; 3]; 9];
+        polygon[..3].copy_from_slice(&view);
+        let mut count = 3;
+        for side in 0..6 {
+            let distance = |p: [f64; 3]| match side {
+                0 => -p[2] - near,
+                1 => far + p[2],
+                2 => cx * self.step * w(p) + p[0],
+                3 => cx * self.step * w(p) - p[0],
+                4 => cy * self.step * w(p) + p[1],
+                _ => cy * self.step * w(p) - p[1],
+            };
+            if polygon[..count].iter().all(|&p| distance(p) >= 0.) {
+                continue;
+            }
+            let input = polygon;
+            let mut a = input[count - 1];
+            let mut da = distance(a);
+            let mut end = 0;
+            for &b in &input[..count] {
+                let db = distance(b);
+                if (da < 0. && db > 0.) || (da > 0. && db < 0.) {
+                    // Interpolate from the closer endpoint to avoid 1-t
+                    // cancelling on a long edge crossing a short frustum.
+                    let (l, r, t) = if da.abs() < db.abs() {
+                        (a, b, da / (da - db))
+                    } else {
+                        (b, a, db / (db - da))
+                    };
+                    let hit = polygon.get_mut(end)?;
+                    *hit = std::array::from_fn(|i| (r[i] - l[i]).mul_add(t, l[i]));
+                    // A crossing of the eye can lose the entire near
+                    // distance in interpolation. Its depth is known.
+                    if side == 0 {
+                        hit[2] = -near;
+                    } else if side == 1 {
+                        hit[2] = -far;
+                    }
+                    end += 1;
+                }
+                if db >= 0. {
+                    *polygon.get_mut(end)? = b;
+                    end += 1;
+                }
+                a = b;
+                da = db;
+            }
+            if end == 0 {
+                return None;
+            }
+            count = end;
+        }
+        let mut lo = [2. * cx, 2. * cy];
+        let mut hi = [0_f64; 2];
+        for &p in &polygon[..count] {
+            for (i, x) in [p[0], -p[1]].into_iter().enumerate() {
+                let x = self.center[i] + x / (self.step * w(p));
+                lo[i] = lo[i].min(x);
+                hi[i] = hi[i].max(x);
+            }
+        }
+        Some([lo, hi])
+    }
+
+    fn origin(&self, view: [[f64; 3]; 3], gradient: [f64; 3]) -> [f32; 2] {
+        let Some([lo, hi]) = self.visible_bounds(view) else {
+            // No visible interior. Keep integer offsets for any covered
+            // sample on a quantized edge. Do not cull from these bounds.
+            return self.center.map(|c| (c.floor() + 0.5) as f32);
+        };
+        let mid: [f64; 2] = std::array::from_fn(|i| (lo[i] + hi[i]) * 0.5);
+        let sample = |i: usize, v: f64| v.floor().clamp(0., 2. * self.center[i] - 1.) + 0.5;
+        let mut best = [sample(0, mid[0]), sample(1, mid[1])];
+        // On a grazing plane rounding both coordinates independently can
+        // put the origin many depth intervals off the visible strip. Walk
+        // the shorter dimension and solve for the closest lattice point
+        // on the mid-depth contour. Prefer short offsets on equal errors.
+        let i = usize::from(hi[1] - lo[1] < hi[0] - lo[0]);
+        let j = 1 - i;
+        let unit = if self.perspective { 1. } else { self.clip[0] };
+        if gradient[j] != 0. && gradient[0].abs().max(gradient[1].abs()) > gradient[2].abs() * unit
+        {
+            let ratio = gradient[i] / gradient[j];
+            let mut cost = (f64::INFINITY, f64::INFINITY);
+            for x in sample(i, lo[i]) as u32..=sample(i, hi[i]) as u32 {
+                let u = f64::from(x) + 0.5;
+                let y = (mid[i] - u).mul_add(ratio, mid[j]);
+                let v = sample(j, y);
+                if v < sample(j, lo[j]) || v > sample(j, hi[j]) {
+                    continue;
+                }
+                let score = ((v - y).abs(), (u - mid[i]).abs() + (v - mid[j]).abs());
+                if score < cost {
+                    cost = score;
+                    best[i] = u;
+                    best[j] = v;
+                }
+            }
+        }
+        best.map(|x| x as f32)
     }
 
     pub(super) fn plane(
@@ -172,50 +279,47 @@ impl Rays {
         points: [[f32; 3]; 3],
         view: [[f64; 3]; 3],
     ) -> Option<Plane> {
-        // Keep the local pixel grid near a projectable vertex. Choose
-        // the evaluation point independently, near the ray origin, with
-        // deterministic tie breaks under cyclic permutations.
-        let choose = |cost: [f64; 3]| {
-            let mut best = 0;
-            for i in 1..3 {
-                if cost[i] < cost[best] || (cost[i] == cost[best] && points[i] < points[best]) {
-                    best = i;
-                }
+        let mut n = Vector::default();
+        for (i, ni) in n.iter_mut().enumerate() {
+            for (col, a) in self.cofactors.iter().zip(area) {
+                ni.add_mul(a, &col[i]);
             }
-            best
-        };
-        let far = choose(view.map(|p| p[2]));
-        let origin = self.origin(view[far]);
+        }
+        let mut dx = Expansion::default();
+        let mut dy = Expansion::default();
+        dx.add_scaled(&n[0], self.step);
+        dy.add_scaled(&n[1], -self.step);
+        let gradient = [dx.value(), dy.value(), n[2].value()];
+        let origin = self.origin(view, gradient);
         let [u, v] = std::array::from_fn(|i| f64::from(origin[i]) - self.center[i]);
         let eye = if self.perspective {
             [0.; 3]
         } else {
             [u * self.step, -v * self.step, 0.]
         };
-        let near = choose(view.map(|p| {
+        // Evaluate the constant independently near the ray origin.
+        let cost = view.map(|p| {
             let [x, y, z] = super::sub(p, eye);
             x.abs() + y.abs() + z.abs()
-        }));
+        });
+        let mut near = 0;
+        for i in 1..3 {
+            if cost[i] < cost[near] || (cost[i] == cost[near] && points[i] < points[near]) {
+                near = i;
+            }
+        }
 
         // In view coordinates n·(x,y,-d) = -k. Evaluate -n·P on the
         // original vertex, including all residuals of the view transform.
-        let mut n = Vector::default();
         let mut k = Expansion::default();
-        for (i, ni) in n.iter_mut().enumerate() {
-            for (col, a) in self.cofactors.iter().zip(area) {
-                ni.add_mul(a, &col[i]);
-            }
+        for (i, ni) in n.iter().enumerate() {
             let mut neg_p = self.neg_translation[i].clone();
             for (col, x) in self.linear.cols.iter().zip(points[near]) {
                 neg_p.add_product(-col[i], f64::from(x));
             }
             k.add_mul(ni, &neg_p);
         }
-        let mut dx = Expansion::default();
-        let mut dy = Expansion::default();
-        dx.add_scaled(&n[0], self.step);
-        dy.add_scaled(&n[1], -self.step);
-        let nz = n[2].value().abs();
+        let nz = gradient[2].abs();
         let [_, _, mut den] = n;
         // d*nz = k + w*(dx*u + dy*v), w=1 or d. Apply the local
         // translation in the expansion before splitting any coefficient.

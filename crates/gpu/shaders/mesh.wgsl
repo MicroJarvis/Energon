@@ -120,49 +120,134 @@ struct OpaqueVertex {
     return OpaqueVertex(clip, normal, plane, center, residual, index / 3u);
 }
 
-// Keep a separate low part across fast-math reassociation, as in G3
-// add_term. Only one low bit of each leading value is moved to the tail.
-fn split_add(x: f32, y: f32) -> vec2f {
-    let high = bitcast<f32>(bitcast<u32>(x + y) & 0xfffffffeu);
-    let swapped = abs(x) < abs(y);
-    let big = select(x, y, swapped);
-    let small = select(y, x, swapped);
-    // Isolate the subtraction from the following cancellation without
-    // dropping any bit of the smaller operand.
-    let delta = abs(big - high);
-    let low = select(small + delta, small - delta, big < high);
-    return vec2f(high, bitcast<f32>(bitcast<u32>(low) & 0xfffffffeu));
+// Each coefficient is a sum of two binary32 values. Pixel offsets are
+// integers (the viewport limit is 65535). Accumulate their products in
+// base 2^16, with the units digit worth 2^-149. This keeps even the
+// low-part products exact through cancellation, independent of fast math.
+// 277 bits for finite f32, 16 for the offset, 3 for six signed terms.
+struct Accumulator {
+    digits: array<i32, 19>,
+    top: i32,
+}
+
+fn accumulate(a: ptr<function, Accumulator>, x: f32, offset: i32) {
+    let bits = bitcast<u32>(x);
+    let exp = (bits >> 23u) & 255u;
+    let m = (bits & 0x7fffffu) | select(0u, 0x800000u, exp != 0u);
+    let factor = u32(abs(offset));
+    let sign = select(1, -1, (offset < 0) != (bits >= 0x80000000u));
+    let base = max(1u, exp) - 1u;
+    let i = base >> 4u;
+    let s = base & 15u;
+    let lo = m * factor;
+    let hi = (((m >> 16u) * factor) + (((m & 65535u) * factor) >> 16u)) >> 16u;
+    (*a).digits[i] += sign * i32((lo << s) & 65535u);
+    (*a).digits[i+1u] += sign * i32((lo >> (16u - s)) & 65535u);
+    (*a).digits[i+2u] += sign * i32((((lo >> 16u) >> (16u - s)) | (hi << s)) & 65535u);
+    (*a).digits[i+3u] += sign * i32(hi >> (16u - s));
+}
+
+fn digit(a: ptr<function, Accumulator>, i: i32) -> u32 {
+    if i < 0 || i >= 19 { return 0u; }
+    return u32((*a).digits[i]);
+}
+
+// Read a 16-bit window starting at any bit, zero-extending at both ends.
+fn window(a: ptr<function, Accumulator>, bit: i32) -> u32 {
+    let i = bit >> 4u;
+    let s = u32(bit & 15);
+    return ((digit(a, i) >> s) | (digit(a, i+1) << (16u-s))) & 65535u;
+}
+
+// Propagate signed carries once. Return the leading 31 bits, or zero
+// for nonpositive values. Neither a negative divisor nor a point behind
+// the camera can yield a visible front-facing sample.
+fn normalize_sum(a: ptr<function, Accumulator>) -> u32 {
+    var carry = 0;
+    var top = -1;
+    for (var i = 0; i < 19; i++) {
+        let d = (*a).digits[i] + carry;
+        carry = d >> 16u;
+        (*a).digits[i] = d & 65535;
+        if (d & 65535) != 0 { top = i; }
+    }
+    if carry < 0 || top < 0 { return 0u; }
+    let bit = 16 * top + 31 - i32(countLeadingZeros(digit(a, top)));
+    (*a).top = bit;
+    return (window(a, bit-15) << 15u) | (window(a, bit-30) & 32767u);
+}
+
+// Compare N with D * (2q+1) * 2^(e-24) using all digits, including
+// those below the leading window. The highest differing digit wins.
+// The multiplier has 25 bits; splitting its carry avoids u32 overflow.
+fn above(n: ptr<function, Accumulator>, d: ptr<function, Accumulator>,
+         m: u32, e: i32, tie_up: bool) -> bool {
+    var carry = 0u;
+    var up = tie_up;
+    for (var i = min(0, (24-e) >> 4u); i < 21; i++) {
+        let a = digit(d, i);
+        let product = a * (m & 65535u) + (carry & 65535u);
+        carry = a * (m >> 16u) + (product >> 16u) + (carry >> 16u);
+        let rhs = product & 65535u;
+        let lhs = window(n, 16*i + e - 24);
+        if lhs != rhs { up = lhs > rhs; }
+    }
+    return up;
+}
+
+fn plane_depth(p: vec4f, r: vec4f, xy: vec2i, perspective: bool) -> u32 {
+    var n: Accumulator;
+    var d: Accumulator;
+    accumulate(&n, p.w, 1);
+    accumulate(&n, r.w, 1);
+    accumulate(&d, p.z, 1);
+    accumulate(&d, r.z, 1);
+    if perspective {
+        accumulate(&d, p.x, -xy.x);
+        accumulate(&d, r.x, -xy.x);
+        accumulate(&d, p.y, -xy.y);
+        accumulate(&d, r.y, -xy.y);
+    } else {
+        accumulate(&n, p.x, xy.x);
+        accumulate(&n, r.x, xy.x);
+        accumulate(&n, p.y, xy.y);
+        accumulate(&n, r.y, xy.y);
+    }
+    var a = normalize_sum(&n);
+    let b = normalize_sum(&d);
+    if a == 0u || b == 0u { return 0u; }
+    var e = n.top - d.top;
+    if a < b {
+        a *= 2u;
+        e -= 1;
+    }
+    if e < -127 || e > 127 { return 0u; }
+    // The only subnormal-range quotient that can pass the normal near
+    // clip rounds up across (2^24 - 1) * 2^-150 to the minimum normal.
+    if e == -127 {
+        return select(0u, 0x00800000u, above(&n, &d, 0xffffffu, -126, true));
+    }
+    // Truncating 31-bit heads perturbs the normalized 24-bit quotient
+    // by less than 1/32 ulp. Only its nearest half-integer needs testing.
+    var q = 0u;
+    for (var i = 0; i < 24; i++) {
+        q <<= 1u;
+        if a >= b {
+            a -= b;
+            q += 1u;
+        }
+        a <<= 1u;
+    }
+    if above(&n, &d, 2u*q + 1u, e, (q & 1u) != 0u) {
+        q += 1u;
+    }
+    return (u32(e + 126) << 23u) + q;
 }
 
 @fragment fn opaque(v: OpaqueVertex) -> Surface {
-    // Coverage uses hardware rasterization, but no interpolated attribute
-    // contributes to depth. Solve n.z*d = k + w*offset at the pixel center.
-    let xy = v.position.xy - v.center;
-    let p = v.plane;
-    let r = v.residual;
-    let prod = bitcast<vec2f>(bitcast<vec2u>(p.xy * xy) & vec2u(0xfffffffeu));
-    let err = fma(p.xy, xy, -prod) + r.xy * xy;
-    let offset = split_add(prod.x, prod.y);
-    let tail = offset.y + (err.x + err.y);
-    var num = vec2f(p.w, r.w);
-    var den = vec2f(p.z, r.z);
-    if camera.planes.w == 0.0 {
-        let sum = split_add(p.w, offset.x);
-        num = vec2f(sum.x, sum.y + (r.w + tail));
-    } else {
-        let sum = split_add(p.z, -offset.x);
-        den = vec2f(sum.x, sum.y + (r.z - tail));
-    }
-    let divisor = den.x + den.y;
-    if divisor <= 0.0 { discard; }
-    // Correct both projections with the residual of num - q * den.
-    // Keep the low numerator even when the leading terms cancel.
-    let q = bitcast<f32>(bitcast<u32>((num.x + num.y) / divisor) & 0xfffffffeu);
-    let rem = fma(-q, den.x, num.x) + (num.y - q * den.y);
-    let d = q + rem / divisor;
-    // Positive normal f32 endpoints make this test reject nonfinite
-    // values, negative distances and both out-of-range intervals.
-    let bits = bitcast<u32>(d);
+    let xy = vec2i(v.position.xy - v.center);
+    let bits = plane_depth(v.plane, v.residual, xy, camera.planes.w != 0.0);
+    let d = bitcast<f32>(bits);
     if bits < bitcast<u32>(camera.planes.x) || bits >= bitcast<u32>(camera.planes.y) { discard; }
 
     // Distinct positive f32 distances can round to identical perspective

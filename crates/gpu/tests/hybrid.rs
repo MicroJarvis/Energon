@@ -889,3 +889,116 @@ fn perspective_large_depth_ratio_preserves_face_order_at_both_scales() -> Result
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires hardware Metal or Vulkan"]
+fn equal_far_vertices_keep_the_visible_contour_under_permutation() -> Result<(), String> {
+    let mut gpu = ok(Headless::open())?;
+    let mut req = request();
+    for (r, b, k, opaque, blended) in [
+        (
+            31.,
+            169395. / 65536.,
+            19_368_042.,
+            [255, 190, 188],
+            [187, 226, 137],
+        ),
+        (45., 2., 4_089_041., [255, 189, 188], [188, 225, 137]),
+    ] {
+        // K*(r*x+y)+z=0. The first two vertices lie beyond far and
+        // the third behind the eye. Each target ray hits z=0 exactly.
+        for scale in [1_f32, 2f32.powi(-21)] {
+            let h = 1. / 1024.;
+            let mut face = [
+                [1. / 16., -r / 16. + h, -k * h],
+                [-b, b * r + h, -k * h],
+                [1. / 16., -r / 16. - h, k * h],
+            ]
+            .map(|p| p.map(|x| x * scale));
+            let s = f64::from(scale);
+            for perspective in [false, true] {
+                // For the odd, non-square perspective viewport move
+                // the world origin onto the ray of pixel (64,48).
+                let (width, height, x, y, projection, translation, at) = if perspective {
+                    (
+                        257,
+                        193,
+                        64,
+                        48,
+                        Projection::Perspective {
+                            fov_y_radians: 2. * (193_f64 / 1024.).atan(),
+                        },
+                        [-s, 0.75 * s, -8. * s],
+                        [0., 0.],
+                    )
+                } else {
+                    (
+                        384,
+                        384,
+                        192,
+                        192 + (r as u32 - 1) / 2,
+                        Projection::Orthographic { height_m: 6. * s },
+                        [0., 0., -8. * s],
+                        [scale / 128., -r * scale / 128.],
+                    )
+                };
+                req.camera = Camera {
+                    width,
+                    height,
+                    projection,
+                    near_m: s,
+                    far_m: 17. * s,
+                    world_to_view: Mat4::from_linear_translation(
+                        energon_domain::Mat3::IDENTITY,
+                        translation,
+                    ),
+                };
+                let i = (width * y + x) as usize;
+                for _ in 0..3 {
+                    for g in [16., 8., 8f32.next_up(), 8f32.next_down()] {
+                        let scene = store(
+                            triangles(&face, &[0, 1, 2])?,
+                            green([at[0], at[1], (8. - g) * scale], scale.ln() - 3.)?,
+                        )?;
+                        let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+                        let (owner, rgb) = if g < 8. { (2, blended) } else { (1, opaque) };
+                        let d = g.min(8.);
+                        let ndc = if perspective {
+                            17. * (f64::from(d) - 1.) / (16. * f64::from(d))
+                        } else {
+                            (f64::from(d) - 1.) / 16.
+                        };
+                        assert_eq!(
+                            (f.owner[i], f.depth_m[i]),
+                            (owner, d * scale),
+                            "r={r} g={g} scale={scale} perspective={perspective}"
+                        );
+                        assert_eq!(f.pixels.depth[i], ndc as f32);
+                        assert_eq!(
+                            f.pixels.rgba[4 * i..4 * i + 4],
+                            [rgb[0], rgb[1], rgb[2], 255]
+                        );
+                    }
+                    face.rotate_left(1);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Metal or Vulkan"]
+fn depth_midpoint_rounds_once_to_even() -> Result<(), String> {
+    let mut gpu = ok(Headless::open())?;
+    let req = request();
+    let i = 32 * 65 + 32;
+    for left in [4_f32, 4_f32.next_up()] {
+        let right = left.next_up();
+        let mid = if left.to_bits() & 1 == 0 { left } else { right };
+        let scene = store(panel(left, right)?, green([0., 0., -8.], -3.)?)?;
+        let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+        assert_eq!(f.depth_m[i - 1..=i + 1], [left, mid, right]);
+    }
+    Ok(())
+}
