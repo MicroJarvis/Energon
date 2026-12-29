@@ -202,6 +202,7 @@ pub(crate) struct Pipelines {
     flat: OnceLock<Pipeline>,
     shaded: OnceLock<Pipeline>,
     wire: OnceLock<Pipeline>,
+    hybrid: OnceLock<Pipeline>,
 }
 
 struct Pipeline {
@@ -229,10 +230,17 @@ impl Pipelines {
 
 impl Pipeline {
     fn new(device: &Device, mode: MeshMode) -> Self {
-        let entry = match mode {
-            MeshMode::Flat => "flat_face",
-            MeshMode::Shaded => "shaded",
-            MeshMode::Wire => "wire",
+        Self::build(device, mode, false)
+    }
+    fn build(device: &Device, mode: MeshMode, hybrid: bool) -> Self {
+        let entry = if hybrid {
+            "opaque"
+        } else {
+            match mode {
+                MeshMode::Flat => "flat_face",
+                MeshMode::Shaded => "shaded",
+                MeshMode::Wire => "wire",
+            }
         };
         let shader = device.create_shader_module(include_wgsl!("../shaders/mesh.wgsl"));
         let render = device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -265,7 +273,14 @@ impl Pipeline {
                 module: &shader,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                targets: &[Some(target::COLOR.into())],
+                targets: &[Some(
+                    if hybrid {
+                        TextureFormat::Rgba32Uint
+                    } else {
+                        target::COLOR
+                    }
+                    .into(),
+                )],
             }),
             multiview_mask: None,
             cache: None,
@@ -303,6 +318,37 @@ impl Headless {
         request: MeshRequest<'_>,
         camera_relative: bool,
     ) -> Result<MeshFrame, Failure> {
+        let (target, encoder, upload_bytes) =
+            self.draw_mesh(scene, request, camera_relative, false)?;
+        let pixels = target.read(self, encoder)?;
+        Ok(MeshFrame {
+            revision: request.revision,
+            camera: request.camera,
+            mode: request.mode,
+            backend: self.backend,
+            upload_bytes,
+            pixels,
+        })
+    }
+
+    pub(crate) fn opaque(
+        &self,
+        scene: &Scene,
+        request: MeshRequest<'_>,
+    ) -> Result<(TextureView, u64), Failure> {
+        let (target, encoder, upload_bytes) = self.draw_mesh(scene, request, true, true)?;
+        self.queue.submit([encoder.finish()]);
+        self.check()?;
+        Ok((target.color.create_view(&Default::default()), upload_bytes))
+    }
+
+    fn draw_mesh(
+        &self,
+        scene: &Scene,
+        request: MeshRequest<'_>,
+        camera_relative: bool,
+        hybrid: bool,
+    ) -> Result<(target::Target, CommandEncoder, u64), Failure> {
         self.check()?;
         let Ok(Object::Mesh(mesh)) = scene.get(request.object) else {
             return Err(Failure::InvalidMesh(format!(
@@ -324,8 +370,14 @@ impl Headless {
             request.upload_budget,
             self.device.limits().max_buffer_size,
         )?;
-        let target = target::Target::new(self, camera)?;
-        let pipeline = self.mesh_pipelines.get(&self.device, request.mode)?;
+        let target = target::Target::new(self, camera, hybrid)?;
+        let pipeline = if hybrid {
+            self.mesh_pipelines
+                .hybrid
+                .get_or_init(|| Pipeline::build(&self.device, MeshMode::Flat, true))
+        } else {
+            self.mesh_pipelines.get(&self.device, request.mode)?
+        };
         self.check()?;
         let vertices = self.upload_buffer(
             data.len(),
@@ -359,7 +411,11 @@ impl Headless {
                     depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
-                        load: LoadOp::Clear(target::BACKGROUND),
+                        load: LoadOp::Clear(if hybrid {
+                            Color::TRANSPARENT
+                        } else {
+                            target::BACKGROUND
+                        }),
                         store: StoreOp::Store,
                     },
                 })],
@@ -378,15 +434,7 @@ impl Headless {
             pass.set_vertex_buffer(0, vertices.slice(..));
             pass.draw(0..count, 0..1);
         }
-        let pixels = target.read(self, encoder)?;
-        Ok(MeshFrame {
-            revision: request.revision,
-            camera,
-            mode: pipeline.mode,
-            backend: self.backend,
-            upload_bytes,
-            pixels,
-        })
+        Ok((target, encoder, upload_bytes))
     }
 }
 

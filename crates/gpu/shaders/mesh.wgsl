@@ -13,7 +13,7 @@ struct Vertex {
     @location(0) normal: vec3f,
     @location(1) @interpolate(linear) bary: vec3f,
     @location(2) @interpolate(flat) face_normal: vec3f,
-    @location(3) distances: vec3f, // unadjusted z, w, f-d
+    @location(3) distances: vec4f, // unadjusted z, w, f-d, positive view distance
 }
 
 // w - clip.z, evaluated without subtracting nearly equal clip coordinates.
@@ -48,7 +48,7 @@ fn from_far(distance: f32) -> f32 {
         }
     }
     let clip = vec4f(dot(camera.clip_x, p), dot(camera.clip_y, p), clip_z, w);
-    return Vertex(clip, normal, bary, normal, vec3f(near_z, w, far_distance));
+    return Vertex(clip, normal, bary, normal, vec4f(near_z, w, far_distance, d));
 }
 
 struct Fragment {
@@ -90,4 +90,18 @@ fn fragment(v: Vertex, color: vec4f) -> Fragment {
     let edge = any(v.bary <= 0.5 * sqrt(dx * dx + dy * dy));
     // Write depth even inside the triangle to occlude more distant edges.
     return fragment(v, vec4f(vec3f(select(0.125, 1.0, edge)), 1));
+}
+
+struct Surface {
+    @location(0) linear: vec4u,
+    @builtin(frag_depth) depth: f32,
+}
+
+// Preserve the linear normal color and perspective-correct view distance
+// without a transfer curve or an inverse of a quantized NDC value.
+@fragment fn opaque(v: Vertex) -> Surface {
+    let face = fragment(v, vec4f(0.5 * (v.face_normal + 1.0), 1));
+    let d = clamp(v.distances.w, camera.planes.x,
+                  bitcast<f32>(bitcast<u32>(camera.planes.y) - 1u));
+    return Surface(bitcast<vec4u>(vec4f(face.color.rgb, d)), face.depth);
 }

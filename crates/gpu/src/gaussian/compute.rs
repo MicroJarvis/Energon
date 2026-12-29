@@ -14,6 +14,7 @@ pub(crate) struct Pipelines {
     project: ComputePipeline,
     blend: ComputePipeline,
     composite: ComputePipeline,
+    hybrid: ComputePipeline,
 }
 
 impl Pipelines {
@@ -33,6 +34,7 @@ impl Pipelines {
             project: pipeline("project"),
             blend: pipeline("blend"),
             composite: pipeline("composite"),
+            hybrid: pipeline("hybrid_blend"),
         }
     }
 }
@@ -52,6 +54,15 @@ pub(super) struct ResultFrame {
     pub projected: u32,
     pub references: u32,
     pub upload_bytes: u64,
+}
+
+struct Projected<'a> {
+    pipelines: &'a Pipelines,
+    uniform: Buffer,
+    ellipses: Buffer,
+    indices: Buffer,
+    visible: u32,
+    references: u32,
 }
 
 impl Plan {
@@ -98,14 +109,13 @@ impl Plan {
         })
     }
 
-    pub fn run(
+    fn project<'a>(
         &self,
-        gpu: &Headless,
+        gpu: &'a Headless,
         request: GaussianRequest<'_>,
         camera: CameraUniform,
         rows: Vec<Splat>,
-        mesh: Option<&Readback>,
-    ) -> Result<ResultFrame, Failure> {
+    ) -> Result<Projected<'a>, Failure> {
         let pipelines = gpu
             .gaussian_pipelines
             .get_or_init(|| Pipelines::new(&gpu.device));
@@ -135,11 +145,83 @@ impl Plan {
                 [(0, &uniform), (1, &input), (2, &ellipses), (3, &bounds)],
                 [count.div_ceil(64) as u32, 1],
                 &bounds,
+                None,
                 |bytes| tiles::bin(cast(bytes)?, self.grid, self.max_refs),
             )?
         };
         let indices = gpu.upload(tiles.words.len(), std::iter::once(tiles.words.as_slice()))?;
-        drop(tiles.words);
+
+        Ok(Projected {
+            pipelines,
+            uniform,
+            ellipses,
+            indices,
+            visible: tiles.visible,
+            references: tiles.references,
+        })
+    }
+
+    pub(super) fn hybrid(
+        &self,
+        gpu: &Headless,
+        request: GaussianRequest<'_>,
+        camera: CameraUniform,
+        rows: Vec<Splat>,
+        surface: &TextureView,
+    ) -> Result<super::HybridFrame, Failure> {
+        let active_rows = rows.len() as u32;
+        let Projected {
+            pipelines,
+            uniform,
+            ellipses,
+            indices,
+            visible,
+            references,
+        } = self.project(gpu, request, camera, rows)?;
+        let output = storage(gpu, self.pixel_bytes)?;
+        dispatch(
+            gpu,
+            &pipelines.hybrid,
+            [(0, &uniform), (2, &ellipses), (4, &indices), (5, &output)],
+            self.grid,
+            &output,
+            Some(surface),
+            |bytes| {
+                let (pixels, depth_m, owner) = unpack(request.camera, Mask::Owner, cast(bytes)?)?;
+                Ok(super::HybridFrame {
+                    revision: request.revision,
+                    camera: request.camera,
+                    backend: gpu.backend,
+                    pixels,
+                    depth_m,
+                    owner: owner.ok_or(Failure::Readback)?,
+                    active_rows,
+                    projected_rows: visible,
+                    tile_references: references,
+                    upload_bytes: self.base_upload + 4 * u64::from(references),
+                })
+            },
+        )
+    }
+
+    pub fn run(
+        &self,
+        gpu: &Headless,
+        request: GaussianRequest<'_>,
+        camera: CameraUniform,
+        rows: Vec<Splat>,
+        mesh: Option<&Readback>,
+    ) -> Result<ResultFrame, Failure> {
+        let count = rows.len();
+        let Projected {
+            pipelines,
+            uniform,
+            ellipses,
+            indices,
+            visible,
+            references,
+        } = self.project(gpu, request, camera, rows)?;
+        let selection = request.mode == GaussianMode::Selection;
         let output = storage(gpu, self.pixel_bytes)?;
         let mut result = dispatch(
             gpu,
@@ -147,16 +229,25 @@ impl Plan {
             [(0, &uniform), (2, &ellipses), (4, &indices), (5, &output)],
             self.grid,
             &output,
+            None,
             |bytes| {
-                let (pixels, expected, mask) = unpack(request.camera, selection, cast(bytes)?)?;
+                let (pixels, expected, mask) = unpack(
+                    request.camera,
+                    if selection {
+                        Mask::Selection
+                    } else {
+                        Mask::None
+                    },
+                    cast(bytes)?,
+                )?;
                 Ok(ResultFrame {
                     composite: None,
                     pixels,
                     expected,
                     mask,
-                    projected: tiles.visible,
-                    references: tiles.references,
-                    upload_bytes: self.base_upload + 4 * u64::from(tiles.references),
+                    projected: visible,
+                    references,
+                    upload_bytes: self.base_upload + 4 * u64::from(references),
                 })
             },
         )?;
@@ -177,6 +268,7 @@ impl Plan {
                 [(0, &uniform), (2, &ellipses), (4, &indices), (5, &mixed)],
                 self.grid,
                 &mixed,
+                None,
                 |bytes| {
                     let mut rgba = reserve(surface.len() * 4)?;
                     let mut hits = reserve(surface.len())?;
@@ -213,15 +305,23 @@ fn dispatch<T>(
     buffers: [(u32, &Buffer); 4],
     grid: [u32; 2],
     output: &Buffer,
+    surface: Option<&TextureView>,
     unpack: impl FnOnce(&[u8]) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
+    let mut entries = Vec::from(buffers.map(|(binding, buffer)| BindGroupEntry {
+        binding,
+        resource: buffer.as_entire_binding(),
+    }));
+    if let Some(view) = surface {
+        entries.push(BindGroupEntry {
+            binding: 6,
+            resource: BindingResource::TextureView(view),
+        });
+    }
     let group = gpu.device.create_bind_group(&BindGroupDescriptor {
         label: Some("Gaussian compute"),
         layout: &pipeline.get_bind_group_layout(0),
-        entries: &buffers.map(|(binding, buffer)| BindGroupEntry {
-            binding,
-            resource: buffer.as_entire_binding(),
-        }),
+        entries: &entries,
     });
     gpu.check()?;
     let readback = gpu.device.create_buffer(&BufferDescriptor {
@@ -249,12 +349,24 @@ fn cast<T: bytemuck::Pod>(bytes: &[u8]) -> Result<&[T], Failure> {
 
 type Planes = (Readback, Vec<f32>, Option<Vec<u8>>);
 
-fn unpack(camera: Camera, selection: bool, values: &[Pixel]) -> Result<Planes, Failure> {
+#[derive(Clone, Copy, PartialEq)]
+enum Mask {
+    None,
+    Selection,
+    Owner,
+}
+
+fn unpack(camera: Camera, kind: Mask, values: &[Pixel]) -> Result<Planes, Failure> {
     let n = values.len();
     let mut rgba = reserve(4 * n)?;
     let mut depth = reserve(n)?;
     let mut expected = reserve(n)?;
-    let mut mask = selection.then(|| reserve(n)).transpose()?;
+    let mut mask = (kind != Mask::None).then(|| reserve(n)).transpose()?;
+    let max_label = match kind {
+        Mask::None => 0,
+        Mask::Selection => 1,
+        Mask::Owner => 2,
+    };
     let near = f64::from(camera.near_m as f32);
     let far = f64::from(camera.far_m as f32);
     for &[color, bits, selected] in values {
@@ -273,7 +385,10 @@ fn unpack(camera: Camera, selection: bool, values: &[Pixel]) -> Result<Planes, F
             (((d - near) / (far - near) * factor) as f32).min(1f32.next_down())
         };
         let pixel = color.to_le_bytes();
-        if pixel[3] != 255 || selected > u32::from(selection) {
+        if pixel[3] != 255
+            || selected > max_label
+            || (kind == Mask::Owner && ((selected == 0) != (d == 0.)))
+        {
             return Err(Failure::Readback);
         }
         rgba.extend_from_slice(&pixel);

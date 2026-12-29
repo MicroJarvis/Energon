@@ -32,6 +32,21 @@ pub fn write_png(path: &Path, rgba: &[u8], manifest: &str) -> io::Result<Vec<u8>
     Ok(bytes)
 }
 
+/// Publish a diagnostic grid. Hybrid pixels carry one class byte followed
+/// by a little-endian f32 view distance in a private ancillary PNG chunk.
+pub fn write_grid(
+    path: &Path,
+    rgba: &[u8],
+    manifest: &str,
+    width: usize,
+    height: usize,
+    diagnostics: Option<&[u8]>,
+) -> io::Result<Vec<u8>> {
+    let bytes = png::encode_grid(rgba, manifest, width, height, diagnostics)?;
+    png::publish(path, &bytes)?;
+    Ok(bytes)
+}
+
 type SceneRoot = Root<Mesh, Gaussians>;
 const STALE: Failure = Failure::Selection(SelectionError::StaleView);
 const INVALID: Failure = Failure::Selection(SelectionError::InvalidValue);

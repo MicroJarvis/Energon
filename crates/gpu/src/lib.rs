@@ -8,7 +8,7 @@ mod mesh;
 pub mod pruning;
 mod target;
 pub use camera::{Camera, Projection};
-pub use gaussian::{GaussianFrame, GaussianMode, GaussianRequest};
+pub use gaussian::{GaussianFrame, GaussianMode, GaussianRequest, HybridFrame, HybridRequest};
 pub use importance::{
     GaussianImportance, IMPORTANCE_REDUCTION, ImportanceCameraSet, ImportanceError,
     ImportanceReport, ImportanceSet, ImportanceView, SpzPsnrReport, SpzPsnrView,
@@ -100,6 +100,7 @@ pub struct Headless {
     mesh_pipelines: mesh::Pipelines,
     gaussian_pipelines: OnceLock<gaussian::Pipelines>,
     backend: Backend,
+    adapter_name: String,
     fault: Arc<OnceLock<Failure>>,
 }
 
@@ -145,6 +146,10 @@ fn preflight(scene: &Scene, max_column: u64, budget: u64) -> Result<u64, Failure
 }
 
 impl Headless {
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
     pub fn open() -> Result<Self, Failure> {
         let backends = if cfg!(target_vendor = "apple") {
             Backends::METAL
@@ -209,6 +214,7 @@ impl Headless {
             mesh_pipelines: Default::default(),
             gaussian_pipelines: OnceLock::new(),
             backend: info.backend,
+            adapter_name: info.name,
             fault,
         };
         gpu.check()?;

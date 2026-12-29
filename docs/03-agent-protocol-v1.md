@@ -421,6 +421,22 @@ step 从 1 起算，包含 on。写入前拒绝标 aborted，丢弃已产生的�
 
 默认零图。显式 output.render 才产生图片。一次 1–4 个视角，默认单张 PNG 拼图，按请求顺序逐行排列，单格 384 像素。每格独立返回相机 ID、view_rev 与像素区域。三视图使用 2×2 布局，末格留空。
 
+### M2-U1 混合深度诊断
+
+CLI JSON、CLI Pipe、MCP JSON、MCP Pipe 共用 `output` 参数。Pipe 只改变 `eval.p` 的写法。先用同一会话载入已配准对象，例如 `load("X02-1-mesh.ply","mesh")|load("X02-1.ply","gs","world")`。以下请求固定了两份初始资产和场景版本。
+
+```json
+{"key":"u1","kind":"render","scene_rev":0,"at":{"m1":1,"g1":1},"q":{"mode":"hybrid","views":["front","right","back","left"],"tile":384}}
+```
+
+- `hybrid` 要求恰好一个网格和一个高斯对象，各自显式固定正版本。`scene_rev` 可省略。单网格仍走 G2，单高斯 `color` 走 G3 的 DC 预览。双对象 `flat` / `shaded` 保留 M0 的 G4 固定顺序选区画面。混合诊断取所有活动面和高斯，包含未选中的行。按显式对象引用读取隐藏对象的冷页，跳过墓碑。网格仅传活动三角形的世界米制 f32 位置和绕序，高斯用带源变换的临时 PLY。原资产、材料和历史保持不变。
+- `hybrid` 和 `color` 支持上述四个固定预设中的 1–4 项，按请求顺序排版，每格只支持 384²。用新 key 和同一版本、同一预设复拍。同 key 命中原回执。预设直接取自 X02，正交高度 6 m，距原点 8 m，不按资产重新拟合。右手 +Y 向上，局部 −Z 观察，列向量、列主序。每格左上为原点，像素中心为 (x+0.5,y+0.5)。正视距 d = −z_view，近远区间 [1,17) m。Rust `Headless::render_hybrid_root` 也支持自定义刚体相机和透视投影。有效 f32 裁剪面 n、f 下，正交 NDC 为 (d−n)/(f−n)，透视再乘 f/d，覆盖像素最大取 1 的 f32 前驱，1 留给背景。
+- U1 首遍背面剔除、单样本光栅化。面法线编码为线性 (1+n_world)/2，Depth32Float 同值保留先提交的活动面。GPU 保留未做色彩编码的 RGB 和透视校正的线性距离。高斯按中心正距离、原物理行号升序投影到 16² 瓦片，使用源 SH 阶、0 EV、3σ 支持域。对每像素仅混合严格在网格之前的高斯，线性 f32 同深由网格获胜。每次累加 T·α·RGB，剩余透射率 T 乘网格颜色或线性灰 0.125，最后一次转 sRGB8。无随机采样。每格上传限 256 MiB，瓦片引用限 16,777,216。
+- 成功回执含 `scene=unchanged`、`changed=0`、`at`、`scene_rev`、`render=ready`、`backend`、`mode`、`views`、`cameras`、`path` 和 `png_bytes`。单份 PNG 的 `energon.view` iTXt 保存相机矩阵、视口、版本、后端与实际 SH 阶。仅 `hybrid` 附 `diagnostics=enDZ-v1`，PNG 私有辅助块 `enDZ` 按整图逐行每像素 5 字节，无填充。首字节 0 背景、1 网格、2 首个正贡献高斯，后 4 字节为对应 d 的小端 f32 米数，背景为 0。三格时末格所有字节为零。归属不按贡献大小投票，也不使用 G3 期望深度。重编码工具可能丢弃私有块，复核应读取原件。
+- 无效组合或参数报 `bad_args`，不支持的正整数格宽报 `unsupported`，过期版本报 `stale_rev` / `stale_view`，无活动元素报 `invalid_mesh` / `invalid_gaussian`。读取所需冷页失败保留 `cold_io` / `cold_corrupt`，修复后换新 key。预算不足报 `resource_limit`，缺少同目录 GPU 程序、没有硬件或设备失败报 `render_failed`。失败不发布图片，不回旧帧。
+
+下列对象级模式和跨调用相机引用示例为后续扩展，当前 U1 只接受上述字符串模式及固定预设。
+
 ```text
 {"key":"v1","kind":"render","at":{"m1":4,"g1":7},
  "q":{"views":["front","right","top","iso"],"tile":384,
