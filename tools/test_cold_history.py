@@ -14,7 +14,13 @@ import time
 PAGE = 16384
 LIMIT = 2**31
 # Frozen protocol, capability list, registry, session and tool schemas.
-CORE_SHA = "dbc874afa960e378c9cfa8b19731452e56ff29b61b089f02d151099309cf22a5"
+CORE_SHA = "1f52988f2fc18de1d81b14ed53af6d8f3aba9095c9ac96476e02f34c1d16676b"
+
+
+# Translate all three control rows in the same cage through all 9216 commits.
+FFD = ("deform.ffd", "whole", "world",
+       [[4, 4, 4], [-1, -1, -1], [9217, 2, 1], [[1, 0, 0]] * 64],
+       "euclidean", 1, [0, 1, 2], [])
 
 
 def canonical(value):
@@ -65,7 +71,8 @@ def refusal(key):
 class History:
     """Replay the fixture independently of the driver, including polls and cached reads."""
 
-    def __init__(self, name, target=None):
+    def __init__(self, name, target=None, ffd=False):
+        self.ffd = ffd
         self.name = name
         self.target = target
         self.calls = 0
@@ -79,6 +86,10 @@ class History:
         def move(key, rev):
             ops = (f'on("m1",{rev})|move_x(1)' if pipe else
                    [dict(op="on", args=["m1", rev]), dict(op="move_x", args=[1])])
+            if self.ffd:
+                name, *args = FFD
+                ops = (f'on("m1",{rev})|{name}(' + ",".join(map(json.dumps, args)) + ")"
+                       if pipe else [dict(op="on", args=["m1", rev]), dict(op=name, args=args)])
             return "eval", dict(key=key, p=ops), commit(rev)
 
         def tx(key, rev, reply, action="undo"):
@@ -189,7 +200,7 @@ class History:
              "history summary")
 
 
-def route(binary, pipe, output):
+def route(binary, pipe, output, ffd=False):
     mcp = binary.name.endswith("-mcp")
     name = binary.name + ("-pipe" if pipe else "-json")
     with tempfile.TemporaryDirectory(prefix=name + "-") as tmp, \
@@ -199,7 +210,8 @@ def route(binary, pipe, output):
         cold.mkdir()
         (directory / "in.obj").write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
         counter = 0
-        history = History(name)
+        history = History(name, ffd=ffd)
+        move = FFD if ffd else ("move_x", 1)
 
         def call(tool, **args):
             nonlocal counter
@@ -240,7 +252,7 @@ def route(binary, pipe, output):
         with subprocess.Popen([binary], cwd=directory, env=dict(os.environ, TMPDIR=str(cold)),
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
             assert edit("load", ("load", "in.obj", "mesh"))["ok"]
-            assert edit("first", ("on", "m1", 1), ("move_x", 1))["tx"] == "t1"
+            assert edit("first", ("on", "m1", 1), move)["tx"] == "t1"
             for rev, action in [(1, "undo"), (2, "redo")]:
                 hot = tx(action, rev, action)
                 assert hot["ok"] and hot["source"] == "hot" and hot["cold_pages"] == 0
@@ -250,7 +262,7 @@ def route(binary, pipe, output):
             # Each move replaces exactly one 16 KiB X page. Its first float
             # identifies which historical state the asynchronous worker chose.
             for i in range(2, 9217):
-                receipt = edit(f"e{i}", ("on", "m1", i + 2), ("move_x", 1))
+                receipt = edit(f"e{i}", ("on", "m1", i + 2), move)
                 assert receipt["ok"] and receipt["rev"] == i + 2, receipt
             state = settled()
             assert state["writes"] == 1 and state["disk"]["live"] == 16384, state
@@ -313,8 +325,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin_dir", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--ffd", action="store_true", help="use deform.ffd for every position edit")
     args = parser.parse_args()
     args.output.mkdir()
     for binary in ("energon", "energon-mcp"):
         for is_pipe in (False, True):
-            route(args.bin_dir.resolve() / binary, is_pipe, args.output)
+            route(args.bin_dir.resolve() / binary, is_pipe, args.output, args.ffd)

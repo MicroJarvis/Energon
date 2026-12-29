@@ -84,6 +84,7 @@ pub(crate) fn consumes_selection(step: &Step) -> bool {
         && matches!(
             step.command.op,
             Op::MoveX
+                | Op::DeformFfd
                 | Op::MoveSelectionX
                 | Op::Delete
                 | Op::Rename
