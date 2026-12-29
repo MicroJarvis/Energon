@@ -2,6 +2,7 @@
 //! displacements are in canonical metres. No object or row handles are cached.
 use crate::{
     Mat3,
+    expansion::Exact,
     weight_field::{self, Point},
 };
 use std::array::from_fn;
@@ -121,52 +122,64 @@ impl Lattice {
     }
 
     /// Evaluate a local point relative to an origin in the cage frame.
-    /// Subtract the world origin from the bounds first so small local
-    /// coordinates survive large shifts. Displacements need no translation.
+    /// Test the exact sum against both bounds before rounding its distance
+    /// from the lower bound. A rounded world point can hide a small local
+    /// offset, and a rounded translated bound can admit an exterior point.
     pub fn eval_local(&self, p: Point, origin: Point) -> Result<Sample, Error> {
         if !finite(p) || !finite(origin) {
             return Err(Error::NonFinite);
         }
-        let min: Point = from_fn(|i| self.min[i] - origin[i]);
-        let max: Point = from_fn(|i| self.max[i] - origin[i]);
-        if (0..3).any(|i| p[i] < min[i] || p[i] > max[i]) {
-            return Ok(Sample::ZERO);
-        }
-        if (0..3).any(|i| min[i] >= max[i]) {
-            return Err(Error::Bounds);
-        }
-        let [x, y, z] = from_fn(|i| {
-            let width = self.max[i] - self.min[i];
-            let t = if p[i] == max[i] {
-                1.
+        let mut t = [0.; 3];
+        for i in 0..3 {
+            let (lo, hi) = (self.min[i], self.max[i]);
+            let world = origin[i] + p[i];
+            // Monotone rounding cannot move an interior sum outside the box.
+            // This also excludes overflow before constructing expansions.
+            if world < lo || world > hi {
+                return Ok(Sample::ZERO);
+            }
+            let distance = if origin[i] == 0. {
+                p[i] - lo
             } else {
-                ((p[i] - min[i]) / width).clamp(0., 1.)
+                let sum = Exact::new(origin[i]).add(&Exact::new(p[i]));
+                if world == hi && sum.clone().sub(&Exact::new(hi)).sign().is_gt() {
+                    return Ok(Sample::ZERO);
+                }
+                let lower = sum.sub(&Exact::new(lo));
+                if lower.sign().is_lt() {
+                    return Ok(Sample::ZERO);
+                }
+                lower.rounded()
             };
-            Basis::new(self.resolution[i] - 3, t, width)
-        });
+            t[i] = (distance / (hi - lo)).clamp(0., 1.);
+        }
+        let [x, y, z] =
+            from_fn(|i| Basis::new(self.resolution[i] - 3, t[i], self.max[i] - self.min[i]));
         let [nx, ny, _] = self.resolution;
-        // Contract one axis at a time. The stencil contains exactly 4³
-        // controls regardless of lattice size. No work buffers on the heap.
+        let at = |i: usize, j: usize, k: usize| {
+            self.offsets[((z.first + k) * ny + y.first + j) * nx + x.first + i]
+        };
+        // Each derivative must start with raw adjacent controls on its own
+        // axis. Blending first can erase a thin cage's tiny differences.
         let mut planes = [[0.; 3]; 4];
         let mut dx = planes;
-        let mut dy = planes;
         for k in 0..4 {
-            let mut lines = [[0.; 3]; 4];
-            let mut slopes = lines;
-            for j in 0..4 {
-                let start = ((z.first + k) * ny + y.first + j) * nx + x.first;
-                let points = from_fn(|i| self.offsets[start + i]);
-                lines[j] = x.blend(points);
+            let mut slopes = [[0.; 3]; 4];
+            let lines = from_fn(|j| {
+                let points = from_fn(|i| at(i, j, k));
                 slopes[j] = x.derivative(points);
-            }
+                x.blend(points)
+            });
             planes[k] = y.blend(lines);
             dx[k] = y.blend(slopes);
-            dy[k] = y.derivative(lines);
         }
-        Sample::checked(
-            z.blend(planes),
-            [z.blend(dx), z.blend(dy), z.derivative(planes)],
-        )
+        let dy = z.blend(from_fn(|k| {
+            x.blend(from_fn(|i| y.derivative(from_fn(|j| at(i, j, k)))))
+        }));
+        let dz = y.blend(from_fn(|j| {
+            x.blend(from_fn(|i| z.derivative(from_fn(|k| at(i, j, k)))))
+        }));
+        Sample::checked(z.blend(planes), [z.blend(dx), dy, dz])
     }
 }
 

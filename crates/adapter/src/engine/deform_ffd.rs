@@ -10,7 +10,7 @@ use energon_domain::{
     deform::ffd::{Lattice, Sample},
     weight_field::{Constraints, Error, Point, WeightField},
 };
-use std::array::from_fn;
+use std::{array::from_fn, collections::HashSet};
 
 pub(super) const HELP: &str = r#"{"ok":true,"topic":"deform.ffd","args":["whole | selection","world | local","[[nx,ny,nz], min_xyz, max_xyz, offsets_xyz]","euclidean | geodesic (mesh)","radius","control rows","fixed rows"],"cage":"closed box, cubic clamped, >=4 per axis, x fastest, lengths in metres or unit strings, outside zero","scope":"vertex or world splat positions only, same rows as weight.field","reversible":true}"#;
 
@@ -82,7 +82,13 @@ fn guard(s: Sample, row: u32) -> Result<f64, Error> {
 // A discrete triangle can flip even with positive pointwise determinants
 // (e.g. moving just one handle past a fixed edge). Check stored f32 positions.
 // For large rotations compare against the transported normal instead.
-fn guard_faces(before: &Mesh, after: &Mesh, edit: &Edit<'_>) -> Result<(), Failure> {
+fn guard_faces(
+    before: &Mesh,
+    after: &Mesh,
+    edit: &Edit<'_>,
+    selection: Option<&FrozenSelection>,
+) -> Result<(), Failure> {
+    let mut mask = None;
     let points = |m: &Mesh, tri: [u32; 3]| -> Result<_, StorageError> {
         let [a, b, c] = tri.map(|row| m.position(row).map(|p| p.map(f64::from)));
         Ok([a?, b?, c?])
@@ -103,7 +109,17 @@ fn guard_faces(before: &Mesh, after: &Mesh, edit: &Edit<'_>) -> Result<(), Failu
             continue;
         }
         for (row, p) in tri.into_iter().zip(old) {
-            let f = gradient(edit.sample(row, p)?);
+            // Only rows in this step's scope underwent the local map. Include
+            // stationary points of a rotation, even if they needed no write.
+            let in_scope = selection.is_none_or(|s| {
+                mask.get_or_insert_with(|| s.members().iter().collect::<HashSet<_>>())
+                    .contains(&row)
+            });
+            let f = if in_scope {
+                gradient(edit.sample(row, p)?)
+            } else {
+                Mat3::IDENTITY
+            };
             let expected = cross3(f.mul_vec3(u), f.mul_vec3(v));
             let alignment = dot3(expected, normal);
             if !alignment.is_finite() || alignment <= 0. {
@@ -212,7 +228,7 @@ pub(super) fn apply(
         match source {
             Object::Mesh(before) => {
                 let after = editor.mesh()?;
-                guard_faces(before, &after, &edit)?;
+                guard_faces(before, &after, &edit, selection)?;
                 local.update_mesh(after)?;
             }
             Object::Gaussians(_) => local.splats = Some(editor.gaussians()?),

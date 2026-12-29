@@ -467,3 +467,180 @@ fn strict_stretch_thresholds() {
         c.finish()
     });
 }
+
+fn mesh_pair(bin: &str, pipe: bool, obj: &str) -> Client {
+    let mut c = Client::new(bin, pipe);
+    fs::write(c.dir.join("in.obj"), obj).unwrap();
+    let load = ("load", r#""in.obj","mesh""#.into());
+    assert_eq!(
+        c.eval("load", &[load.clone(), load], "").object().unwrap()["ok"],
+        Value::Bool(true)
+    );
+    c
+}
+
+fn world_edit(named: bool, scope: &str, cage: &str, controls: &str) -> Op {
+    if named {
+        (
+            "deform",
+            format!(
+                r#""{scope}",{{"kind":"ffd","space":"world","cage":{cage},"mode":"euclidean","radius":0.1,"controls":{controls},"fixed":[]}}"#
+            ),
+        )
+    } else {
+        (
+            "deform.ffd",
+            format!(r#""{scope}","world",{cage},"euclidean",0.1,{controls},[]"#),
+        )
+    }
+}
+
+const HEALTH: &str = r#"{"topic":"mesh.health","id":"m1"}"#;
+const STATE: [&str; 4] = [
+    "{}",
+    r#"{"topic":"history"}"#,
+    HEALTH,
+    r#"{"topic":"mesh.health","id":"m2"}"#,
+];
+
+fn reject_and_check(c: &mut Client, key: &str, steps: &[Op]) {
+    let snapshot = c.transcript.len();
+    for q in STATE {
+        c.call("inspect", q);
+    }
+    let mut ops = vec![on("m2", 1), ("move_x", "0.25".into()), on("m1", 1)];
+    ops.extend_from_slice(steps);
+    let receipt = c.transcript.len();
+    reject(
+        c.eval(key, &ops, ""),
+        "constraint_conflict",
+        ops.len(),
+        "rolled_back",
+    );
+    c.eval(key, &ops, "");
+    assert_eq!(c.transcript.get(receipt), c.transcript.last());
+    for (i, q) in STATE.into_iter().enumerate() {
+        c.call("inspect", q);
+        assert_eq!(c.transcript.get(snapshot + i), c.transcript.last());
+    }
+}
+
+#[test]
+fn thin_cage_rejects_negative_determinant() {
+    for named in [false, true] {
+        compare_routes(|bin, pipe| {
+            let mut c = mesh_pair(bin, pipe, "v 0.5 0 0.5\nv 1 1 0.5\nv 0 1 0.5\nf 1 2 3\n");
+            let deform = |h: f64, slope: f64| {
+                let offsets = (0..64)
+                    .map(|k| {
+                        let y = (k / 4 % 4) as f64 * h / 3.;
+                        let dy = if k % 4 == 0 { slope * y } else { 0.125 };
+                        format!("[0,{dy:e},0]")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let cage = format!("[[4,4,4],[0,0,0],[1,{h:e},1],[{offsets}]]");
+                world_edit(named, "whole", &cage, "[0]")
+            };
+            for (i, h) in [1., 1e-10, 1e-20, 1e-100, 1e-300].into_iter().enumerate() {
+                reject_and_check(&mut c, &format!("fold{i}"), &[deform(h, -16.)]);
+            }
+            let r = c.eval("positive", &[on("m1", 1), deform(1e-300, -4.)], "");
+            assert_eq!(r.object().unwrap()["changed"], parse("1"));
+            c.finish()
+        });
+    }
+}
+
+#[test]
+fn only_selected_rows_transport_the_face_normal() {
+    for named in [false, true] {
+        compare_routes(|bin, pipe| {
+            let mut c = mesh_pair(
+                bin,
+                pipe,
+                "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 -1 0\nf 1 2 3\nf 2 1 4\n",
+            );
+            let offsets = (0..64)
+                .map(|k| {
+                    let y = -1. + 2. * (k / 4 % 4) as f64 / 3.;
+                    let z = -3. + 2. * (k / 16) as f64;
+                    format!("[0.125,{},{}]", 0.25 - 2. * y, -2. * z)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let cage = format!("[[4,4,4],[-1,-1,-3],[1,1,3],[{offsets}]]");
+            let deform = |controls| world_edit(named, "selection", &cage, controls);
+            let clean = |c: &mut Client| {
+                let health = c.call("inspect", HEALTH).object().unwrap();
+                assert_eq!(health["self_intersection_pairs"], parse("[]"));
+                assert_eq!(health["area_m2"], parse("1"));
+            };
+            clean(&mut c);
+            // Moving only row 2 changes the first signed double area from +1 to -0.75.
+            for (i, controls) in ["[2]", "[0,1,2,3]"].into_iter().enumerate() {
+                reject_and_check(
+                    &mut c,
+                    &format!("flip{i}"),
+                    &[("select", r#""vertex",[2]"#.into()), deform(controls)],
+                );
+            }
+            let r = c.eval(
+                "rotate",
+                &[
+                    on("m1", 1),
+                    ("select", r#""vertex",[0,1,2,3]"#.into()),
+                    deform("[0,1,2,3]"),
+                ],
+                "",
+            );
+            assert_eq!(r.object().unwrap()["changed"], parse("4"));
+            clean(&mut c);
+            c.finish()
+        });
+    }
+}
+
+#[test]
+fn world_box_excludes_one_ulp_outside_rebased_obj() {
+    let offsets = vec!["[0.125,0,0]"; 64].join(",");
+    for named in [false, true] {
+        for y in [0, 1_000_000] {
+            compare_routes(|bin, pipe| {
+                let mut c = mesh_pair(
+                    bin,
+                    pipe,
+                    &format!("v 4 {y} 0\nv 1 {y} 0\nv 4 {} 0\nf 1 2 3\n", y + 1),
+                );
+                let deform = |lo, hi| {
+                    let cage = format!(
+                        "[[4,4,4],[{lo},{},-1],[{hi},{},1],[{offsets}]]",
+                        y - 1,
+                        y + 2
+                    );
+                    world_edit(named, "whole", &cage, "[1]")
+                };
+                let snapshot = c.transcript.len();
+                for q in STATE {
+                    c.call("inspect", q);
+                }
+                for (key, lo, hi) in [
+                    ("lower", 1f64.next_up(), 5.),
+                    ("upper", 0., 1f64.next_down()),
+                ] {
+                    let r = c.eval(key, &[on("m1", 1), deform(lo, hi)], "");
+                    assert_eq!(*r, parse(r#"{"ok":true,"scene":"unchanged","changed":0}"#));
+                }
+                for (i, q) in STATE.into_iter().enumerate() {
+                    c.call("inspect", q);
+                    assert_eq!(c.transcript.get(snapshot + i), c.transcript.last());
+                }
+                for (id, lo, hi) in [("m1", 1., 5.), ("m2", 0., 1.)] {
+                    let r = c.eval(id, &[on(id, 1), deform(lo, hi), probe(0, "1")], "");
+                    assert_eq!(dist(r, 0, 0), 2.875);
+                }
+                c.finish()
+            });
+        }
+    }
+}

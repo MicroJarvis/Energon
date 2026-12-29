@@ -457,3 +457,81 @@ fn full_size_handles_bases_and_registered_centres() {
         );
     }
 }
+
+#[test]
+fn thin_cage_differences_precede_blending_on_every_axis() {
+    for h in [1., 1e-10, 1e-20, 1e-100, 1e-300] {
+        for axis in 0..3 {
+            let mut hi = [1.; 3];
+            let mut p = [0.5; 3];
+            hi[axis] = h;
+            p[axis] = 0.;
+            let net = (0..64)
+                .map(|k| {
+                    let index = [k % 4, k / 4 % 4, k / 16];
+                    let mut u = [0.; 3];
+                    u[axis] = if index[(axis + 2) % 3] == 0 {
+                        -16. * (index[axis] as f64 * h / 3.)
+                    } else {
+                        0.125
+                    };
+                    u
+                })
+                .collect();
+            let s = Lattice::new([4; 3], [0.; 3], hi, net)
+                .unwrap()
+                .eval_and_jacobian(p)
+                .unwrap();
+            // At the midpoint the varying line has Bernstein weight 1/8.
+            assert_eq!(s.u[axis], 7. / 64.);
+            let error = (s.ju.at(axis, axis) + 2.).abs();
+            let mut f = s.ju;
+            for i in 0..3 {
+                f.cols[i][i] += 1.;
+            }
+            let det = f.determinant();
+            eprintln!("axis={axis} h={h:e} derivative_error={error:e} det={det}");
+            assert!(error < 1e-13 && (det + 1.).abs() < 1e-13);
+        }
+    }
+}
+
+#[test]
+fn exact_world_box_keeps_both_boundary_residuals() {
+    let cage = |lo, hi| {
+        Lattice::new(
+            [4; 3],
+            [lo, 999999., -1.],
+            [hi, 1000002., 1.],
+            (0..64).map(|i| [0.125 + (i % 4) as f64, 0., 0.]).collect(),
+        )
+        .unwrap()
+    };
+    for (lo, hi, inside) in [
+        (1f64.next_up(), 5., false),
+        (1., 5., true),
+        (1f64.next_down(), 5., true),
+        (0., 1f64.next_down(), false),
+        (0., 1., true),
+        (0., 1f64.next_up(), true),
+    ] {
+        let lattice = cage(lo, hi);
+        let s = lattice.eval_local([-3., 0., -0.], [4., 1e6, 0.]).unwrap();
+        assert_eq!(s, lattice.eval_and_jacobian([1., 1e6, 0.]).unwrap());
+        if inside {
+            assert!(s.u[0] >= 0.125 && s.ju.at(0, 0) > 0.);
+        } else {
+            assert_zero(s);
+        }
+    }
+    // Both origins round away +/- 1/4. The exact local coordinate must
+    // still select the correct side and contribute to the spline parameter.
+    let lo = 2f64.powi(54);
+    let hi = lo + 4.;
+    let lattice = cage(lo, hi);
+    for (origin, sign) in [(lo, 1.), (hi, -1.)] {
+        let at = |x| lattice.eval_local([x, 0., 0.], [origin, 1e6, 0.]).unwrap();
+        assert_zero(at(-sign * 0.25));
+        assert_eq!(at(sign * 0.25).u[0] - at(0.).u[0], sign * 0.1875);
+    }
+}
