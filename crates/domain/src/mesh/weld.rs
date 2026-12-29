@@ -79,7 +79,7 @@ impl Mesh {
 
     // Compare source identity AND current values: equal numbers can belong
     // to different OBJ islands, and one shared vt/vn can split on edit.
-    fn difference(&self, a: u32, b: u32) -> Result<Option<WeldBlock>, StorageError> {
+    pub(crate) fn difference(&self, a: u32, b: u32) -> Result<Option<WeldBlock>, StorageError> {
         if self.face_material(a / 3)? != self.face_material(b / 3)? {
             return Ok(Some(WeldBlock::Material));
         }
@@ -134,7 +134,7 @@ impl Mesh {
         Ok(WeldIndex { mesh: self, fans })
     }
 
-    pub(super) fn seam_bits(&self, face: u32) -> Result<u32, StorageError> {
+    pub(crate) fn seam_bits(&self, face: u32) -> Result<u32, StorageError> {
         Ok(self
             .marked
             .as_ref()

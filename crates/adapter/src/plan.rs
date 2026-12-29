@@ -106,6 +106,7 @@ pub enum Argument {
     },
     Selection(String),
     Rows(Vec<u32>),
+    WeightMode(energon_domain::weight_field::Mode),
     Scope(Scope),
     Metres(f64),
     Point([f64; 3]),
@@ -298,7 +299,21 @@ fn predicate(domain: Domain, s: &str) -> Check<Argument> {
 fn parameter(p: Parameter, v: &Value, prior: &[Argument]) -> Check<Argument> {
     use Argument as A;
     use Parameter::*;
+    let rows = |values: &[Value]| -> Check<A> {
+        Ok(A::Rows(
+            values
+                .iter()
+                .map(|v| v.number()?.parse::<u32>().map_err(|_| BadArgs))
+                .collect::<Check<_>>()?,
+        ))
+    };
     Ok(match p {
+        WeightMode => A::WeightMode(match v.text()? {
+            "euclidean" => energon_domain::weight_field::Mode::Euclidean,
+            "geodesic" => energon_domain::weight_field::Mode::Geodesic,
+            _ => return Err(BadArgs),
+        }),
+        Rows => rows(v.array()?)?,
         ObjectId => {
             id(v.text()?, "mg")?;
             A::Object(v.text()?.into())
@@ -342,12 +357,8 @@ fn parameter(p: Parameter, v: &Value, prior: &[Argument]) -> Check<Argument> {
             let [A::Domain(d)] = prior else {
                 return Err(BadArgs);
             };
-            if let Value::Array(rows) = v {
-                A::Rows(
-                    rows.iter()
-                        .map(|v| v.number()?.parse::<u32>().map_err(|_| BadArgs))
-                        .collect::<Check<_>>()?,
-                )
+            if let Value::Array(values) = v {
+                rows(values)?
             } else {
                 predicate(*d, v.text()?)?
             }
@@ -577,7 +588,7 @@ impl<'a> Builder<'a> {
                 .ok_or(BadArgs)?;
             args.push(match param {
                 Parameter::Body => self.body(r.take_array()?),
-                Parameter::Point | Parameter::Predicate => r.value(0)?,
+                Parameter::Point | Parameter::Predicate | Parameter::Rows => r.value(0)?,
                 _ if r.0.starts_with(['[', '{']) => return Err(BadArgs),
                 _ => r.value(0)?,
             });

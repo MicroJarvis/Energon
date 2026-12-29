@@ -1,0 +1,457 @@
+//! Multi-source Dijkstra on live triangle edges. Never weld by position.
+use super::*;
+use crate::expansion::Exact;
+use crate::mesh_diagnostics::{HalfEdge, Sets, volume};
+use std::{cmp::Reverse, collections::BinaryHeap};
+
+#[derive(Clone)]
+struct Path {
+    length: Exact,
+    previous: u32,
+    hops: u32,
+}
+
+type Paths = Vec<Option<Path>>;
+
+// Stored binary32 deltas and their squared norm are exact expansions.
+// Refine sqrt twice with the exact squared residual. This defines one
+// finite dyadic edge length, not an exact representation of a radical.
+// For f32 coordinates the squared norm is a multiple of 2^-298 below
+// 2^260. Even squaring the first correction fits binary64 with its tail.
+fn edge(a: Point, b: Point) -> Result<Exact> {
+    let mut square = Exact::new(0.);
+    let mut axes = (0..3).filter(|&i| a[i] != b[i]).peekable();
+    while let Some(i) = axes.next() {
+        let hi = a[i].max(b[i]);
+        let lo = a[i].min(b[i]);
+        let delta = Exact::new(hi).sub(&Exact::new(lo));
+        if axes.peek().is_none() && square.sign().is_eq() {
+            return Ok(delta);
+        }
+        square = square.add(&delta.mul(&delta));
+    }
+    let lead = square.rounded().sqrt();
+    if lead == 0. || !lead.is_finite() {
+        return Err(Error::InvalidSurface);
+    }
+    let mut root = Exact::new(lead);
+    for _ in 0..2 {
+        let remainder = square.clone().sub(&root.mul(&root));
+        if remainder.sign().is_eq() {
+            break;
+        }
+        root = root.add(&Exact::new(remainder.rounded() / (2. * lead)));
+    }
+    Ok(root)
+}
+
+pub(super) struct Graph {
+    points: Vec<Point>,
+    controls: Paths,
+    fixed: Paths,
+    radius: f64,
+}
+
+#[derive(Default, Clone)]
+struct Node {
+    neighbours: Vec<u32>,
+    locked: bool,
+    fixed: bool,
+}
+
+fn topology(mesh: &Mesh, points: &[Point]) -> Result<Vec<Node>> {
+    let mut nodes = vec![Node::default(); points.len()];
+    let mut edges = Vec::with_capacity(mesh.columns().corner_vertices.len());
+    for face in mesh.faces().iter()? {
+        let tri = mesh.triangle(face)?;
+        let marks = mesh.seam_bits(face)?;
+        for (i, &from) in tri.iter().enumerate() {
+            mesh.vertices().require_active(from)?;
+            let to = tri[(i + 1) % 3];
+            let corner = face * 3 + i as u32;
+            if marks & (1 << i) != 0 {
+                nodes[from as usize].locked = true;
+                nodes[to as usize].locked = true;
+            }
+            edges.push(HalfEdge { from, to, corner });
+        }
+        if volume::face_area_squared(tri.map(|v| points[v as usize].map(|a| a as f32))).is_zero() {
+            return Err(Error::InvalidSurface);
+        }
+    }
+    edges.sort_unstable_by_key(HalfEdge::key);
+    let mut fans = Sets::new(mesh.columns().corner_vertices.len());
+    for group in edges.chunk_by(|a, b| a.key() == b.key()) {
+        let [a, b] = group[0].key();
+        nodes[a as usize].neighbours.push(b);
+        nodes[b as usize].neighbours.push(a);
+        // A vertex has a single weight, not one value per incident face.
+        // Lock BOTH endpoints even if only one corner attribute differs.
+        let mut barrier = group.len() > 2;
+        if let [left, right] = group {
+            for v in [a, b] {
+                let (i, j) = (left.at(v), right.at(v));
+                barrier |= mesh.difference(i, j)?.is_some();
+                fans.join(i, j);
+            }
+        }
+        if barrier {
+            nodes[a as usize].locked = true;
+            nodes[b as usize].locked = true;
+        }
+    }
+    let mut seen = vec![false; points.len()];
+    for e in edges {
+        if fans.root(e.corner) == e.corner {
+            let v = e.from as usize;
+            nodes[v].locked |= seen[v];
+            seen[v] = true;
+        }
+    }
+    Ok(nodes)
+}
+
+fn shortest(
+    nodes: &[Node],
+    points: &[Point],
+    sources: &[u32],
+    stop_at_fixed: bool,
+) -> Result<Paths> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut paths = vec![None; nodes.len()];
+    let mut queue = BinaryHeap::new();
+    for &v in sources {
+        paths[v as usize] = Some(Path {
+            length: Exact::new(0.),
+            previous: v,
+            hops: 0,
+        });
+        queue.push(Reverse((Exact::new(0.), 0u32, v)));
+    }
+    while let Some(Reverse((length, hops, row))) = queue.pop() {
+        let u = row as usize;
+        if nodes[u].locked
+            || (stop_at_fixed && nodes[u].fixed)
+            || paths[u]
+                .as_ref()
+                .is_none_or(|p| p.length != length || p.hops != hops)
+        {
+            continue;
+        }
+        for &next in &nodes[u].neighbours {
+            let v = next as usize;
+            // Every live edge is positive. No predecessor of a settled
+            // node can arrive later, even across sub-ulp steps.
+            if nodes[v].locked || paths[v].as_ref().is_some_and(|p| p.length <= length) {
+                continue;
+            }
+            let candidate = Path {
+                length: length.clone().add(&edge(points[u], points[v])?),
+                previous: row,
+                hops: hops + 1,
+            };
+            if let Some(old) = &paths[v] {
+                let cmp = (&candidate.length, candidate.hops).cmp(&(&old.length, old.hops));
+                if cmp.is_gt() {
+                    continue;
+                }
+                if cmp.is_eq() {
+                    // Same endpoint and same predecessor coordinates imply
+                    // the same edge and hence the same exact prefix length.
+                    if order(&points[u], &points[old.previous as usize]).is_lt() {
+                        paths[v] = Some(candidate);
+                    }
+                    continue;
+                }
+            }
+            queue.push(Reverse((candidate.length.clone(), candidate.hops, next)));
+            paths[v] = Some(candidate);
+        }
+    }
+    Ok(paths)
+}
+
+impl Graph {
+    pub(super) fn build(mesh: &Mesh, spec: Constraints<'_>) -> Result<Self> {
+        let mut points = vec![[0.; 3]; mesh.columns().positions[0].len()];
+        for v in mesh.vertices().iter()? {
+            points[v as usize] = finite(mesh.position(v)?.map(f64::from))?;
+        }
+        let mut nodes = topology(mesh, &points)?;
+        for &id in spec.controls {
+            if nodes[id as usize].locked {
+                return Err(Error::Conflict(id));
+            }
+        }
+        for &id in spec.fixed {
+            nodes[id as usize].fixed = true;
+        }
+        let controls = shortest(&nodes, &points, spec.controls, true)?;
+        let fixed = shortest(&nodes, &points, spec.fixed, false)?;
+        Ok(Self {
+            points,
+            controls,
+            fixed,
+            radius: spec.radius_m,
+        })
+    }
+
+    fn distance(&self, paths: &[Option<Path>], x: Point, v: u32) -> Result<Option<Distance>> {
+        let Some(path) = paths.get(v as usize).and_then(Option::as_ref) else {
+            return Ok(None);
+        };
+        let prev = path.previous as usize;
+        let mut d = radial(x, self.points[prev])?;
+        d.metres = if x == self.points[v as usize] {
+            path.length.rounded()
+        } else {
+            // An off-vertex query varies only the last segment in f64.
+            let prefix = paths[prev].as_ref().ok_or(Error::InvalidSurface)?;
+            prefix.length.clone().add(&Exact::new(d.metres)).rounded()
+        };
+        if !d.metres.is_finite() {
+            return Err(Error::NonFinite);
+        }
+        Ok(Some(d))
+    }
+
+    pub(super) fn evaluate(&self, x: Point, v: u32) -> Result<Sample> {
+        let Some(d) = self.distance(&self.controls, x, v)? else {
+            return Sample::checked(None, 0., [0.; 3]);
+        };
+        let (w, dw) = kernel(d.metres / self.radius);
+        let g = d.gradient.map(|a| a * (dw / self.radius));
+        let Some(f) = self.distance(&self.fixed, x, v)? else {
+            return Sample::checked(Some(d), w, g);
+        };
+        // A second front tends to zero at explicit fixed anchors, even
+        // inside the support. Differentiate the normalized ratio as well.
+        let sum = d.metres + f.metres;
+        if sum == 0. || !sum.is_finite() {
+            return Err(Error::InvalidSurface);
+        }
+        let t = d.metres / sum;
+        let (k, dk) = kernel(t);
+        let gradient = from_fn(|i| {
+            let dt = ((1. - t) * d.gradient[i] - t * f.gradient[i]) / sum;
+            k * g[i] + w * dk * dt
+        });
+        Sample::checked(Some(d), w * k, gradient)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MeshColumns;
+    use energon_core::Column;
+
+    fn assert_rooted(paths: &[Option<Path>], sources: &[u32]) {
+        for (v, path) in paths.iter().enumerate() {
+            let path = path.as_ref().unwrap();
+            assert!(path.length.rounded().is_finite());
+            assert!((path.hops as usize) < paths.len());
+            let mut row = v as u32;
+            for _ in 0..path.hops {
+                let p = paths[row as usize].as_ref().unwrap();
+                let parent = paths[p.previous as usize].as_ref().unwrap();
+                assert!(parent.length < p.length);
+                assert_eq!(parent.hops + 1, p.hops);
+                row = p.previous;
+            }
+            assert!(sources.contains(&row));
+            let source = paths[row as usize].as_ref().unwrap();
+            assert_eq!(source.previous, row);
+            assert_eq!((&source.length, source.hops), (&Exact::new(0.), 0));
+        }
+    }
+
+    #[test]
+    fn plateau_with_equal_routes_and_multiple_sources() {
+        let g = 2f64.powi(-60);
+        let mut points = [1., -1., 0., -g, 0., -g].map(|x| [x, 0., 0.]);
+
+        points[4][1] = -g;
+        points[5][1] = -g;
+        let mut nodes = vec![Node::default(); 6];
+        for (a, b) in [(0, 2), (1, 2), (2, 3), (2, 4), (3, 5), (4, 5)] {
+            nodes[a].neighbours.push(b as u32);
+            nodes[b].neighbours.push(a as u32);
+        }
+        for sources in [[0, 1], [1, 0]] {
+            for stop in [true, false] {
+                let paths = shortest(&nodes, &points, &sources, stop).unwrap();
+                assert_rooted(&paths, &sources);
+                assert!(
+                    paths[2..]
+                        .iter()
+                        .all(|p| p.as_ref().unwrap().length.rounded() == 1.)
+                );
+                assert_eq!(paths[2].as_ref().unwrap().previous, 1);
+                assert_eq!(paths[5].as_ref().unwrap().previous, 3);
+                assert_eq!(paths[5].as_ref().unwrap().hops, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn absorbed_edges_keep_both_fronts_rooted_and_gradients_on_branch() {
+        for k in [53, 54, 60] {
+            let gap = 2f32.powi(-k);
+            for (fixed_x, expected) in [(0., 0.17578125), (-1., 0.3091654793800107)] {
+                let mut reference = None;
+                // Reverse rows, swap faces and rotate each triangle.
+                for (ids, corners) in [
+                    ([0, 1, 2, 3], [0, 2, 1, 1, 2, 3]),
+                    ([3, 2, 1, 0], [2, 3, 1, 2, 1, 0]),
+                ] {
+                    let positions = [[1., 0., fixed_x, -gap], [0., 0., 1., 0.], [0.; 4]]
+                        .map(|axis| Column::from_slice(&ids.map(|i| axis[i as usize])));
+                    let mesh = Mesh::new(MeshColumns {
+                        positions,
+                        corner_vertices: Column::from_slice(&corners.map(|i| ids[i])),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                    let spec = Constraints {
+                        mode: Mode::Geodesic,
+                        radius_m: 2.,
+                        controls: &[ids[0]],
+                        fixed: &[ids[2]],
+                    };
+                    let graph = Graph::build(&mesh, spec).unwrap();
+                    assert_rooted(&graph.controls, spec.controls);
+                    assert_rooted(&graph.fixed, spec.fixed);
+                    let v = ids[1];
+                    assert_eq!(
+                        graph.controls[v as usize].as_ref().unwrap().previous,
+                        ids[0]
+                    );
+                    assert_eq!(
+                        graph.controls[ids[3] as usize].as_ref().unwrap().previous,
+                        v
+                    );
+                    assert_eq!(graph.fixed[v as usize].as_ref().unwrap().previous, ids[2]);
+                    let samples = ids.map(|i| graph.evaluate(graph.points[i as usize], i).unwrap());
+                    assert_eq!(samples, *reference.get_or_insert(samples));
+                    let s = samples[1];
+                    let d = s.distance.unwrap();
+                    assert_eq!((d.metres, d.gradient), (1., [-1., 0., 0.]));
+                    assert!((s.gradient[0] - expected).abs() < 1e-14);
+                    // Hold both direct prefixes fixed. Positive offsets only
+                    // move away from row 3, so the short edge never collapses.
+                    let h = 2f64.powi(-16);
+                    let [b, c] = [h, 2. * h].map(|x| graph.evaluate([x, 0., 0.], v).unwrap());
+                    let fd = |a, b, c| (-3. * a + 4. * b - c) / (2. * h);
+                    let fd_d = fd(
+                        d.metres,
+                        b.distance.unwrap().metres,
+                        c.distance.unwrap().metres,
+                    );
+                    let fd_w = fd(s.weight, b.weight, c.weight);
+                    assert_eq!(fd_d, d.gradient[0]);
+                    assert!((fd_w - s.gradient[0]).abs() < 1e-9);
+                    eprintln!(
+                        "N1 k={k} fixed_x={fixed_x} dx={} fd_d={fd_d} wx={} fd_w={fd_w}",
+                        d.gradient[0], s.gradient[0]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn positive_sub_ulp_chains_keep_every_step_in_both_searches() {
+        for k in [53, 54, 60, 100, 149, 1074] {
+            let gap = if k == 1074 {
+                f64::from_bits(1)
+            } else {
+                2f64.powi(-k)
+            };
+            for n in [2, 3, 10] {
+                let mut points = vec![[1., 0., 0.]];
+                let mut nodes = vec![Node::default(); n + 1];
+                for i in 0..n {
+                    points.push([-(i as f64) * gap, 0., 0.]);
+                    nodes[i].neighbours.push((i + 1) as u32);
+                    nodes[i + 1].neighbours.push(i as u32);
+                }
+                for stop in [false, true] {
+                    let paths = shortest(&nodes, &points, &[0], stop).unwrap();
+                    assert_rooted(&paths, &[0]);
+                    let last = paths[n].as_ref().unwrap();
+                    assert_eq!(last.hops, n as u32);
+                    assert_eq!(
+                        last.length,
+                        Exact::new(1.).add(&Exact::new((n - 1) as f64 * gap))
+                    );
+                    let graph = Graph {
+                        points: points.clone(),
+                        controls: paths,
+                        fixed: vec![],
+                        radius: 2.,
+                    };
+                    let s = graph.evaluate(points[n], n as u32).unwrap();
+                    assert_eq!(s.distance.unwrap().gradient, [-1., 0., 0.]);
+                    assert!((s.gradient[0] - 0.625).abs() < 2e-15);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn competing_prefixes_follow_the_shorter_branch_on_both_fronts() {
+        let g = 2f32.powi(-54);
+        let positions = [
+            [1., -g, -2.5 * g, -3.5 * g, -1., 0.],
+            [2f32.powi(-30), 0., 0., 0., 0., 0.],
+            [0., 0., 0., 0., 5. * 2f32.powi(-27), 1.],
+        ];
+        let corners = [0, 1, 2, 2, 1, 4, 2, 4, 3, 3, 4, 5];
+        for fixed in [false, true] {
+            let mesh = Mesh::new(MeshColumns {
+                positions: positions.map(|a| Column::from_slice(&a[..if fixed { 6 } else { 5 }])),
+                corner_vertices: Column::from_slice(&corners[..if fixed { 12 } else { 9 }]),
+                ..Default::default()
+            })
+            .unwrap();
+            for sources in [[0, 4], [4, 0]] {
+                let spec = Constraints {
+                    mode: Mode::Geodesic,
+                    radius_m: 2.,
+                    controls: if fixed { &[5] } else { &sources },
+                    fixed: if fixed { &sources } else { &[] },
+                };
+                let graph = Graph::build(&mesh, spec).unwrap();
+                assert_rooted(&graph.controls, spec.controls);
+                assert_rooted(&graph.fixed, spec.fixed);
+                let front = if fixed { &graph.fixed } else { &graph.controls };
+                let cost = |i: usize, j: usize| edge(graph.points[i], graph.points[j]).unwrap();
+                let via = cost(0, 1).add(&cost(1, 2));
+                let direct = cost(0, 2);
+                // The two real prefixes differ by only ~3.61e-35 m.
+                assert!(direct < via);
+                assert_eq!(direct.rounded(), via.rounded());
+                let through = direct.add(&cost(2, 3));
+                assert!(through < via.clone().add(&cost(2, 3)));
+                assert!(through < cost(4, 3));
+                assert_eq!(front[2].as_ref().unwrap().previous, 0);
+                let last = front[3].as_ref().unwrap();
+                assert_eq!(last.previous, 2);
+                assert_eq!(last.length, through);
+                let x = graph.points[3];
+                let d = graph.distance(front, x, 3).unwrap().unwrap();
+                assert_eq!((d.metres, d.gradient), (1f64.next_up(), [-1., 0., 0.]));
+                let s = graph.evaluate(x, 3).unwrap();
+                let expected = if fixed { -0.05859375 } else { 0.625 };
+                assert!((s.gradient[0] - expected).abs() < 1e-15);
+                eprintln!(
+                    "N1 B2 fixed={fixed} front={d:?} sample={s:?} prefix_gap={:e}",
+                    via.sub(&cost(0, 2)).rounded()
+                );
+            }
+        }
+    }
+}

@@ -455,6 +455,22 @@ fn hidden_cold_mask_and_diagnostic_tails_are_fallible() {
             let scan = diagnose(gs).map(|report| report.active_count);
             assert_eq!(scan, Err(expected));
             if field == "mask" {
+                use energon_domain::weight_field::{
+                    Constraints, Error as WeightError, Mode, WeightField,
+                };
+                assert_eq!(
+                    WeightField::gaussians(
+                        gs,
+                        Constraints {
+                            mode: Mode::Euclidean,
+                            controls: &[0],
+                            fixed: &[],
+                            radius_m: 1.
+                        }
+                    )
+                    .err(),
+                    Some(WeightError::Storage(expected))
+                );
                 assert_eq!(gs.active().words().get(0), Ok(u32::MAX));
                 assert_eq!(gs.active().words().get(PAGE_LEN), Err(expected));
                 assert_eq!(count, Err(expected));
@@ -536,6 +552,21 @@ fn cold_mesh_diagnostics_and_both_exporters_retain_page_errors() -> std::io::Res
         ..Default::default()
     })
     .unwrap();
+    use energon_domain::weight_field::{Constraints, Error as WeightError, Mode, WeightField};
+    let weights = |mode| {
+        WeightField::mesh(
+            &mesh,
+            Constraints {
+                mode,
+                controls: &[0],
+                fixed: &[2],
+                radius_m: 10.,
+            },
+        )
+        .and_then(|f| f.sample(1))
+    };
+    let modes = [Mode::Euclidean, Mode::Geodesic];
+    let samples = modes.map(|mode| weights(mode).unwrap());
     let expected = diagnose(&mesh).unwrap();
     assert_eq!(expected.self_intersection_pairs, [[0, 1]]);
     let obj = write_mesh_obj_bytes(&mesh).unwrap();
@@ -591,6 +622,10 @@ fn cold_mesh_diagnostics_and_both_exporters_retain_page_errors() -> std::io::Res
             } else {
                 fs::write(&file, &original[..PAGE_BYTES - 1]).unwrap()
             }
+            for mode in modes {
+                assert_eq!(weights(mode), Err(WeightError::Storage(error)));
+            }
+            assert!(Arc::ptr_eq(&root, &store.snapshot()));
             assert_eq!(diagnose(&mesh), Err(ContractError::Storage(error)));
             for target in [1, 2] {
                 assert!(
@@ -634,6 +669,7 @@ fn cold_mesh_diagnostics_and_both_exporters_retain_page_errors() -> std::io::Res
     assert_eq!(write_mesh_ply_bytes(&mesh).unwrap(), ply);
     store.undo(store.snapshot().tx_id()).unwrap();
     assert_eq!(store.cold_stats(), (6, 6));
+    assert_eq!(modes.map(|mode| weights(mode).unwrap()), samples);
     fs::remove_dir(dir).unwrap();
     drop(pins);
     println!(

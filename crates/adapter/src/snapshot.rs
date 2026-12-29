@@ -242,7 +242,7 @@ impl State {
                 });
             }
             (Op::When, [.., A::Body(len)]) => self.branch = Some((index + len, self.selection)),
-            (Op::Assert, _) => (),
+            (Op::Assert | Op::WeightField, _) => (),
             (Op::Measure, [A::Metric(metric)]) if metric.name == "deviation_max" => (),
             (Op::Measure, _) => return Err(Unsupported),
             (Op::FillById, _) if op.lists_boundaries() => (),

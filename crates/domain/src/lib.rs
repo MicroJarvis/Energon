@@ -2,6 +2,7 @@
 //! on the CPU; renderers borrow a SceneSnapshot at the requested revision and upload
 //! Column::chunks together with the domain's active mask.
 
+mod expansion;
 pub mod gaussian;
 pub mod gaussian_diagnostics;
 pub mod gaussian_floater_cleanup;
@@ -18,6 +19,7 @@ pub mod ply;
 pub mod selection;
 pub mod soft_clip;
 pub mod spz;
+pub mod weight_field;
 
 pub use energon_core::StorageError;
 use energon_core::{ActiveRows, Column, ObjectTable};

@@ -6,6 +6,7 @@ mod mesh_health;
 mod mesh_repair;
 mod mesh_samples;
 mod mesh_simplify;
+mod weight_field;
 
 use crate::{
     condition::{Evidence, Reading},
@@ -387,7 +388,7 @@ impl Dispatcher {
                 // A malformed plan has no canonical IR. Bind the rejected
                 // envelope (including its tool) only if its key is valid.
                 if matches!(tool, "eval" | "output" | "tx")
-                    && let Ok(Value::Object(obj)) = parse_value(args)
+                    && let Ok(Value::Object(obj)) = Reader(args).envelope()
                     && let Some(key) = obj.get("key").and_then(|v| v.text().ok())
                 {
                     let fingerprint = format!("invalid:{tool}:{obj:?}");
@@ -548,7 +549,8 @@ impl Dispatcher {
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
             "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1, gs-spz-v1 or obj-bundle-v1"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
-            "errors" => r#"{"ok":true,"topic":"errors","codes":["target_conflict","bad_args","unsupported","non_atomic","stale_rev","stale_selection","ambiguous_mapping","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","cold_quota","cancelled","roundtrip_mismatch","history_conflict"]}"#.into(),
+            "weight.field" => weight_field::HELP.into(),
+            "errors" => r#"{"ok":true,"topic":"errors","codes":["constraint_conflict","invalid_radius","invalid_surface","non_finite","missing_binding","target_conflict","bad_args","unsupported","non_atomic","stale_rev","stale_selection","ambiguous_mapping","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","cold_quota","cancelled","roundtrip_mismatch","history_conflict"]}"#.into(),
             _ => format!("{{\"ok\":true,\"topic\":{:?},\"commands\":{}}}", topic, command_names(topic)),
         }
     }
@@ -767,6 +769,28 @@ impl Dispatcher {
                 continue;
             }
             let handle = current.expect("preflight requires an active target");
+            if step.command.op == Op::WeightField {
+                let mut rejected = None;
+                batch = match batch.step(|editor| {
+                    match weight_field::measure(editor, &root, handle, step_number, &step.args)? {
+                        Ok(value) => measurements.push(value),
+                        Err(error) => rejected = Some(error),
+                    }
+                    Ok(())
+                }) {
+                    Ok(next) => next,
+                    Err(failure) => {
+                        return self.status_body(Status::Rejected(failure), step_number);
+                    }
+                };
+                if let Some(error) = rejected {
+                    let scene = Status::Rejected(batch.cancel())
+                        .scene()
+                        .unwrap_or("aborted");
+                    return weight_field::failure(scene, error, step_number);
+                }
+                continue;
+            }
             // Materialize guards on the private working mesh, including
             // scalar patches, clips and repairs. Never consult cached reports.
             if let [A::Metric(metric), args @ ..] = step.args.as_slice() {
@@ -2512,6 +2536,7 @@ fn execute_real_step(
         | Op::Use
         | Op::Rebind
         | Op::Measure
+        | Op::WeightField
         | Op::Assert
         | Op::When => Ok(()),
         Op::Rename => {
@@ -3050,7 +3075,7 @@ fn handle_control_line(controls: &Arc<ControlRegistry>, line: &str, mcp: bool) -
 }
 
 fn cli_line(d: &mut Hub, line: &str) -> String {
-    let Ok(v) = parse_value(line) else {
+    let Ok(v) = Reader(line).envelope() else {
         return error_receipt("bad_args", 1);
     };
     let Ok(obj) = v.object() else {
@@ -3068,7 +3093,7 @@ fn cli_line(d: &mut Hub, line: &str) -> String {
     d.dispatch(session, tool, &args)
 }
 fn mcp_line(d: &mut Hub, line: &str) -> String {
-    let Ok(v) = parse_value(line) else {
+    let Ok(v) = Reader(line).envelope() else {
         return rpc_error("null", -32700, "Parse error");
     };
     let Ok(o) = v.object() else {
@@ -3106,7 +3131,7 @@ fn mcp_line(d: &mut Hub, line: &str) -> String {
                 .get("arguments")
                 .map(value_json)
                 .unwrap_or_else(|| "{}".into());
-            if let Ok(Value::Object(arguments)) = parse_value(&args)
+            if let Ok(Value::Object(arguments)) = Reader(&args).envelope()
                 && let Some(key) = arguments.get("key").and_then(|value| value.text().ok())
             {
                 d.bind_request(&id, session, key);
@@ -3215,6 +3240,8 @@ fn recovery(code: &str) -> &'static str {
         "target_conflict" => {
             "inspect mesh.simplify with the eval key and choose a reachable target"
         }
+        "constraint_conflict" => "separate control and fixed rows and move controls off seam locks",
+        "missing_binding" => "use a mesh for geodesic distance or choose euclidean",
         "assert_failed" => "inspect witness and revise the assertion",
         "key_conflict" => "inspect the original receipt and choose a new key",
         "resource_limit" => "reduce the plan or available budget",
@@ -3478,7 +3505,7 @@ mod output_state_tests {
         let core = parse_value(&hub.dispatch("s", "inspect", "{}")).unwrap();
         let core = core.object().unwrap();
         assert_eq!(core["tools"].array().unwrap(), tools);
-        assert_eq!(core["registry"].text(), Ok("1.2"));
+        assert_eq!(core["registry"].text(), Ok("1.3"));
         assert_eq!(
             core["protocol"],
             parse_value(r#"{"major":1,"minor":1}"#).unwrap()
@@ -3495,7 +3522,7 @@ mod output_state_tests {
         let q = child["properties"].object().unwrap()["q"].object().unwrap();
         assert_eq!(q["required"], parse_value(r#"["path","verify"]"#).unwrap());
         assert_eq!(q["additionalProperties"], parse_value("false").unwrap());
-        for topic in ["gs", "export", "errors"] {
+        for topic in ["gs", "export", "errors", "weight.field"] {
             let result = hub.dispatch("s", "inspect", &format!(r#"{{"topic":"{topic}"}}"#));
             assert_eq!(
                 parse_value(&result).unwrap().object().unwrap()["topic"]
