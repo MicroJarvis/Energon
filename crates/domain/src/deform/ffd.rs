@@ -1,5 +1,6 @@
 //! Open uniform tensor cubic displacement splines. All coordinates and
 //! displacements are in canonical metres. No object or row handles are cached.
+use super::{Jet, Vector};
 use crate::{
     Mat3,
     expansion::wide::Number as N,
@@ -55,13 +56,7 @@ impl Sample {
         if w.weight == 1. && w.gradient == [0.; 3] {
             return Ok(self);
         }
-        Jet {
-            u: self.u.map(N::new),
-            cols: self.ju.cols.map(|c| c.map(N::new)),
-            den: N::new(1.),
-        }
-        .weighted(w)
-        .sample()
+        Jet::from(self).weighted(w).sample()
     }
 }
 
@@ -165,7 +160,7 @@ impl Lattice {
         self.evaluate(p, origin)?.weighted(w).deformation()
     }
 
-    fn evaluate(&self, p: Point, origin: Point) -> Result<Jet, Error> {
+    pub(super) fn evaluate(&self, p: Point, origin: Point) -> Result<Jet, Error> {
         if !finite(p) || !finite(origin) {
             return Err(Error::NonFinite);
         }
@@ -210,8 +205,6 @@ impl Lattice {
         })
     }
 }
-
-type Vector = [N; 3];
 
 fn zero() -> Vector {
     [0.; 3].map(N::new)
@@ -302,44 +295,10 @@ fn contract(weights: &[N], at: impl Fn(usize) -> Vector) -> Vector {
     sum
 }
 
-// Value and first spatial derivatives with one common denominator.
-struct Jet {
-    u: Vector,
-    cols: [Vector; 3],
-    den: N,
-}
-
 impl Jet {
-    fn constant(u: Point) -> Self {
-        Self {
-            u: u.map(N::new),
-            cols: from_fn(|_| zero()),
-            den: N::new(1.),
-        }
-    }
-
-    fn sample(&self) -> Result<Sample, Error> {
+    pub(super) fn sample(&self) -> Result<Sample, Error> {
         let round = |v: &Vector| from_fn(|i| v[i].ratio(&self.den));
         Sample::checked(round(&self.u), from_fn(|j| round(&self.cols[j])))
-    }
-
-    fn weighted(self, w: weight_field::Sample) -> Self {
-        if w.weight == 1. && w.gradient == [0.; 3] {
-            return self;
-        }
-        let weight = N::new(w.weight);
-        let cols = from_fn(|j| {
-            from_fn(|i| {
-                self.cols[j][i]
-                    .mul(&weight)
-                    .add(&self.u[i].mul(&N::new(w.gradient[j])))
-            })
-        });
-        Self {
-            u: self.u.map(|v| v.mul(&weight)),
-            cols,
-            den: self.den,
-        }
     }
 }
 

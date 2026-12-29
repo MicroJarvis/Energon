@@ -293,12 +293,13 @@ impl<'a> WeightField<'a> {
     /// Evaluate another registered asset in this field's local frame. A
     /// geodesic query needs the caller's explicit proxy vertex association.
     pub fn center(&self, gs: &Gaussians, row: u32, proxy: Option<u32>) -> Result<Sample> {
+        self.evaluate(self.center_position(gs, row)?, proxy)
+    }
+
+    pub(crate) fn center_position(&self, gs: &Gaussians, row: u32) -> Result<Point> {
         let origin = gs.origin_shift().ok_or(Error::UnitUnknown)?;
         let p = gs.center(row)?;
-        self.evaluate(
-            from_fn(|i| (origin[i] - self.origin[i]) + f64::from(p[i])),
-            proxy,
-        )
+        Ok(from_fn(|i| (origin[i] - self.origin[i]) + f64::from(p[i])))
     }
 
     /// Spatial evaluation in local metres. A graph chart holds the shortest
