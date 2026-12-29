@@ -109,6 +109,15 @@ impl FaceChange {
         Ok(Some(Self { old, new }))
     }
 
+    pub(crate) fn rotated_alignment(&self, rotation: Mat3) -> Ordering {
+        let transport = Deformation {
+            u: [0.; 3],
+            cols: rotation.cols.map(|c| c.map(N::new)),
+            den: N::new(1.),
+        };
+        self.transported_alignment(&transport)
+    }
+
     /// (F u) × (F v) = cofactor(F) (u × v). The omitted squared
     /// denominator is positive, so the sign is unchanged.
     pub fn transported_alignment(&self, f: &Deformation) -> Ordering {

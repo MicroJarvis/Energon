@@ -15,7 +15,7 @@ pub(crate) enum Position {
 }
 
 impl Position {
-    pub(super) fn registered(p: Point, source: Point, target: Point) -> Self {
+    pub(crate) fn registered(p: Point, source: Point, target: Point) -> Self {
         if source == target {
             return Self::Local(p);
         }

@@ -385,7 +385,7 @@ impl<M, G> Drop for Lease<'_, M, G> {
 
 struct Draft<'a, M: Asset, G> {
     // Field drop order keeps the lease charged until every private page is gone.
-    changes: Changes<M::Field, M>,
+    changes: Changes<M::Field, M, G>,
     lease: Lease<'a, M, G>,
 }
 

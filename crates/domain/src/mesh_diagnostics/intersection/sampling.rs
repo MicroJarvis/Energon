@@ -7,6 +7,7 @@ use crate::{ContractError, Mesh};
 use std::{array::from_fn, cmp::Ordering};
 
 mod exact;
+pub(crate) mod proxy;
 mod ray;
 pub mod texels;
 

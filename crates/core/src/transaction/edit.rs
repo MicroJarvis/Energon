@@ -3,21 +3,21 @@ use crate::{Column, Handle, Object, PAGE_BYTES, PAGE_LEN, StorageError};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub(super) struct Changes<F, M> {
+pub(super) struct Changes<F, M, G> {
     names: HashMap<Handle, String>,
     visible: HashMap<Handle, bool>,
-    meshes: HashMap<Handle, (M, usize)>,
+    replacements: HashMap<Handle, (Object<M, G>, usize)>,
     scalars: HashMap<(Handle, F, usize), PagePatch<f32>>,
     masks: HashMap<(Handle, usize), PagePatch<u32>>,
     pub(super) staged: bool,
 }
 
-impl<F, M> Default for Changes<F, M> {
+impl<F, M, G> Default for Changes<F, M, G> {
     fn default() -> Self {
         Self {
             names: HashMap::new(),
             visible: HashMap::new(),
-            meshes: HashMap::new(),
+            replacements: HashMap::new(),
             scalars: HashMap::new(),
             masks: HashMap::new(),
             staged: false,
@@ -25,7 +25,7 @@ impl<F, M> Default for Changes<F, M> {
     }
 }
 
-impl<F, M> Changes<F, M> {
+impl<F, M, G> Changes<F, M, G> {
     pub(super) fn failure(&self, fault: Fault, step: usize, object: Option<Handle>) -> Failure {
         let disposition = if self.staged {
             Disposition::RolledBack
@@ -46,7 +46,7 @@ impl<F, M> Changes<F, M> {
             .checked_add(self.masks.len())
             .and_then(|n| n.checked_add(additional))
             .and_then(|n| {
-                self.meshes
+                self.replacements
                     .values()
                     .try_fold(n, |sum, (_, count)| sum.checked_add(*count))
             })
@@ -54,8 +54,8 @@ impl<F, M> Changes<F, M> {
             .ok_or(Fault::ResourceLimit)
     }
 
-    pub(super) fn dirty<G>(&self, base: &State<M, G>) -> HashSet<Handle> {
-        let mut ids: HashSet<_> = self.meshes.keys().copied().collect();
+    pub(super) fn dirty(&self, base: &State<M, G>) -> HashSet<Handle> {
+        let mut ids: HashSet<_> = self.replacements.keys().copied().collect();
         for (&id, &visible) in &self.visible {
             if base.hidden.contains(&id) == visible {
                 ids.insert(id);
@@ -75,13 +75,14 @@ impl<F, M> Changes<F, M> {
         ids
     }
 
-    pub(super) fn apply<G: SplatAsset<Field = F>>(
+    pub(super) fn apply(
         mut self,
         state: &mut State<M, G>,
         revisions: &HashMap<Handle, u64>,
     ) -> Result<(), Fault>
     where
         M: Asset<Field = F>,
+        G: SplatAsset<Field = F>,
         F: Copy,
     {
         for (id, visible) in self.visible {
@@ -99,15 +100,17 @@ impl<F, M> Changes<F, M> {
                 .map_or_else(|| state.versions.get(id).unwrap().name.clone(), Arc::from);
             state.versions.set(id, rev, name);
         }
+        // Install private replacements before any later scalar/mask patches.
+        // The published root is still untouched if patch preparation fails.
+        for (id, (replacement, _)) in self.replacements {
+            match (Arc::make_mut(&mut state.objects).get_mut(id)?, replacement) {
+                (Object::Mesh(m), Object::Mesh(new)) => *m = new,
+                (Object::Gaussians(g), Object::Gaussians(new)) => *g = new,
+                _ => return Err(Fault::InvalidField),
+            }
+        }
         for ((id, field, _), mut patch) in self.scalars {
             if patch.changed() {
-                // Apply later edits to the private topology first, then
-                // charge its final page set exactly once.
-                if let Some((mesh, _)) = self.meshes.get_mut(&id) {
-                    patch.prepare(mesh.column(field).ok_or(Fault::InvalidField)?)?;
-                    mesh.apply(field, patch);
-                    continue;
-                }
                 let column = match state.objects.get(id)? {
                     Object::Mesh(m) => m.column(field),
                     Object::Gaussians(g) => g.column(field),
@@ -119,13 +122,6 @@ impl<F, M> Changes<F, M> {
                     Object::Gaussians(g) => g.apply(field, patch),
                 }
             }
-        }
-        for (id, (mesh, _)) in self.meshes {
-            let Object::Mesh(current) = Arc::make_mut(&mut state.objects).get_mut(id).unwrap()
-            else {
-                unreachable!()
-            };
-            *current = mesh;
         }
         for ((id, _), mut patch) in self.masks {
             let Object::Gaussians(g) = Arc::make_mut(&mut state.objects).get_mut(id).unwrap()
@@ -200,11 +196,15 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
         }
     }
 
-    fn mesh_base(&self) -> Result<&M, Fault> {
-        if let Some((mesh, _)) = self.draft.changes.meshes.get(&self.id) {
-            return Ok(mesh);
+    fn working(&self) -> Result<&Object<M, G>, Fault> {
+        if let Some((asset, _)) = self.draft.changes.replacements.get(&self.id) {
+            return Ok(asset);
         }
-        match self.base.objects.get(self.id)? {
+        Ok(self.base.objects.get(self.id)?)
+    }
+
+    fn mesh_base(&self) -> Result<&M, Fault> {
+        match self.working()? {
             Object::Mesh(mesh) => Ok(mesh),
             _ => Err(Fault::InvalidField),
         }
@@ -226,7 +226,7 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
     /// Materialize selection inputs from the same scalar pages and deletion
     /// masks that the transaction would publish, without changing the draft.
     pub fn gaussians(&self) -> Result<G, Fault> {
-        let Object::Gaussians(base) = self.base.objects.get(self.id)? else {
+        let Object::Gaussians(base) = self.working()? else {
             return Err(Fault::InvalidField);
         };
         let mut g = base.clone();
@@ -257,23 +257,50 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
         self.checked(|this| {
             let (replacement, result) = edit(&this.mesh()?)?;
             if let Some(mesh) = replacement {
-                let Object::Mesh(base) = this.base.objects.get(this.id)? else {
-                    unreachable!()
-                };
-                let mut before = HashSet::new();
-                let mut after = HashSet::new();
-                base.collect_pages(&mut before);
-                mesh.collect_pages(&mut after);
-                let pages = after.difference(&before).count();
-                let changes = &mut this.draft.changes;
-                changes.scalars.retain(|(id, _, _), _| *id != this.id);
-                changes.meshes.remove(&this.id);
-                this.draft.lease.reserve(changes.required_bytes(pages)?)?;
-                changes.meshes.insert(this.id, (mesh, pages));
-                changes.staged = true;
+                this.replace(Object::Mesh(mesh))?;
             }
             Ok(result)
         })
+    }
+
+    /// Stage complete splat columns (including orientation and SH) on the
+    /// declared object. Earlier edits have already been materialized.
+    pub fn edit_gaussians<R>(
+        &mut self,
+        edit: impl FnOnce(&G) -> Result<(Option<G>, R), Fault>,
+    ) -> Result<R, Fault> {
+        self.checked(|this| {
+            let (replacement, result) = edit(&this.gaussians()?)?;
+            if let Some(g) = replacement {
+                this.replace(Object::Gaussians(g))?;
+            }
+            Ok(result)
+        })
+    }
+
+    fn replace(&mut self, replacement: Object<M, G>) -> Result<(), Fault> {
+        let mut before = HashSet::new();
+        let mut after = HashSet::new();
+        match (self.base.objects.get(self.id)?, &replacement) {
+            (Object::Mesh(old), Object::Mesh(new)) => {
+                old.collect_pages(&mut before);
+                new.collect_pages(&mut after);
+            }
+            (Object::Gaussians(old), Object::Gaussians(new)) => {
+                old.collect_pages(&mut before);
+                new.collect_pages(&mut after);
+            }
+            _ => return Err(Fault::InvalidField),
+        }
+        let pages = after.difference(&before).count();
+        let changes = &mut self.draft.changes;
+        changes.scalars.retain(|(id, _, _), _| *id != self.id);
+        changes.masks.retain(|(id, _), _| *id != self.id);
+        changes.replacements.remove(&self.id);
+        self.draft.lease.reserve(changes.required_bytes(pages)?)?;
+        changes.replacements.insert(self.id, (replacement, pages));
+        changes.staged = true;
+        Ok(())
     }
 
     pub fn active(&mut self, row: u32) -> Result<bool, Fault> {
@@ -281,8 +308,8 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
     }
 
     fn is_active(&self, row: u32) -> Result<bool, Fault> {
-        let rows = match self.base.objects.get(self.id)? {
-            Object::Mesh(_) => self.mesh_base()?.active_rows(),
+        let rows = match self.working()? {
+            Object::Mesh(m) => m.active_rows(),
             Object::Gaussians(g) => g.active_rows(),
         };
         if !rows.is_active(row)? {
@@ -297,13 +324,13 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
 
     pub fn delete_splat(&mut self, row: u32) -> Result<bool, Fault> {
         self.checked(|this| {
-            let Object::Gaussians(g) = this.base.objects.get(this.id)? else {
+            let Object::Gaussians(g) = this.working()? else {
                 return Err(Fault::InvalidField);
             };
             if !this.is_active(row)? {
                 return Ok(false);
             }
-            let words = g.active_rows().words();
+            let words = g.active_rows().words().clone();
             let word = (row / 32) as usize;
             let key = (this.id, word / PAGE_LEN);
             let changes = &mut this.draft.changes;
@@ -315,7 +342,7 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
                 .entry(key)
                 .or_insert_with(|| PagePatch::new(key.1));
             let value = patch.get(word, words.get(word)?)? & !(1 << (row % 32));
-            patch.set(words, word, value)?;
+            patch.set(&words, word, value)?;
             changes.staged = true;
             Ok(true)
         })
@@ -325,8 +352,8 @@ impl<'a, 'store, M: Asset, G: SplatAsset<Field = M::Field>> Editor<'a, 'store, M
         if !self.is_active(row)? {
             return Err(StorageError::InactiveRow.into());
         }
-        match self.base.objects.get(self.id)? {
-            Object::Mesh(_) => self.mesh_base()?.column(field),
+        match self.working()? {
+            Object::Mesh(m) => m.column(field),
             Object::Gaussians(g) => g.column(field),
         }
         .ok_or(Fault::InvalidField)
