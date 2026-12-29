@@ -6,11 +6,14 @@ pub use drive::{Driver, Follow, follow};
 
 use crate::{
     Failure, Gaussians, Mat3, Mesh, Object, Root, StorageError, arap,
-    coord::{cross3, dot3},
+    coord::cross3,
     deform::{self, gaussian_pose, sh_rotation},
     expansion::wide::Number as N,
     mesh::frame::length,
-    mesh_diagnostics::intersection::{Face, sampling::proxy::Index},
+    mesh_diagnostics::intersection::{
+        Face,
+        sampling::proxy::{Index, cross, diff, dot},
+    },
     selection::Stamp,
     weight_field::{self, Point, Position},
 };
@@ -96,7 +99,7 @@ pub struct ProxyBinding {
     gs_stamp: Stamp,
     rows: Vec<Attachment>,
     max_error_m: f64,
-    diagonal_m: f64,
+    diagonal_squared: N,
 }
 
 fn finite(p: Point) -> bool {
@@ -112,37 +115,38 @@ fn unit(p: Point) -> Point {
     scale(p, length(p).recip())
 }
 
-#[derive(Clone, Copy)]
 struct Basis {
-    edges: [Point; 2],
-    area2: f64,
+    edges: [Exact; 2],
+    normal: Exact,
+    q: N,
     frame: Mat3,
 }
 
 impl Basis {
     fn new(face: u32, tri: Triangle) -> Result<Self> {
-        let [a, b, c] = tri.map(|v| v.map(f64::from));
-        let (u, v) = (sub(b, a), sub(c, a));
-        let longest = [u, v, sub(b, c)]
-            .into_iter()
-            .map(|e| dot3(e, e))
-            .fold(0., f64::max);
-        let cross = cross3(u, v);
-        let area2 = length(cross);
-        // Same minimum aspect as the N4 local solver. f32 edge products
-        // and even their squared magnitudes are in range in binary64.
-        if !area2.is_finite() || area2 <= 1e-8 * longest {
-            return Err(Error::DegenerateFace(face));
+        let [a, b, c] = tri.map(|v| v.map(|x| N::new(f64::from(x))));
+        let (u, v) = (diff(&b, &a), diff(&c, &a));
+        let normal = cross(&u, &v);
+        let q = dot(&normal, &normal);
+        // Compare to every edge, including ties for the longest. 10^16
+        // is exactly representable. No square root enters the aspect test.
+        let scaled = q.mul(&N::new(1e16));
+        for edge in [&u, &v, &diff(&b, &c)] {
+            let squared = dot(edge, edge);
+            if !scaled.clone().sub(&squared.mul(&squared)).sign().is_gt() {
+                return Err(Error::DegenerateFace(face));
+            }
         }
-        let t = unit(u);
-        let b = unit(cross3(cross, t));
+        let t = unit(rounded(u.clone()));
+        let b = unit(cross3(rounded(normal.clone()), t));
         let frame = Mat3::from_cols([t, b, cross3(t, b)]);
         if !valid(frame) {
             return Err(Error::InvalidFrame(face));
         }
         Ok(Self {
             edges: [u, v],
-            area2,
+            normal,
+            q,
             frame,
         })
     }
@@ -206,13 +210,34 @@ impl Origins {
     fn registered(self, p: Point) -> Exact {
         Position::registered(p, self.gs, self.mesh).coordinates()
     }
-    fn local(self, p: Exact) -> Point {
+    fn local(self, p: Exact) -> Exact {
         from_fn(|i| {
             p[i].clone()
                 .add(&N::new(self.mesh[i]).sub(&N::new(self.gs[i])))
-                .ratio(&N::new(1.))
         })
     }
+}
+
+fn rounded(p: Exact) -> Point {
+    p.map(|x| x.ratio(&N::new(1.)))
+}
+
+// Compare squared lengths before converting the residual to report metres.
+// Both points may be in a frame whose origin dwarfs the entire scene.
+fn measured_error(x: Exact, stored: Point, diagonal_squared: &N) -> Option<f64> {
+    if !finite(stored) {
+        return None;
+    }
+    let residual = diff(&x, &stored.map(N::new));
+    if dot(&residual, &residual)
+        .mul(&N::new(100_000_000.))
+        .sub(diagonal_squared)
+        .sign()
+        .is_gt()
+    {
+        return None;
+    }
+    Some(length(rounded(residual)))
 }
 
 fn anchor(tri: Triangle, w: Point) -> Exact {
@@ -223,7 +248,7 @@ fn anchor(tri: Triangle, w: Point) -> Exact {
     })
 }
 
-fn reconstruct(row: &Attachment, tri: Triangle, origins: Origins) -> Point {
+fn reconstruct(row: &Attachment, tri: Triangle, origins: Origins) -> Exact {
     let a = anchor(tri, row.barycentric);
     origins.local(from_fn(|i| {
         (0..3).fold(a[i].clone(), |sum, j| {
@@ -269,7 +294,6 @@ pub fn bind(root: &Snapshot, registration: Registration) -> Result<ProxyBinding>
             return Err(Error::NonFiniteVertex(v));
         }
     }
-    let diagonal_m = length(sub(hi, lo));
     let mut faces = Vec::with_capacity(mesh.faces().count()?);
     let mut source = vec![None; mesh.columns().corner_vertices.len() / 3];
     for id in mesh.faces().iter()? {
@@ -281,6 +305,8 @@ pub fn bind(root: &Snapshot, registration: Registration) -> Result<ProxyBinding>
     if faces.is_empty() {
         return Err(Error::EmptySurface);
     }
+    let extent = diff(&hi.map(N::new), &lo.map(N::new));
+    let diagonal_squared = dot(&extent, &extent);
     let index = Index::new(faces);
     let mut rows = Vec::with_capacity(gs.active_count()?);
     let mut max_error_m = 0f64;
@@ -318,10 +344,8 @@ pub fn bind(root: &Snapshot, registration: Registration) -> Result<ProxyBinding>
                     .ratio(&N::new(1.))
             }),
         };
-        let error = length(sub(reconstruct(&attachment, tri, origins), p));
-        if !error.is_finite() || error > 1e-4 * diagonal_m {
-            return Err(Error::PrecisionLoss(row));
-        }
+        let error = measured_error(reconstruct(&attachment, tri, origins), p, &diagonal_squared)
+            .ok_or(Error::PrecisionLoss(row))?;
         max_error_m = max_error_m.max(error);
         rows.push(attachment);
         Ok(())
@@ -337,7 +361,7 @@ pub fn bind(root: &Snapshot, registration: Registration) -> Result<ProxyBinding>
         gs_stamp: gs.stamp,
         rows,
         max_error_m,
-        diagonal_m,
+        diagonal_squared,
     })
 }
 
@@ -405,7 +429,7 @@ impl ProxyBinding {
         let origins = Origins::new(mesh, gs)?;
         self.rows
             .iter()
-            .map(|r| Ok(reconstruct(r, triangle(mesh, r.face)?.1, origins)))
+            .map(|r| Ok(rounded(reconstruct(r, triangle(mesh, r.face)?.1, origins))))
             .collect()
     }
 }

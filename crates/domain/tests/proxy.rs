@@ -372,6 +372,9 @@ fn ffd_rbf_arap_match_independent_shear_geometry_and_radiance() {
     }
 }
 
+#[path = "proxy/boundaries.rs"]
+mod boundaries;
+
 #[path = "proxy/failures.rs"]
 mod failures;
 

@@ -249,10 +249,12 @@ fn last_page_invalid_pose_or_sh_never_publishes_geometry() {
     println!("late_page_rejections=2/2");
 }
 
-#[test]
-#[ignore = "production 144 MiB spill threshold, 125 real cold pages"]
-fn cold_mesh_mask_centers_pose_and_color_faults_are_atomic() {
-    let dir = std::env::temp_dir().join(format!("energon-p4-{}", std::process::id()));
+pub(super) fn cold_scene(
+    m: Mesh,
+    g: Gaussians,
+    label: &str,
+) -> (std::path::PathBuf, SceneStore, SceneStore, Registration) {
+    let dir = std::env::temp_dir().join(format!("energon-p4-{label}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     // Hold 8935 scalar + 280 mask pages in a second store as in P2.
     // Exactly the two registered objects are eligible for eviction.
@@ -278,15 +280,8 @@ fn cold_mesh_mask_centers_pose_and_color_faults_are_atomic() {
     let pins = SceneStore::new(pinned, 1, usize::MAX, meta).unwrap();
     let mut scene = Scene::default();
     let padding = scene.insert(Object::Gaussians(filler)).unwrap();
-    let mesh = scene
-        .insert(Object::Mesh(surface(&TRI, &[[0, 1, 2]])))
-        .unwrap();
-    let gs = scene
-        .insert(Object::Gaussians(cloud(&vec![
-            [0.25, 0.25, 0.125];
-            PAGE_LEN + 1
-        ])))
-        .unwrap();
+    let mesh = scene.insert(Object::Mesh(m)).unwrap();
+    let gs = scene.insert(Object::Gaussians(g)).unwrap();
     let store =
         SceneStore::new_with_spill_dir(scene, 1, usize::MAX, meta, Some(dir.clone())).unwrap();
     let mut hide = store
@@ -304,7 +299,6 @@ fn cold_mesh_mask_centers_pose_and_color_faults_are_atomic() {
     }
     hide.commit().unwrap();
     store.flush_spills().unwrap();
-    assert_eq!(store.cold_stats(), (125, 0));
     let reg = Registration {
         mesh,
         mesh_rev: 2,
@@ -312,6 +306,18 @@ fn cold_mesh_mask_centers_pose_and_color_faults_are_atomic() {
         gs_rev: 2,
         max_distance_m: 1.,
     };
+    (dir, pins, store, reg)
+}
+
+#[test]
+#[ignore = "production 144 MiB spill threshold, 125 real cold pages"]
+fn cold_mesh_mask_centers_pose_and_color_faults_are_atomic() {
+    let (dir, pins, store, reg) = cold_scene(
+        surface(&TRI, &[[0, 1, 2]]),
+        cloud(&vec![[0.25, 0.25, 0.125]; PAGE_LEN + 1]),
+        "faults",
+    );
+    assert_eq!(store.cold_stats(), (125, 0));
     let root = store.snapshot();
     let before = store.usage();
     let b = bind(&root, reg).unwrap();

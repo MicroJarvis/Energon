@@ -7,18 +7,18 @@ use std::array::from_fn;
 
 type Vector = [N; 3];
 
-fn diff(x: &Vector, y: &Vector) -> Vector {
+pub(crate) fn diff(x: &Vector, y: &Vector) -> Vector {
     from_fn(|i| x[i].clone().sub(&y[i]))
 }
 
-fn cross(x: &Vector, y: &Vector) -> Vector {
+pub(crate) fn cross(x: &Vector, y: &Vector) -> Vector {
     from_fn(|i| {
         let (j, k) = ((i + 1) % 3, (i + 2) % 3);
         x[j].mul(&y[k]).sub(&x[k].mul(&y[j]))
     })
 }
 
-fn dot(x: &Vector, y: &Vector) -> N {
+pub(crate) fn dot(x: &Vector, y: &Vector) -> N {
     x[0].mul(&y[0]).add(&x[1].mul(&y[1])).add(&x[2].mul(&y[2]))
 }
 

@@ -68,14 +68,12 @@ impl Driver<'_> {
                     weights: &weights,
                 };
                 for row in mesh.vertices().iter()? {
-                    let d = local.sample(row).map_err(Error::Field)?;
-                    if d.orientation != Orientation::Positive
-                        || d.determinant.is_none_or(|x| x <= 0.05)
-                    {
+                    let d = local.deformation(row).map_err(Error::Field)?;
+                    if !d.above_minimum_determinant() || d.gradient().is_err() {
                         return Err(Error::InvalidGradient(row));
                     }
                     let p = mesh.position(row)?.map(f64::from);
-                    set(row, from_fn(|i| (p[i] + d.v[i]) as f32))?;
+                    set(row, from_fn(|i| (p[i] + d.u[i]) as f32))?;
                 }
             }
             Self::Arap {
@@ -104,6 +102,117 @@ impl Driver<'_> {
     }
 }
 
+fn cube(x: &N) -> N {
+    x.mul(x).mul(x)
+}
+
+// Preserve Mat3's strict det(F)/max_abs(F)^3 > 10^-15 inverse guard.
+// With h=(q'/q)^(1/4), Fij=(T + N/h)/q and det F=h³. Change the
+// signs of T,N together so T>=0. Since |N|<=sqrt(q q'), only the upper
+// bound T h < 10^5 sqrt(q q') - N can fail. Both sides are nonnegative.
+// Square, move the rational terms to the left, then square only when
+// the coefficient of h² on the right is positive.
+fn inverse_entry_ok(t: &N, normal: &N, q: &N, target_q: &N) -> bool {
+    let n = if t.sign().is_lt() {
+        N::new(0.).sub(normal)
+    } else {
+        normal.clone()
+    };
+    let right = t.mul(t).add(&q.mul(&n).mul(&N::new(200_000.)));
+    if !right.sign().is_gt() {
+        return true;
+    }
+    let left = q.mul(target_q).mul(&N::new(1e10)).add(&n.mul(&n));
+    left.mul(&left)
+        .mul(q)
+        .sub(&right.mul(&right).mul(target_q))
+        .sign()
+        .is_gt()
+}
+
+impl Basis {
+    fn gradient(&self, target: &Self) -> Option<Mat3> {
+        // det F = (q'/q)^(3/4). The fourth power gives a strict integer
+        // comparison even when q^3 needs exponents beyond binary64.
+        if !cube(&target.q)
+            .mul(&N::new(160_000.))
+            .sub(&cube(&self.q))
+            .sign()
+            .is_gt()
+        {
+            return None;
+        }
+        let [u, v] = &self.edges;
+        let [a, b] = &target.edges;
+        if u.iter()
+            .chain(v)
+            .zip(a.iter().chain(b))
+            .all(|(x, y)| x.clone().sub(y).sign().is_eq())
+        {
+            return Some(Mat3::IDENTITY);
+        }
+
+        // Tangential singular values s,t bracket the normal stretch sqrt(st).
+        // trace = q (s² + t²), q' = q s² t². Check the P3 limit s/t < 10^12
+        // (s >= t) on the actual triangles before rounding their gradient.
+        let trace = dot(a, a)
+            .mul(&dot(v, v))
+            .add(&dot(b, b).mul(&dot(u, u)))
+            .sub(&dot(a, b).mul(&dot(u, v)).mul(&N::new(2.)));
+        let trace_squared = trace.mul(&trace);
+        let area_product = self.q.mul(&target.q);
+        let limit = N::new(1e12);
+        let k = limit.mul(&limit);
+        let plus = k.clone().add(&N::new(1.));
+        if !trace_squared
+            .mul(&k)
+            .sub(&plus.mul(&plus).mul(&area_product))
+            .sign()
+            .is_lt()
+        {
+            return None;
+        }
+
+        // E' E^-1 via the two dual tangent rows. The summed numerators
+        // and oriented normal products are invariant under cycling corners.
+        // For f32 vertices both squared areas and their square roots fit f64.
+        let du = cross(v, &self.normal);
+        let dv = cross(&self.normal, u);
+        let old_area = self.q.ratio(&N::new(1.)).sqrt();
+        let new_area = target.q.ratio(&N::new(1.)).sqrt();
+        let normal_den = N::new(old_area * (old_area * new_area).sqrt());
+        let same_area = self.q.clone().sub(&target.q).sign().is_eq();
+        // ||F||_max <= s. A trace bound certifies ordinary faces at once.
+        let per_entry = !trace_squared
+            .sub(&area_product.mul(&N::new(1e20)))
+            .sign()
+            .is_lt();
+        let mut rows = [[0.; 3]; 3];
+        for (i, row) in rows.iter_mut().enumerate() {
+            for (j, value) in row.iter_mut().enumerate() {
+                let tangent = a[i].mul(&du[j]).add(&b[i].mul(&dv[j]));
+                let normal = target.normal[i].mul(&self.normal[j]);
+                if per_entry && !inverse_entry_ok(&tangent, &normal, &self.q, &target.q) {
+                    return None;
+                }
+                *value = if same_area {
+                    tangent.add(&normal).ratio(&self.q)
+                } else {
+                    tangent.ratio(&self.q) + normal.ratio(&normal_den)
+                };
+            }
+        }
+        let f = Mat3::from_rows(rows);
+        if !f.is_finite() {
+            return None;
+        }
+        // The rounded matrix must still have full rank and positive orientation.
+        // Do not reapply the geometric volume threshold to rounded entries.
+        let [x, y, z] = f.cols.map(|col| col.map(N::new));
+        dot(&x, &cross(&y, &z)).sign().is_gt().then_some(f)
+    }
+}
+
 struct Transport {
     before: Triangle,
     after: Triangle,
@@ -123,27 +232,7 @@ impl Transport {
             return Err(Error::Fold(face));
         }
 
-        // Scale the first two columns of both E and E' equally to keep
-        // inversion independent of the length unit. E' E^-1 is unchanged.
-        let factor = old.area2.sqrt().recip();
-        let basis = |b: Basis, h: f64| {
-            Mat3::from_cols([
-                scale(b.edges[0], factor),
-                scale(b.edges[1], factor),
-                scale(b.frame.col(2), h),
-            ])
-        };
-        let f = if old.edges == new.edges {
-            Mat3::IDENTITY
-        } else {
-            let inv = basis(old, 1.)
-                .try_inverse()
-                .map_err(|_| Error::InvalidFrame(face))?;
-            basis(new, (new.area2 / old.area2).sqrt()).mul_mat(&inv)
-        };
-        if !f.is_finite() || f.determinant() <= 0.05 || f.try_inverse().is_err() {
-            return Err(Error::InvalidGradient(face));
-        }
+        let f = old.gradient(&new).ok_or(Error::InvalidGradient(face))?;
         // Stored f32 vertices can change individual edge lengths even under
         // translation. Check their agreement, then retain the analytic jet
         // so a rigid translation cannot rotate the SH or change the shape.
@@ -159,7 +248,7 @@ impl Transport {
         })
     }
 
-    fn center(&self, w: Point, p: Point, origins: Origins) -> Point {
+    fn center(&self, w: Point, p: Point, origins: Origins) -> Exact {
         // Re-evaluate the certified residual from the original edit column
         // before rounding to t,b,n. This is B' + F (p - B), including the
         // tangential offset at a clamped edge or vertex. For interior points
@@ -182,6 +271,35 @@ impl Transport {
             determinant: Some(self.f.determinant()),
             orientation: Orientation::Positive,
         }
+    }
+}
+
+// The binary64 seed can land exactly on a binary32 midpoint. Decide that
+// tie using the original dyadic, including at zero and the overflow boundary.
+fn store_coordinate(x: &N) -> f64 {
+    let seed = x.ratio(&N::new(1.));
+    let candidate = (seed as f32).clamp(-f32::MAX, f32::MAX);
+    let y = f64::from(candidate);
+    let residual = x.clone().sub(&N::new(y));
+    let side = residual.sign();
+    if side.is_eq() {
+        return y;
+    }
+    let next = if side.is_gt() {
+        candidate.next_up()
+    } else {
+        candidate.next_down()
+    };
+    let gap = if next.is_finite() {
+        f64::from(next) - y
+    } else {
+        (y.abs() - f64::from(f32::MAX.next_down())).copysign(y)
+    };
+    let midpoint = residual.clone().add(&residual).sub(&N::new(gap)).sign();
+    if midpoint == side || (midpoint.is_eq() && candidate.to_bits() & 1 != 0) {
+        f64::from(next)
+    } else {
+        y
     }
 }
 
@@ -243,23 +361,20 @@ pub fn follow(
         }
     };
     let mut next = lookup();
-    let mut worst = 0;
+    let mut precision_loss = None;
     let mut max_error_m = 0f64;
     let posed = gaussian_pose::deform_to(gs, |id, p| {
         let (row, face) = next(id)?;
         let x = face.center(row.barycentric, p, origins);
-        let rounded = x.map(|v| f64::from(v as f32));
-        let error = length(sub(x, rounded));
-        if error > max_error_m {
-            worst = id;
-            max_error_m = error;
-        }
-        Ok((face.differential(sub(x, p)), x))
+        let stored = x.each_ref().map(store_coordinate);
+        let Some(error) = measured_error(x, stored, &binding.diagonal_squared) else {
+            precision_loss = Some(Error::PrecisionLoss(id));
+            return Err(deform::Error::NonFinite);
+        };
+        max_error_m = max_error_m.max(error);
+        Ok((face.differential(sub(stored, p)), stored))
     })
-    .map_err(Error::Pose)?;
-    if max_error_m > 1e-4 * binding.diagonal_m {
-        return Err(Error::PrecisionLoss(worst));
-    }
+    .map_err(|e| precision_loss.unwrap_or(Error::Pose(e)))?;
     let mut next = lookup();
     let colored = sh_rotation::rotate_sh(&posed, |id| {
         let (_, face) = next(id)?;
@@ -274,4 +389,48 @@ pub fn follow(
         active: binding.rows.len(),
         max_error_m,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary32_midpoints_keep_tiny_residuals_and_round_ties_to_even() {
+        let tail = N::new(2f64.powi(-300));
+        for low in [0f32, f32::from_bits(1), 1., 1f32.next_up(), f32::MAX] {
+            let a = f64::from(low);
+            let b = f64::from(low.next_up());
+            let mid = if b.is_finite() {
+                (a + b) / 2.
+            } else {
+                a + 2f64.powi(103)
+            };
+            let tied = if low.to_bits() & 1 == 0 { a } else { b };
+            for sign in [1., -1.] {
+                let value = N::new(sign * mid);
+                let offset = tail.mul(&N::new(sign));
+                assert_eq!(store_coordinate(&value), sign * tied);
+                assert_eq!(store_coordinate(&value.clone().sub(&offset)), sign * a);
+                assert_eq!(store_coordinate(&value.add(&offset)), sign * b);
+            }
+        }
+    }
+
+    #[test]
+    fn error_limit_is_closed_even_with_a_subnormal_tail() {
+        let x = N::new(2f64.powi(80));
+        let stored = [2f64.powi(80), 0., 0.];
+        let check = |dx| {
+            measured_error(
+                [x.clone().add(&dx), N::new(0.), N::new(0.)],
+                stored,
+                &N::new(1e8),
+            )
+        };
+        let tail = N::new(f64::from_bits(1));
+        assert_eq!(check(N::new(1.)), Some(1.));
+        assert_eq!(check(N::new(1.).sub(&tail)), Some(1.));
+        assert_eq!(check(N::new(1.).add(&tail)), None);
+    }
 }
