@@ -610,6 +610,28 @@ fn overlapping_faces_use_linear_order_even_when_ndc_rounds_to_a_tie() -> Result<
             }
         }
     }
+    // Projecting an off-axis vertex to a local origin gives a non-binary
+    // slope per pixel. Its residual must survive at the optical axis.
+    let mut small = req;
+    small.camera.width = 33;
+    small.camera.height = 33;
+    for depth in [7.75, 31.] {
+        let h = depth / 2.;
+        let points = [
+            [-h, -h, -depth + h / 2.],
+            [h, -h, -depth - h / 2.],
+            [0., h, -depth],
+        ];
+        let scene = store(
+            triangles(&points, &[0, 1, 2])?,
+            green([0., 0., -depth], -3.)?,
+        )?;
+        let f = ok(gpu.render_hybrid_root(&scene.snapshot(), small))?;
+        let center = 16 * 33 + 16;
+        assert_eq!(f.owner[center], 1);
+        assert_eq!(f.depth_m[center], depth);
+        assert_eq!(f.pixels.depth[center], ndc(depth));
+    }
     // An exceptionally wide frustum needs multiple private depth bands.
     // A far fragment must survive in pixels without nearer coverage.
     req.camera.near_m = 2f64.powi(-100);
@@ -678,5 +700,77 @@ fn sloping_clip_boundaries_and_parallel_planes() -> Result<(), String> {
     assert_eq!(f.owner[center + 8], 1);
     assert_eq!(f.depth_m[center + 8], 32.5 / 8.);
     assert_eq!(f.owner[center], 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Metal or Vulkan"]
+fn grazing_diagonal_preserves_neighbors_and_face_order() -> Result<(), String> {
+    let mut gpu = ok(Headless::open())?;
+    let mut req = request();
+    req.camera = Camera {
+        width: 384,
+        height: 384,
+        far_m: 17.,
+        projection: Projection::Orthographic { height_m: 6. },
+        world_to_view: Mat4::from_linear_translation(energon_domain::Mat3::IDENTITY, [0., 0., -8.]),
+        ..req.camera
+    };
+    let (x, y, a) = (91.5 / 64., 95.5 / 64., 137. / 524288.);
+    let index = |j: i32| ((96 + j) * 384 + (283 + j)) as usize;
+    // Every vertex satisfies a * (d - 8) = 7 * (X + Y - x - y).
+    // The pixel centers below have barycentrics (1/4-j/64, 1/4+j/64, 1/2)
+    // for both triangles, so they are interior with d exactly 8.
+    for h in [1., 0.75] {
+        let slope = [(-1., -h), (1., -h), (0., h)]
+            .map(|(q, t)| [x + q / 2. + a * t / 2., y - q / 2. + a * t / 2., -7. * t]);
+        for d in [16., 8., 8f32.next_up(), 8f32.next_down()] {
+            let scene = store(triangles(&slope, &[0, 1, 2])?, green([x, y, 8. - d], -3.)?)?;
+            let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+            for j in -6..=6 {
+                let i = index(j);
+                assert_eq!(f.owner[i], if d < 8. { 2 } else { 1 }, "h={h} d={d} j={j}");
+                assert_eq!(f.depth_m[i], d.min(8.));
+                assert_eq!(f.pixels.depth[i], (d.min(8.) - 1.) / 16.);
+                if d >= 8. {
+                    assert_eq!(f.pixels.rgba[4 * i..4 * i + 4], [238, 238, 188, 255]);
+                } else {
+                    let r = f64::from(j) / (64. * (-3f64).exp());
+                    let alpha = 0.5 * (-r * r).exp();
+                    let length = (98. + f64::from(a).powi(2)).sqrt();
+                    for (c, n) in [7., 7., f64::from(a)].into_iter().enumerate() {
+                        let base = 0.5 * (1. + n / length);
+                        let rgb = srgb((1. - alpha) * base + if c == 1 { alpha } else { 0. });
+                        assert!(f.pixels.rgba[4 * i + c].abs_diff(rgb) <= 1);
+                    }
+                }
+            }
+        }
+        for d in [8f32.next_down(), 8., 8f32.next_up()] {
+            let flat = [(-0.5, -0.5), (0.5, -0.5), (0., 0.5)].map(|(u, v)| [x + u, y + v, 8. - d]);
+            for first in [false, true] {
+                let points = if first { [slope, flat] } else { [flat, slope] };
+                let mesh = triangles(points.as_flattened(), &[0, 1, 2, 3, 4, 5])?;
+                let scene = store(mesh, green([x, y, -8.], -3.)?)?;
+                let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+                let rgb = if d > 8. || (d == 8. && first) {
+                    [238, 238, 188]
+                } else {
+                    [188, 188, 255]
+                };
+                for j in 0..3 {
+                    let i = index(j);
+                    assert_eq!(f.owner[i], 1);
+                    assert_eq!(f.depth_m[i], d.min(8.));
+                    assert_eq!(f.pixels.depth[i], (d.min(8.) - 1.) / 16.);
+                    assert_eq!(
+                        f.pixels.rgba[4 * i..4 * i + 3],
+                        rgb,
+                        "h={h} d={d} first={first} j={j}"
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }

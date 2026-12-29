@@ -127,7 +127,8 @@ fn check_normals(normals: [[f32; 3]; 3]) -> bool {
 struct Rays {
     normals: energon_domain::Mat3,
     step: f64,
-    center: [f32; 2],
+    center: [f64; 2],
+    perspective: bool,
 }
 
 impl Rays {
@@ -142,26 +143,48 @@ impl Rays {
         Ok(Self {
             normals,
             step: 2. / (camera.height as f64 * projection.cols[1][1]),
-            center: [camera.width as f32 * 0.5, camera.height as f32 * 0.5],
+            center: [camera.width as f64 * 0.5, camera.height as f64 * 0.5],
+            perspective: matches!(camera.projection, crate::Projection::Perspective { .. }),
         })
     }
 
-    fn plane(&self, normal: [f64; 3], point: [f64; 3]) -> [f64; 4] {
+    fn plane(&self, normal: [f64; 3], point: [f64; 3]) -> ([f64; 4], [f32; 2]) {
         let n = self.normals.mul_vec3(normal);
-        let terms = [n[0] * self.step, -n[1] * self.step, n[2], -dot3(n, point)];
-        // Normalize the usual case to a unit constant denominator. A perspective
-        // ray can also hit a plane parallel to the optical axis (n.z == 0).
-        // Bound the complete numerator/denominator over the viewport
-        // before choosing a scale, even for a nearly edge-on triangle.
-        let bound = terms[0].abs() * f64::from(self.center[0])
-            + terms[1].abs() * f64::from(self.center[1])
-            + terms[2].abs().max(terms[3].abs());
-        let scale = if n[2].abs() * f64::from(f32::MAX) > bound {
+        // Move the origin to a sample near a vertex. Only the coordinate
+        // system moves: fragment offsets are exact integers on this grid.
+        let w = if self.perspective { -point[2] } else { 1. };
+        let origin = std::array::from_fn(|i| {
+            let c = self.center[i];
+            let axis = if i == 0 { point[0] } else { -point[1] };
+            let delta = if w > 0. { axis / (self.step * w) } else { 0. };
+            ((c + delta).floor().clamp(0., 2. * c - 1.) + 0.5) as f32
+        });
+        let x = (f64::from(origin[0]) - self.center[0]) * self.step;
+        let y = (self.center[1] - f64::from(origin[1])) * self.step;
+        // Translate before expanding the constant. For perspective the
+        // shift instead belongs to the coefficient multiplying d.
+        let (den, num) = if self.perspective {
+            (n[2] - (n[0] * x + n[1] * y), -dot3(n, point))
+        } else {
+            (n[2], dot3(n, sub([x, y, 0.], point)))
+        };
+        let terms = [n[0] * self.step, -n[1] * self.step, den, num];
+        // Preserve binary factors shared by the slopes and denominator.
+        // Leave room for both products anywhere in the viewport, including
+        // planes parallel to the optical axis.
+        let bound = terms[0].abs() * (2. * self.center[0])
+            + terms[1].abs() * (2. * self.center[1])
+            + den.abs().max(num.abs());
+        let magnitude = if n[2].abs() * f64::from(f32::MAX) > bound {
             n[2].abs()
         } else {
             bound
         };
-        terms.map(|v| v / scale)
+        let mut scale = f64::from_bits(magnitude.to_bits() & (0x7ff << 52));
+        if bound > scale * f64::from(f32::MAX) {
+            scale *= 2.;
+        }
+        (terms.map(|v| v / scale), origin)
     }
 }
 
@@ -211,7 +234,8 @@ fn corners(
                     p.map(f64::from),
                     mesh.source_transform().origin_shift(),
                 );
-                if i == 0 {
+                // Prefer a vertex in front of the eye for the local ray origin.
+                if i == 0 || point[2] < anchor[2] {
                     anchor = point;
                 }
                 point.map(|x| x as f32)
@@ -248,14 +272,14 @@ fn corners(
         if let Some(rays) = rays {
             // One instance per triangle. Preserve the residual of each
             // coefficient so an off-axis tie survives cancellation.
-            let plane = rays.plane(n, anchor);
+            let (plane, origin) = rays.plane(n, anchor);
             let high = plane.map(|v| v as f32);
             let low: [f32; 4] = std::array::from_fn(|i| (plane[i] - f64::from(high[i])) as f32);
             out.extend(positions.into_iter().flatten());
             out.extend(normals[0]);
             out.extend(high);
             out.extend(low);
-            out.extend(rays.center);
+            out.extend(origin);
             continue;
         }
         for ([x, y, z], [nx, ny, nz]) in positions.into_iter().zip(normals) {

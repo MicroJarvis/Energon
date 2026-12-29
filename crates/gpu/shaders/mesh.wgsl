@@ -120,12 +120,17 @@ struct OpaqueVertex {
     return OpaqueVertex(clip, normal, plane, center, residual, index / 3u);
 }
 
-// Split the arithmetic, never the final depth. Twelve significant bits
-// in each high part let their product fit a 24-bit significand. Keep the
-// low part separate across fast-math reassociation, as in G3 add_term.
+// Keep a separate low part across fast-math reassociation, as in G3
+// add_term. Only one low bit of each leading value is moved to the tail.
 fn split_add(x: f32, y: f32) -> vec2f {
-    let high = bitcast<f32>(bitcast<u32>(x + y) & 0xfffff000u);
-    let low = select((y - high) + x, (x - high) + y, abs(x) >= abs(y));
+    let high = bitcast<f32>(bitcast<u32>(x + y) & 0xfffffffeu);
+    let swapped = abs(x) < abs(y);
+    let big = select(x, y, swapped);
+    let small = select(y, x, swapped);
+    // Isolate the subtraction from the following cancellation without
+    // dropping any bit of the smaller operand.
+    let delta = abs(big - high);
+    let low = select(small + delta, small - delta, big < high);
     return vec2f(high, bitcast<f32>(bitcast<u32>(low) & 0xfffffffeu));
 }
 
@@ -135,25 +140,26 @@ fn split_add(x: f32, y: f32) -> vec2f {
     let xy = v.position.xy - v.center;
     let p = v.plane;
     let r = v.residual;
-    let prod = bitcast<vec2f>(bitcast<vec2u>(p.xy * xy) & vec2u(0xfffff000u));
+    let prod = bitcast<vec2f>(bitcast<vec2u>(p.xy * xy) & vec2u(0xfffffffeu));
     let err = fma(p.xy, xy, -prod) + r.xy * xy;
     let offset = split_add(prod.x, prod.y);
     let tail = offset.y + (err.x + err.y);
-    var d = 0.0;
+    var num = vec2f(p.w, r.w);
+    var den = vec2f(p.z, r.z);
     if camera.planes.w == 0.0 {
-        if p.z <= 0.0 { discard; }
         let sum = split_add(p.w, offset.x);
-        d = (sum.x + (sum.y + (r.w + tail))) / p.z;
+        num = vec2f(sum.x, sum.y + (r.w + tail));
     } else {
-        let den = split_add(p.z, -offset.x);
-        let low = den.y + (r.z - tail);
-        if den.x + low <= 0.0 { discard; }
-        let divisor = den.x + low;
-        // Correct the coarse quotient with the residual of the plane equation.
-        let q = bitcast<f32>(bitcast<u32>(p.w / divisor) & 0xfffff000u);
-        let rem = fma(-q, den.x, p.w) + (r.w - q * low);
-        d = q + rem / divisor;
+        let sum = split_add(p.z, -offset.x);
+        den = vec2f(sum.x, sum.y + (r.z - tail));
     }
+    let divisor = den.x + den.y;
+    if divisor <= 0.0 { discard; }
+    // Correct both projections with the residual of num - q * den.
+    // Keep the low numerator even when the leading terms cancel.
+    let q = bitcast<f32>(bitcast<u32>((num.x + num.y) / divisor) & 0xfffffffeu);
+    let rem = fma(-q, den.x, num.x) + (num.y - q * den.y);
+    let d = q + rem / divisor;
     // Positive normal f32 endpoints make this test reject nonfinite
     // values, negative distances and both out-of-range intervals.
     let bits = bitcast<u32>(d);
