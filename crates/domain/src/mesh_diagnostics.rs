@@ -174,19 +174,19 @@ fn scan(mesh: &Mesh, intersections: bool) -> Result<MeshDiagnostics, ContractErr
     })
 }
 
-struct HalfEdge {
-    from: u32,
-    to: u32,
+pub(crate) struct HalfEdge {
+    pub(crate) from: u32,
+    pub(crate) to: u32,
     // Dense scratch ID. Each triangle owns three consecutive corners.
-    corner: u32,
+    pub(crate) corner: u32,
 }
 
 impl HalfEdge {
-    fn key(&self) -> [u32; 2] {
+    pub(crate) fn key(&self) -> [u32; 2] {
         [self.from.min(self.to), self.from.max(self.to)]
     }
 
-    fn at(&self, vertex: u32) -> u32 {
+    pub(crate) fn at(&self, vertex: u32) -> u32 {
         if self.from == vertex {
             self.corner
         } else if self.corner % 3 == 2 {
@@ -197,14 +197,14 @@ impl HalfEdge {
     }
 }
 
-struct Sets(Vec<u32>);
+pub(crate) struct Sets(Vec<u32>);
 
 impl Sets {
-    fn new(len: usize) -> Self {
+    pub(crate) fn new(len: usize) -> Self {
         Self((0..len as u32).collect())
     }
 
-    fn root(&mut self, mut i: u32) -> u32 {
+    pub(crate) fn root(&mut self, mut i: u32) -> u32 {
         while self.0[i as usize] != i {
             let parent = self.0[i as usize];
             self.0[i as usize] = self.0[parent as usize];
@@ -213,7 +213,7 @@ impl Sets {
         i
     }
 
-    fn join(&mut self, a: u32, b: u32) {
+    pub(crate) fn join(&mut self, a: u32, b: u32) {
         let a = self.root(a);
         let b = self.root(b);
         self.0[a.max(b) as usize] = a.min(b);

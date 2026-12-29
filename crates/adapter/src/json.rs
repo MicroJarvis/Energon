@@ -75,6 +75,13 @@ pub(crate) fn finite(s: &str) -> Result<f64> {
     Ok(n)
 }
 
+#[derive(Clone, Copy)]
+enum Numbers {
+    Strict,
+    Envelope,
+    Plan,
+}
+
 pub(crate) struct Reader<'a>(pub &'a str);
 
 impl<'a> Reader<'a> {
@@ -189,6 +196,19 @@ impl<'a> Reader<'a> {
     }
 
     pub fn value(&mut self, depth: usize) -> Result<Value> {
+        self.read_value(depth, Numbers::Strict)
+    }
+
+    // Keep syntactically valid JSON numbers inside p as decimal tokens.
+    // The plan compiler checks their range at the owning step, just as for
+    // Pipe. RPC IDs, output settings and non-plan values remain strict.
+    pub fn envelope(&mut self) -> Result<Value> {
+        let value = self.read_value(0, Numbers::Envelope)?;
+        self.end()?;
+        Ok(value)
+    }
+
+    fn read_value(&mut self, depth: usize, numbers: Numbers) -> Result<Value> {
         if depth >= 32 {
             return Err(BadArgs);
         }
@@ -197,7 +217,14 @@ impl<'a> Reader<'a> {
             Some(b'{') => {
                 let mut obj = Object::new();
                 self.object(|r, k| {
-                    obj.insert(k, r.value(depth + 1)?);
+                    let check =
+                        if matches!(numbers, Numbers::Envelope) && k == "p" && r.0.starts_with('[')
+                        {
+                            Numbers::Plan
+                        } else {
+                            numbers
+                        };
+                    obj.insert(k, r.read_value(depth + 1, check)?);
                     Ok(())
                 })?;
                 Ok(Value::Object(obj))
@@ -205,13 +232,19 @@ impl<'a> Reader<'a> {
             Some(b'[') => {
                 let mut items = vec![];
                 self.array(|r, _| {
-                    items.push(r.value(depth + 1)?);
+                    items.push(r.read_value(depth + 1, numbers)?);
                     Ok(())
                 })?;
                 Ok(Value::Array(items))
             }
             Some(b'"') => self.string().map(Value::String),
-            Some(b'-' | b'0'..=b'9') => Ok(Value::Number(self.number()?.to_owned())),
+            Some(b'-' | b'0'..=b'9') => {
+                let token = match numbers {
+                    Numbers::Plan => self.number_token()?,
+                    _ => self.number()?,
+                };
+                Ok(Value::Number(token.to_owned()))
+            }
             _ if self.eat("true") => Ok(Value::Bool(true)),
             _ if self.eat("false") => Ok(Value::Bool(false)),
             _ if self.eat("null") => Ok(Value::Null),
@@ -226,6 +259,12 @@ impl<'a> Reader<'a> {
     }
 
     pub fn number(&mut self) -> Result<&'a str> {
+        let token = self.number_token()?;
+        finite(token)?;
+        Ok(token)
+    }
+
+    fn number_token(&mut self) -> Result<&'a str> {
         let start = self.0;
         self.eat("-");
         if !self.eat("0") {
@@ -240,9 +279,7 @@ impl<'a> Reader<'a> {
             }
             self.digits()?;
         }
-        let token = &start[..start.len() - self.0.len()];
-        finite(token)?;
-        Ok(token)
+        Ok(&start[..start.len() - self.0.len()])
     }
 
     fn hex(&mut self) -> Result<u32> {

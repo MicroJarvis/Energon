@@ -228,6 +228,25 @@ g1@7 | use("s1") | assert("fraction","<=",0.05) | delete()
 | 度量和回读 | measure、assert、when、roundtrip(format,profile)。roundtrip 在隔离区编解码后比对工作快照，无公开文件。外部写文件仅允许 output。 |
 | 可选受限解码 | spec --topic select --gbnf 或 inspect 的 q.format=gbnf 由注册表生成当前子集语法，限制命令、常量和参数形状。未支持的客户端用普通 JSON。版本、单位、成员关系仍由执行器验证。 |
 
+### 统一权重场（M2-N1）
+
+`inspect({"topic":"weight.field"})` 列出参数。以下两种 eval 等价，使用同一对象版本、同一键只执行一次。只读步骤保留当前选区，控制点和锚点由参数显式指定。单独查询返回 `unchanged`，不改场景、历史或选区。可用 `inspect({"topic":"receipt","id":"handle"})` 重读回执。
+
+```json
+{"key":"handle","p":"m1@1|weight.field(\"geodesic\",\"40mm\",[0],[3],[0,1,3])"}
+{"key":"handle","p":[{"op":"on","args":["m1",1]},{"op":"weight.field","args":["geodesic","40mm",[0],[3],[0,1,3]]}]}
+```
+
+`weight.field(mode,radius,controls,fixed,probes)` 接受正的有限米数或带单位长度。后三项为当前步骤工作副本上活跃的零基物理顶点或高斯行号数组，固定集和探针允许空数组。每步校验所有活跃行，按请求顺序最多返回 256 个探针。批内即使切换对象再返回，也读取该对象已写入的坐标、拓扑和活跃掩码。输入版本由 on 或 load 锁定，查询不会建立可跨批复用的场句柄。
+
+成功回执的 `measurements[]` 含 `step` 和 `weight_field`。其中 `src` 与 `scene_rev` 为批入口对象和场景版本，`mode`、`radius_m` 描述请求，`validated=true` 表示完成全域计算。`control`、`transition`、`fixed` 分别统计权重为 1、介于 0 与 1、为 0 的行，`unreachable` 为固定区中图不可达行数。`samples[]` 含 `row`、`distance_m`、`distance_gradient`、`w` 和 `gradient`（每米）。不可达的距离与距离梯度为 null，权重和权重梯度精确为零。控制点的距离梯度按零向量约定返回。
+
+- `euclidean` 支持 Mesh 与已知世界坐标的 3DGS。对每个控制点取请求半径与最近固定点距离的较小值为支撑半径。设 `K(t)=(1-t)^4(1+4t)`（t ≥ 1 时为零），t 为距离除以支撑半径。按几何序去重，累加 `S=Σ K/(1-K)`，取 `w=S/(1+S)`，在控制点直接返回 1。对完整表达式求导，重叠支撑内仍平滑。距离单独报告最近控制点距离，等距时取坐标字典序首项。该模式只依据位置，窄隙、重合壳与接缝隔离请用测地模式。
+- `geodesic` 在活跃三角形边图按米制边长做多源 Dijkstra。显式缝、修复缝、材质、UV、角法线及 OBJ 索引不连续边锁住两端，非流形边及多扇区顶点也锁住。固定锚点可到达但不继续传播控制距离。设 d 为控制距离，f 为从固定集出发的图距离。取 `w=K(d/radius) K(d/(d+f))`，无可达固定点时省略第二项。图距离是沿边近似。以固定路径前缀加末段欧氏长度作局部空间延拓，按乘积和商求解析梯度。最短路平局按前驱坐标、前缀长度选定分支，梯度属于该分支。C² 衰减核两端权重导数均为零，离散路径切换处不承诺全局可微。
+- Rust 的 `weight_field::WeightField` 借用输入，`at` 核验对象代际，`mesh` 与 `gaussians` 可读事务草稿。`sample` 读取行，`evaluate` 在当前资产扣除原点偏移的米制坐标求值，`center` 对齐高斯中心和场的原点。测地延拓必须由调用方提供当前代理顶点，禁止按空间邻近猜测连接。独立高斯没有边图，协议仅支持欧氏查询。三角面绑定和实际变形分别留给 P4 与后续求解器。
+
+控制集空报 `empty_selection`，控制与固定重叠、欧氏锚点同坐标、控制落在锁定缝点报 `constraint_conflict` 并给出 `row`。非正或不可用半径报 `invalid_radius`，非法数字、行号或模式报 `bad_args`，非有限坐标报 `non_finite`，退化图面报 `invalid_surface`。其他错误包括 `resource_limit`、`unit_unknown`、`missing_binding`、`stale_rev`、`cold_io` 与 `cold_corrupt`。任一步失败丢弃整批草稿，不发布中间测量。
+
 ### 网格修复与定向（M1-R1 / R2）
 
 CLI 与 MCP 共用 `eval` 计划。整网格清理 `mesh.repair()` 去退化面和重复面、焊接、分拆非流形扇区，拒绝显式选区。输入绕序冲突时可先执行独立步骤 `mesh.orient()`。它只改变有把握的面绕序，保留设计开口。以下两条 eval 写法等价，实际调用任选其一，键和对象版本由调用方提供。

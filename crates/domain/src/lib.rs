@@ -18,6 +18,7 @@ pub mod ply;
 pub mod selection;
 pub mod soft_clip;
 pub mod spz;
+pub mod weight_field;
 
 pub use energon_core::StorageError;
 use energon_core::{ActiveRows, Column, ObjectTable};

@@ -14,6 +14,7 @@ mod mesh_simplify;
 mod obj_bundle;
 mod soft_clip;
 mod spz;
+mod weight_field;
 
 use json::{Reader, Value};
 use std::{
