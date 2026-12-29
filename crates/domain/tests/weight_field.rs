@@ -508,3 +508,72 @@ fn single_ball_derivative_stays_finite_at_tiny_radii() {
         assert_eq!(s.gradient, [expected, 0., 0.]);
     }
 }
+
+#[test]
+fn both_metrics_are_invariant_under_128_grid_permutations() {
+    let points: [[f32; 3]; 16] = from_fn(|i| [(i % 4) as f32, (i / 4) as f32, 0.]);
+    let mut faces = Vec::new();
+    for i in (0..12).filter(|i| i % 4 != 3) {
+        faces.extend([[i, i + 1, i + 4], [i + 1, i + 5, i + 4]]);
+    }
+    let mut seed = 73u32;
+    let mut random = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed as usize
+    };
+    for mode in [Geodesic, Euclidean] {
+        let mut reference = None;
+        for round in 0..=128 {
+            let mut ids: [u32; 16] = from_fn(|i| i as u32);
+            let mut triangles = faces.clone();
+            if round > 0 {
+                for i in 1..ids.len() {
+                    ids.swap(i, random() % (i + 1));
+                }
+                for i in 0..triangles.len() {
+                    triangles[i].rotate_left(random() % 3);
+                    if round % 2 == 1 {
+                        triangles[i].reverse();
+                    }
+                    triangles.swap(i, random() % (i + 1));
+                }
+            }
+            let mut vertices = points;
+            for (i, &id) in ids.iter().enumerate() {
+                vertices[id as usize] =
+                    points[i].map(|x| if x == 0. && random() & 1 == 1 { -0. } else { x });
+            }
+            for tri in &mut triangles {
+                *tri = tri.map(|i| ids[i as usize]);
+            }
+            let m = mesh(&vertices, &triangles);
+            let mut controls = [ids[0], ids[3]];
+            let mut fixed = [ids[12], ids[15]];
+            if round % 2 == 1 {
+                controls.reverse();
+                fixed.reverse();
+            }
+            let field = WeightField::mesh(
+                &m,
+                Constraints {
+                    controls: &controls,
+                    fixed: &fixed,
+                    ..spec(mode)
+                },
+            )
+            .unwrap();
+            let rows = ids.map(|v| {
+                let s = field.sample(v).unwrap();
+                let d = s.distance.unwrap();
+                (
+                    s.weight.to_bits(),
+                    s.gradient.map(f64::to_bits),
+                    d.metres.to_bits(),
+                    d.gradient.map(f64::to_bits),
+                )
+            });
+            assert_eq!(rows, *reference.get_or_insert(rows));
+        }
+        eprintln!("N1 {mode:?} 128 permutations x 16 rows bitwise equal");
+    }
+}

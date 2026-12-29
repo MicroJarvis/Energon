@@ -285,3 +285,113 @@ fn geodesic_short_edges_keep_direct_gradients_after_reimport_and_relabel() {
         receipts
     });
 }
+
+// Resolve all row references again after reversing vertices, swapping
+// sources, reversing face order and rotating corners.
+fn remapped_probe(
+    c: &mut Client,
+    vertices: &[[f64; 3]],
+    faces: &[[usize; 3]],
+    controls: &[usize],
+    fixed: &[usize],
+    row: usize,
+    reverse: bool,
+) -> [f64; 4] {
+    use std::fmt::Write as _;
+    let id = |i: usize| if reverse { vertices.len() - 1 - i } else { i };
+    let mut obj = String::new();
+    for i in 0..vertices.len() {
+        let [x, y, z] = vertices[id(i)];
+        writeln!(obj, "v {x} {y} {z}").unwrap();
+    }
+    for i in 0..faces.len() {
+        let mut face = faces[if reverse { faces.len() - 1 - i } else { i }];
+        if reverse {
+            face.rotate_left(1);
+        }
+        let [a, b, d] = face.map(|v| id(v) + 1);
+        writeln!(obj, "f {a} {b} {d}").unwrap();
+    }
+    fs::write(c.dir.join("probe.obj"), obj).unwrap();
+    let map = |rows: &[usize]| {
+        let mut indices = rows.iter().copied().map(id).collect::<Vec<_>>();
+        if reverse {
+            indices.reverse();
+        }
+        format!("{indices:?}").replace(' ', "")
+    };
+    let report = c.eval(
+        "probe",
+        &[
+            ("load", r#""probe.obj","mesh""#.into()),
+            (
+                "weight.field",
+                format!(
+                    r#""geodesic",2,{},{},[{}]"#,
+                    map(controls),
+                    map(fixed),
+                    id(row)
+                ),
+            ),
+        ],
+        "",
+    );
+    let field = read(report, 0);
+    assert_eq!(field["validated"], Value::Bool(true));
+    let s = field["samples"].array().unwrap()[0].object().unwrap();
+    let number = |v: &Value| v.number().unwrap().parse::<f64>().unwrap();
+    [
+        number(&s["distance_m"]),
+        number(&s["distance_gradient"].array().unwrap()[0]),
+        number(&s["w"]),
+        number(&s["gradient"].array().unwrap()[0]),
+    ]
+}
+
+#[test]
+fn geodesic_competing_prefixes_and_long_short_edge_chains() {
+    compare_routes(|bin, pipe| {
+        let mut receipts = Vec::new();
+        let mut probe = |vertices: &[[f64; 3]],
+                         faces: &[[usize; 3]],
+                         controls: &[usize],
+                         fixed: &[usize],
+                         row| {
+            let [first, second] = [false, true].map(|reverse| {
+                let mut c = Client::new(bin, pipe);
+                let sample = remapped_probe(&mut c, vertices, faces, controls, fixed, row, reverse);
+                receipts.extend(c.finish());
+                sample
+            });
+            assert_eq!(first, second);
+            first
+        };
+        let g = 2f64.powi(-54);
+        let points = [
+            [1., 2f64.powi(-30), 0.],
+            [-g, 0., 0.],
+            [-2.5 * g, 0., 0.],
+            [-3.5 * g, 0., 0.],
+            [-1., 0., 5. * 2f64.powi(-27)],
+            [0., 0., 1.],
+        ];
+        let faces = [[0, 1, 2], [2, 1, 4], [2, 4, 3], [3, 4, 5]];
+        let [d, dx, w, wx] = probe(&points[..5], &faces[..3], &[0, 4], &[], 3);
+        assert_eq!((d, dx), (1f64.next_up(), -1.));
+        assert!((w - 0.1875).abs() < 1e-15 && (wx - 0.625).abs() < 1e-15);
+        let [d, dx, w, wx] = probe(&points, &faces, &[5], &[0, 4], 3);
+        assert_eq!((d, dx), (1., -3.5 * g));
+        assert!((w - 0.03515625).abs() < 1e-15 && (wx + 0.05859375).abs() < 1e-15);
+
+        for k in [53, 54, 60, 100, 149] {
+            let mut fan = vec![[1., 0., 0.]];
+            fan.extend((0..10).map(|i| [-(i as f64) * 2f64.powi(-k), 0., 0.]));
+            fan.push([0., 1., 0.]);
+            let triangles = (0..10).map(|i| [i, 11, i + 1]).collect::<Vec<_>>();
+            let [d, dx, w, wx] = probe(&fan, &triangles, &[0], &[11], 10);
+            assert_eq!((d, dx), (1. + 9. * 2f64.powi(-k), -1.));
+            assert!((w - 0.03515625).abs() < 1e-15 && (wx - 0.17578125).abs() < 2e-15);
+        }
+        receipts
+    });
+}

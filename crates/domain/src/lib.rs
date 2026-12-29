@@ -2,6 +2,7 @@
 //! on the CPU; renderers borrow a SceneSnapshot at the requested revision and upload
 //! Column::chunks together with the domain's active mask.
 
+mod expansion;
 pub mod gaussian;
 pub mod gaussian_diagnostics;
 pub mod gaussian_floater_cleanup;
