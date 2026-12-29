@@ -1,6 +1,7 @@
 //! Run the same dialogue through both front ends. No stdin batching.
 //! Read the actual selection before constructing the next request.
 mod arap;
+mod deform_rbf;
 mod glb;
 #[allow(dead_code)]
 #[path = "../../src/json.rs"]

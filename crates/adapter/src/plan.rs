@@ -106,6 +106,7 @@ pub enum Argument {
     },
     Selection(String),
     Rows(Vec<u32>),
+    RbfControls(Vec<(u32, [f64; 3])>),
     WeightMode(energon_domain::weight_field::Mode),
     Scope(Scope),
     Metres(f64),
@@ -326,6 +327,26 @@ fn parameter(p: Parameter, v: &Value, prior: &[Argument]) -> Check<Argument> {
             _ => return Err(BadArgs),
         }),
         Rows => rows(v.array()?)?,
+        PositionsOnly if v.text()? == "positions" => A::Text("positions".into()),
+        PositionsOnly => return Err(BadArgs),
+        RbfControls => {
+            let values = v.array()?;
+            if values.len() > energon_domain::rbf::MAX_CONTROLS {
+                return Err(ResourceLimit);
+            }
+            let mut controls = Vec::with_capacity(values.len());
+            for value in values {
+                let [row, x, y, z] = value.array()? else {
+                    return Err(BadArgs);
+                };
+                let row = row.number()?.parse::<u32>().map_err(|_| BadArgs)?;
+                let delta =
+                    [metres(x)?, metres(y)?, metres(z)?].map(|v| if v == 0. { 0. } else { v });
+                controls.push((row, delta));
+            }
+            controls.sort_unstable_by_key(|(row, delta)| (*row, delta.map(f64::to_bits)));
+            A::RbfControls(controls)
+        }
         ObjectId => {
             id(v.text()?, "mg")?;
             A::Object(v.text()?.into())
@@ -603,7 +624,8 @@ impl<'a> Builder<'a> {
                 Parameter::Displacements
                 | Parameter::Point
                 | Parameter::Predicate
-                | Parameter::Rows => r.value(0)?,
+                | Parameter::Rows
+                | Parameter::RbfControls => r.value(0)?,
                 _ if r.0.starts_with(['[', '{']) => return Err(BadArgs),
                 _ => r.value(0)?,
             });

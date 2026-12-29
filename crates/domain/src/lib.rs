@@ -17,6 +17,7 @@ pub mod obj;
 #[cfg(unix)]
 pub mod output;
 pub mod ply;
+pub mod rbf;
 pub mod selection;
 pub mod soft_clip;
 pub mod spz;

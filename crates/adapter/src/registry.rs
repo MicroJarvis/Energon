@@ -8,7 +8,7 @@ pub const TOOLS: [&str; 4] = ["inspect", "eval", "tx", "output"];
 pub const MESH_HEALTH: &str = "mesh.health";
 pub const MESH_WALL: &str = "mesh.wall";
 pub const MESH_DISTANCE: &str = "mesh.distance";
-pub const CAPABILITIES: [&str; 17] = [
+pub const CAPABILITIES: [&str; 18] = [
     "eval.output",
     "gs.floaters",
     "gs.crop_world_box",
@@ -26,6 +26,7 @@ pub const CAPABILITIES: [&str; 17] = [
     "mesh.fill_holes",
     "weight.field",
     "mesh.arap",
+    "deform.rbf",
 ];
 
 /// Read-only inspection topics do not add operations to the edit grammar.
@@ -94,6 +95,8 @@ pub enum Parameter {
     LoadProfile,
     RowBoundary,
     Displacements,
+    PositionsOnly,
+    RbfControls,
     WeightMode,
     Rows,
     Domain,
@@ -193,6 +196,7 @@ commands! {
     Tint, "tint", Object, Gaussian, "gs", true, [Distance, Distance, NonnegativeGain, NonnegativeGain];
     Arap, "mesh.arap", Object, Mesh, "mesh.arap", true, [WeightMode, Distance, Rows, Rows, Displacements, RowBoundary];
     WeightField, "weight.field", Object, Mixed, "weight.field", true, [WeightMode, Distance, Rows, Rows, Rows];
+    DeformRbf, "deform.rbf", Object, Mixed, "deform.rbf", true, [PositionsOnly, WeightMode, Distance, RbfControls, Rows, Rows];
     Measure, "measure", Object, Mesh, "metrics", true, [Metric];
     Assert, "assert", Object, Mixed, "metrics", true, [Metric, Comparator, MetricLimit];
     When, "when", Object, Mixed, "metrics", true, [Metric, Comparator, MetricLimit, Body];
