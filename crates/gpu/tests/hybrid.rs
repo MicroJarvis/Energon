@@ -774,3 +774,118 @@ fn grazing_diagonal_preserves_neighbors_and_face_order() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires hardware Metal or Vulkan"]
+fn expanded_planes_keep_the_same_interior_depth() -> Result<(), String> {
+    let mut gpu = ok(Headless::open())?;
+    let mut req = request();
+    req.camera = Camera {
+        width: 384,
+        height: 384,
+        far_m: 17.,
+        projection: Projection::Orthographic { height_m: 6. },
+        world_to_view: Mat4::from_linear_translation(energon_domain::Mat3::IDENTITY, [0., 0., -8.]),
+        ..req.camera
+    };
+    // Both families satisfy K*(x+y)+z=0 regardless of the extension.
+    // Every tested pixel center lies strictly inside the face on x=-y.
+    for (extent, k) in [
+        (4., 1.),
+        (37_795_713_024., 1.),
+        (9_448_928_256., 1.),
+        (4., 7_651_618.),
+        (3521. + 229. / 4096., 7_651_618.),
+        (3095. + 957. / 1024., 7_757_448.5),
+    ] {
+        let h = 1. / 4096.;
+        let mut points = if k == 1. {
+            [[-1., -1., 2.], [extent, 0., -extent], [-1., 1., 0.]]
+        } else {
+            [
+                [-0.5, 0.5 - h, k * h],
+                [extent, -extent + 2. * h, -2. * k * h],
+                [-0.5, 0.5 + h, -k * h],
+            ]
+        };
+        let k = f64::from(k);
+        let len = (2. * k * k + 1.).sqrt();
+        for _ in 0..3 {
+            for g in [16., 8., 8f32.next_up(), 8f32.next_down()] {
+                let scene = store(
+                    triangles(&points, &[0, 1, 2])?,
+                    green([1. / 128., -1. / 128., 8. - g], -3.)?,
+                )?;
+                let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+                for j in -6..=6 {
+                    let i = (192 + j) as usize * 385;
+                    let d = g.min(8.);
+                    assert_eq!(
+                        f.owner[i],
+                        if g < 8. { 2 } else { 1 },
+                        "extent={extent} g={g} j={j}"
+                    );
+                    assert_eq!(f.depth_m[i], d);
+                    assert_eq!(f.pixels.depth[i], (d - 1.) / 16.);
+                    let r = f64::from(j) / (64. * (-3f64).exp());
+                    let alpha = if g < 8. { 0.5 * (-r * r).exp() } else { 0. };
+                    for (c, n) in [k, k, 1.].into_iter().enumerate() {
+                        let mesh = 0.5 * (1. + n / len);
+                        let want = srgb((1. - alpha) * mesh + if c == 1 { alpha } else { 0. });
+                        assert!(f.pixels.rgba[i * 4 + c].abs_diff(want) <= 1);
+                    }
+                }
+            }
+            points.rotate_left(1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Metal or Vulkan"]
+fn perspective_large_depth_ratio_preserves_face_order_at_both_scales() -> Result<(), String> {
+    let mut gpu = ok(Headless::open())?;
+    let mut req = request();
+    req.camera.projection = Projection::Perspective {
+        fov_y_radians: std::f64::consts::FRAC_PI_2,
+    };
+    let i = 32 * 65 + 32;
+    for power in [54, 55, 56] {
+        let w = 2f32.powi(power);
+        for s in [1., 1. / w] {
+            req.camera.near_m = f64::from(s);
+            req.camera.far_m = f64::from(2. * w * s);
+            // The center hit 8*S*W/(W+4) rounds to exactly 8*S.
+            let mut slope =
+                [[-2., -2., -4.], [w / 2., 0., -w], [-2., 2., -4.]].map(|p| p.map(|x| x * s));
+            let flat = [[-2., -2., -6.], [2., -2., -6.], [0., 2., -6.]].map(|p| p.map(|x| x * s));
+            let points = [slope, flat];
+            for indices in [[0, 1, 2, 3, 4, 5], [3, 4, 5, 0, 1, 2]] {
+                let mesh = triangles(points.as_flattened(), &indices)?;
+                let scene = store(mesh, green([0., 0., -6. * s], (s / 4.).ln())?)?;
+                let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+                assert_eq!((f.owner[i], f.depth_m[i]), (1, 6. * s));
+                assert_eq!(f.pixels.rgba[4 * i..4 * i + 3], [188, 188, 255]);
+            }
+            for _ in 0..3 {
+                for g in [6., 8f32.next_down(), 8., 8f32.next_up(), 16.] {
+                    let mesh = triangles(&slope, &[0, 1, 2])?;
+                    let scene = store(mesh, green([0., 0., -g * s], (s / 4.).ln())?)?;
+                    let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+                    let (owner, rgb) = if g < 8. {
+                        (2, [183, 225, 162])
+                    } else {
+                        (1, [249, 188, 221])
+                    };
+                    assert_eq!(f.owner[i], owner, "power={power} s={s} g={g}");
+                    assert_eq!(f.depth_m[i], g.min(8.) * s);
+                    assert_eq!(f.pixels.depth[i], 1. - 1. / g.min(8.));
+                    assert_eq!(f.pixels.rgba[4 * i..4 * i + 3], rgb);
+                }
+                slope.rotate_left(1);
+            }
+        }
+    }
+    Ok(())
+}

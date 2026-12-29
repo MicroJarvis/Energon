@@ -9,6 +9,9 @@ use energon_domain::{Gaussians, Mesh, Object, Scene, SceneSnapshot};
 use std::{str::FromStr, sync::OnceLock};
 use wgpu::*;
 
+mod plane;
+use plane::{Expansion, Rays, area_vector};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeshMode {
     Shaded,
@@ -55,45 +58,6 @@ fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| a[i] - b[i])
 }
 
-// Expand (B-A) x (C-A) before subtracting. Each product of two finite
-// f32 coordinates is exact in f64 (at most 48 significant bits). Grow a
-// nonoverlapping expansion with TwoSum so even total cancellation of the
-// leading terms preserves the exact zero test. No area cutoff is needed.
-fn area_vector(points: [[f32; 3]; 3]) -> [f64; 3] {
-    let [a, b, c] = points.map(|p| p.map(f64::from));
-    std::array::from_fn(|axis| {
-        let i = (axis + 1) % 3;
-        let j = (axis + 2) % 3;
-        let terms = [
-            a[i] * b[j],
-            -a[j] * b[i],
-            b[i] * c[j],
-            -b[j] * c[i],
-            c[i] * a[j],
-            -c[j] * a[i],
-        ];
-        let mut parts = [0.; 6];
-        let mut len = 0;
-        for mut high in terms {
-            let mut next = 0;
-            for k in 0..len {
-                let x = parts[k];
-                let sum = high + x;
-                let large = sum - x;
-                let low = (high - large) + (x - (sum - large));
-                if low != 0. {
-                    parts[next] = low;
-                    next += 1;
-                }
-                high = sum;
-            }
-            parts[next] = high;
-            len = next + 1;
-        }
-        parts[..len].iter().sum()
-    })
-}
-
 // A zero inside the normal triangle makes normalization undefined. Test for
 // an open hemisphere on the unit sphere, retaining the original magnitudes
 // for PV7 interpolation. The nearest point lies on an edge or in the plane.
@@ -119,73 +83,6 @@ fn check_normals(normals: [[f32; 3]; 3]) -> bool {
     }
     let plane = cross3(sub(b, a), sub(c, a));
     separated(plane) || separated(plane.map(|x| -x))
-}
-
-// In view coordinates the undistorted plane is n·(x,y,-d) = -k.
-// One pixel at w=1 spans s metres. Hence d*n.z = k + w*s*(n.x*u - n.y*v)
-// for a sample (u,v) relative to the viewport centre, w = 1 or d.
-struct Rays {
-    normals: energon_domain::Mat3,
-    step: f64,
-    center: [f64; 2],
-    perspective: bool,
-}
-
-impl Rays {
-    fn new(camera: Camera) -> Result<Self, Failure> {
-        let projection = camera.view_to_clip()?;
-        let normals = camera
-            .world_to_view
-            .linear()
-            .try_inverse()
-            .map_err(|_| Failure::InvalidCamera("singular view"))?
-            .transpose();
-        Ok(Self {
-            normals,
-            step: 2. / (camera.height as f64 * projection.cols[1][1]),
-            center: [camera.width as f64 * 0.5, camera.height as f64 * 0.5],
-            perspective: matches!(camera.projection, crate::Projection::Perspective { .. }),
-        })
-    }
-
-    fn plane(&self, normal: [f64; 3], point: [f64; 3]) -> ([f64; 4], [f32; 2]) {
-        let n = self.normals.mul_vec3(normal);
-        // Move the origin to a sample near a vertex. Only the coordinate
-        // system moves: fragment offsets are exact integers on this grid.
-        let w = if self.perspective { -point[2] } else { 1. };
-        let origin = std::array::from_fn(|i| {
-            let c = self.center[i];
-            let axis = if i == 0 { point[0] } else { -point[1] };
-            let delta = if w > 0. { axis / (self.step * w) } else { 0. };
-            ((c + delta).floor().clamp(0., 2. * c - 1.) + 0.5) as f32
-        });
-        let x = (f64::from(origin[0]) - self.center[0]) * self.step;
-        let y = (self.center[1] - f64::from(origin[1])) * self.step;
-        // Translate before expanding the constant. For perspective the
-        // shift instead belongs to the coefficient multiplying d.
-        let (den, num) = if self.perspective {
-            (n[2] - (n[0] * x + n[1] * y), -dot3(n, point))
-        } else {
-            (n[2], dot3(n, sub([x, y, 0.], point)))
-        };
-        let terms = [n[0] * self.step, -n[1] * self.step, den, num];
-        // Preserve binary factors shared by the slopes and denominator.
-        // Leave room for both products anywhere in the viewport, including
-        // planes parallel to the optical axis.
-        let bound = terms[0].abs() * (2. * self.center[0])
-            + terms[1].abs() * (2. * self.center[1])
-            + den.abs().max(num.abs());
-        let magnitude = if n[2].abs() * f64::from(f32::MAX) > bound {
-            n[2].abs()
-        } else {
-            bound
-        };
-        let mut scale = f64::from_bits(magnitude.to_bits() & (0x7ff << 52));
-        if bound > scale * f64::from(f32::MAX) {
-            scale *= 2.;
-        }
-        (terms.map(|v| v / scale), origin)
-    }
 }
 
 fn corners(
@@ -219,7 +116,7 @@ fn corners(
         let mut points = [[0.; 3]; 3];
         let mut normals = [[0.; 3]; 3];
         let mut positions = [[0.; 3]; 3];
-        let mut anchor = [0.; 3];
+        let mut view_points = [[0.; 3]; 3];
         for (i, id) in ids.into_iter().enumerate() {
             let p = mesh.position(id)?;
             if !p.iter().all(|x| x.is_finite()) {
@@ -234,10 +131,7 @@ fn corners(
                     p.map(f64::from),
                     mesh.source_transform().origin_shift(),
                 );
-                // Prefer a vertex in front of the eye for the local ray origin.
-                if i == 0 || point[2] < anchor[2] {
-                    anchor = point;
-                }
+                view_points[i] = point;
                 point.map(|x| x as f32)
             });
             let bound = |[x, y, z, t]: [f32; 4]| {
@@ -257,7 +151,8 @@ fn corners(
                     .ok_or_else(|| invalid("shaded requires vertex normals"))?;
             }
         }
-        let n = area_vector(points);
+        let area = area_vector(points);
+        let n = area.each_ref().map(Expansion::value);
         let length = norm3(n);
         if length == 0. {
             return Err(invalid("degenerate triangle"));
@@ -272,14 +167,14 @@ fn corners(
         if let Some(rays) = rays {
             // One instance per triangle. Preserve the residual of each
             // coefficient so an off-axis tie survives cancellation.
-            let (plane, origin) = rays.plane(n, anchor);
-            let high = plane.map(|v| v as f32);
-            let low: [f32; 4] = std::array::from_fn(|i| (plane[i] - f64::from(high[i])) as f32);
+            let plane = rays
+                .plane(&area, points, view_points)
+                .ok_or_else(|| invalid("plane coefficients exceed representable range"))?;
             out.extend(positions.into_iter().flatten());
             out.extend(normals[0]);
-            out.extend(high);
-            out.extend(low);
-            out.extend(origin);
+            out.extend(plane.high);
+            out.extend(plane.low);
+            out.extend(plane.origin);
             continue;
         }
         for ([x, y, z], [nx, ny, nz]) in positions.into_iter().zip(normals) {
@@ -472,7 +367,10 @@ impl Headless {
             request.mode,
             &parameters,
             camera_relative.then_some(&camera.world_to_view),
-            hybrid.then(|| Rays::new(camera)).transpose()?.as_ref(),
+            hybrid
+                .then(|| Rays::new(camera, mesh.source_transform().origin_shift()))
+                .transpose()?
+                .as_ref(),
             request.upload_budget,
             self.device.limits().max_buffer_size,
         )?;
@@ -598,9 +496,15 @@ mod tests {
             let mut expected = [0., 0., z];
             for _ in 0..3 {
                 for _ in 0..3 {
-                    assert_eq!(area_vector(points), expected);
+                    assert_eq!(
+                        area_vector(points).each_ref().map(Expansion::value),
+                        expected
+                    );
                     let [a, b, c] = points;
-                    assert_eq!(area_vector([b, a, c]), expected.map(|v| -v));
+                    assert_eq!(
+                        area_vector([b, a, c]).each_ref().map(Expansion::value),
+                        expected.map(|v| -v)
+                    );
                     points.rotate_left(1);
                 }
                 for p in &mut points {
