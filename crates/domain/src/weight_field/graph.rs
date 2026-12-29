@@ -224,10 +224,8 @@ impl Graph {
         };
         let d = radius.distance;
         let radial = radius.kernel(self.radius, None);
-        let slope = radial.slope / Scaled::new(self.radius);
-        let g = d.gradient.map(|a| Scaled::new(a) * slope);
         let Some(fixed) = self.distance(&self.fixed, x, v)? else {
-            return Sample::checked(Some(d), radial.value.rounded(), g.map(Scaled::rounded));
+            return radius.sample(radial, self.radius, None);
         };
         let f = fixed.distance;
         let m = d.metres.max(f.metres);
@@ -241,6 +239,19 @@ impl Graph {
         let t = radius.magnitude() / scale;
         let c = fixed.magnitude() / scale;
         let front = Kernel::new(t, c);
+        let value = (radial.value * front.value).rounded();
+        // A mixed direction cannot occur at a graph vertex: ratios of
+        // nonzero f32 vertex differences are always normal in f64. Both
+        // last segments are therefore nonzero on this fallback.
+        if radius.mixed_offset().is_some() || fixed.mixed_offset().is_some() {
+            return Sample::checked(
+                Some(d),
+                value,
+                product_gradient(x, &radius, &fixed, self.radius),
+            );
+        }
+        let slope = radial.slope / Scaled::new(self.radius);
+        let g = d.gradient.map(|a| Scaled::new(a) * slope);
         let along = radial.value * front.slope / scale;
         // The two terms along ∇d have the same sign. Screen the opposing
         // ∇f term against their sum, never using the screen as a zero test.
@@ -269,7 +280,7 @@ impl Graph {
             }
             gradient[i] = residual.ratio(&N::new(1.));
         }
-        Sample::checked(Some(d), (radial.value * front.value).rounded(), gradient)
+        Sample::checked(Some(d), value, gradient)
     }
 }
 

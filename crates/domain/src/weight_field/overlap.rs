@@ -33,7 +33,7 @@ impl Term<'_> {
 
 pub(super) fn evaluate(x: &Position, balls: &[Ball]) -> Result<Sample> {
     let point = x.coordinates();
-    let mut nearest: Option<(N, Distance)> = None;
+    let mut nearest: Option<(N, Distance, Point)> = None;
     let mut terms = Vec::new();
     for ball in balls {
         let offset = Offset::new(&point, ball.centre);
@@ -53,14 +53,15 @@ pub(super) fn evaluate(x: &Position, balls: &[Ball]) -> Result<Sample> {
         }
         if nearest
             .as_ref()
-            .is_none_or(|(old, _)| old.clone().sub(&offset.square).sign().is_gt())
+            .is_none_or(|(old, ..)| old.clone().sub(&offset.square).sign().is_gt())
         {
             nearest = Some((
                 offset.square.clone(),
                 Distance {
                     metres: length,
-                    gradient: offset.direction(length).0,
+                    gradient: offset.direction().0,
                 },
+                ball.centre,
             ));
         }
         if ball.square().sub(&offset.square).sign().is_gt() {
@@ -70,6 +71,18 @@ pub(super) fn evaluate(x: &Position, balls: &[Ball]) -> Result<Sample> {
                 ball,
             });
         }
+    }
+
+    // An inactive control must not change the evaluation of a lone
+    // kernel. A nearer, clipped ball may still own the distance report.
+    if let [term] = terms.as_slice() {
+        let mut sample = term.ball.sample(x)?;
+        if let Some((_, distance, centre)) = nearest
+            && centre != term.ball.centre
+        {
+            sample.distance = Some(distance);
+        }
+        return Ok(sample);
     }
 
     // Equal squared lengths and support bounds share the entire factor.
@@ -103,7 +116,7 @@ pub(super) fn evaluate(x: &Position, balls: &[Ball]) -> Result<Sample> {
         if let Some(w) = odds.rounded_ratio(&den, steps)
             && let [Some(gx), Some(gy), Some(gz)] = gradient.map(|g| g.rounded_ratio(&den2, steps))
         {
-            return Sample::checked(nearest.map(|(_, d)| d), w, [-gx, -gy, -gz]);
+            return Sample::checked(nearest.map(|(_, d, _)| d), w, [-gx, -gy, -gz]);
         }
         steps *= 2;
     }

@@ -142,24 +142,22 @@ pub(crate) fn order(a: &Point, b: &Point) -> std::cmp::Ordering {
         .unwrap_or(std::cmp::Ordering::Equal)
 }
 
-// A common power of two preserves the significands. Divide directly:
-// the reciprocal of the smallest nonzero component need not be finite.
-// Even the smallest subnormal divided by MIN_POSITIVE is normal (2^-52).
-fn direction_scale(bound: f64) -> f64 {
-    f64::from_bits(bound.to_bits() & (2047 << 52)).max(f64::MIN_POSITIVE)
-}
+// Leave ordinary lengths alone: a right shift can round a small component
+// to a subnormal before the division. At the low end even 2^-1074 scales
+// to 2^-52. At the high end the scaled norm stays below 2^513.
+const SMALL: f64 = f64::from_bits((1023 - 500) << 52);
+const LARGE: f64 = f64::from_bits((1023 + 500) << 52);
+const UP: f64 = f64::from_bits((1023 + 1022) << 52);
+const DOWN: f64 = f64::from_bits((1023 - 512) << 52);
 
-// Compute the unit vector before restoring metres. Keep the scaled length
-// for kernel slopes too: a subnormal norm can round by a large fraction.
-fn normalized([x, y, z]: Point, scale: f64) -> (Point, Scaled) {
-    let length = x.hypot(y).hypot(z);
-    if length == 0. {
-        return ([0.; 3], Scaled::default());
+fn direction_scale(compare_max: impl Fn(f64) -> std::cmp::Ordering) -> f64 {
+    if compare_max(SMALL).is_lt() {
+        UP
+    } else if compare_max(LARGE).is_gt() {
+        DOWN
+    } else {
+        1.
     }
-    (
-        [x, y, z].map(|v| v / length),
-        Scaled::new(length) * Scaled::new(scale),
-    )
 }
 
 fn radial(x: Point, centre: Point) -> Result<(Distance, Scaled)> {
@@ -168,12 +166,32 @@ fn radial(x: Point, centre: Point) -> Result<(Distance, Scaled)> {
     if !largest.is_finite() {
         return Err(Error::NonFinite);
     }
-    let scale = direction_scale(largest);
-    let (gradient, length) = normalized(delta.map(|v| v / scale), scale);
+    let scale = direction_scale(|bound| largest.total_cmp(&bound));
+    let [a, b, c] = delta.map(|v| v * scale);
+    let norm = a.hypot(b).hypot(c);
+    if norm == 0. {
+        return Ok((
+            Distance {
+                metres: 0.,
+                gradient: [0.; 3],
+            },
+            Scaled::default(),
+        ));
+    }
+    let length = Scaled::new(norm) / Scaled::new(scale);
     let metres = length.rounded();
     if !metres.is_finite() {
         return Err(Error::NonFinite);
     }
+    let gradient = delta.map(|v| {
+        if scale == DOWN && v.abs() < SMALL {
+            // Restore the normal, finite denominator exactly. Scaling the
+            // quotient instead could round twice at a subnormal midpoint.
+            v / metres
+        } else {
+            (v * scale) / norm
+        }
+    });
     Ok((Distance { metres, gradient }, length))
 }
 
@@ -192,6 +210,12 @@ struct Ball {
 }
 
 impl Ball {
+    fn sample(&self, x: &Position) -> Result<Sample> {
+        let distance = x.distance(self.centre, None, self.radius)?;
+        let k = distance.kernel(self.radius, self.fixed_square.as_ref());
+        distance.sample(k, self.radius, self.fixed_square.as_ref())
+    }
+
     fn square(&self) -> N {
         self.fixed_square.clone().unwrap_or_else(|| {
             let r = N::new(self.radius);
@@ -364,15 +388,7 @@ impl<'a> WeightField<'a> {
             }
             Metric::Balls(balls) => {
                 if let [ball] = balls.as_slice() {
-                    let radius = x.distance(ball.centre, None, ball.radius)?;
-                    let k = radius.kernel(ball.radius, ball.fixed_square.as_ref());
-                    let slope = k.slope / Scaled::new(ball.radius);
-                    let d = radius.distance;
-                    Sample::checked(
-                        Some(d),
-                        k.value.rounded(),
-                        d.gradient.map(|a| (Scaled::new(a) * slope).rounded()),
-                    )
+                    ball.sample(x)
                 } else {
                     overlap::evaluate(x, balls)
                 }

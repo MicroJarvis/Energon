@@ -575,3 +575,198 @@ fn subnormal_radius_ratio_preserves_unprefixed_kernel_slope() {
         }
     }
 }
+
+fn shifted_splat(origin: Point, local: [f32; 3]) -> Gaussians {
+    let ply = write_gaussian_ply_bytes(
+        &splats(&[[0.; 3]]),
+        &SourceTransform::identity(),
+        &GaussianPlyExportOptions::default().with_frame_comments(false),
+    )
+    .unwrap();
+    let opts = GaussianPlyImportOptions::default().with_frame(FrameMetadata {
+        source_to_canonical: Some(energon_domain::Mat4::from_linear_translation(
+            Mat3::IDENTITY,
+            origin,
+        )),
+        canonical_to_source: None,
+        origin_shift: origin,
+        ..FrameMetadata::canonical_world()
+    });
+    let mut gs = read_gaussian_ply_bytes(&ply, &opts).unwrap().gaussians;
+    gs.set_center(0, local).unwrap();
+    gs
+}
+
+#[test]
+fn mixed_scale_directions_preserve_both_folds() {
+    let surface = |y| mesh(&[[0., y, 0.], [-10., y, 0.], [0., y, 1.]], &[[0, 1, 2]]);
+    let local = surface(0.);
+    let shifted = surface(1.);
+    let u = f64::from_bits(1);
+    let h = 2f64.powi(540);
+    // Binary64 samples from the 900-digit references. The exact determinant
+    // predicate acts on these samples, including the signed subnormal slopes.
+    for (p, a, t, shifted_t, direction, w, gradient, f, det) in [
+        (
+            [2.5, 9. * u, 0.],
+            [[1., 0., 0.], [0., 1., -h], [0., 0., 1.]],
+            [0., 0., h / 2.],
+            [0., 0., h / 2.],
+            [1., 4. * u, 0.],
+            0.0692138671875,
+            [-0.164794921875, -u, 0.],
+            [
+                [1., 0., 0.],
+                [0., 1., -0.0692138671875 * h],
+                [-0.164794921875 * h / 2., -u * h / 2., 1.],
+            ],
+            -1.21484375,
+        ),
+        (
+            [3., 77. * u, -144. * u],
+            [[1., 0., 0.], [0., -63., 0.], [0., -32., 1.]],
+            [0., 16., 0.],
+            [0., 80., 32.],
+            [1., 26. * u, -48. * u],
+            0.015625,
+            [-0.05859375, -2. * u, 3. * u],
+            [
+                [1., 0., 0.],
+                [-0.9375, -32. * u, 48. * u],
+                [144. * u, -0.5, 1.],
+            ],
+            -8. * u,
+        ),
+    ] {
+        let gs = shifted_splat(p, [0., 1., 0.]);
+        for (mode, controls) in [
+            (Mode::Euclidean, &[0][..]),
+            (Mode::Geodesic, &[0][..]),
+            (Mode::Euclidean, &[0, 1][..]),
+        ] {
+            let spec = Constraints {
+                mode,
+                controls,
+                fixed: &[],
+                radius_m: 4.,
+            };
+            let weights = WeightField::mesh(&local, spec).unwrap();
+            let registered = WeightField::mesh(&shifted, spec).unwrap();
+            let field = |v| Field::Affine(Affine::new(Mat3::from_rows(a), v).unwrap());
+            let s = weights.evaluate(p, Some(0)).unwrap();
+            let d = LocalField {
+                weights: &weights,
+                field: field(t),
+            }
+            .evaluate(p, Some(0))
+            .unwrap();
+            let sr = registered.center(&gs, 0, Some(0)).unwrap();
+            let dr = LocalField {
+                weights: &registered,
+                field: field(shifted_t),
+            }
+            .center(&gs, 0, Some(0))
+            .unwrap();
+            assert_eq!((s, d), (sr, dr));
+            for (sample, jet) in [(s, d), (sr, dr)] {
+                let dist = sample.distance.unwrap();
+                assert_eq!(dist.metres, p[0]);
+                assert_eq!(dist.gradient.map(f64::to_bits), direction.map(f64::to_bits));
+                assert_eq!(sample.weight, w);
+                assert_eq!(
+                    sample.gradient.map(f64::to_bits),
+                    gradient.map(f64::to_bits)
+                );
+                assert_eq!(
+                    jet.f.cols.map(|c| c.map(f64::to_bits)),
+                    Mat3::from_rows(f).cols.map(|c| c.map(f64::to_bits))
+                );
+                assert_eq!(jet.determinant, Some(det));
+                assert_eq!(jet.orientation, Orientation::Folded);
+            }
+        }
+    }
+}
+
+#[test]
+fn direction_scale_boundaries_and_subnormal_midpoints() {
+    let m = mesh(&[[0.; 3], [-10., 0., 0.], [0., 0., 1.]], &[[0, 1, 2]]);
+    let u = f64::from_bits(1);
+    for mode in MODES {
+        let w = weights(&m, mode, 4.);
+        let distance = |p| w.evaluate(p, Some(0)).unwrap().distance.unwrap();
+        for e in [-500, 500] {
+            let boundary = 2f64.powi(e);
+            for x in [boundary.next_down(), boundary, boundary.next_up()] {
+                for sign in [-1., 1.] {
+                    let y = if e < 0 { u } else { 9. * (boundary * u) };
+                    for axis in 0..3 {
+                        let mut p = [x, sign * y, 0.];
+                        p.rotate_left(axis);
+                        let mut expected = [1., sign * y / x, 0.];
+                        expected.rotate_left(axis);
+                        let d = distance(p);
+                        assert_eq!(d.metres, x);
+                        assert_eq!(d.gradient.map(f64::to_bits), expected.map(f64::to_bits));
+                    }
+                }
+            }
+        }
+        // y/x is 1.5u. The positive y² in the squared norm puts the
+        // true quotient strictly below the midpoint even when hypot == x.
+        for e in [1, 500, 501, 540, 1023] {
+            let x = 2f64.powi(e);
+            let y = 1.5 * (x * u);
+            for sign in [-1., 1.] {
+                for (a, expected) in [(x.next_down(), 2. * u), (x, u), (x.next_up(), u)] {
+                    assert_eq!(
+                        distance([a, sign * y, 0.]).gradient[1].to_bits(),
+                        (sign * expected).to_bits()
+                    );
+                }
+                if e >= 500 {
+                    // x ± 1 rounds to x in f64. Keep the signed residual in
+                    // the registered offset until the exact midpoint test.
+                    for (shift, expected) in [(-1., 2. * u), (1., u)] {
+                        let gs = shifted_splat([x, sign * y, 0.], [shift, 0., 0.]);
+                        let d = w.center(&gs, 0, Some(0)).unwrap().distance.unwrap();
+                        assert_eq!(d.gradient[1].to_bits(), (sign * expected).to_bits());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn subnormal_direction_is_not_an_intermediate_weight_factor() {
+    let m = mesh(&[[0.; 3], [-10., 0., 0.], [0., 0., 1.]], &[[0, 1, 2]]);
+    let u = f64::from_bits(1);
+    for mode in MODES {
+        let w = weights(&m, mode, 4.);
+        // At d=2, gy/u would equal -7.5. The nonzero y² increases
+        // d and makes the derivative magnitude strictly smaller.
+        let s = w.evaluate([2., 48. * u, 0.], Some(0)).unwrap();
+        assert_eq!(s.gradient[1], -7. * u);
+        // Multiplying the rounded direction 3u by the radial slope
+        // would give zero instead of the correctly rounded -u.
+        let s = w.evaluate([2.5, 8. * u, 0.], Some(0)).unwrap();
+        assert_eq!(s.distance.unwrap().gradient[1], 3. * u);
+        assert_eq!(s.gradient[1], -u);
+    }
+    let w = WeightField::mesh(
+        &m,
+        Constraints {
+            mode: Mode::Geodesic,
+            controls: &[0],
+            fixed: &[1],
+            radius_m: 4.,
+        },
+    )
+    .unwrap();
+    // The two-front derivative crosses -u/2 between these neighbours.
+    for (y, gy) in [(8., 0.), (9., -u)] {
+        let s = w.evaluate([2.5, y * u, 0.], Some(0)).unwrap();
+        assert_eq!(s.gradient[1], gy);
+    }
+}

@@ -3,8 +3,8 @@
 //! or cage bound, or application of an affine map. A representable position
 //! can still have a non-representable distance to a support boundary.
 use super::{
-    Distance, Error, Kernel, Point, Result, Scaled, direction_scale, near_cutoff, normalized,
-    radial,
+    Distance, Error, Kernel, Point, Result, Sample, Scaled, bounds::Bounds, direction_scale,
+    near_cutoff, radial,
 };
 use crate::expansion::{Exact, wide::Number as N};
 use std::array::from_fn;
@@ -60,19 +60,22 @@ impl Position {
             if !metres.is_finite() {
                 return Err(Error::NonFinite);
             }
-            let (gradient, segment) = offset.direction(metres);
+            let (gradient, segment) = offset.direction();
             Ok((
                 Distance { metres, gradient },
                 segment,
-                Some((offset.square, metres)),
+                Some((offset, metres)),
             ))
         };
-        let (mut distance, segment, square) = match self {
+        let (mut distance, segment, exact_offset) = match self {
             Self::Registered(p) => exact(p)?,
             Self::Local(p) => {
                 let (d, segment) = radial(*p, centre)?;
                 let total = prefix.map_or(0., Exact::rounded) + d.metres;
-                if near_cutoff(total / radius) {
+                // A component can still be nonzero before final rounding.
+                let mixed =
+                    (0..3).any(|i| p[i] != centre[i] && d.gradient[i].abs() <= f64::MIN_POSITIVE);
+                if mixed || near_cutoff(total / radius) {
                     exact(&p.map(N::new))?
                 } else {
                     (d, segment, None)
@@ -88,7 +91,7 @@ impl Position {
         Ok(RadialDistance {
             distance,
             segment,
-            square,
+            exact_offset,
             prefix,
             centre,
         })
@@ -100,7 +103,7 @@ impl Position {
 pub(super) struct RadialDistance<'a> {
     pub distance: Distance,
     segment: Scaled,
-    square: Option<(N, f64)>,
+    exact_offset: Option<(Offset, f64)>,
     pub(super) prefix: Option<&'a Exact>,
     pub(super) centre: Point,
 }
@@ -116,13 +119,67 @@ impl RadialDistance<'_> {
         }
     }
 
+    pub(super) fn mixed_offset(&self) -> Option<&(Offset, f64)> {
+        self.exact_offset.as_ref().filter(|(offset, _)| {
+            (0..3).any(|i| {
+                self.distance.gradient[i].abs() <= f64::MIN_POSITIVE
+                    && !offset.delta[i].sign().is_eq()
+            })
+        })
+    }
+
+    pub(super) fn sample(
+        &self,
+        k: Kernel,
+        radius: f64,
+        fixed_square: Option<&N>,
+    ) -> Result<Sample> {
+        let gradient = if let Some((offset, length)) = self.mixed_offset()
+            && !k.radial.wide().sign().is_eq()
+        {
+            // A subnormal unit component can lose most or all of its bits.
+            // Differentiate from the offset itself: for last length L and
+            // total d, grad K = -20 (R-d)^3 d delta / (R^5 L).
+            let mut steps = 1;
+            loop {
+                let r = match fixed_square {
+                    Some(square) => Bounds::root(square, radius, steps),
+                    None => Bounds::exact(N::new(radius)),
+                };
+                let l = Bounds::root(&offset.square, *length, steps);
+                let d = l.add(&Bounds::exact(
+                    self.prefix.cloned().map_or_else(|| N::new(0.), N::Normal),
+                ));
+                let q = r.gap(&d);
+                let q3 = q.mul(&q).mul(&q);
+                let r2 = r.mul(&r);
+                let den = r2.mul(&r2).mul(&r).mul(&l);
+                let factor = q3.mul(&d).scale(-20.);
+                let g = offset
+                    .delta
+                    .each_ref()
+                    .map(|v| factor.signed(v).rounded_ratio(&den, steps));
+                if let [Some(x), Some(y), Some(z)] = g {
+                    break [x, y, z];
+                }
+                steps *= 2;
+            }
+        } else {
+            let slope = k.slope / Scaled::new(radius);
+            self.distance
+                .gradient
+                .map(|v| (Scaled::new(v) * slope).rounded())
+        };
+        Sample::checked(Some(self.distance), k.value.rounded(), gradient)
+    }
+
     pub(super) fn kernel(&self, radius: f64, fixed_square: Option<&N>) -> Kernel {
         let ratio = self.magnitude() / Scaled::new(radius);
         let t = ratio.rounded();
-        let gap = if let Some((square, length)) = &self.square
+        let gap = if let Some((offset, length)) = &self.exact_offset
             && near_cutoff(t)
         {
-            support_gap(square, *length, radius, self.prefix, fixed_square)
+            support_gap(&offset.square, *length, radius, self.prefix, fixed_square)
         } else {
             1. - t
         };
@@ -151,48 +208,77 @@ impl Offset {
         from_fn(|i| self.delta[i].ratio(&d))
     }
 
-    pub(super) fn direction(&self, metres: f64) -> (Point, Scaled) {
-        // Only the exponent is needed from the reported length. Divide
-        // the exact differences by that power before rounding components.
-        let scale = direction_scale(metres);
-        normalized(self.scaled(scale), scale)
+    pub(super) fn direction(&self) -> (Point, Scaled) {
+        if self.square.sign().is_eq() {
+            return ([0.; 3], Scaled::default());
+        }
+        // Match the local scaled hypot. Only the norm calculation uses
+        // rounded components. Divide the original exact differences by
+        // the restored denominator, retaining even a subnormal exponent.
+        let scale = direction_scale(|bound| {
+            let [a, b, c] = self.delta.each_ref().map(|v| {
+                if v.sign().is_lt() {
+                    v.clone().add(&N::new(bound)).sign().reverse()
+                } else {
+                    v.clone().sub(&N::new(bound)).sign()
+                }
+            });
+            a.max(b).max(c)
+        });
+        let [x, y, z] = self.scaled(1. / scale);
+        let segment = Scaled::new(x.hypot(y).hypot(z)) / Scaled::new(scale);
+        let length = segment.wide();
+        let gradient = self.delta.each_ref().map(|v| {
+            let q = v.ratio(&length);
+            if q.abs() <= f64::MIN_POSITIVE && !v.sign().is_eq() {
+                // Even a correctly rounded norm can put a quotient exactly
+                // on a midpoint. Test |v|² / |delta|² before rounding it.
+                rounded_root(&v.mul(v), &self.square, q.abs()).copysign(q)
+            } else {
+                q
+            }
+        });
+        (gradient, segment)
     }
 
-    /// Hypot supplies a seed. Compare the exact squared length against
-    /// squared midpoints, including subnormals and the overflow midpoint.
     pub(super) fn length(&self) -> f64 {
         let [x, y, z] = self.scaled(1.);
-        let mut r = x.hypot(y).hypot(z).min(f64::MAX);
-        loop {
-            let a = N::new(r);
-            let side = self.square.clone().sub(&a.mul(&a)).sign();
-            if side.is_eq() {
-                return r;
-            }
-            let next = if side.is_lt() {
-                r.next_down()
-            } else {
-                r.next_up()
-            };
-            let gap = if next.is_finite() {
-                next - r
-            } else {
-                r - r.next_down()
-            };
-            let mid = a.clone().add(&a).add(&N::new(gap));
-            let cmp = self.square.mul(&N::new(4.)).sub(&mid.mul(&mid)).sign();
-            if cmp != side && !(cmp.is_eq() && r.to_bits() & 1 != 0) {
-                return r;
-            }
-            if !next.is_finite() {
-                return next;
-            }
-            r = next;
-        }
+        rounded_root(&self.square, &N::new(1.), x.hypot(y).hypot(z).min(f64::MAX))
     }
 
     pub(crate) fn support_gap(&self, radius: f64) -> f64 {
         support_gap(&self.square, self.length(), radius, None, None)
+    }
+}
+
+// Round sqrt(n/d) using exact squared midpoints, including at zero
+// and at the overflow boundary. The floating-point seed is only a hint.
+fn rounded_root(n: &N, d: &N, mut r: f64) -> f64 {
+    loop {
+        let a = N::new(r);
+        let side = n.clone().sub(&a.mul(&a).mul(d)).sign();
+        if side.is_eq() {
+            return r;
+        }
+        let next = if side.is_lt() {
+            r.next_down()
+        } else {
+            r.next_up()
+        };
+        let gap = if next.is_finite() {
+            next - r
+        } else {
+            r - r.next_down()
+        };
+        let mid = a.clone().add(&a).add(&N::new(gap));
+        let cmp = n.mul(&N::new(4.)).sub(&mid.mul(&mid).mul(d)).sign();
+        if cmp != side && !(cmp.is_eq() && r.to_bits() & 1 != 0) {
+            return r;
+        }
+        if !next.is_finite() {
+            return next;
+        }
+        r = next;
     }
 }
 
