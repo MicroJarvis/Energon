@@ -45,14 +45,13 @@
 
 外层 MCP 使用 tools/list 与 tools/call。工具名或封装错误走 RPC 错误，操作失败用 isError 与结构化回执。兼容文本与结构化数据必须同源。客户端重复注入的内容计入任务总成本。嵌套 q、at 和每条 op 在执行前由注册表做封闭校验，未知字段、重复键、非有限数值、错误类型均拒绝。
 
-### 完整 tools/list 的 result · 1,272 ASCII 字节
+### 完整 tools/list 的 result · 1,499 ASCII 字节
 
 ```json
 {
   "tools": [
     {
       "name": "inspect",
-      "description": "Read scene, versioned facts, receipt or spec. Start with topic=core.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -66,13 +65,11 @@
             "type": "object"
           }
         },
-        "required": [],
         "additionalProperties": false
       }
     },
     {
       "name": "eval",
-      "description": "Strict atomic edits on loaded mesh/splats or load. p: pipe or op list. key deduplicates.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -81,22 +78,81 @@
             "minLength": 1
           },
           "p": {
-            "oneOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "array",
-                "items": {
-                  "type": "object"
+            "type": [
+              "string",
+              "array"
+            ],
+            "items": {
+              "type": "object",
+              "properties": {
+                "op": {
+                  "$ref": "#/properties/key"
                 },
-                "minItems": 1,
-                "maxItems": 64
-              }
+                "args": {
+                  "type": "array"
+                }
+              },
+              "required": [
+                "op",
+                "args"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "maxItems": 64,
+            "examples": [
+              [
+                {
+                  "op": "load",
+                  "args": [
+                    "a",
+                    "mesh"
+                  ]
+                }
+              ],
+              "load(\"a\",\"mesh\")"
             ]
           },
           "strict": {
             "const": true
+          },
+          "output": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "$ref": "#/properties/key"
+              },
+              "kind": {
+                "const": "export"
+              },
+              "q": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "$ref": "#/properties/key"
+                  },
+                  "verify": {
+                    "enum": [
+                      "mesh-v1",
+                      "gs-v1",
+                      "gs-spz-v1",
+                      "obj-bundle-v1"
+                    ]
+                  }
+                },
+                "required": [
+                  "path",
+                  "verify"
+                ],
+                "maxProperties": 2
+              }
+            },
+            "required": [
+              "key",
+              "kind",
+              "q"
+            ],
+            "maxProperties": 3
           }
         },
         "required": [
@@ -108,7 +164,6 @@
     },
     {
       "name": "tx",
-      "description": "Undo or redo the named history head only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -137,7 +192,6 @@
     },
     {
       "name": "output",
-      "description": "Render or export a pinned snapshot. No scene edits.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -156,6 +210,10 @@
           },
           "q": {
             "type": "object"
+          },
+          "scene_rev": {
+            "type": "integer",
+            "minimum": 0
           }
         },
         "required": [
@@ -171,7 +229,43 @@
 }
 ```
 
-预算覆盖上面去除代码块缩进和换行后紧凑序列化的完整工具表，包括说明和输入定义。按原始字节起步、仅合并的 BPE，1272 字节给出同数量的 token 保守上界。未实测目标模型分词。上线门槛还需检查客户端实际注入的定义与固定包装合计 ≤ 1,500 tokens，不能用此上界替代。按需主题单独记账。
+紧凑序列化的工具定义共 1,499 ASCII 字节。客户端注入的包装和实测分词另计，合计上限仍为 1,500 tokens。
+
+eval 中的 `#/properties/key` 指向同一输入定义中的非空字符串约束，供步骤的 `op`、导出的 `key` 和 `path` 使用。`eval.output` 与其 `q` 的全部字段均必填，字段数上限分别为 3 和 2，因此不能添加其他字段。tx 必须恰有 key、action 和 head 三项，key 与 head 都是非空字符串。
+
+### 从 CLI 到 MCP
+
+CLI JSONL 中的 `args` 对应 MCP 的 `params.arguments`。在两种入口都传非空 `key` 和一个 `p`。以下两种 `p` 值取自 eval 的 `inputSchema.properties.p.examples`，均配上非空 `key`。运行前在工作目录放置名为 `a` 的网格样本（例如将有效的 PLY 网格复制为无扩展名的文件 `a`）。两次调用共用默认会话和 key，第二次只返回首次回执。
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"eval","arguments":{"key":"k","p":[{"op":"load","args":["a","mesh"]}]}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eval","arguments":{"key":"k","p":"load(\"a\",\"mesh\")"}}}
+```
+
+数组每项严格包含非空字符串 `op` 和位置参数数组 `args`，零参数也写 `[]`。管道字符串与数组共用注册表、入口版本和规范计划。展开后每批 1–64 步。空数组、混合字符串与对象、字符串化的数组、另传 `steps`、未知字段或 `strict:false` 均返回 `bad_args`，批次无写入。协议错误查 `result.structuredContent` 的 `code` 与 `step`，修正后换新 key。
+
+### 导入多个对象和跨进程恢复
+
+默认 `energon-mcp` 的场景随进程退出释放。每个 `tools/call` 可在 `params` 传非空 `session`（也接受同值的 `sessionId`），缺省为 `mcp`。不同会话隔离场景、历史、选区和键。CLI JSONL 的顶层 `session` 缺省为 `u1`。同一批内的 load 必须集中在开头，可在后续批次继续追加。导入失败不会替换已存在的对象。内部已分配的编号可能跳号，勿猜测下一个 ID。
+
+需要跨进程恢复时，给同版服务两次指定同一个专用、本地、可信目录。示例在含 `chair.ply` 和 `desk.obj` 的目录执行，两段 stdin 的 EOF 分别结束进程。第二个进程直接查询原对象，再追加桌子并分别出图。
+
+```sh
+dir=$(mktemp -d)
+energon-mcp --session-dir "$dir" <<'EOF'
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"eval","arguments":{"key":"a","p":[{"op":"load","args":["chair.ply","mesh"]}]}}}
+EOF
+energon-mcp --session-dir "$dir" <<'EOF'
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect","arguments":{}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"eval","arguments":{"key":"b","p":"load(\"desk.obj\",\"mesh\")"}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"output","arguments":{"key":"v1","kind":"render","at":{"m1":1},"q":{"views":["front"],"mode":"flat"}}}}
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"output","arguments":{"key":"v2","kind":"render","at":{"m2":1},"q":{"views":["iso"],"mode":"flat"}}}}
+EOF
+```
+
+- 新对象初始版本为 1。持久模式每次成功导入都在 `loaded` 中按输入顺序给出短名，默认模式保留首批原回执。用 `inspect({})` 核对 `objects` 中的 `id`、`rev` 和 `kind`。首次纯载入建立版本 0 的初始场景。追加对象会推进场景版本。纯载入沿用 `scene:unchanged`、`changed:0` 表示没有编辑，导入不产生可撤销边。撤销旧编辑仍保留后载入的对象。含编辑的导入批次只有一个提交点。版本和选区过期检查照常执行。
+- 同一目录仅允许一个服务进程。操作系统在退出时释放锁。服务先保存输入副本与回执，再同步并原子替换 `HEAD`，随后答复。重启校验记录并在私有输入上重建场景、历史和选区，复用原始键及终态回执。恢复不重新导出或渲染，临时 PNG 的寿命由原输出目录决定。需要新图时换输出 key。冷页和运行统计按进程重新建立。
+- 目录须首次为空或尚未创建。数据以明文保存，需限制访问。校验用于检测意外损坏。日志随操作与输入增长，启动时间随历史增长。缺失、损坏、锁冲突或不兼容会使启动失败。写盘失败时服务停止，重开后先核实回执和外部文件，尤其是提交到应答之间意外中断的独立导出。临时会话测试参数 `ENERGON_H1_SESSION_TTL_MS` 与持久模式互斥。
 
 ## 02　对象、相机与独立选区
 
@@ -374,7 +468,7 @@ eval 严格模式在执行首步前拒绝不可回滚操作和预算不足的计
 
 每次实际提交仅增加一条历史。净结果无变化返回 `unchanged` 和原因，不增加 rev 或历史。可加 `assert("changed",">",0)` 强制变化。撤销和重做仅针对本会话、指定的当前历史头，另发新头和对象版本。后续他人修改导致 history_conflict。
 
-同一会话 key 绑定工具和规范化请求。重复请求先查回执，再校验版本。同键不同内容报 key_conflict。执行中返回 pending。超时以 `inspect({"topic":"receipt","id":"clean-7"})` 查询，不盲重放。会话终止后不承诺跨进程去重，先核实场景与目标文件。提交点后的取消不得改报回滚。
+同一会话 key 绑定工具和规范化请求。重复请求先查回执，再校验版本。同键不同内容报 key_conflict。执行中返回 pending。超时以 `inspect({"topic":"receipt","id":"clean-7"})` 查询，不盲重放。默认临时会话终止后不承诺跨进程去重，先核实场景与目标文件。提交点后的取消不得改报回滚。
 
 ### 回执只返回本次变化
 
@@ -437,6 +531,12 @@ step 从 1 起算，包含 on。写入前拒绝标 aborted，丢弃已产生的�
 
 
 ## 06　按需诊断与相机复现
+
+### 当前 stdio 实现
+
+`energon-gpu` 与 CPU 程序放在同一目录。单 Mesh 支持 flat、wire 和 shaded。shaded 需要顶点或面角法线，缺失法线、退化三角形或没有活面会报 `invalid_mesh`。诊断只移交固定快照的活三角形、世界位置与所需法线。OBJ、材质包、GLB 和含 UV 的 PLY 沿用同一诊断路径。源格式导出仍须保留完整属性。三角形 PLY 支持 ASCII（每行一个记录，最多 4096 字节）、小端二进制、float/double 坐标及法线、uchar RGB 和一组顶点 UV（u/v、s/t 或 texture_u/texture_v）。进入 f32 列存前检查有限值和双精度位置误差，UV 转成面角列。
+
+带坐标系的 3DGS PLY 单独使用 color。单对象视图可选 front、right、back、left、top、bottom、iso，固定正交相机看向原点，垂直范围 6 米。每格 384 像素，输出 768 × 768 的 2×2 拼图。混合诊断仍按 front、right、back、left 顺序请求四格。以下为完整设计目标，其他模式和相机参数以当前注册表为准。
 
 默认零图。显式 output.render 才产生图片。一次 1–4 个视角，默认单张 PNG 拼图，按请求顺序逐行排列，单格 384 像素。每格独立返回相机 ID、view_rev 与像素区域。三视图使用 2×2 布局，末格留空。
 

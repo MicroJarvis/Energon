@@ -156,6 +156,34 @@ impl<M, G> ObjectTable<M, G> {
         Ok(entry.object)
     }
 
+    /// Include gaps from aborted admissions when restoring a session.
+    pub fn name_counters(&self) -> [u64; 2] {
+        [
+            self.names.mesh.load(Ordering::Relaxed),
+            self.names.gs.load(Ordering::Relaxed),
+        ]
+    }
+
+    pub fn reserve_names(&self, [mesh, gs]: [u64; 2]) {
+        self.names.mesh.fetch_max(mesh, Ordering::Relaxed);
+        self.names.gs.fetch_max(gs, Ordering::Relaxed);
+    }
+
+    pub(crate) fn entry_count(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub(crate) fn restore_from(&mut self, source: &Self, id: Handle) -> Result<(), StorageError>
+    where
+        M: Clone,
+        G: Clone,
+    {
+        self.resolve(id)?;
+        source.resolve(id)?;
+        self.slots[id.slot] = source.slots[id.slot].clone();
+        Ok(())
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Object<M, G>)> {
         self.slots
             .iter()

@@ -153,6 +153,14 @@ impl<M, G> Root<M, G> {
         })
     }
 
+    pub(super) fn with_state(&self, state: State<M, G>) -> Self {
+        Self {
+            state: Arc::new(state),
+            tip: self.tip.clone(),
+            ..*self
+        }
+    }
+
     pub fn state(&self) -> &State<M, G> {
         &self.state
     }
@@ -323,10 +331,28 @@ impl<M, G> Live<M, G> {
             versions.set(id, next, target.versions.get(id).unwrap().name.clone());
             revisions.insert(id, next);
         }
+        // Imports are baseline objects, not undoable edits. A history edge
+        // may predate later loads. Keep their handles, values and visibility.
+        let mut objects = target.objects.clone();
+        let mut hidden = target.hidden.clone();
+        if objects.entry_count() != root.state.objects.entry_count() {
+            objects = root.state.objects.clone();
+            hidden = root.state.hidden.clone();
+            for &id in &edit.touched {
+                Arc::make_mut(&mut objects)
+                    .restore_from(&target.objects, id)
+                    .map_err(|e| aborted(e.into(), 1, Some(id)))?;
+                if target.hidden.contains(&id) {
+                    Arc::make_mut(&mut hidden).insert(id);
+                } else {
+                    Arc::make_mut(&mut hidden).remove(&id);
+                }
+            }
+        }
         let state = Arc::new(State {
             rev,
-            objects: target.objects.clone(),
-            hidden: target.hidden.clone(),
+            objects,
+            hidden,
             versions,
         });
         let session = root.session;

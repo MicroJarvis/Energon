@@ -1,6 +1,7 @@
 //! Shared process adapters for the four-entry protocol.
 //! The transport is deliberately small and dependency-free. Both the CLI JSONL
 //! loop and the MCP JSON-RPC loop call the same Dispatcher.
+mod journal;
 mod mesh_clip;
 mod mesh_health;
 mod mesh_repair;
@@ -45,7 +46,7 @@ use energon_domain::{
 
 use std::sync::atomic::AtomicU64;
 
-const TOOLS_JSON: &str = r#"{"tools":[{"name":"inspect","description":"Start at topic=core.","inputSchema":{"type":"object","properties":{"topic":{"type":"string"},"id":{"type":"string"},"q":{"type":"object"}},"additionalProperties":false}},{"name":"eval","description":"Atomic ops or pipe.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"p":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"object"},"minItems":1,"maxItems":64}]},"strict":{"const":true},"output":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"const":"export"},"q":{"type":"object","properties":{"path":{"type":"string","minLength":1},"verify":{"enum":["mesh-v1","gs-v1","gs-spz-v1","obj-bundle-v1"]}},"required":["path","verify"],"additionalProperties":false}},"required":["key","kind","q"],"additionalProperties":false}},"required":["key","p"],"additionalProperties":false}},{"name":"tx","description":"Undo/redo head.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"action":{"enum":["undo","redo"]},"head":{"type":"string","minLength":1}},"required":["key","action","head"],"additionalProperties":false}},{"name":"output","description":"Pinned export.","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"enum":["render","export"]},"at":{"type":"object"},"q":{"type":"object"},"scene_rev":{"type":"integer","minimum":0}},"required":["key","kind","at","q"],"additionalProperties":false}}]}"#;
+const TOOLS_JSON: &str = r##"{"tools":[{"name":"inspect","inputSchema":{"type":"object","properties":{"topic":{"type":"string"},"id":{"type":"string"},"q":{"type":"object"}},"additionalProperties":false}},{"name":"eval","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"p":{"type":["string","array"],"items":{"type":"object","properties":{"op":{"$ref":"#/properties/key"},"args":{"type":"array"}},"required":["op","args"],"additionalProperties":false},"minItems":1,"maxItems":64,"examples":[[{"op":"load","args":["a","mesh"]}],"load(\"a\",\"mesh\")"]},"strict":{"const":true},"output":{"type":"object","properties":{"key":{"$ref":"#/properties/key"},"kind":{"const":"export"},"q":{"type":"object","properties":{"path":{"$ref":"#/properties/key"},"verify":{"enum":["mesh-v1","gs-v1","gs-spz-v1","obj-bundle-v1"]}},"required":["path","verify"],"maxProperties":2}},"required":["key","kind","q"],"maxProperties":3}},"required":["key","p"],"additionalProperties":false}},{"name":"tx","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"action":{"enum":["undo","redo"]},"head":{"type":"string","minLength":1}},"required":["key","action","head"],"additionalProperties":false}},{"name":"output","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"enum":["render","export"]},"at":{"type":"object"},"q":{"type":"object"},"scene_rev":{"type":"integer","minimum":0}},"required":["key","kind","at","q"],"additionalProperties":false}}]}"##;
 
 #[derive(Clone)]
 struct SelectionState {
@@ -111,17 +112,29 @@ impl LoadError {
 }
 
 struct Loaded {
-    store: SceneStore,
-    object: String,
-    load_names: BTreeMap<usize, String>,
+    object: Object<energon_domain::Mesh, energon_domain::Gaussians>,
     gaussian_doc: Option<GaussianPlyDocument>,
     mesh_baseline: Option<energon_domain::Mesh>,
-    obj_bundles: HashMap<String, ObjBundle>,
-    gaussian_docs: Vec<(String, GaussianPlyDocument)>,
-    mesh_baselines: Vec<(String, energon_domain::Mesh)>,
+    bundle: Option<ObjBundle>,
+}
+
+#[derive(Default)]
+struct Admission {
+    accepted: bool,
+    child: Option<Request>,
+    names: Vec<String>,
+}
+
+fn import_failure(fault: energon_domain::Fault) -> String {
+    let code = match fault {
+        energon_domain::Fault::Storage(e) => e.code(),
+        _ => "resource_limit",
+    };
+    error_receipt(code, 1)
 }
 
 pub struct Dispatcher {
+    recording: Option<journal::Recording>,
     session: String,
     store: Option<SceneStore>,
     obj_bundles: HashMap<String, ObjBundle>,
@@ -142,6 +155,8 @@ pub struct Dispatcher {
 
 /// Process-local session directory shared by both transports.
 pub struct Hub {
+    journal: Option<journal::Journal>,
+    failed: bool,
     sessions: HashMap<String, Dispatcher>,
     controls: Arc<ControlRegistry>,
     expired: HashSet<String>,
@@ -236,6 +251,8 @@ impl Hub {
             .and_then(|value| value.parse::<u64>().ok())
             .map(Duration::from_millis);
         Self {
+            journal: None,
+            failed: false,
             sessions: HashMap::new(),
             controls,
             expired: HashSet::new(),
@@ -282,10 +299,23 @@ impl Hub {
             self.expired.insert(session.to_owned());
             return error_receipt("session_expired", 1);
         }
-        self.sessions
+        let dispatcher = self
+            .sessions
             .entry(session.to_owned())
-            .or_insert_with(|| Dispatcher::with_controls(session, Arc::clone(&self.controls)))
-            .dispatch(tool, args)
+            .or_insert_with(|| Dispatcher::with_controls(session, Arc::clone(&self.controls)));
+        if let Some(journal) = &mut self.journal
+            && tool != "inspect"
+        {
+            return match journal.dispatch(dispatcher, tool, args) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    self.failed = true;
+                    eprintln!("session write failed: {e}");
+                    error_receipt("io_failed", 1)
+                }
+            };
+        }
+        dispatcher.dispatch(tool, args)
     }
 
     fn bind_request(&self, request_id: &str, session: &str, key: &str) {
@@ -319,6 +349,7 @@ impl Dispatcher {
             .and_then(|value| value.parse().ok())
             .unwrap_or(usize::MAX);
         Self {
+            recording: None,
             session: session.into(),
             store: None,
             obj_bundles: HashMap::new(),
@@ -384,7 +415,11 @@ impl Dispatcher {
         match request::compile(tool, args, None) {
             Ok(req) => self.execute(req),
             Err(error) => {
-                let body = error_receipt(error.code.as_str(), error.first_error_step);
+                let mut body = error_receipt(error.code.as_str(), error.first_error_step);
+                if tool == "eval" && error.code == plan::Code::BadArgs {
+                    body.pop();
+                    body.push_str(r#","hint":"Use key and p (pipe or 1-64 steps)","example":[{"op":"load","args":["file.ply","mesh"]}]}"#);
+                }
                 // A malformed plan has no canonical IR. Bind the rejected
                 // envelope (including its tool) only if its key is valid.
                 if matches!(tool, "eval" | "output" | "tx")
@@ -546,6 +581,7 @@ impl Dispatcher {
         match topic {
             "core" => self.core_json(),
             "history" => self.history_json(),
+            "render" => r#"{"ok":true,"topic":"render","commands":["output"],"mesh":["flat","wire","shaded"],"shaded":"requires vertex or corner normals","gs":"color (framed PLY)","views":["front","right","back","left","top","bottom","iso"],"mixed":"front,right,back,left in order","tile":384}"#.into(),
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
             "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1, gs-spz-v1 or obj-bundle-v1"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
@@ -650,6 +686,55 @@ impl Dispatcher {
         )
     }
     fn eval(&mut self, key: &str, fingerprint: &str, prepared: Prepared) -> String {
+        let initial = self.store.is_none();
+        let mut store = match self.store.take() {
+            Some(store) => store,
+            None => match SceneStore::new(Scene::default(), 0, usize::MAX, |id| Metadata {
+                name: id.into(),
+                rev: 1,
+            }) {
+                Ok(store) => store,
+                Err(e) => return import_failure(e),
+            },
+        };
+        let mut admission = Admission::default();
+        let mut body = self.eval_in(&mut store, key, fingerprint, prepared, &mut admission);
+        if !initial || admission.accepted {
+            self.store = Some(store);
+        }
+        if let Some(child) = admission.child {
+            let result = if let Some(record) = &self.recording
+                && record.restoring
+            {
+                record
+                    .child
+                    .clone()
+                    .unwrap_or_else(|| error_receipt("io_failed", 1))
+            } else {
+                self.execute(child)
+            };
+            body = combine(body, result);
+        }
+        // Preserve the original first-load CLI receipt. Subsequent loads
+        // report exactly the new names, in input order.
+        if admission.accepted
+            && !admission.names.is_empty()
+            && (!initial || self.recording.is_some())
+        {
+            body.pop();
+            body.push_str(&format!(r#","loaded":{:?}}}"#, admission.names));
+        }
+        body
+    }
+
+    fn eval_in(
+        &mut self,
+        scene: &mut SceneStore,
+        key: &str,
+        fingerprint: &str,
+        prepared: Prepared,
+        admission: &mut Admission,
+    ) -> String {
         let token = self.controls.register(&self.session, key);
         let _active = ActiveRequest {
             controls: Arc::clone(&self.controls),
@@ -660,35 +745,33 @@ impl Dispatcher {
         let mut saw_operation = false;
         for (i, step) in plan.steps().iter().enumerate() {
             match step.command.op {
-                Op::Load | Op::LoadWorld if saw_operation || self.store.is_some() => {
+                Op::Load | Op::LoadWorld if saw_operation => {
                     return error_receipt("unsupported", i + 1);
                 }
                 Op::Load | Op::LoadWorld => (),
                 _ => saw_operation = true,
             }
         }
-        let loaded = if self.store.is_none() {
-            match self.load_assets(&plan) {
-                Ok(loaded) => Some(loaded),
-                Err((step, error)) => return error.receipt(step),
-            }
-        } else {
-            None
-        };
-        let store = self
-            .store
-            .as_ref()
-            .or_else(|| loaded.as_ref().map(|loaded| &loaded.store))
-            .expect("loaded store");
-        let root = store.snapshot();
         // A fresh edit retries a previously failed background write. Keep
         // the original error visible to inspect and to all key replays.
-        if store.spill_stats().error.is_some() {
-            store.retry_spills();
-            if let Err(error) = store.flush_spills() {
+        if scene.spill_stats().error.is_some() {
+            scene.retry_spills();
+            if let Err(error) = scene.flush_spills() {
                 return error_receipt(error.code(), 1);
             }
         }
+        let loaded = match self.load_assets(&plan) {
+            Ok(loaded) => loaded,
+            Err((step, error)) => return error.receipt(step),
+        };
+        let assets = loaded.iter().map(|asset| asset.object.clone()).collect();
+        let imports = match scene.stage_imports(assets) {
+            Ok(imports) => imports,
+            Err(e) => return import_failure(e),
+        };
+        admission.names = imports.names().to_vec();
+        let store = imports.store();
+        let root = store.snapshot();
         // Resolve each target once against the entry root. Both the
         // transaction and the step executor must use the same handles.
         let mut effective = Vec::with_capacity(plan.steps().len());
@@ -696,9 +779,7 @@ impl Dispatcher {
             let (name, rev) = match step.args.as_slice() {
                 [A::Object(name), A::Revision(rev)] => (name, *rev),
                 [A::Text(_), A::Asset(_), ..] => {
-                    let loaded = loaded.as_ref().expect("fresh load");
-                    let index = i;
-                    let Some(name) = loaded.load_names.get(&index) else {
+                    let Some(name) = admission.names.get(i) else {
                         return error_receipt("bad_args", i + 1);
                     };
                     (name, 1)
@@ -726,7 +807,7 @@ impl Dispatcher {
         let mut batch = match store.begin_request(&self.session, key, canonical) {
             Ok(batch) => batch,
             Err(status) => {
-                let body = self.status_body(status, 1);
+                let body = Self::status_body(Some(store), status, 1);
                 return body;
             }
         };
@@ -750,7 +831,11 @@ impl Dispatcher {
             let step_number = index + 1;
             if token.load(Ordering::Acquire) {
                 let _ = store.interrupt(&self.session, key, energon_domain::Interrupt::Cancel);
-                return self.status_body(Status::Rejected(batch.cancel()), step_number);
+                return Self::status_body(
+                    Some(store),
+                    Status::Rejected(batch.cancel()),
+                    step_number,
+                );
             }
             if matches!(target, Step::On(..)) || skip > 0 {
                 if let Step::On(handle, _) = target {
@@ -763,7 +848,11 @@ impl Dispatcher {
                 batch = match batch.step(|_| Ok(())) {
                     Ok(next) => next,
                     Err(failure) => {
-                        return self.status_body(Status::Rejected(failure), step_number);
+                        return Self::status_body(
+                            Some(store),
+                            Status::Rejected(failure),
+                            step_number,
+                        );
                     }
                 };
                 continue;
@@ -780,7 +869,11 @@ impl Dispatcher {
                 }) {
                     Ok(next) => next,
                     Err(failure) => {
-                        return self.status_body(Status::Rejected(failure), step_number);
+                        return Self::status_body(
+                            Some(store),
+                            Status::Rejected(failure),
+                            step_number,
+                        );
                     }
                 };
                 if let Some(error) = rejected {
@@ -796,12 +889,8 @@ impl Dispatcher {
             if let [A::Metric(metric), args @ ..] = step.args.as_slice() {
                 let baseline = root.state().objects().short_id(handle).ok().and_then(|id| {
                     self.mesh_baselines.get(id).or_else(|| {
-                        loaded
-                            .as_ref()?
-                            .mesh_baselines
-                            .iter()
-                            .find(|(name, _)| name == id)
-                            .map(|(_, mesh)| mesh)
+                        let index = admission.names.iter().position(|name| name == id)?;
+                        loaded.get(index)?.mesh_baseline.as_ref()
                     })
                 });
                 if step.command.op == Op::Measure {
@@ -812,7 +901,11 @@ impl Dispatcher {
                     }) {
                         Ok(next) => next,
                         Err(failure) => {
-                            return self.status_body(Status::Rejected(failure), step_number);
+                            return Self::status_body(
+                                Some(store),
+                                Status::Rejected(failure),
+                                step_number,
+                            );
                         }
                     };
                     match value {
@@ -863,7 +956,11 @@ impl Dispatcher {
                 }) {
                     Ok(next) => next,
                     Err(failure) => {
-                        return self.status_body(Status::Rejected(failure), step_number);
+                        return Self::status_body(
+                            Some(store),
+                            Status::Rejected(failure),
+                            step_number,
+                        );
                     }
                 };
                 let code = match (result, tail) {
@@ -1298,6 +1395,22 @@ impl Dispatcher {
                             return Err(energon_domain::Fault::AssertFailed);
                         }
                         local.update_mesh(editor.mesh()?)?;
+                    } else if step.command.op == Op::Delete
+                        && let Some(faces) = selection
+                            .as_ref()
+                            .filter(|s| s.binding().domain == SelectionDomain::Face)
+                    {
+                        editor.edit_mesh(|mesh| {
+                            let mut updated = mesh.clone();
+                            for row in faces.members().iter() {
+                                if !updated.delete_face(row)? {
+                                    return Err(energon_domain::Fault::AssertFailed);
+                                }
+                            }
+                            Ok((Some(updated), ()))
+                        })?;
+                        local.update_mesh(editor.mesh()?)?;
+                        mesh_changes = Some(faces.members().len() as u64);
                     } else if step.command.op == Op::Repair {
                         let report = editor.edit_mesh(|mesh| {
                             energon_domain::mesh_repair::repair_mesh(
@@ -1316,12 +1429,14 @@ impl Dispatcher {
                             local.draft = Some(editor.mesh()?);
                         }
                     }
-                    if matches!(
-                        step.command.op,
-                        Op::Delete | Op::CropWorldBox | Op::SoftClip | Op::Tint | Op::Opacity
-                    ) && plan.steps()[index + 1..]
-                        .iter()
-                        .any(|s| matches!(s.command.op, Op::Select | Op::Rebind | Op::Use))
+                    if mesh_changes.is_none()
+                        && matches!(
+                            step.command.op,
+                            Op::Delete | Op::CropWorldBox | Op::SoftClip | Op::Tint | Op::Opacity
+                        )
+                        && plan.steps()[index + 1..]
+                            .iter()
+                            .any(|s| matches!(s.command.op, Op::Select | Op::Rebind | Op::Use))
                     {
                         local.splats = Some(editor.gaussians()?);
                     }
@@ -1362,7 +1477,7 @@ impl Dispatcher {
                     };
                     progress.changed += count;
                     local.modified |= count != 0;
-                    if step.command.op == Op::Delete {
+                    if step.command.op == Op::Delete && mesh_changes.is_none() {
                         local.deleted += count;
                     }
                     if crate::snapshot::consumes_selection(step) {
@@ -1383,34 +1498,48 @@ impl Dispatcher {
                             step,
                         ));
                     }
-                    let body = self.status_body(Status::Rejected(failure), step);
+                    let body = Self::status_body(Some(store), Status::Rejected(failure), step);
                     return body;
                 }
             }
         }
         if token.load(Ordering::Acquire) {
             let _ = store.interrupt(&self.session, key, energon_domain::Interrupt::Cancel);
-            return self.status_body(Status::Rejected(batch.cancel()), plan.steps().len());
+            return Self::status_body(
+                Some(store),
+                Status::Rejected(batch.cancel()),
+                plan.steps().len(),
+            );
         }
         let status = batch.commit_with_cancel(progress.changed, token);
         if status.committed().is_none() && !matches!(status, Status::Unchanged(_)) {
-            return self.status_body(status, 1);
+            return Self::status_body(Some(store), status, 1);
         }
-        if let Some(loaded) = loaded {
-            self.store = Some(loaded.store);
-            self.obj_bundles = loaded.obj_bundles;
-            for (name, document) in loaded.gaussian_docs {
-                self.gaussian_docs.insert(name, document);
+        if let Err(e) = imports.finish() {
+            return import_failure(e);
+        }
+        admission.accepted = true;
+        for (name, asset) in admission.names.iter().zip(loaded) {
+            if let Some(bundle) = asset.bundle {
+                self.obj_bundles.insert(name.clone(), bundle);
             }
-            for (name, mesh) in loaded.mesh_baselines {
-                self.mesh_baselines.insert(name, mesh);
+            if let Some(document) = asset.gaussian_doc {
+                self.gaussian_docs.insert(name.clone(), document);
+            }
+            if let Some(mesh) = asset.mesh_baseline {
+                self.mesh_baselines.insert(name.clone(), mesh);
             }
         }
         self.lineage.publish(lineage);
-        let published = self.store.as_ref().map(SceneStore::snapshot);
+        let store = &*scene;
+        let published = Some(store.snapshot());
         for (id, object, mut frozen, step) in pending {
             let binding = frozen.binding();
-            let mut source_scene = root.state().rev();
+            let mut source_scene = if status.committed().is_none() {
+                store.snapshot().state().rev()
+            } else {
+                root.state().rev()
+            };
             // Only a final draft selection may receive the published version.
             // A later write consumes its proof, even if rows happen to match.
             if let Some(after) = &published
@@ -1477,17 +1606,17 @@ impl Dispatcher {
                     r#"{{"ok":true,"scene":"unchanged","changed":0,"why":"{reason:?}"}}"#
                 ));
             }
-            return attach(self.status_body(status, 1));
+            return attach(Self::status_body(Some(store), status, 1));
         };
         let Some(child) = output else {
-            let mut body = attach(self.status_body(status, 1));
+            let mut body = attach(Self::status_body(Some(store), status, 1));
             if let Some(count) = clamped {
                 body.insert_str(body.len() - 1, &format!(r#","clamped_red":{count}"#));
             }
             return body;
         };
 
-        // D4 admits one loaded asset. Use the original handle-to-name
+        // Use the original handle-to-name
         // mapping, but ONLY the revisions issued by this B4 commit.
         let at = commit
             .revisions
@@ -1503,7 +1632,7 @@ impl Dispatcher {
                 )
             })
             .collect();
-        let result = self.execute(Request::Output {
+        admission.child = Some(Request::Output {
             key: child.key,
             scene_rev: Some(commit.rev),
             at,
@@ -1512,27 +1641,34 @@ impl Dispatcher {
                 verify: child.verify,
             },
         });
-        attach(combine(self.status_body(status, 1), result))
+        attach(Self::status_body(Some(store), status, 1))
     }
 
     fn load_asset(
         &self,
-        path: &str,
+        path: &Path,
+        capture: Option<&Path>,
         kind: Kind,
         world: bool,
         bundle_profile: bool,
     ) -> Result<Loaded, LoadError> {
-        let path = Path::new(path);
-        let mut scene = Scene::default();
         let mut gaussian_doc = None;
         let mut mesh_baseline = None;
         let mut bundle = None;
-        let handle = match kind {
+        let object = match kind {
             Kind::Mesh => {
                 let frame = SourceTransform::identity();
                 let mesh = if bundle_profile {
-                    let (mesh, sidecar) =
-                        read_obj_bundle(path, &frame).map_err(LoadError::Bundle)?;
+                    let (mesh, sidecar) = if let Some(dir) = capture {
+                        energon_domain::obj::read_obj_bundle_with_files(
+                            path,
+                            &frame,
+                            |relative, bytes| journal::save_file(&dir.join(relative), bytes),
+                        )
+                    } else {
+                        read_obj_bundle(path, &frame)
+                    }
+                    .map_err(LoadError::Bundle)?;
                     bundle = Some(sidecar);
                     mesh
                 } else {
@@ -1543,14 +1679,17 @@ impl Dispatcher {
                     } else if path.extension().and_then(|ext| ext.to_str()) == Some("glb") {
                         energon_domain::read_mesh_glb_bytes(&bytes).map_err(LoadError::Glb)?
                     } else {
-                        energon_domain::read_mesh_ply_bytes(&bytes, &frame)
-                            .map_err(|_| "bad_args")?
+                        energon_domain::read_mesh_ply_bytes(&bytes, &frame).map_err(
+                            |e| match e {
+                                energon_domain::MeshPlyError::ResourceLimit => "resource_limit",
+                                energon_domain::MeshPlyError::Storage(e) => e.code(),
+                                _ => "bad_args",
+                            },
+                        )?
                     }
                 };
                 mesh_baseline = Some(mesh.clone());
-                scene
-                    .insert(Object::Mesh(mesh))
-                    .map_err(|_| "resource_limit")?
+                Object::Mesh(mesh)
             }
             Kind::Gaussian => {
                 if path.extension().and_then(|ext| ext.to_str()) == Some("glb") {
@@ -1563,9 +1702,7 @@ impl Dispatcher {
                         energon_domain::SpzError::ExcessiveCount { .. } => "resource_limit",
                         _ => "bad_args",
                     })?;
-                    scene
-                        .insert(Object::Gaussians(gaussians))
-                        .map_err(|_| "resource_limit")?
+                    Object::Gaussians(gaussians)
                 } else {
                     let mut options = GaussianPlyImportOptions::default()
                         .with_sh_policy(energon_domain::PlyShPolicy::CompleteSh0ToSh3);
@@ -1579,39 +1716,22 @@ impl Dispatcher {
                             energon_domain::GaussianPlyIoError::Io(_) => "io_failed",
                         },
                     )?;
-                    let handle = scene
-                        .insert(Object::Gaussians(document.gaussians.clone()))
-                        .map_err(|_| "resource_limit")?;
+                    let handle = Object::Gaussians(document.gaussians.clone());
                     gaussian_doc = Some(document);
                     handle
                 }
             }
         };
-        let object = scene.short_id(handle).map_err(|_| "bad_args")?.to_owned();
-        let store = SceneStore::new(scene, 0, usize::MAX, |id| Metadata {
-            name: id.to_owned(),
-            rev: 1,
-        })
-        .map_err(|_| "resource_limit")?;
         Ok(Loaded {
-            store,
-            object: object.clone(),
-            load_names: BTreeMap::from([(0, object.clone())]),
+            object,
             gaussian_doc,
             mesh_baseline,
-            obj_bundles: bundle.into_iter().map(|b| (object.clone(), b)).collect(),
-            gaussian_docs: Vec::new(),
-            mesh_baselines: Vec::new(),
+            bundle,
         })
     }
 
-    fn load_assets(&self, plan: &plan::Plan) -> Result<Loaded, (usize, LoadError)> {
-        let mut scene = Scene::default();
-        let mut objects = Vec::new();
-        let mut load_names = BTreeMap::new();
-        let mut obj_bundles = HashMap::new();
-        let mut gaussian_docs = Vec::new();
-        let mut mesh_baselines = Vec::new();
+    fn load_assets(&self, plan: &plan::Plan) -> Result<Vec<Loaded>, (usize, LoadError)> {
+        let mut assets = Vec::new();
         for (index, step) in plan.steps().iter().enumerate() {
             if !matches!(step.command.op, Op::Load | Op::LoadWorld) {
                 break;
@@ -1628,63 +1748,19 @@ impl Dispatcher {
                 (kind, profile),
                 (Kind::Mesh, Some(A::Text(value))) if value == "obj-bundle-v1"
             );
-            let mut one = self
-                .load_asset(path, *kind, world, bundle_profile)
-                .map_err(|e| (index + 1, e))?;
-            let root = one.store.snapshot();
-            let handle = root
-                .state()
-                .objects()
-                .resolve(one.object.as_str())
-                .map_err(|_| (index + 1, "bad_args".into()))?;
-            let object = root
-                .state()
-                .objects()
-                .get(handle)
-                .map_err(|_| (index + 1, "bad_args".into()))?
-                .clone();
-            let handle = scene
-                .insert(object)
-                .map_err(|_| (index + 1, "resource_limit".into()))?;
-            let name = scene
-                .short_id(handle)
-                .map_err(|_| (index + 1, "bad_args".into()))?
-                .to_owned();
-            if let Some(bundle) = one.obj_bundles.remove(&one.object) {
-                obj_bundles.insert(name.clone(), bundle);
-            }
-            if let Some(document) = one.gaussian_doc {
-                gaussian_docs.push((name.clone(), document));
-            }
-            if let Some(mesh) = one.mesh_baseline {
-                mesh_baselines.push((name.clone(), mesh));
-            }
-            objects.push(name.clone());
-            load_names.insert(index, name);
+            let source = Path::new(path);
+            let (file, capture) = match &self.recording {
+                Some(record) => record
+                    .asset(index, source, bundle_profile)
+                    .map_err(|_| (index + 1, LoadError::Code("io_failed")))?,
+                None => (source.to_owned(), None),
+            };
+            assets.push(
+                self.load_asset(&file, capture.as_deref(), *kind, world, bundle_profile)
+                    .map_err(|e| (index + 1, e))?,
+            );
         }
-        if objects.is_empty() {
-            return Err((1, "bad_args".into()));
-        }
-        let store = SceneStore::new(scene, 0, usize::MAX, |id| Metadata {
-            name: id.to_owned(),
-            rev: 1,
-        })
-        .map_err(|_| (1, "resource_limit".into()))?;
-        let object = objects[0].clone();
-        let gaussian_doc = gaussian_docs
-            .iter()
-            .find(|(id, _)| id == &object)
-            .map(|(_, document)| document.clone());
-        Ok(Loaded {
-            store,
-            object,
-            load_names,
-            gaussian_doc,
-            mesh_baseline: None,
-            obj_bundles,
-            gaussian_docs,
-            mesh_baselines,
-        })
+        Ok(assets)
     }
 
     fn tx(&self, key: &str, redo: bool, head: &str) -> String {
@@ -1713,7 +1789,7 @@ impl Dispatcher {
             .committed()
             .and_then(|c| c.recovery)
             .unwrap_or_else(|| store.history_stats().last);
-        let mut body = self.status_body(status, 1);
+        let mut body = Self::status_body(Some(store), status, 1);
         body.pop();
         body.push_str(&format!(
             r#","source":"{}","cold_pages":{},"verified_pages":{}}}"#,
@@ -1851,7 +1927,7 @@ impl Dispatcher {
         {
             return error_receipt_scene("aborted", "stale_view", 1);
         }
-        if !matches!(mode.as_str(), "flat" | "shaded" | "wire") {
+        if !matches!(mode.as_str(), "flat" | "shaded" | "wire" | "color") {
             return error_receipt_scene("unchanged", "bad_args", 1);
         }
         let Some(store) = &self.store else {
@@ -1867,9 +1943,18 @@ impl Dispatcher {
         {
             return error_receipt_scene("unchanged", "stale_rev", 1);
         }
-        if !matches!(root.state().objects().get(handle), Ok(Object::Mesh(_))) {
-            return error_receipt_scene("unchanged", "bad_args", 1);
-        }
+        let format = match root.state().objects().get(handle) {
+            Ok(Object::Mesh(_)) if mode != "color" => Format::RenderMesh {
+                shaded: mode == "shaded",
+            },
+            Ok(Object::Gaussians(_)) if mode == "color" => {
+                let Some(doc) = self.gaussian_docs.get(&id) else {
+                    return error_receipt_scene("unchanged", "unsupported", 1);
+                };
+                Format::GaussianPly(doc)
+            }
+            _ => return error_receipt_scene("unchanged", "bad_args", 1),
+        };
         let Some(gpu) = trusted_gpu_sibling() else {
             return error_receipt_scene("unchanged", "render_failed", 1);
         };
@@ -1885,12 +1970,12 @@ impl Dispatcher {
                 object: handle,
                 rev,
             },
-            Format::MeshPly,
+            format,
             &dir.path,
             Path::new("scene.ply"),
         );
-        if let Some((_, energon_domain::output::Cause::Storage(e))) = &receipt.error {
-            return error_receipt_scene("unchanged", e.code(), 1);
+        if let Some(code) = receipt.code() {
+            return error_receipt_scene("unchanged", code, 1);
         }
         if receipt.file != FileState::Published
             || receipt.staged_readback != Readback::Passed
@@ -1907,7 +1992,11 @@ impl Dispatcher {
             .collect::<Vec<_>>();
         let mut child = match Command::new(gpu)
             .args([
-                "--render-mesh",
+                if mode == "color" {
+                    "--render-gaussians"
+                } else {
+                    "--render-mesh"
+                },
                 input.to_string_lossy().as_ref(),
                 png.to_string_lossy().as_ref(),
                 &root.state().rev().to_string(),
@@ -2053,7 +2142,9 @@ impl Dispatcher {
                 object: mesh_handle,
                 rev: mesh_rev,
             },
-            Format::MeshPly,
+            Format::RenderMesh {
+                shaded: mode == "shaded",
+            },
             &dir.path,
             Path::new("scene.ply"),
         );
@@ -2068,8 +2159,8 @@ impl Dispatcher {
             Path::new("gaussian.ply"),
         );
         for receipt in [&mesh_receipt, &gs_receipt] {
-            if let Some((_, energon_domain::output::Cause::Storage(e))) = &receipt.error {
-                return error_receipt_scene("unchanged", e.code(), 1);
+            if let Some(code) = receipt.code() {
+                return error_receipt_scene("unchanged", code, 1);
             }
         }
         if mesh_receipt.file != FileState::Published
@@ -2177,7 +2268,7 @@ impl Dispatcher {
         body
     }
 
-    fn status_body(&self, status: Status, fallback_step: usize) -> String {
+    fn status_body(store: Option<&SceneStore>, status: Status, fallback_step: usize) -> String {
         match status {
             Status::Committed(commit) | Status::TimedOutAfterCommit(commit) => {
                 let tx = commit.tx_id.to_string();
@@ -2185,8 +2276,7 @@ impl Dispatcher {
                     .revisions
                     .iter()
                     .filter_map(|(handle, rev)| {
-                        self.store
-                            .as_ref()?
+                        store?
                             .snapshot()
                             .state()
                             .objects()
@@ -2215,6 +2305,9 @@ impl Dispatcher {
     }
 
     fn remember(&mut self, key: String, fingerprint: String, body: String) {
+        if let Some(record) = &mut self.recording {
+            record.keys.push(key.clone());
+        }
         self.receipts.insert(key, Receipt { fingerprint, body });
     }
 }
@@ -2959,18 +3052,27 @@ pub fn run_cli(name: &str) -> ExitCode {
     }
 }
 fn cli_jsonl() -> ExitCode {
-    serve(cli_line, false)
+    serve(cli_line, false, None)
 }
 
-pub fn run_mcp() -> ExitCode {
-    serve(mcp_line, true)
+pub fn run_mcp(path: Option<&Path>) -> ExitCode {
+    serve(mcp_line, true, path)
 }
 
 // A client must be able to read a preview and send its handle back
 // over the same live connection, before EOF.
-fn serve(reply: fn(&mut Hub, &str) -> String, mcp: bool) -> ExitCode {
+fn serve(reply: fn(&mut Hub, &str) -> String, mcp: bool, path: Option<&Path>) -> ExitCode {
     let controls = Arc::new(ControlRegistry::default());
     let mut hub = Hub::with_controls(Arc::clone(&controls));
+    if let Some(path) = path {
+        match journal::Journal::open(path, &mut hub) {
+            Ok(journal) => hub.journal = Some(journal),
+            Err(e) => {
+                eprintln!("cannot open session directory: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let (sender, receiver) = mpsc::channel();
     let stdin = io::stdin();
     thread::spawn(move || {
@@ -2989,6 +3091,11 @@ fn serve(reply: fn(&mut Hub, &str) -> String, mcp: bool) -> ExitCode {
             continue;
         }
         let response = reply(&mut hub, &line);
+        if hub.failed {
+            // Do not acknowledge an unsealed mutation or accept a later one.
+            let _ = hub.close();
+            return ExitCode::FAILURE;
+        }
         if !response.is_empty()
             && writeln!(out, "{response}")
                 .and_then(|_| out.flush())
@@ -3102,10 +3209,6 @@ fn mcp_line(d: &mut Hub, line: &str) -> String {
     let id = o.get("id").map(value_json).unwrap_or_else(|| "null".into());
     let method = o.get("method").and_then(|v| v.text().ok()).unwrap_or("");
     let params = o.get("params").and_then(|v| v.object().ok());
-    let session = params
-        .and_then(|p| p.get("session").or_else(|| p.get("sessionId")))
-        .and_then(|v| v.text().ok())
-        .unwrap_or("mcp");
     match method {
         "initialize" => format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"energon-mcp\",\"version\":{:?}}}}}}}",
@@ -3120,6 +3223,16 @@ fn mcp_line(d: &mut Hub, line: &str) -> String {
         "tools/call" => {
             let Some(p) = params else {
                 return rpc_error(&id, -32602, "Invalid params");
+            };
+            let session = match (p.get("session"), p.get("sessionId")) {
+                (None, None) => "mcp",
+                (Some(a), Some(b)) if a != b => {
+                    return rpc_error(&id, -32602, "Conflicting session names");
+                }
+                (Some(value), _) | (_, Some(value)) => match value.text() {
+                    Ok(name) => name,
+                    Err(_) => return rpc_error(&id, -32602, "Invalid session name"),
+                },
             };
             let Some(name) = p.get("name").and_then(|v| v.text().ok()) else {
                 return rpc_error(&id, -32602, "Invalid params");
@@ -3518,10 +3631,23 @@ mod output_state_tests {
             child["required"],
             parse_value(r#"["key","kind","q"]"#).unwrap()
         );
-        assert_eq!(child["additionalProperties"], parse_value("false").unwrap());
+        assert!(
+            child["properties"]
+                .object()
+                .is_ok_and(|fields| fields.keys().map(String::as_str).eq(["key", "kind", "q"]))
+        );
+        assert_eq!(
+            child["maxProperties"],
+            crate::json::Value::Number("3".into())
+        );
         let q = child["properties"].object().unwrap()["q"].object().unwrap();
         assert_eq!(q["required"], parse_value(r#"["path","verify"]"#).unwrap());
-        assert_eq!(q["additionalProperties"], parse_value("false").unwrap());
+        assert!(
+            q["properties"]
+                .object()
+                .is_ok_and(|fields| fields.keys().map(String::as_str).eq(["path", "verify"]))
+        );
+        assert_eq!(q["maxProperties"], crate::json::Value::Number("2".into()));
         for topic in ["gs", "export", "errors", "weight.field"] {
             let result = hub.dispatch("s", "inspect", &format!(r#"{{"topic":"{topic}"}}"#));
             assert_eq!(

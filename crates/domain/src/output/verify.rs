@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 enum Expected<'a> {
     MeshPly(&'a Mesh),
+    RenderMesh(Box<Mesh>),
     MeshObj(&'a Mesh),
     MeshGlb(&'a Mesh),
     ObjBundle(&'a Mesh, &'a crate::obj::ObjBundle),
@@ -46,6 +47,11 @@ impl<'a> Manifest<'a> {
             .get(id)
             .map_err(|_| Cause::StaleRev)?;
         let (bytes, expected) = match (object, format) {
+            (Object::Mesh(m), Format::RenderMesh { shaded }) => {
+                let geometry = super::render::geometry(m, shaded)?;
+                let bytes = write_mesh_ply_bytes(&geometry).map_err(unsupported)?;
+                (bytes, Expected::RenderMesh(Box::new(geometry)))
+            }
             (Object::Mesh(m), Format::MeshPly) => (
                 write_mesh_ply_bytes(m).map_err(|e| match e {
                     crate::MeshPlyError::Storage(error) => Cause::Storage(error),
@@ -125,6 +131,11 @@ impl<'a> Manifest<'a> {
             return Err(Mismatch("length"));
         }
         match self.expected {
+            Expected::RenderMesh(ref geometry) => {
+                let live = read_mesh_ply_bytes(actual, geometry.source_transform())
+                    .map_err(|_| Mismatch("render mesh"))?;
+                check_mesh(geometry, &live)?;
+            }
             Expected::MeshPly(mesh) => {
                 let live = read_mesh_ply_bytes(actual, mesh.source_transform())
                     .map_err(|_| Mismatch("mesh PLY"))?;

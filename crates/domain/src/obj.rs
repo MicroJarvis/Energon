@@ -2,7 +2,7 @@
 //! bundle API opens material and texture files. Numeric source tables and corner references
 //! travel with Mesh through snapshots, edits and tombstone deletion.
 pub(crate) mod bundle;
-pub use bundle::{ObjBundle, read_obj_bundle};
+pub use bundle::{ObjBundle, read_obj_bundle, read_obj_bundle_with_files};
 mod decimal;
 mod geometry;
 mod read;

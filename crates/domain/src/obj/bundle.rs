@@ -223,6 +223,16 @@ impl ObjBundle {
 /// material. Leave blank records in place so the M0 parser retains physical
 /// line numbers, signed indices, precision checks, names and seam tables.
 pub fn read_obj_bundle(path: &Path, tx: &SourceTransform) -> Result<(Mesh, ObjBundle)> {
+    read_obj_bundle_with_files(path, tx, |_, _| Ok(()))
+}
+
+/// Capture the exact validated inputs, without walking unrelated siblings
+/// or reopening a resource after the importer used it.
+pub fn read_obj_bundle_with_files(
+    path: &Path,
+    tx: &SourceTransform,
+    mut save: impl FnMut(&Path, &[u8]) -> std::io::Result<()>,
+) -> Result<(Mesh, ObjBundle)> {
     if !path.symlink_metadata()?.is_file() {
         return Err(Error::Unsupported("OBJ must be a regular file"));
     }
@@ -232,6 +242,13 @@ pub fn read_obj_bundle(path: &Path, tx: &SourceTransform) -> Result<(Mesh, ObjBu
     };
     let root = parent.to_owned();
     let obj = fs::read(path)?;
+    save(
+        Path::new(
+            path.file_name()
+                .ok_or(Error::Unsupported("missing entry point"))?,
+        ),
+        &obj,
+    )?;
     let obj = std::str::from_utf8(&obj).map_err(|_| invalid(1, "OBJ UTF-8"))?;
     let mut geometry = Vec::with_capacity(obj.len());
     let mut table = mtl::Table::default();
@@ -242,7 +259,10 @@ pub fn read_obj_bundle(path: &Path, tx: &SourceTransform) -> Result<(Mesh, ObjBu
         let (tag, args) = record(raw, line)?;
         match tag {
             "mtllib" => {
-                table.load(&root, reference(args, line)?)?;
+                let path = reference(args, line)?;
+                let bytes = resource(&root, path)?;
+                table.load(&bytes, path)?;
+                save(Path::new(path), &bytes)?;
                 geometry.push(b'\n');
             }
             "usemtl" => {
@@ -265,5 +285,8 @@ pub fn read_obj_bundle(path: &Path, tx: &SourceTransform) -> Result<(Mesh, ObjBu
     let mut mesh = read_mesh_obj_bytes(&geometry, tx)?;
     let (sources, mtl) = table.bind(&mut mesh, ids)?;
     let bundle = ObjBundle::pin(&mesh, root, sources, mtl)?;
+    for (path, (_, bytes)) in bundle.paths.iter().zip(&bundle.textures) {
+        save(Path::new(path), bytes)?;
+    }
     Ok((mesh, bundle))
 }
