@@ -213,7 +213,7 @@ impl Ball {
     fn sample(&self, x: &Position) -> Result<Sample> {
         let distance = x.distance(self.centre, None, self.radius)?;
         let k = distance.kernel(self.radius, self.fixed_square.as_ref());
-        distance.sample(k, self.radius, self.fixed_square.as_ref())
+        distance.sample(x, k, self.radius, self.fixed_square.as_ref())
     }
 
     fn square(&self) -> N {

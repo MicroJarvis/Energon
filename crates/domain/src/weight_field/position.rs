@@ -130,14 +130,28 @@ impl RadialDistance<'_> {
 
     pub(super) fn sample(
         &self,
+        x: &Position,
         k: Kernel,
         radius: f64,
         fixed_square: Option<&N>,
     ) -> Result<Sample> {
-        let gradient = if let Some((offset, length)) = self.mixed_offset()
-            && !k.radial.wide().sign().is_eq()
+        let slope = k.slope / Scaled::new(radius);
+        let products = self.distance.gradient.map(|v| Scaled::new(v) * slope);
+        // Even a normal direction can yield a subnormal derivative. Test
+        // the exponent before conversion, including results below half an
+        // ulp of zero. Recover the original offset only on this cold path.
+        let gradient = if products.into_iter().any(Scaled::near_underflow)
+            || (self.mixed_offset().is_some() && !k.radial.wide().sign().is_eq())
         {
-            // A subnormal unit component can lose most or all of its bits.
+            let recovered;
+            let (offset, length) = if let Some(pair) = &self.exact_offset {
+                pair
+            } else {
+                let offset = Offset::new(&x.coordinates(), self.centre);
+                let length = offset.length();
+                recovered = (offset, length);
+                &recovered
+            };
             // Differentiate from the offset itself: for last length L and
             // total d, grad K = -20 (R-d)^3 d delta / (R^5 L).
             let mut steps = 1;
@@ -165,10 +179,7 @@ impl RadialDistance<'_> {
                 steps *= 2;
             }
         } else {
-            let slope = k.slope / Scaled::new(radius);
-            self.distance
-                .gradient
-                .map(|v| (Scaled::new(v) * slope).rounded())
+            products.map(Scaled::rounded)
         };
         Sample::checked(Some(self.distance), k.value.rounded(), gradient)
     }

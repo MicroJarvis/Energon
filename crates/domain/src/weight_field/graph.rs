@@ -225,7 +225,7 @@ impl Graph {
         let d = radius.distance;
         let radial = radius.kernel(self.radius, None);
         let Some(fixed) = self.distance(&self.fixed, x, v)? else {
-            return radius.sample(radial, self.radius, None);
+            return radius.sample(x, radial, self.radius, None);
         };
         let f = fixed.distance;
         let m = d.metres.max(f.metres);
@@ -240,9 +240,6 @@ impl Graph {
         let c = fixed.magnitude() / scale;
         let front = Kernel::new(t, c);
         let value = (radial.value * front.value).rounded();
-        // A mixed direction cannot occur at a graph vertex: ratios of
-        // nonzero f32 vertex differences are always normal in f64. Both
-        // last segments are therefore nonzero on this fallback.
         if radius.mixed_offset().is_some() || fixed.mixed_offset().is_some() {
             return Sample::checked(
                 Some(d),
@@ -263,6 +260,10 @@ impl Graph {
             let a = front.value * g[i];
             let b = along * c * Scaled::new(d.gradient[i]);
             let opposite = along * t * Scaled::new(f.gradient[i]);
+            if [a, b, opposite].into_iter().any(Scaled::near_underflow) {
+                gradient = product_gradient(x, &radius, &fixed, self.radius);
+                break;
+            }
             let left = a.wide().add(&b.wide());
             let right = opposite.wide();
             let residual = left.clone().sub(&right);
@@ -279,6 +280,10 @@ impl Graph {
                 break;
             }
             gradient[i] = residual.ratio(&N::new(1.));
+            if gradient[i].abs() <= f64::MIN_POSITIVE && !residual.sign().is_eq() {
+                gradient = product_gradient(x, &radius, &fixed, self.radius);
+                break;
+            }
         }
         Sample::checked(Some(d), value, gradient)
     }
@@ -287,8 +292,8 @@ impl Graph {
 // Put both kernels over a common denominator before differentiating.
 // Let a,b be last offsets, A=|a|, B=|b|, s=d+f, q=R-d, H=q(R+4d).
 // ∇w = 20 d q³ f³ [ d H A b − f (s(f+5d)+H) B a ] / (R⁵ s⁶ A B).
-// This branch needs two nonzero last segments. The product at a stationary
-// point cancels inside the bracket, before any quotient is rounded.
+// A zero last segment has zero direction by convention. Keep its actual
+// length in d or f and use one only for its direction denominator.
 fn product_gradient(
     x: &Position,
     control: &position::RadialDistance<'_>,
@@ -312,6 +317,15 @@ fn product_gradient(
         let lb = Bounds::root(&b.square, lengths[1], steps);
         let d = la.add(&prefix(control));
         let f = lb.add(&prefix(fixed));
+        let divisor = |length, seed| {
+            if seed == 0. {
+                Bounds::exact(N::new(1.))
+            } else {
+                length
+            }
+        };
+        let la = divisor(la, lengths[0]);
+        let lb = divisor(lb, lengths[1]);
         let s = d.add(&f);
         let q = r.gap(&d);
         let h = q.mul(&r.add(&d.scale(4.)));

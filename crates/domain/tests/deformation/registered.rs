@@ -770,3 +770,145 @@ fn subnormal_direction_is_not_an_intermediate_weight_factor() {
         assert_eq!(s.gradient[1], gy);
     }
 }
+
+// Compare all single-active paths, both directly and with a unit shift in y.
+fn check_subnormal_sample(
+    p: Point,
+    radius_m: f64,
+    linear: Mat3,
+    translations: [Point; 2],
+    check: impl Fn(Sample, Differential),
+) {
+    let surface = |y| mesh(&[[0., y, 0.], [-10., y, 0.], [0., y, 1.]], &[[0, 1, 2]]);
+    let local = surface(0.);
+    let shifted = surface(1.);
+    let gs = shifted_splat(p, [0., 1., 0.]);
+    let field = |t| Field::Affine(Affine::new(linear, t).unwrap());
+    let mut reference = None;
+    for (mode, controls) in [
+        (Mode::Euclidean, &[0][..]),
+        (Mode::Geodesic, &[0][..]),
+        (Mode::Euclidean, &[0, 1][..]),
+    ] {
+        let spec = Constraints {
+            mode,
+            controls,
+            fixed: &[],
+            radius_m,
+        };
+        let weights = WeightField::mesh(&local, spec).unwrap();
+        let registered = WeightField::mesh(&shifted, spec).unwrap();
+        let s = weights.evaluate(p, Some(0)).unwrap();
+        let d = LocalField {
+            weights: &weights,
+            field: field(translations[0]),
+        }
+        .evaluate(p, Some(0))
+        .unwrap();
+        let sr = registered.center(&gs, 0, Some(0)).unwrap();
+        let dr = LocalField {
+            weights: &registered,
+            field: field(translations[1]),
+        }
+        .center(&gs, 0, Some(0))
+        .unwrap();
+        for (sample, jet) in [(s, d), (sr, dr)] {
+            assert_eq!((sample, jet), *reference.get_or_insert((s, d)));
+            check(sample, jet);
+        }
+    }
+}
+
+#[test]
+fn normal_directions_with_subnormal_slopes_keep_the_fold() {
+    let u = f64::from_bits(1);
+    let n = f64::MIN_POSITIVE;
+    let linear = Mat3::from_rows([[1., 0., 0.], [0., -63., 0.], [0., -32., 1.]]);
+    // Bracket the length by 3 and 3+(y²+z²)/6.
+    // Rational evaluation at both endpoints gives the same rounded slopes.
+    for (k, gy, gz) in [
+        (316., -263882790666259., 527765581332517.),
+        (350., -263882790666261., 527765581332521.),
+        (828., -263882790666289., 527765581332577.),
+        (862., -263882790666291., 527765581332581.),
+    ] {
+        let dy = n + k * u;
+        let dz = -2. * (n + (k - 2.) * u);
+        check_subnormal_sample(
+            [3., 3. * dy, 3. * dz],
+            4.,
+            linear,
+            [[0., 16., 0.], [0., 80., 32.]],
+            |s, d| {
+                assert_eq!(s.weight, 1. / 64.);
+                assert_eq!(s.distance.unwrap().gradient, [1., dy, dz]);
+                assert_eq!(
+                    s.gradient.map(f64::to_bits),
+                    [-15. / 256., gy * u, gz * u].map(f64::to_bits)
+                );
+                assert_eq!(d.determinant, Some(-8. * u));
+                assert_eq!(d.orientation, Orientation::Folded);
+            },
+        );
+    }
+}
+
+#[test]
+fn half_ulp_slope_is_independent_of_unrelated_axis() {
+    let u = f64::from_bits(1);
+    let h = 2f64.powi(577);
+    let a = Mat3::from_rows([[1., 0., 0.], [0., 1., -h], [0., 0., 1.]]);
+    let x = 1. - 2f64.powi(-20);
+    let y = 0.025 * 2f64.powi(-1014);
+    // At the rounded length x, |gy|/u = 20*y*2^1014. The actual
+    // length correction is far smaller than the gap to either midpoint.
+    for z in [0., u] {
+        for sign in [-1., 1.] {
+            for (v, expected) in [(y.next_down(), 0.), (y, -u), (y.next_up(), -u)] {
+                check_subnormal_sample(
+                    [x, sign * v, z],
+                    1.,
+                    a,
+                    [[0., 0., sign * h / 2.]; 2],
+                    |s, d| {
+                        assert_eq!(s.gradient[1], sign * expected);
+                        assert_eq!(s.gradient[2], 0.);
+                        if expected == 0. {
+                            assert_eq!(d.determinant, Some(1.));
+                            assert_eq!(d.orientation, Orientation::Positive);
+                        } else {
+                            assert_eq!(d.determinant, Some(-1.4999980926513672));
+                            assert_eq!(d.orientation, Orientation::Folded);
+                        }
+                    },
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn normal_directions_with_two_fronts_round_after_combining() {
+    let m = mesh(&[[0.; 3], [-10., 0., 0.], [0., 0., 1.]], &[[0, 1, 2]]);
+    let w = WeightField::mesh(
+        &m,
+        Constraints {
+            mode: Mode::Geodesic,
+            controls: &[0],
+            fixed: &[1],
+            radius_m: 4.,
+        },
+    )
+    .unwrap();
+    let n = f64::MIN_POSITIVE;
+    let u = f64::from_bits(1);
+    // Fraction reference for d ≈ 3, f ≈ 13 and t=d/(d+f). Each
+    // transverse offset multiplies K'(d/4)K(t)/(4d) plus
+    // K(d/4)K'(t)(f/d-d/f)/(d+f)² before the single rounding.
+    for sign in [-1., 1.] {
+        let p = [3., sign * 3. * (n + 350. * u), -sign * 6. * (n + 348. * u)];
+        let s = w.evaluate(p, Some(0)).unwrap();
+        assert_eq!(s.gradient[1], -sign * 208057946603536. * u);
+        assert_eq!(s.gradient[2], sign * 416115893207072. * u);
+    }
+}
