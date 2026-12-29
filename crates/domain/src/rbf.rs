@@ -25,6 +25,7 @@ pub enum Error {
     TooMany,
     InvalidRadius,
     NonFinite,
+    NonFiniteDisplacement(Point),
     Conflict(Point),
     IllConditioned,
     Weight(weight_field::Error),
@@ -36,7 +37,7 @@ impl Error {
             Self::Empty => "empty_selection",
             Self::TooMany => "resource_limit",
             Self::InvalidRadius => "invalid_radius",
-            Self::NonFinite => "non_finite",
+            Self::NonFinite | Self::NonFiniteDisplacement(_) => "non_finite",
             Self::Conflict(_) => "constraint_conflict",
             Self::IllConditioned => "ill_conditioned",
             Self::Weight(e) => e.code(),
@@ -61,8 +62,7 @@ fn checked(p: Point) -> Result<Point> {
 }
 
 impl Evaluation {
-    fn checked(mut self) -> Result<Self> {
-        self.displacement = checked(self.displacement)?;
+    fn checked_jacobian(mut self) -> Result<Self> {
         for row in &mut self.jacobian {
             *row = checked(*row)?;
         }
@@ -125,12 +125,12 @@ impl Evaluation {
             return Err(Error::NonFinite);
         }
         Self {
-            displacement: self.displacement.map(|v| w * v),
+            displacement: checked(self.displacement.map(|v| w * v))?,
             jacobian: from_fn(|a| {
                 from_fn(|b| w * self.jacobian[a][b] + self.displacement[a] * sample.gradient[b])
             }),
         }
-        .checked()
+        .checked_jacobian()
     }
 }
 
@@ -146,7 +146,7 @@ fn outside(x: Point, centre: Point, radius: f64) -> bool {
 
 // Reject outside axes first: subtraction may overflow for opposite finite
 // extremes, which already proves disjointness. Never form R² or divide by r.
-fn basis(x: Point, centre: Point, radius: f64) -> Option<(f64, Point)> {
+fn support(x: Point, centre: Point, radius: f64) -> Option<(f64, Point)> {
     let offset: Point = from_fn(|i| x[i] - centre[i]);
     if offset.iter().any(|d| d.abs() >= radius) {
         return None;
@@ -156,8 +156,7 @@ fn basis(x: Point, centre: Point, radius: f64) -> Option<(f64, Point)> {
     if r >= 1. || (r >= 1. - 8. * f64::EPSILON && outside(x, centre, radius)) {
         return None;
     }
-    let factor = -20. * (1. - r).powi(3);
-    Some((weight_field::kernel(r).0, d.map(|v| (factor * v) / radius)))
+    Some((r, d))
 }
 
 fn norm([x, y, z]: Point) -> f64 {
@@ -173,8 +172,8 @@ fn solve(controls: &[Control], radius: f64) -> Result<Vec<Point>> {
     for (i, control) in controls.iter().enumerate() {
         let mut y = control.delta;
         for j in 0..=i {
-            let mut entry =
-                basis(control.centre, controls[j].centre, radius).map_or(0., |(k, _)| k);
+            let mut entry = support(control.centre, controls[j].centre, radius)
+                .map_or(0., |(r, _)| weight_field::kernel_value(r));
             for k in 0..j {
                 entry -= lower[i * n + k] * lower[j * n + k];
             }
@@ -277,7 +276,9 @@ impl CompactRbf {
         };
         let mut scale = 0f64;
         for c in &field.controls {
-            let u = field.evaluate(c.centre)?.displacement;
+            // Derivatives can overflow even with exact interpolation. Only
+            // the row evaluation has the context to report that failure.
+            let u = field.displacement(c.centre, None)?;
             let error = norm(from_fn(|a| u[a] - c.delta[a]));
             field.residual = field.residual.max(error);
             scale = scale.max(norm(c.delta));
@@ -297,31 +298,55 @@ impl CompactRbf {
     }
 
     pub fn evaluate(&self, x: Point) -> Result<Evaluation> {
-        let x = checked(x)?;
-        if let Some(grid) = &self.grid
-            && let Some(key) = cell(x, self.radius)
-        {
-            return match grid.get(&key) {
-                Some(ids) => self.sum(x, ids.iter().copied()),
-                None => Ok(Evaluation::default()),
-            };
+        let mut jacobian = [[0.; 3]; 3];
+        let displacement = self.displacement(checked(x)?, Some(&mut jacobian))?;
+        Evaluation {
+            displacement,
+            jacobian,
         }
-        self.sum(x, 0..self.controls.len())
+        .checked_jacobian()
     }
 
-    fn sum(&self, x: Point, ids: impl Iterator<Item = usize>) -> Result<Evaluation> {
-        let mut result = Evaluation::default();
+    fn displacement(&self, x: Point, jacobian: Option<&mut [Point; 3]>) -> Result<Point> {
+        let value = if let Some(grid) = &self.grid
+            && let Some(key) = cell(x, self.radius)
+        {
+            match grid.get(&key) {
+                Some(ids) => self.sum(x, ids.iter().copied(), jacobian),
+                None => [0.; 3],
+            }
+        } else {
+            self.sum(x, 0..self.controls.len(), jacobian)
+        };
+        checked(value).map_err(|_| Error::NonFiniteDisplacement(x))
+    }
+
+    fn sum(
+        &self,
+        x: Point,
+        ids: impl Iterator<Item = usize>,
+        mut jacobian: Option<&mut [Point; 3]>,
+    ) -> Point {
+        let mut value = [0.; 3];
         for i in ids {
-            if let Some((phi, gradient)) = basis(x, self.controls[i].centre, self.radius) {
-                for (a, coefficient) in self.coefficients[i].into_iter().enumerate() {
-                    result.displacement[a] += coefficient * phi;
-                    for (b, derivative) in gradient.into_iter().enumerate() {
-                        result.jacobian[a][b] += coefficient * derivative;
+            let Some((r, d)) = support(x, self.controls[i].centre, self.radius) else {
+                continue;
+            };
+            let phi = weight_field::kernel_value(r);
+            for (v, coefficient) in value.iter_mut().zip(self.coefficients[i]) {
+                *v += coefficient * phi;
+            }
+            if let Some(rows) = jacobian.as_deref_mut() {
+                let factor = -20. * (1. - r).powi(3);
+                let gradient = d.map(|v| (factor * v) / self.radius);
+                for (row, coefficient) in rows.iter_mut().zip(self.coefficients[i]) {
+                    for (entry, derivative) in row.iter_mut().zip(gradient) {
+                        *entry += coefficient * derivative;
                     }
                 }
             }
         }
-        result.checked()
+        value
     }
 
     /// Both fields must be expressed in the same local frame. For geodesic

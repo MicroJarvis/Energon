@@ -526,3 +526,74 @@ fn support_is_closed_outside_at_large_origins_and_mixed_scales() {
         zero(field.evaluate(p).unwrap());
     }
 }
+
+#[test]
+fn control_residuals_are_independent_of_derivative_overflow() {
+    let delta = [-4e307, 0., 0.];
+    for scale in [1., 2., 4.] {
+        let radius = 0.25 * scale;
+        let other = [radius / 2., 0., 0.];
+        let field =
+            CompactRbf::fit(radius, &[control([0.; 3], [0.; 3]), control(other, delta)]).unwrap();
+        assert_eq!(field.max_residual_m(), 0.);
+        assert_eq!(field.evaluate(other).unwrap().displacement, delta);
+        let first = field.evaluate([0.; 3]);
+        if scale == 1. {
+            assert_eq!(first, Err(Error::NonFinite));
+        } else {
+            let first = first.unwrap();
+            assert_eq!(first.displacement, [0.; 3]);
+            assert!(first.jacobian[0][0].is_finite());
+            assert_eq!(first.orientation(), Some(std::cmp::Ordering::Less));
+        }
+    }
+}
+
+#[test]
+fn distinguish_value_overflow_from_raw_and_weighted_derivatives() {
+    // Both controls interpolate, but the overlapping kernels exceed f64
+    // at the midpoint. The position identifies the bad displacement.
+    let delta = [1.79e308, 0., 0.];
+    let f = CompactRbf::fit(
+        1.,
+        &[control([0.; 3], delta), control([0.5, 0., 0.], delta)],
+    )
+    .unwrap();
+    let mid = [0.25, 0., 0.];
+    assert_eq!(f.evaluate(mid), Err(Error::NonFiniteDisplacement(mid)));
+
+    // At r=1/8, K > 1/2. The product derivative 2 K K' can
+    // overflow with a finite K' term and a displacement within f32.
+    let radius = 1e-300;
+    let x = [radius / 8., 0., 0.];
+    let m = mesh(&[[0.; 3], [1., 0., 0.], [0., 1., 0.]], &[[0, 1, 2]]);
+    let weights = WeightField::mesh(
+        &m,
+        Constraints {
+            mode: Mode::Euclidean,
+            radius_m: radius,
+            controls: &[0],
+            fixed: &[],
+        },
+    )
+    .unwrap();
+    for amplitude in [8e7, 2e8] {
+        let field = CompactRbf::fit(radius, &[control([0.; 3], [amplitude, 0., 0.])]).unwrap();
+        let raw = field.evaluate(x);
+        if amplitude == 8e7 {
+            let sample = raw.unwrap();
+            assert!((sample.displacement[0] as f32).is_finite());
+            assert!(sample.jacobian[0][0].is_finite());
+            assert_eq!(
+                sample.weighted(weights.evaluate(x, None).unwrap()),
+                Err(Error::NonFinite)
+            );
+        } else {
+            assert_eq!(raw, Err(Error::NonFinite));
+        }
+        assert_eq!(
+            field.evaluate_weighted(x, &weights, None),
+            Err(Error::NonFinite)
+        );
+    }
+}

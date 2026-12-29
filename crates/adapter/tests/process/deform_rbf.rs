@@ -567,11 +567,67 @@ fn nonfinite_zero_and_extreme_jacobians_are_checked_before_position_writeback() 
                 assert_eq!(v.object().unwrap()["scene"].text().unwrap(), "unchanged");
             } else {
                 reject(v, error, 2, "aborted"); // No row has been staged yet.
-                if error == "foldover" {
-                    assert_eq!(v.object().unwrap()["row"], parse("0"));
-                }
+                assert_eq!(v.object().unwrap()["row"], parse("0"));
             }
         }
+        c.finish()
+    });
+}
+
+#[test]
+fn control_derivative_overflow_is_a_row_error_with_or_without_probes() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        fs::write(
+            c.dir.join("c.obj"),
+            "v 0 0 0\nv 0.125 0 0\nv 0 1 0\nv 0.0625 0 0\nv -0.0625 0 0\nf 1 2 3\n",
+        )
+        .unwrap();
+        let load = ("load", r#""c.obj","mesh""#.to_owned());
+        c.eval("load", &[load.clone(), load], "");
+        let before = c.transcript.len();
+        c.call("inspect", "{}");
+        c.call("inspect", r#"{"topic":"history"}"#);
+        for (i, (controls, probes, code, row)) in [
+            ("[0,0,0,0],[1,-4e307,0,0]", "", "foldover", "0"),
+            ("[0,0,0,0],[1,-4e307,0,0]", "0", "foldover", "0"),
+            ("[1,-4e307,0,0],[0,0,0,0]", "1,0", "foldover", "0"),
+            ("[1,-4e307,0,0]", "", "foldover", "0"),
+            ("[0,0,0,0],[1,-2e307,0,0]", "", "foldover", "0"),
+            ("[0,0,0,0],[1,2e307,0,0]", "3,1", "non_finite", "1"),
+            ("[2,1e100,0,0]", "2", "non_finite", "2"),
+            // The midpoint overflows before the probed control's derivative.
+            ("[3,1.79e308,0,0],[4,1.79e308,0,0]", "3", "non_finite", "0"),
+            // Just above f32::MAX, even though a cast would round down.
+            ("[2,3.402823466385289e38,0,0]", "", "non_finite", "2"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("overflow{i}");
+            let args = format!(r#""positions","euclidean",0.25,[{controls}],[],[{probes}]"#);
+            let ops = [
+                on("m2", 1),
+                ("move_x", "0.5".into()),
+                on("m1", 1),
+                rbf(&args),
+            ];
+            let index = c.transcript.len();
+            let v = c.eval(&key, &ops, "");
+            reject(v, code, 4, "rolled_back");
+            assert_eq!(v.object().unwrap()["row"], parse(row));
+            assert!(!v.object().unwrap().contains_key("measurements"));
+            c.eval(&key, &ops, "");
+            c.receipt(&key);
+            assert_eq!(c.transcript[index], c.transcript[index + 1]);
+            assert_eq!(c.transcript[index], c.transcript[index + 2]);
+        }
+        c.call("inspect", "{}");
+        c.call("inspect", r#"{"topic":"history"}"#);
+        assert_eq!(
+            &c.transcript[before..before + 2],
+            &c.transcript[c.transcript.len() - 2..]
+        );
         c.finish()
     });
 }

@@ -141,19 +141,25 @@ fn radial(x: Point, centre: Point) -> Result<Distance> {
     Ok(Distance { metres, gradient })
 }
 
+// Value alone is sufficient for the RBF system and interpolation residuals.
+pub(crate) fn kernel_value(t: f64) -> f64 {
+    if t >= 1. {
+        return 0.;
+    }
+    // Near the origin, evaluate the small complement directly.
+    if t < 0.25 {
+        1. - t * t * (10. - t * (20. - t * (15. - 4. * t)))
+    } else {
+        (1. - t).powi(4) * (1. + 4. * t)
+    }
+}
+
 // Wendland C² and dK/dt. Explicit end branches also avoid 0 * infinity.
-pub(crate) fn kernel(t: f64) -> (f64, f64) {
+fn kernel(t: f64) -> (f64, f64) {
     if t >= 1. {
         return (0., 0.);
     }
-    let s = 1. - t;
-    // Near the origin, evaluate the small complement directly.
-    let k = if t < 0.25 {
-        1. - t * t * (10. - t * (20. - t * (15. - 4. * t)))
-    } else {
-        s.powi(4) * (1. + 4. * t)
-    };
-    (k, -20. * t * s.powi(3))
+    (kernel_value(t), -20. * t * (1. - t).powi(3))
 }
 
 struct Ball {

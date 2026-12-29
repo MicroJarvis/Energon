@@ -158,37 +158,68 @@ fn row_foldovers_refund_prior_writes_and_preserve_the_committed_root() -> Result
             checked(col.extend_from_slice(&data))?;
         }
         checked(m.corner_vertices.extend_from_slice(&[0, 1, 2]))?;
-        let mut scene = Scene::default();
-        let mesh = checked(Mesh::new(m))?;
-        for _ in 0..2 {
-            checked(scene.insert(Object::Mesh(mesh.clone())))?;
+        assert_atomic_row_error(m, radius, &format!("[0,{delta}]"), "foldover", 1)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn control_overflow_reports_the_physical_row_and_refunds_the_batch() -> Result<(), String> {
+    for (x, controls, code, row) in [
+        ([0., 0.125, 0.], "[0,0,0,0],[1,-4e307,0,0]", "foldover", 0),
+        ([0., 0.125, 0.], "[0,0,0,0],[1,4e307,0,0]", "foldover", 0),
+        ([0., 0.125, 0.], "[0,0,0,0],[1,2e307,0,0]", "non_finite", 1),
+        ([0., 0.125, 0.], "[1,1e150,0,0]", "non_finite", 0),
+        // Raw Jacobian finite at r=1/8, weighted derivative overflows.
+        ([0., 0.03125, 0.], "[1,2e307,0,0]", "foldover", 0),
+    ] {
+        let mut m = MeshColumns::default();
+        for (col, data) in m.positions.iter_mut().zip([x, [0., 0., 1.], [0.; 3]]) {
+            checked(col.extend_from_slice(&data))?;
         }
-        let store = checked(SceneStore::new(scene, 1, usize::MAX, |id| Metadata {
-            name: id.into(),
-            rev: 1,
-        }))?;
-        let root = store.snapshot();
-        let usage = store.usage();
-        let mut d = Dispatcher::new("det");
-        d.store = Some(store);
-        let history = |d: &mut Dispatcher| d.dispatch("inspect", r#"{"topic":"history"}"#);
-        let before = history(&mut d);
-        // Roll back both a different object's prior step and the control
-        // already written on row 0, with and without a requested probe.
-        for probes in ["", "1"] {
-            let request = format!(
-                r#"{{"key":"fold{probes}","p":"m2@1|move_x(1)|m1@1|deform.rbf(\"positions\",\"euclidean\",{radius},[[0,{delta}]],[],[{probes}])"}}"#
-            );
-            let mut expected = error_receipt_scene("rolled_back", "foldover", 4);
-            expected.pop();
-            expected.push_str(r#","row":1}"#);
-            for _ in 0..2 {
-                assert_eq!(d.dispatch("eval", &request), expected);
-                assert_eq!(history(&mut d), before);
-                let s = d.store.as_ref().ok_or("missing store")?;
-                assert!(Arc::ptr_eq(&root, &s.snapshot()));
-                assert_eq!(s.usage(), usage);
-            }
+        checked(m.corner_vertices.extend_from_slice(&[0, 1, 2]))?;
+        assert_atomic_row_error(m, 0.25, controls, code, row)?;
+    }
+    Ok(())
+}
+
+fn assert_atomic_row_error(
+    m: MeshColumns,
+    radius: f64,
+    controls: &str,
+    code: &str,
+    row: u32,
+) -> Result<(), String> {
+    let mut scene = Scene::default();
+    let mesh = checked(Mesh::new(m))?;
+    for _ in 0..2 {
+        checked(scene.insert(Object::Mesh(mesh.clone())))?;
+    }
+    let store = checked(SceneStore::new(scene, 1, usize::MAX, |id| Metadata {
+        name: id.into(),
+        rev: 1,
+    }))?;
+    let root = store.snapshot();
+    let usage = store.usage();
+    let mut d = Dispatcher::new("det");
+    d.store = Some(store);
+    let history = |d: &mut Dispatcher| d.dispatch("inspect", r#"{"topic":"history"}"#);
+    let before = history(&mut d);
+    // Always roll back the other object's preceding write. Probe order
+    // must not change the first numerical error or leak measurements.
+    for (i, probes) in ["", "0", "1", "1,0"].into_iter().enumerate() {
+        let request = format!(
+            r#"{{"key":"fold{i}","p":"m2@1|move_x(1)|m1@1|deform.rbf(\"positions\",\"euclidean\",{radius},[{controls}],[],[{probes}])"}}"#
+        );
+        let mut expected = error_receipt_scene("rolled_back", code, 4);
+        expected.pop();
+        expected.push_str(&format!(r#","row":{row}}}"#));
+        for _ in 0..2 {
+            assert_eq!(d.dispatch("eval", &request), expected);
+            assert_eq!(history(&mut d), before);
+            let s = d.store.as_ref().ok_or("missing store")?;
+            assert!(Arc::ptr_eq(&root, &s.snapshot()));
+            assert_eq!(s.usage(), usage);
         }
     }
     Ok(())

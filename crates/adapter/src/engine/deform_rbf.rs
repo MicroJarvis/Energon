@@ -15,6 +15,7 @@ pub(super) enum Error {
     Fit(rbf::Error),
     Conflict(u32),
     Foldover(u32),
+    NonFinite(u32),
     FlippedFace(u32),
 }
 
@@ -33,11 +34,6 @@ impl From<weight_field::Error> for Error {
         Self::Fit(rbf::Error::Weight(e))
     }
 }
-impl From<rbf::Error> for Error {
-    fn from(e: rbf::Error) -> Self {
-        Self::Fit(e)
-    }
-}
 
 impl Error {
     pub(super) fn receipt(self, scene: &str, step: usize) -> String {
@@ -48,6 +44,7 @@ impl Error {
             Self::Fit(e) => return error_receipt_scene(scene, e.code(), step),
             Self::Conflict(row) => ("constraint_conflict", row),
             Self::Foldover(row) => ("foldover", row),
+            Self::NonFinite(row) => ("non_finite", row),
             Self::FlippedFace(face) => {
                 let mut json = error_receipt_scene(scene, "foldover", step);
                 json.pop();
@@ -65,6 +62,7 @@ impl Error {
 
 fn at_row(row: u32, result: Result<Evaluation, rbf::Error>) -> Result<Evaluation, Error> {
     result.map_err(|e| match e {
+        rbf::Error::NonFiniteDisplacement(_) => Error::NonFinite(row),
         rbf::Error::NonFinite => Error::Foldover(row),
         other => Error::Fit(other),
     })
@@ -122,25 +120,27 @@ pub(super) fn apply(
         });
     }
     let field = CompactRbf::fit(*radius, &controls).map_err(|e| {
-        if let rbf::Error::Conflict(p) = e
-            && let Some(i) = controls.iter().position(|c| c.centre == p)
-        {
-            return Error::Conflict(rows[i]);
+        let control_row = |p| controls.iter().position(|c| c.centre == p).map(|i| rows[i]);
+        match e {
+            rbf::Error::Conflict(p) => control_row(p).map(Error::Conflict),
+            rbf::Error::NonFiniteDisplacement(p) => control_row(p).map(Error::NonFinite),
+            _ => None,
         }
-        Error::Fit(e)
+        .unwrap_or(Error::Fit(e))
     })?;
 
-    let mut samples = Vec::with_capacity(probes.len());
+    // Validate probe IDs up front, but diagnose numerical failures in
+    // physical row order regardless of which probes were requested.
+    let mut probe_positions = Vec::with_capacity(probes.len());
     for &row in probes {
-        let x = weights.position(row)?;
-        let sample = weights.evaluate(x, Some(row))?;
-        let raw = at_row(row, field.evaluate(x))?;
-        let v = at_row(row, raw.weighted(sample))?;
-        samples.push(format!(
-            r#"{{"row":{row},"position_m":{x:?},"w":{:?},"gradient":{:?},"u_m":{:?},"j_u":{:?},"v_m":{:?},"j_v":{:?}}}"#,
-            sample.weight, sample.gradient, raw.displacement, raw.jacobian, v.displacement, v.jacobian
-        ));
+        probe_positions.push((row, weights.position(row)?));
     }
+    let weight_at = |row, x| {
+        weights.evaluate(x, Some(row)).map_err(|e| match e {
+            weight_field::Error::NonFinite => Error::Foldover(row),
+            other => Error::from(other),
+        })
+    };
 
     let mut changed = 0;
     let mut active = 0;
@@ -153,13 +153,15 @@ pub(super) fn apply(
         if raw == Evaluation::default() {
             continue;
         }
-        let v = at_row(row, raw.weighted(weights.evaluate(x, Some(row))?))?;
+        let v = at_row(row, raw.weighted(weight_at(row, x)?))?;
         if v.orientation() != Some(std::cmp::Ordering::Greater) {
             return Err(Error::Foldover(row));
         }
         let after: [f32; 3] = from_fn(|i| (x[i] + v.displacement[i]) as f32);
-        if !after.iter().all(|v| v.is_finite()) {
-            return Err(rbf::Error::NonFinite.into());
+        if v.displacement.iter().any(|v| v.abs() > f64::from(f32::MAX))
+            || !after.iter().all(|v| v.is_finite())
+        {
+            return Err(Error::NonFinite(row));
         }
         let mut moved = false;
         for (i, axis) in [Axis::X, Axis::Y, Axis::Z].into_iter().enumerate() {
@@ -170,6 +172,17 @@ pub(super) fn apply(
         }
         changed += u64::from(moved);
     }
+    let mut samples = Vec::with_capacity(probes.len());
+    for (row, x) in probe_positions {
+        let sample = weight_at(row, x)?;
+        let raw = at_row(row, field.evaluate(x))?;
+        let v = at_row(row, raw.weighted(sample))?;
+        samples.push(format!(
+            r#"{{"row":{row},"position_m":{x:?},"w":{:?},"gradient":{:?},"u_m":{:?},"j_u":{:?},"v_m":{:?},"j_v":{:?}}}"#,
+            sample.weight, sample.gradient, raw.displacement, raw.jacobian, v.displacement, v.jacobian
+        ));
+    }
+
     if changed > 0 {
         if let Some(before) = before {
             let after = editor.mesh()?;
