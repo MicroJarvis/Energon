@@ -63,10 +63,11 @@ impl Error {
     }
 }
 
-fn determinant(sample: Evaluation) -> f64 {
-    let [[a, b, c], [d, e, f], [g, h, i]] = sample.jacobian;
-    (1. + a) * ((1. + e) * (1. + i) - f * h) - b * (d * (1. + i) - f * g)
-        + c * (d * h - (1. + e) * g)
+fn at_row(row: u32, result: Result<Evaluation, rbf::Error>) -> Result<Evaluation, Error> {
+    result.map_err(|e| match e {
+        rbf::Error::NonFinite => Error::Foldover(row),
+        other => Error::Fit(other),
+    })
 }
 
 pub(super) fn apply(
@@ -133,8 +134,8 @@ pub(super) fn apply(
     for &row in probes {
         let x = weights.position(row)?;
         let sample = weights.evaluate(x, Some(row))?;
-        let raw = field.evaluate(x)?;
-        let v = raw.weighted(sample)?;
+        let raw = at_row(row, field.evaluate(x))?;
+        let v = at_row(row, raw.weighted(sample))?;
         samples.push(format!(
             r#"{{"row":{row},"position_m":{x:?},"w":{:?},"gradient":{:?},"u_m":{:?},"j_u":{:?},"v_m":{:?},"j_v":{:?}}}"#,
             sample.weight, sample.gradient, raw.displacement, raw.jacobian, v.displacement, v.jacobian
@@ -146,18 +147,14 @@ pub(super) fn apply(
     for row in weights.rows().iter()? {
         active += 1;
         let x = weights.position(row)?;
-        let raw = field.evaluate(x)?;
+        let raw = at_row(row, field.evaluate(x))?;
         // Both terms vanish outside all supports. Avoid a nearest-control
         // scan there, especially on a million-splat asset.
         if raw == Evaluation::default() {
             continue;
         }
-        let v = raw.weighted(weights.evaluate(x, Some(row))?)?;
-        let det = determinant(v);
-        if !det.is_finite() {
-            return Err(rbf::Error::NonFinite.into());
-        }
-        if det <= 0. {
+        let v = at_row(row, raw.weighted(weights.evaluate(x, Some(row))?))?;
+        if v.orientation() != Some(std::cmp::Ordering::Greater) {
             return Err(Error::Foldover(row));
         }
         let after: [f32; 3] = from_fn(|i| (x[i] + v.displacement[i]) as f32);

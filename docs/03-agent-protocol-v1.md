@@ -262,7 +262,7 @@ g1@7 | use("s1") | assert("fraction","<=",0.05) | delete()
 
 成功时 `measurements[]` 按步骤给出 `step` 和 `deform_rbf`。后者含批入口 `src`、`scene_rev`，请求 `policy`、`mode`、`radius_m`，去重后的 `controls` 数、f64 求解的 `max_residual_m`、活跃数 `active`、实际改变 f32 位置的行数 `changed` 及按请求顺序的 `samples`。探针含 `row`、步前局部 `position_m`、`w`、权重梯度 `gradient`、原始 `u_m` 和 `j_u`、组合 `v_m` 和 `j_v`。矩阵按行返回，第 a 行第 b 列为位移分量 a 对坐标 b 的偏导。Rust 接口 `rbf::CompactRbf::fit`、`evaluate`、`evaluate_weighted` 分别完成拟合、原始求值与同坐标系下的组合。已有权重样本可用 `Evaluation::weighted`。组合公式为 `v=wu` 和 `J_v=wJ_u+u(∇w)ᵀ`，固定区两者严格为零。
 
-对每个活跃位置检查 `det(I+J_v)>0`，对移动所及三角形用写回前后坐标精确检查两法向点积为正，折叠、塌缩或转至垂直及以上报 `foldover` 并返回 `row` 或 `face`。这些检查不证明连续域无折叠或全局无自交。参数、权重及存储错误沿用前节与历史错误码。任何失败均丢弃全批写入和测量。净零写入不产生新历史，跨对象提交、撤销与重做沿用严格事务规则。
+对每个活跃位置检查 `det(I+J_v)>0`。按 `j_v` 各 binary64 分量的精确值判号，对角加一保留尾数，不设容差。雅可比非有限或行列式非正时报 `foldover` 并返回 `row`。对移动所及三角形用写回前后坐标精确检查两法向点积为正，塌缩或转至垂直及以上报 `foldover` 并返回 `face`。这些检查不证明连续域无折叠或全局无自交。参数、权重及存储错误沿用前节与历史错误码。任何失败均丢弃全批写入和测量。净零写入不产生新历史，跨对象提交、撤销与重做沿用严格事务规则。
 
 ### 网格修复与定向（M1-R1 / R2）
 

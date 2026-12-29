@@ -467,3 +467,111 @@ fn subsequent_crop_reads_moved_splats_across_on() {
         c.finish()
     });
 }
+
+#[test]
+fn cancellation_at_row_one_rolls_back_only_nonpositive_determinants() {
+    compare_routes(|bin, pipe| {
+        let mut transcript = vec![];
+        // Single-control probes whose exact det(I+J_v) is -2^-56,
+        // -1/1024, -2^-48 and +2^-56, respectively.
+        for (radius, x, delta, positive) in [
+            (
+                0.010986328125,
+                0.00091552734375,
+                "0.009573624972876851,0.001012579629400787,0.00037344739033362713",
+                false,
+            ),
+            (1., 0.25, "-70400626,964787977,-929587459", false),
+            (
+                0.000152587890625,
+                0.00003814697265625,
+                "0.27899260621329947,-0.0567405914335688,-0.05150571167308082",
+                false,
+            ),
+            (
+                0.010986328125,
+                0.00091552734375,
+                "0.009573624972876851,0.001012579629400787,0.00037344739033362697",
+                true,
+            ),
+        ] {
+            let mut c = Client::new(bin, pipe);
+            let y = x * 2.;
+            fs::write(
+                c.dir.join("d.obj"),
+                format!("v 0 0 0\nv {x} {y} {y}\nv 1 0 0\nf 1 2 3\n"),
+            )
+            .unwrap();
+            c.eval("load", &[("load", r#""d.obj","mesh""#.into())], "");
+            let before = c.transcript.len();
+            c.call("inspect", "{}");
+            c.call("inspect", r#"{"topic":"history"}"#);
+            let ops = [
+                on("m1", 1),
+                rbf(&format!(
+                    r#""positions","euclidean",{radius},[[0,{delta}]],[],[1]"#
+                )),
+            ];
+            let v = c.eval("det", &ops, "");
+            if positive {
+                assert_eq!(report(v, 0)["changed"], parse("2"));
+                assert_eq!(v.object().unwrap()["scene"].text().unwrap(), "committed");
+            } else {
+                reject(v, "foldover", 2, "rolled_back");
+                assert_eq!(v.object().unwrap()["row"], parse("1"));
+                assert!(!v.object().unwrap().contains_key("measurements"));
+                c.eval("det", &ops, "");
+                assert_eq!(c.transcript[before + 2], c.transcript[before + 3]);
+                c.call("inspect", "{}");
+                c.call("inspect", r#"{"topic":"history"}"#);
+                assert_eq!(
+                    &c.transcript[before..before + 2],
+                    &c.transcript[before + 4..]
+                );
+            }
+            transcript.extend(c.finish());
+        }
+        transcript
+    });
+}
+
+#[test]
+fn nonfinite_zero_and_extreme_jacobians_are_checked_before_position_writeback() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        // The first row is half a support radius from the control at row
+        // one. The sole nonzero derivative is exactly -delta for delta=1.
+        fs::write(
+            c.dir.join("half.obj"),
+            "v 0.234375 0 0\nv 0 0 0\nv 0 1 0\nf 1 2 3\n",
+        )
+        .unwrap();
+        c.eval("load", &[("load", r#""half.obj","mesh""#.into())], "");
+        for (i, (delta, probes, error)) in [
+            ("1", "", "foldover"),
+            ("1e150", "", "foldover"),
+            ("1e308", "", "foldover"),
+            ("1e308", "0", "foldover"),
+            ("-1e150", "", "non_finite"), // positive det, but outside f32
+            ("1e-150", "0", ""),
+            ("-1e-150", "0", ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let args =
+                format!(r#""positions","euclidean",0.46875,[[1,{delta},0,0]],[],[{probes}]"#);
+            let v = c.eval(&format!("scale{i}"), &[on("m1", 1), rbf(&args)], "");
+            if error.is_empty() {
+                assert_eq!(report(v, 0)["changed"], parse("0"));
+                assert_eq!(v.object().unwrap()["scene"].text().unwrap(), "unchanged");
+            } else {
+                reject(v, error, 2, "aborted"); // No row has been staged yet.
+                if error == "foldover" {
+                    assert_eq!(v.object().unwrap()["row"], parse("0"));
+                }
+            }
+        }
+        c.finish()
+    });
+}

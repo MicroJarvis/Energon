@@ -1,7 +1,15 @@
 //! Compact 3-D Wendland C² interpolation in local metres. No polynomial
 //! tail, regularization or nearest-point extrapolation outside the balls.
-use crate::weight_field::{self, Point, Sample, WeightField};
-use std::{array::from_fn, collections::BTreeMap};
+use crate::{
+    expansion::Exact,
+    selection::geometry::{
+        cross, dot,
+        integer::{Int, Unit},
+        sub,
+    },
+    weight_field::{self, Point, Sample, WeightField},
+};
+use std::{array::from_fn, cmp::Ordering, collections::BTreeMap};
 
 pub const MAX_CONTROLS: usize = 512;
 
@@ -61,6 +69,55 @@ impl Evaluation {
         Ok(self)
     }
 
+    /// Exact sign of det(I + J) for the stored binary64 Jacobian. A
+    /// non-finite component has no sign and must fail the foldover guard.
+    pub fn orientation(&self) -> Option<Ordering> {
+        let mut min = 0;
+        let mut max = 0; // Include the identity in the exponent range.
+        for &v in self.jacobian.as_flattened() {
+            if !v.is_finite() {
+                return None;
+            }
+            if v != 0. {
+                let exponent = (v.abs().to_bits() >> 52) as i32 - 1023;
+                min = min.min(exponent);
+                max = max.max(exponent);
+            }
+        }
+
+        // Keep all nonzero factors in [2^-280, 2^301) before adding I.
+        // Every triple product is then a multiple of 2^-996 and even
+        // the sum of absolute products fits below 2^910. A common positive
+        // power of two preserves the sign and every bit of each input.
+        let lo = -280 - min;
+        let hi = 300 - max;
+        if lo > hi {
+            // No safe common expansion scale (includes all subnormals).
+            // Measure all nine entries and the identity in one dyadic unit.
+            let unit = Unit::common(self.jacobian.into_iter().flatten().chain([1.]));
+            let one = unit.length(1.);
+            let mut rows = self.jacobian.map(|row| row.map(|v| unit.length(v)));
+            for (i, row) in rows.iter_mut().enumerate() {
+                row[i] = &row[i] + &one;
+            }
+            return Some(dot(&rows[0], &cross(&rows[1], &rows[2])).cmp(&Int::Small(0)));
+        }
+        let scale = 2f64.powi(0.clamp(lo, hi));
+        let one = Exact::new(scale);
+        let mut rows = self.jacobian.map(|row| row.map(|v| Exact::new(v * scale)));
+        for (i, row) in rows.iter_mut().enumerate() {
+            // TwoSum retains the tail even when a rounded 1 + J_ii is 1.
+            row[i] = one.clone().add(&row[i]);
+        }
+        let [[a, b, c], [d, e, f], [g, h, i]] = rows;
+        Some(
+            a.mul(&e.mul(&i).sub(&f.mul(&h)))
+                .sub(&b.mul(&d.mul(&i).sub(&f.mul(&g))))
+                .add(&c.mul(&d.mul(&h).sub(&e.mul(&g))))
+                .sign(),
+        )
+    }
+
     /// Apply a previously evaluated N1 sample, including the outer product.
     pub fn weighted(self, sample: Sample) -> Result<Self> {
         let w = sample.weight;
@@ -77,20 +134,14 @@ impl Evaluation {
     }
 }
 
-// A rounded norm can put an oblique boundary one ulp inside. Compare
-// expansions only in that narrow band, scaling by an exact power of two
-// first so the leading squared terms stay near unity for all valid radii.
+// A rounded norm can put an oblique boundary one ulp inside. In this
+// narrow band use common dyadic units, even for mixed-scale coordinates
+// whose squared residuals would underflow after scaling by the radius.
 fn outside(x: Point, centre: Point, radius: f64) -> bool {
-    use crate::expansion::Exact;
-    let exponent = (radius.to_bits() >> 52) as i32 - 1023;
-    let scale = Exact::new(2f64.powi((-exponent).clamp(-1022, 1023)));
-    let r = Exact::new(radius).mul(&scale);
-    let mut length = Exact::new(0.);
-    for i in 0..3 {
-        let d = Exact::new(x[i]).sub(&Exact::new(centre[i])).mul(&scale);
-        length = length.add(&d.mul(&d));
-    }
-    length >= r.mul(&r)
+    let unit = Unit::common(x.into_iter().chain(centre).chain([radius]));
+    let d = from_fn(|i| &unit.length(x[i]) - &unit.length(centre[i]));
+    let r = unit.length(radius);
+    dot(&d, &d) >= &r * &r
 }
 
 // Reject outside axes first: subtraction may overflow for opposite finite
@@ -296,11 +347,6 @@ pub fn first_flipped_face(
     before: &crate::Mesh,
     after: &crate::Mesh,
 ) -> std::result::Result<Option<u32>, crate::StorageError> {
-    use crate::selection::geometry::{
-        cross, dot,
-        integer::{Int, Unit},
-        sub,
-    };
     for face in before.faces().iter()? {
         let [a, b, c] = before.triangle(face)?;
         let points = |m: &crate::Mesh| -> std::result::Result<_, crate::StorageError> {

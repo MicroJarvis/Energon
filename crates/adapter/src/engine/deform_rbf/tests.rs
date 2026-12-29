@@ -133,3 +133,63 @@ fn rbf_cold_faults_refund_the_batch_and_recover() -> Result<(), String> {
     drop((d, root, pins));
     checked(fs::remove_dir(dir))
 }
+
+#[test]
+fn row_foldovers_refund_prior_writes_and_preserve_the_committed_root() -> Result<(), String> {
+    for (radius, x, delta) in [
+        (
+            0.010986328125,
+            15. / 16384.,
+            "0.009573624972876851,0.001012579629400787,0.00037344739033362713",
+        ),
+        (1., 0.25, "-70400626,964787977,-929587459"),
+        (
+            0.000152587890625,
+            5. / 131072.,
+            "0.27899260621329947,-0.0567405914335688,-0.05150571167308082",
+        ),
+    ] {
+        let mut m = MeshColumns::default();
+        for (col, data) in
+            m.positions
+                .iter_mut()
+                .zip([[0., x, 1.], [0., 2. * x, 0.], [0., 2. * x, 0.]])
+        {
+            checked(col.extend_from_slice(&data))?;
+        }
+        checked(m.corner_vertices.extend_from_slice(&[0, 1, 2]))?;
+        let mut scene = Scene::default();
+        let mesh = checked(Mesh::new(m))?;
+        for _ in 0..2 {
+            checked(scene.insert(Object::Mesh(mesh.clone())))?;
+        }
+        let store = checked(SceneStore::new(scene, 1, usize::MAX, |id| Metadata {
+            name: id.into(),
+            rev: 1,
+        }))?;
+        let root = store.snapshot();
+        let usage = store.usage();
+        let mut d = Dispatcher::new("det");
+        d.store = Some(store);
+        let history = |d: &mut Dispatcher| d.dispatch("inspect", r#"{"topic":"history"}"#);
+        let before = history(&mut d);
+        // Roll back both a different object's prior step and the control
+        // already written on row 0, with and without a requested probe.
+        for probes in ["", "1"] {
+            let request = format!(
+                r#"{{"key":"fold{probes}","p":"m2@1|move_x(1)|m1@1|deform.rbf(\"positions\",\"euclidean\",{radius},[[0,{delta}]],[],[{probes}])"}}"#
+            );
+            let mut expected = error_receipt_scene("rolled_back", "foldover", 4);
+            expected.pop();
+            expected.push_str(r#","row":1}"#);
+            for _ in 0..2 {
+                assert_eq!(d.dispatch("eval", &request), expected);
+                assert_eq!(history(&mut d), before);
+                let s = d.store.as_ref().ok_or("missing store")?;
+                assert!(Arc::ptr_eq(&root, &s.snapshot()));
+                assert_eq!(s.usage(), usage);
+            }
+        }
+    }
+    Ok(())
+}

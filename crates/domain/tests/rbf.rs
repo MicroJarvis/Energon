@@ -423,3 +423,106 @@ fn m04_x01_control_and_base() {
         assert!(moved > points.len() / 2 && max_error <= 0.2 && drift == 0.);
     }
 }
+
+#[test]
+fn orientation_preserves_diagonal_tails_and_cancelling_cofactors() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let sign = |jacobian| {
+        Evaluation {
+            jacobian,
+            ..Evaluation::default()
+        }
+        .orientation()
+    };
+    let tiny = 2f64.powi(-56);
+    for (x, expected) in [(-tiny, Less), (0., Equal), (tiny, Greater)] {
+        // A rounded diagonal would turn all three determinants into zero.
+        assert_eq!(1. + x, 1.);
+        assert_eq!(sign([[x, 1., 0.], [1., 0., 0.], [0.; 3]]), Some(expected));
+    }
+
+    // Row 1 of the three R1 regressions and a positive control. Each
+    // measured J is exactly a column times [1,2,2], so det(I+J) is
+    // 1 + a + 2b + 2c, respectively -2^-56, -2^-10, -2^-48, +2^-56.
+    for (column, expected) in [
+        (
+            [
+                -0.7754636228030249,
+                -0.08201894998146374,
+                -0.030249238617023798,
+            ],
+            Less,
+        ),
+        (
+            [171876.5283203125, -2355439.3969726563, 2269500.6323242188],
+            Less,
+        ),
+        (
+            [-4.4638816994127914, 0.9078494629371008, 0.8240913867692932],
+            Less,
+        ),
+        (
+            [
+                -0.7754636228030249,
+                -0.08201894998146374,
+                -81. * 0.00037344739033362697,
+            ],
+            Greater,
+        ),
+    ] {
+        let rows = column.map(|a| [a, 2. * a, 2. * a]);
+        assert_eq!(sign(rows), Some(expected));
+        assert_eq!(
+            sign([rows[1], rows[2], rows[0]].map(|[a, b, c]| [b, c, a])),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn orientation_handles_cubic_overflow_underflow_and_mixed_exponents() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let cycle = |x, y, z| {
+        Evaluation {
+            jacobian: [[-1., x, 0.], [0., -1., y], [z, 0., -1.]],
+            ..Evaluation::default()
+        }
+        .orientation()
+    };
+    // The determinant is xyz, even if its magnitude cannot fit in f64.
+    for x in [1e150, 1e-150, f64::MAX, f64::from_bits(1)] {
+        assert_eq!(cycle(x, x, x), Some(Greater));
+        assert_eq!(cycle(-x, x, x), Some(Less));
+        assert_eq!(cycle(x, x, 0.), Some(Equal));
+    }
+    for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(cycle(0., 0., x), None);
+    }
+    for (x, expected) in [(f64::from_bits(1), Greater), (-f64::from_bits(1), Less)] {
+        let j = [[x, 1., 0.], [1., 0., 0.], [0., 0., f64::MAX]];
+        assert_eq!(
+            Evaluation {
+                jacobian: j,
+                ..Evaluation::default()
+            }
+            .orientation(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn support_is_closed_outside_at_large_origins_and_mixed_scales() {
+    let o = 2f64.powi(100);
+    let step = o.next_up() - o;
+    let field = CompactRbf::fit(5. * step, &[control([o, o, 0.], DELTA)]).unwrap();
+    let x = o + 3. * step;
+    let y = o + 4. * step;
+    assert_ne!(
+        field.evaluate([x.next_down(), y, 0.]).unwrap(),
+        Evaluation::default()
+    );
+    for p in [[x, y, 0.], [x.next_up(), y, 0.], [x, y, f64::from_bits(1)]] {
+        zero(field.evaluate(p).unwrap());
+    }
+}
