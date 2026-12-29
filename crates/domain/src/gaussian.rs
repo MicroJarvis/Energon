@@ -34,14 +34,24 @@ const ORTHOGONALITY_TOL: f64 = 1e-6;
 const CANONICAL_SIGN_EPS: f64 = 1e-12;
 
 /// Validated active right-handed unit quaternion in `[w, x, y, z]` order.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub struct QuaternionWxyz {
-    wxyz: [f64; 4],
+    // The unit vector is raw / norm. Dividing each component on input
+    // would irrevocably round ratios needed by exact products with F.
+    raw: [f64; 4],
+    norm: f64,
+}
+
+impl PartialEq for QuaternionWxyz {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_array() == other.as_array()
+    }
 }
 
 impl QuaternionWxyz {
     pub const IDENTITY: Self = Self {
-        wxyz: [1.0, 0.0, 0.0, 0.0],
+        raw: [1.0, 0.0, 0.0, 0.0],
+        norm: 1.,
     };
 
     /// Validate, normalize, and canonicalize the sign (`q` and `-q` map to one representative).
@@ -71,14 +81,7 @@ impl QuaternionWxyz {
         if !norm.is_finite() || norm < QUATERNION_MIN_NORM {
             return Err(ContractError::ZeroNormQuaternion { norm, index });
         }
-        Ok(Self {
-            wxyz: [
-                wxyz[0] / norm,
-                wxyz[1] / norm,
-                wxyz[2] / norm,
-                wxyz[3] / norm,
-            ],
-        })
+        Ok(Self { raw: wxyz, norm })
     }
 
     /// Construct a unit quaternion from a proper right-handed rotation matrix (`R in SO(3)`).
@@ -105,37 +108,36 @@ impl QuaternionWxyz {
         let m11 = r.at(1, 1);
         let m22 = r.at(2, 2);
         let trace = m00 + m11 + m22;
+        // Keep the common scale until normalization. Taking a square root
+        // for one component and dividing the others by it can split equal
+        // components of a quarter-turn by one ulp.
         let raw = if trace > 0.0 {
-            let s = (trace + 1.0).sqrt() * 2.0;
             [
-                0.25 * s,
-                (r.at(2, 1) - r.at(1, 2)) / s,
-                (r.at(0, 2) - r.at(2, 0)) / s,
-                (r.at(1, 0) - r.at(0, 1)) / s,
+                trace + 1.,
+                r.at(2, 1) - r.at(1, 2),
+                r.at(0, 2) - r.at(2, 0),
+                r.at(1, 0) - r.at(0, 1),
             ]
         } else if m00 > m11 && m00 > m22 {
-            let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
             [
-                (r.at(2, 1) - r.at(1, 2)) / s,
-                0.25 * s,
-                (r.at(0, 1) + r.at(1, 0)) / s,
-                (r.at(0, 2) + r.at(2, 0)) / s,
+                r.at(2, 1) - r.at(1, 2),
+                1. + m00 - m11 - m22,
+                r.at(0, 1) + r.at(1, 0),
+                r.at(0, 2) + r.at(2, 0),
             ]
         } else if m11 > m22 {
-            let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
             [
-                (r.at(0, 2) - r.at(2, 0)) / s,
-                (r.at(0, 1) + r.at(1, 0)) / s,
-                0.25 * s,
-                (r.at(1, 2) + r.at(2, 1)) / s,
+                r.at(0, 2) - r.at(2, 0),
+                r.at(0, 1) + r.at(1, 0),
+                1. + m11 - m00 - m22,
+                r.at(1, 2) + r.at(2, 1),
             ]
         } else {
-            let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
             [
-                (r.at(1, 0) - r.at(0, 1)) / s,
-                (r.at(0, 2) + r.at(2, 0)) / s,
-                (r.at(1, 2) + r.at(2, 1)) / s,
-                0.25 * s,
+                r.at(1, 0) - r.at(0, 1),
+                r.at(0, 2) + r.at(2, 0),
+                r.at(1, 2) + r.at(2, 1),
+                1. + m22 - m00 - m11,
             ]
         };
         Self::from_raw(raw)
@@ -143,18 +145,20 @@ impl QuaternionWxyz {
 
     /// Return the canonical sign representative (`w > 0`, or first non-zero component `> 0`).
     pub fn canonicalize(self) -> Self {
-        let negate = if self.wxyz[0].abs() > CANONICAL_SIGN_EPS {
-            self.wxyz[0] < 0.0
-        } else if self.wxyz[1].abs() > CANONICAL_SIGN_EPS {
-            self.wxyz[1] < 0.0
-        } else if self.wxyz[2].abs() > CANONICAL_SIGN_EPS {
-            self.wxyz[2] < 0.0
+        let q = self.as_array();
+        let negate = if q[0].abs() > CANONICAL_SIGN_EPS {
+            q[0] < 0.0
+        } else if q[1].abs() > CANONICAL_SIGN_EPS {
+            q[1] < 0.0
+        } else if q[2].abs() > CANONICAL_SIGN_EPS {
+            q[2] < 0.0
         } else {
-            self.wxyz[3] < 0.0
+            q[3] < 0.0
         };
         if negate {
             Self {
-                wxyz: [-self.wxyz[0], -self.wxyz[1], -self.wxyz[2], -self.wxyz[3]],
+                raw: self.raw.map(|x| -x),
+                ..self
             }
         } else {
             self
@@ -162,35 +166,47 @@ impl QuaternionWxyz {
     }
 
     pub const fn as_array(self) -> [f64; 4] {
-        self.wxyz
+        let [w, x, y, z] = self.raw;
+        [w / self.norm, x / self.norm, y / self.norm, z / self.norm]
+    }
+
+    /// Undivided coefficients for homogeneous quadratic rotation formulas.
+    pub(crate) fn homogeneous(self) -> [f64; 4] {
+        self.raw
     }
 
     /// Convert to an active right-handed 3x3 rotation matrix (`SO(3)`).
     pub fn to_rotation_matrix(self) -> Mat3 {
-        let [w, x, y, z] = self.wxyz;
+        Self::rotation_numerator(self.as_array())
+    }
+
+    pub(crate) fn rotation_numerator([w, x, y, z]: [f64; 4]) -> Mat3 {
+        // Factor differences of squares so exact axis exchanges retain
+        // zero diagonals, without snapping any nearby angle to zero.
+        let diff = |a: f64, b: f64| (a - b) * (a + b);
         Mat3::from_cols([
             [
-                1.0 - 2.0 * (y * y + z * z),
+                diff(w, z) + diff(x, y),
                 2.0 * (x * y + w * z),
                 2.0 * (x * z - w * y),
             ],
             [
                 2.0 * (x * y - w * z),
-                1.0 - 2.0 * (x * x + z * z),
+                diff(w, x) + diff(y, z),
                 2.0 * (y * z + w * x),
             ],
             [
                 2.0 * (x * z + w * y),
                 2.0 * (y * z - w * x),
-                1.0 - 2.0 * (x * x + y * y),
+                diff(w, y) + diff(z, x),
             ],
         ])
     }
 
     /// Hamilton product `self * rhs`, canonicalized to a unit quaternion.
     pub fn compose(self, rhs: Self) -> Self {
-        let [w1, x1, y1, z1] = self.wxyz;
-        let [w2, x2, y2, z2] = rhs.wxyz;
+        let [w1, x1, y1, z1] = self.as_array();
+        let [w2, x2, y2, z2] = rhs.as_array();
         let raw = [
             w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
             w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
@@ -198,16 +214,14 @@ impl QuaternionWxyz {
             w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
         ];
         let norm = (raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2] + raw[3] * raw[3]).sqrt();
-        Self {
-            wxyz: [raw[0] / norm, raw[1] / norm, raw[2] / norm, raw[3] / norm],
-        }
-        .canonicalize()
+        Self { raw, norm }.canonicalize()
     }
 
     /// Inverse (conjugate) of this unit quaternion.
     pub fn conjugate(self) -> Self {
         Self {
-            wxyz: [self.wxyz[0], -self.wxyz[1], -self.wxyz[2], -self.wxyz[3]],
+            raw: [self.raw[0], -self.raw[1], -self.raw[2], -self.raw[3]],
+            ..self
         }
         .canonicalize()
     }
@@ -219,13 +233,20 @@ impl QuaternionWxyz {
 
     /// Geodesic angular error in degrees between `self` and `other`, treating `q` and `-q` as equal.
     pub fn angular_error_deg(self, other: Self) -> f64 {
-        let dot = (self.wxyz[0] * other.wxyz[0]
-            + self.wxyz[1] * other.wxyz[1]
-            + self.wxyz[2] * other.wxyz[2]
-            + self.wxyz[3] * other.wxyz[3])
-            .abs()
-            .min(1.0);
-        2.0 * dot.acos().to_degrees()
+        // acos(dot) loses small rotations and can report a nonzero angle
+        // even between identical rounded quaternions. Use both chord lengths
+        // and choose the shorter one to account for the double cover.
+        let mut sum = 0.;
+        let mut diff = 0.;
+        for (a, b) in self.as_array().into_iter().zip(other.as_array()) {
+            sum += (a + b).powi(2);
+            diff += (a - b).powi(2);
+        }
+        4. * diff
+            .min(sum)
+            .sqrt()
+            .atan2(diff.max(sum).sqrt())
+            .to_degrees()
     }
 }
 

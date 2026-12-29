@@ -170,6 +170,28 @@ impl Gaussians {
     pub fn columns(&self) -> &GaussianColumns {
         &self.columns
     }
+
+    /// Detached deformation drafts only. Empty groups retain their shared pages.
+    pub(crate) fn write_geometry_page(
+        &mut self,
+        start: usize,
+        centers: &[Vec<f32>],
+        scales: &[Vec<f32>],
+        rotations: &[Vec<f32>],
+    ) -> Result<(), StorageError> {
+        let c = &mut self.columns;
+        for (column, values) in c
+            .centers
+            .iter_mut()
+            .zip(centers)
+            .chain(c.log_scales.iter_mut().zip(scales))
+            .chain(c.rotations_wxyz.iter_mut().zip(rotations))
+        {
+            column.write(start, values)?;
+        }
+        self.stamp.edit();
+        Ok(())
+    }
     pub fn sh_degree(&self) -> u8 {
         self.sh_degree
     }
