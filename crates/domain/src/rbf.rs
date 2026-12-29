@@ -134,52 +134,38 @@ impl Evaluation {
     }
 }
 
-// A rounded norm can put an oblique boundary one ulp inside. In this
-// narrow band use common dyadic units, even for mixed-scale coordinates
-// whose squared residuals would underflow after scaling by the radius.
-fn outside(x: Point, centre: Point, radius: f64) -> bool {
-    let unit = Unit::common(x.into_iter().chain(centre).chain([radius]));
-    let d = from_fn(|i| &unit.length(x[i]) - &unit.length(centre[i]));
-    let r = unit.length(radius);
-    dot(&d, &d) >= &r * &r
-}
-
-// Reject outside axes first: subtraction may overflow for opposite finite
-// extremes, which already proves disjointness. Never form R² or divide by r.
-fn support(x: Point, centre: Point, radius: f64) -> Option<(f64, Point)> {
-    let offset: Point = from_fn(|i| x[i] - centre[i]);
-    if offset.iter().any(|d| d.abs() >= radius) {
-        return None;
-    }
-    let d = offset.map(|v| v / radius);
-    let r = d[0].hypot(d[1]).hypot(d[2]);
-    if r >= 1. || (r >= 1. - 8. * f64::EPSILON && outside(x, centre, radius)) {
-        return None;
-    }
-    Some((r, d))
-}
-
-// Return K(r), 1-r and the normalized offset. Near the cutoff, computing
-// 1-r from a rounded norm can erase an interior value or admit an exterior one.
+// Return K(r), 1-r and the normalized offset. Use the same support
+// predicate for the interpolation matrix, residuals and field queries.
 fn query_support(x: &Position, centre: Point, radius: f64) -> Option<(f64, f64, Point)> {
-    let p = match x {
+    let offset = match x {
         Position::Local(p) => {
-            let (r, d) = support(*p, centre, radius)?;
-            return Some((weight_field::kernel_value(r), 1. - r, d));
+            // Opposite finite extremes may overflow subtraction. A distant
+            // axis proves exclusion, but equality after rounding does not.
+            let delta: Point = from_fn(|i| p[i] - centre[i]);
+            if delta.iter().any(|v| v.abs() > radius) {
+                return None;
+            }
+            let d = delta.map(|v| v / radius);
+            let r = norm(d);
+            if !weight_field::near_cutoff(r) {
+                return support_value(r, 1. - r, d);
+            }
+            Offset::new(&p.map(N::new), centre)
         }
-        Position::Registered(p) => p,
+        Position::Registered(p) => Offset::new(p, centre),
     };
-    let offset = Offset::new(p, centre);
     let d = offset.scaled(radius);
     let r = norm(d);
-    if r > 1. + 8. * f64::EPSILON {
-        return None;
-    }
-    if r >= 1. - 8. * f64::EPSILON {
-        let gap = offset.support_gap(radius);
-        return (gap > 0.).then_some((gap.powi(4) * (1. + 4. * r), gap, d));
-    }
-    Some((weight_field::kernel_value(r), 1. - r, d))
+    let gap = if weight_field::near_cutoff(r) {
+        offset.support_gap(radius)
+    } else {
+        1. - r
+    };
+    support_value(r, gap, d)
+}
+
+fn support_value(r: f64, gap: f64, d: Point) -> Option<(f64, f64, Point)> {
+    (gap > 0.).then(|| (weight_field::kernel_value(r, gap), gap, d))
 }
 
 fn norm([x, y, z]: Point) -> f64 {
@@ -195,8 +181,9 @@ fn solve(controls: &[Control], radius: f64) -> Result<Vec<Point>> {
     for (i, control) in controls.iter().enumerate() {
         let mut y = control.delta;
         for j in 0..=i {
-            let mut entry = support(control.centre, controls[j].centre, radius)
-                .map_or(0., |(r, _)| weight_field::kernel_value(r));
+            let mut entry =
+                query_support(&Position::Local(control.centre), controls[j].centre, radius)
+                    .map_or(0., |(value, _, _)| value);
             for k in 0..j {
                 entry -= lower[i * n + k] * lower[j * n + k];
             }

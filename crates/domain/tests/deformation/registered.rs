@@ -225,3 +225,197 @@ fn shifted_geodesic_preserves_both_fronts_and_rbf_derivative() {
     };
     assert_eq!(eval(&local, a), eval(&world, 0.));
 }
+
+fn relative(actual: f64, expected: f64) {
+    assert_ne!(expected, 0.);
+    assert!(
+        (actual / expected - 1.).abs() <= 16. * f64::EPSILON,
+        "{actual:e} vs {expected:e}"
+    );
+}
+
+fn translated_proxy(origin: Point, x: f64) -> Mesh {
+    let base = SourceTransform::identity();
+    let transform = SourceTransform::from_matrix(
+        energon_domain::Mat4::from_linear_translation(Mat3::IDENTITY, origin),
+        base.unit(),
+        base.source_up(),
+    )
+    .unwrap()
+    .with_origin_shift(origin)
+    .unwrap();
+    let obj = format!("v {x} 0 0\nv {x} 1 0\nv {x} 0 1\nf 1 2 3\n");
+    read_mesh_obj_bytes(obj.as_bytes(), &transform).unwrap()
+}
+
+#[test]
+fn oblique_support_survives_rebasing_and_rescaling() {
+    // The exact square differs from 25 by -6*2^-51 + 2^-102 inside.
+    // Reference values from the unrounded radius and the product K5*K10.
+    let eps = 2f64.powi(-51);
+    for mode in MODES {
+        for scale in [1., 2f64.powi(-165)] {
+            let amplitude = scale * 2f64.powi(165);
+            for side in [-1., 0., 1.] {
+                let dx = side * eps;
+                let point = [(3. + dx) * scale, 4. * scale, 0.];
+                let mut reference = None;
+                let shifts = if scale == 1. {
+                    &[0., 8.][..]
+                } else {
+                    &[0.][..]
+                };
+                for &shift in shifts {
+                    // The scaled offset lies below binary32. Carry it in the proxy origin.
+                    let centre = [shift, 0., 0.];
+                    let (origin, gs_x) = if scale == 1. {
+                        ([-3. - shift, -4., 0.], dx as f32)
+                    } else {
+                        (point.map(|a| -a), 0.)
+                    };
+                    let mesh = translated_proxy(origin, shift);
+                    assert_eq!(mesh.position(0).unwrap().map(f64::from), centre);
+                    let gs = splats(&[[gs_x, 0., 0.]]);
+                    let rbf = radial_field(centre, [amplitude, 0., 0.], 5. * scale);
+                    let query = |r, field| {
+                        let w = weights(&mesh, mode, r * scale);
+                        let local = LocalField { weights: &w, field };
+                        let d = local.center(&gs, 0, Some(0)).unwrap();
+                        if centre == [0.; 3] {
+                            assert_eq!(d, local.evaluate(point, Some(0)).unwrap());
+                        }
+                        d
+                    };
+                    let pair = [
+                        query(5., translation(amplitude)),
+                        query(10., Field::Rbf(&rbf)),
+                    ];
+                    assert_eq!(pair, *reference.get_or_insert(pair));
+                    for (d, v, det) in [
+                        (pair[0], 1.8859282135963437e-15, -15.986931199999995),
+                        (pair[1], 3.5361154004931447e-16, -2.1850495999999997),
+                    ] {
+                        if side < 0. {
+                            relative(d.v[0], v * scale);
+                            relative(d.determinant.unwrap(), det);
+                            assert_eq!(d.orientation, Orientation::Folded);
+                        } else {
+                            exact_identity(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn geodesic_ratio_resolves_both_sides_of_each_anchor() {
+    let eps = 2f64.powi(-60);
+    for shift in [0., 2f64.powi(54)] {
+        let mesh = proxy([shift, 0., 0.], 0.);
+        let w = WeightField::mesh(
+            &mesh,
+            Constraints {
+                mode: Mode::Geodesic,
+                radius_m: 2.,
+                controls: &[0],
+                fixed: &[1],
+            },
+        )
+        .unwrap();
+        assert_eq!(w.sample(0).unwrap().region(), Region::Control);
+        assert_eq!(w.sample(1).unwrap().region(), Region::Fixed);
+        for sign in [-1., 1.] {
+            let x = sign * eps;
+            let gs = splats(&[[x as f32, 1., 0.], [x as f32, 0., 0.]]);
+            let fixed = w.center(&gs, 0, Some(1)).unwrap();
+            relative(fixed.weight, 5.306061960250027e-73);
+            relative(fixed.gradient[0], sign * 2.4469891754994467e-54);
+            let d = LocalField {
+                weights: &w,
+                field: translation(-sign * 2f64.powi(180)),
+            }
+            .center(&gs, 0, Some(1))
+            .unwrap();
+            assert_eq!(d.orientation, Orientation::Folded);
+            relative(d.determinant.unwrap(), -2.75);
+            let control = w.center(&gs, 1, Some(0)).unwrap();
+            // K(|x|/2) K(|x|/(|x| + sqrt(1+x²))) has slope -25x + O(x²).
+            assert_eq!(control.weight, 1f64.next_down());
+            relative(control.gradient[0], -25. * x);
+            relative(control.gradient[1], -20. * eps.powi(2));
+        }
+    }
+}
+
+#[test]
+fn clipped_radius_and_geodesic_prefix_keep_the_exact_side() {
+    // sqrt(2) rounds up. Treating the rounded support as exact moves a fixed vertex.
+    let surface = mesh(&[[0.; 3], [1., 0., 0.], [2., 0., 0.], [1., 1., 0.]], &FACES);
+    let clipped = WeightField::mesh(
+        &surface,
+        Constraints {
+            mode: Mode::Euclidean,
+            controls: &[0],
+            fixed: &[3],
+            radius_m: 2.,
+        },
+    )
+    .unwrap();
+    assert_eq!(clipped.sample(3).unwrap().region(), Region::Fixed);
+    for (x, region) in [
+        (1f64.next_down(), Region::Transition),
+        (1f64.next_up(), Region::Fixed),
+    ] {
+        assert_eq!(
+            clipped.evaluate([x, 1., 0.], None).unwrap().region(),
+            region
+        );
+    }
+
+    // Chart 2 has prefix 0 -> 1, of length 1. The last segment rounds to 5.
+    let graph = weights(&surface, Mode::Geodesic, 6.);
+    let sample = graph.evaluate([4f64.next_down(), 4., 0.], Some(2)).unwrap();
+    assert_eq!(sample.distance.unwrap().metres, 6.);
+    relative(sample.weight, 4.032513900054019e-65 * (5f64 / 6.).powi(4));
+    assert_eq!(
+        graph.evaluate([4., 4., 0.], Some(2)).unwrap().region(),
+        Region::Fixed
+    );
+}
+
+#[test]
+fn rounded_axis_at_vertex_and_neighbouring_rbf_cell() {
+    let eps = 2f64.powi(-60);
+    let surface = mesh(
+        &[[eps as f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+        &[[0, 1, 2]],
+    );
+    for mode in MODES {
+        let w = weights(&surface, mode, 1.);
+        let at_vertex = w.sample(1).unwrap();
+        assert_eq!(at_vertex.distance.unwrap().metres, 1.);
+        relative(at_vertex.weight, 5. * eps.powi(4));
+        relative(at_vertex.gradient[0], -20. * eps.powi(3));
+    }
+    // A contribution in the previous grid cell must equal a full scan,
+    // including scales for which the squares underflow or overflow binary64.
+    for scale in [2f64.powi(-600), 1., 2f64.powi(600)] {
+        let control = Control {
+            centre: [eps * scale, 0., 0.],
+            delta: [1., 0., 0.],
+        };
+        let far = Control {
+            centre: [scale * 2f64.powi(54), 0., 0.],
+            delta: [0.; 3],
+        };
+        let grid = CompactRbf::fit(scale, &[control]).unwrap();
+        let scan = CompactRbf::fit(scale, &[control, far]).unwrap();
+        let point = [scale, 0., 0.];
+        let inside = grid.evaluate(point).unwrap();
+        assert_eq!(inside, scan.evaluate(point).unwrap());
+        relative(inside.displacement[0], 5. * eps.powi(4));
+        relative(inside.jacobian[0][0], -20. * eps.powi(3) / scale);
+    }
+}

@@ -208,15 +208,14 @@ impl Graph {
             return Ok(None);
         };
         let prev = path.previous as usize;
-        let vertex = self.points[v as usize];
-        if x.at(vertex) {
-            let mut d = radial(vertex, self.points[prev])?;
-            d.metres = path.length.rounded();
-            return Ok(Some(position::RadialDistance::vertex(d)));
-        }
-        // Only vary the final segment of the selected branch.
+        // Keep the prefix and the final segment separate even at a vertex:
+        // rounding the stored length alone can erase a sub-ulp support gap.
         let prefix = paths[prev].as_ref().ok_or(Error::InvalidSurface)?;
-        Ok(Some(x.distance(self.points[prev], Some(&prefix.length))?))
+        let mut result = x.distance(self.points[prev], Some(&prefix.length), self.radius)?;
+        if x.at(self.points[v as usize]) {
+            result.distance.metres = path.length.rounded();
+        }
+        Ok(Some(result))
     }
 
     pub(super) fn evaluate(&self, x: &Position, v: u32) -> Result<Sample> {
@@ -224,7 +223,7 @@ impl Graph {
             return Sample::checked(None, 0., [0.; 3]);
         };
         let d = radius.distance;
-        let (w, dw) = radius.kernel(self.radius);
+        let (w, dw) = radius.kernel(self.radius, None);
         let g = d.gradient.map(|a| a * (dw / self.radius));
         let Some(f) = self.distance(&self.fixed, x, v)? else {
             return Sample::checked(Some(d), w, g);
@@ -237,9 +236,11 @@ impl Graph {
             return Err(Error::InvalidSurface);
         }
         let t = d.metres / sum;
-        let (k, dk) = kernel(t);
+        // The small ratio survives even when the large one rounds to 1.
+        let complement = f.metres / sum;
+        let (k, dk) = kernel(t, complement);
         let gradient = from_fn(|i| {
-            let dt = ((1. - t) * d.gradient[i] - t * f.gradient[i]) / sum;
+            let dt = (complement * d.gradient[i] - t * f.gradient[i]) / sum;
             k * g[i] + w * dk * dt
         });
         Sample::checked(Some(d), w * k, gradient)

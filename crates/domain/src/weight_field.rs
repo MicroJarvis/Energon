@@ -2,6 +2,7 @@
 //! No cache survives a change of geometry, active rows, seam data or generation.
 mod graph;
 mod position;
+use crate::expansion::wide::Number as N;
 use crate::{Gaussians, Mesh, Object, Scene, StorageError, selection::ObjectHandle};
 use energon_core::ActiveRows;
 pub(crate) use position::{Offset, Position};
@@ -143,30 +144,57 @@ fn radial(x: Point, centre: Point) -> Result<Distance> {
     Ok(Distance { metres, gradient })
 }
 
-// Value alone is sufficient for the RBF system and interpolation residuals.
-pub(crate) fn kernel_value(t: f64) -> f64 {
-    if t >= 1. {
-        return 0.;
-    }
-    // Near the origin, evaluate the small complement directly.
+// When the cutoff is close, subtracting a rounded norm loses significant
+// digits in the gap (cubed for the slope, raised to four for the value).
+// Switch to the squared residual before cancellation costs more than ten bits.
+pub(crate) fn near_cutoff(t: f64) -> bool {
+    (1. - t).abs() <= 1. / 1024.
+}
+
+// The normalized distance and its complement can round independently.
+// A positive gap is meaningful even when t has already rounded to one.
+pub(crate) fn kernel_value(t: f64, gap: f64) -> f64 {
     if t < 0.25 {
         1. - t * t * (10. - t * (20. - t * (15. - 4. * t)))
     } else {
-        (1. - t).powi(4) * (1. + 4. * t)
+        gap.powi(4) * (1. + 4. * t)
     }
 }
 
-// Wendland C² and dK/dt. Explicit end branches also avoid 0 * infinity.
-fn kernel(t: f64) -> (f64, f64) {
-    if t >= 1. {
+fn kernel(t: f64, gap: f64) -> (f64, f64) {
+    if gap <= 0. {
         return (0., 0.);
     }
-    (kernel_value(t), -20. * t * (1. - t).powi(3))
+    (kernel_value(t, gap), -20. * t * gap.powi(3))
 }
 
 struct Ball {
     centre: Point,
     radius: f64,
+    // A fixed anchor can clip the radius to a non-representable length.
+    fixed_square: Option<N>,
+}
+
+impl Ball {
+    fn clip(&mut self, anchor: Point, row: u32) -> Result<()> {
+        let d = radial(self.centre, anchor)?.metres;
+        if d == 0. {
+            return Err(Error::Conflict(row));
+        }
+        if d > self.radius && !near_cutoff(d / self.radius) {
+            return Ok(());
+        }
+        let offset = Offset::new(&anchor.map(N::new), self.centre);
+        let bound = self
+            .fixed_square
+            .clone()
+            .unwrap_or_else(|| N::new(self.radius).mul(&N::new(self.radius)));
+        if bound.sub(&offset.square).sign().is_gt() {
+            self.radius = offset.length();
+            self.fixed_square = Some(offset.square);
+        }
+        Ok(())
+    }
 }
 
 enum Metric {
@@ -253,18 +281,15 @@ impl<'a> WeightField<'a> {
                 // field is smooth even at a bisector of two control points.
                 let mut balls = Vec::with_capacity(centres.len());
                 for centre in centres {
-                    let mut support = radius;
-                    for &row in &fixed {
-                        let d = radial(centre, point(&source, row)?)?.metres;
-                        if d == 0. {
-                            return Err(Error::Conflict(row));
-                        }
-                        support = support.min(d);
-                    }
-                    balls.push(Ball {
+                    let mut ball = Ball {
                         centre,
-                        radius: support,
-                    });
+                        radius,
+                        fixed_square: None,
+                    };
+                    for &row in &fixed {
+                        ball.clip(point(&source, row)?, row)?;
+                    }
+                    balls.push(ball);
                 }
                 Metric::Balls(balls)
             }
@@ -322,12 +347,12 @@ impl<'a> WeightField<'a> {
                 let mut odds = 0.;
                 let mut gradient = [0.; 3];
                 for ball in balls {
-                    let radius = x.distance(ball.centre, None)?;
+                    let radius = x.distance(ball.centre, None, ball.radius)?;
                     let d = radius.distance;
                     if distance.is_none_or(|old: Distance| d.metres < old.metres) {
                         distance = Some(d);
                     }
-                    let (k, dk) = radius.kernel(ball.radius);
+                    let (k, dk) = radius.kernel(ball.radius, ball.fixed_square.as_ref());
                     // For a single support the normalized odds reduce to K.
                     // Avoid overflowing the unnormalized derivative near its centre.
                     if balls.len() == 1 {
