@@ -45,7 +45,7 @@
 
 外层 MCP 使用 tools/list 与 tools/call。工具名或封装错误走 RPC 错误，操作失败用 isError 与结构化回执。兼容文本与结构化数据必须同源。客户端重复注入的内容计入任务总成本。嵌套 q、at 和每条 op 在执行前由注册表做封闭校验，未知字段、重复键、非有限数值、错误类型均拒绝。
 
-### 完整 tools/list 的 result · 1,500 ASCII 字节
+### 完整 tools/list 的 result · 1,499 ASCII 字节
 
 ```json
 {
@@ -75,8 +75,7 @@
         "properties": {
           "key": {
             "type": "string",
-            "minLength": 1,
-            "$anchor": "s"
+            "minLength": 1
           },
           "p": {
             "type": [
@@ -87,7 +86,7 @@
               "type": "object",
               "properties": {
                 "op": {
-                  "$ref": "#s"
+                  "$ref": "#/properties/key"
                 },
                 "args": {
                   "type": "array"
@@ -100,7 +99,19 @@
               "additionalProperties": false
             },
             "minItems": 1,
-            "maxItems": 64
+            "maxItems": 64,
+            "examples": [
+              [
+                {
+                  "op": "load",
+                  "args": [
+                    "a",
+                    "mesh"
+                  ]
+                }
+              ],
+              "load(\"a\",\"mesh\")"
+            ]
           },
           "strict": {
             "const": true
@@ -109,7 +120,7 @@
             "type": "object",
             "properties": {
               "key": {
-                "$ref": "#s"
+                "$ref": "#/properties/key"
               },
               "kind": {
                 "const": "export"
@@ -118,7 +129,7 @@
                 "type": "object",
                 "properties": {
                   "path": {
-                    "$ref": "#s"
+                    "$ref": "#/properties/key"
                   },
                   "verify": {
                     "enum": [
@@ -133,7 +144,7 @@
                   "path",
                   "verify"
                 ],
-                "additionalProperties": false
+                "maxProperties": 2
               }
             },
             "required": [
@@ -141,32 +152,14 @@
               "kind",
               "q"
             ],
-            "additionalProperties": false
+            "maxProperties": 3
           }
         },
         "required": [
           "key",
           "p"
         ],
-        "additionalProperties": false,
-        "examples": [
-          {
-            "key": "k",
-            "p": [
-              {
-                "op": "load",
-                "args": [
-                  "a.ply",
-                  "mesh"
-                ]
-              }
-            ]
-          },
-          {
-            "key": "k",
-            "p": "load(\"a.ply\",\"mesh\")"
-          }
-        ]
+        "additionalProperties": false
       }
     },
     {
@@ -174,11 +167,19 @@
       "inputSchema": {
         "type": "object",
         "properties": {
+          "key": {
+            "type": "string",
+            "minLength": 1
+          },
           "action": {
             "enum": [
               "undo",
               "redo"
             ]
+          },
+          "head": {
+            "type": "string",
+            "minLength": 1
           }
         },
         "required": [
@@ -186,11 +187,7 @@
           "action",
           "head"
         ],
-        "additionalProperties": {
-          "type": "string",
-          "minLength": 1
-        },
-        "maxProperties": 3
+        "additionalProperties": false
       }
     },
     {
@@ -232,17 +229,17 @@
 }
 ```
 
-紧凑序列化的工具定义共 1,500 ASCII 字节。客户端注入的包装和实测分词另计，合计上限仍为 1,500 tokens。
+紧凑序列化的工具定义共 1,499 ASCII 字节。客户端注入的包装和实测分词另计，合计上限仍为 1,500 tokens。
 
-工具表中 `#s` 引用 eval 的非空字符串约束。tx 必须恰有 key、action 和 head 三项，key 与 head 共用非空字符串约束。
+eval 中的 `#/properties/key` 指向同一输入定义中的非空字符串约束，供步骤的 `op`、导出的 `key` 和 `path` 使用。`eval.output` 与其 `q` 的全部字段均必填，字段数上限分别为 3 和 2，因此不能添加其他字段。tx 必须恰有 key、action 和 head 三项，key 与 head 都是非空字符串。
 
 ### 从 CLI 到 MCP
 
-CLI JSONL 中的 `args` 对应 MCP 的 `params.arguments`。在两种入口都传非空 `key` 和一个 `p`。以下参数直接取自 eval 的 `inputSchema.examples`。两次调用共用默认会话和 key，第二次只返回首次回执。
+CLI JSONL 中的 `args` 对应 MCP 的 `params.arguments`。在两种入口都传非空 `key` 和一个 `p`。以下两种 `p` 值取自 eval 的 `inputSchema.properties.p.examples`，均配上非空 `key`。运行前在工作目录放置名为 `a` 的网格样本（例如将有效的 PLY 网格复制为无扩展名的文件 `a`）。两次调用共用默认会话和 key，第二次只返回首次回执。
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"eval","arguments":{"key":"k","p":[{"op":"load","args":["a.ply","mesh"]}]}}}
-{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eval","arguments":{"key":"k","p":"load(\"a.ply\",\"mesh\")"}}}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"eval","arguments":{"key":"k","p":[{"op":"load","args":["a","mesh"]}]}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eval","arguments":{"key":"k","p":"load(\"a\",\"mesh\")"}}}
 ```
 
 数组每项严格包含非空字符串 `op` 和位置参数数组 `args`，零参数也写 `[]`。管道字符串与数组共用注册表、入口版本和规范计划。展开后每批 1–64 步。空数组、混合字符串与对象、字符串化的数组、另传 `steps`、未知字段或 `strict:false` 均返回 `bad_args`，批次无写入。协议错误查 `result.structuredContent` 的 `code` 与 `step`，修正后换新 key。

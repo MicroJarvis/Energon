@@ -45,7 +45,7 @@ use energon_domain::{
 
 use std::sync::atomic::AtomicU64;
 
-const TOOLS_JSON: &str = r##"{"tools":[{"name":"inspect","inputSchema":{"type":"object","properties":{"topic":{"type":"string"},"id":{"type":"string"},"q":{"type":"object"}},"additionalProperties":false}},{"name":"eval","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1,"$anchor":"s"},"p":{"type":["string","array"],"items":{"type":"object","properties":{"op":{"$ref":"#s"},"args":{"type":"array"}},"required":["op","args"],"additionalProperties":false},"minItems":1,"maxItems":64},"strict":{"const":true},"output":{"type":"object","properties":{"key":{"$ref":"#s"},"kind":{"const":"export"},"q":{"type":"object","properties":{"path":{"$ref":"#s"},"verify":{"enum":["mesh-v1","gs-v1","gs-spz-v1","obj-bundle-v1"]}},"required":["path","verify"],"additionalProperties":false}},"required":["key","kind","q"],"additionalProperties":false}},"required":["key","p"],"additionalProperties":false,"examples":[{"key":"k","p":[{"op":"load","args":["a.ply","mesh"]}]},{"key":"k","p":"load(\"a.ply\",\"mesh\")"}]}},{"name":"tx","inputSchema":{"type":"object","properties":{"action":{"enum":["undo","redo"]}},"required":["key","action","head"],"additionalProperties":{"type":"string","minLength":1},"maxProperties":3}},{"name":"output","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"enum":["render","export"]},"at":{"type":"object"},"q":{"type":"object"},"scene_rev":{"type":"integer","minimum":0}},"required":["key","kind","at","q"],"additionalProperties":false}}]}"##;
+const TOOLS_JSON: &str = r##"{"tools":[{"name":"inspect","inputSchema":{"type":"object","properties":{"topic":{"type":"string"},"id":{"type":"string"},"q":{"type":"object"}},"additionalProperties":false}},{"name":"eval","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"p":{"type":["string","array"],"items":{"type":"object","properties":{"op":{"$ref":"#/properties/key"},"args":{"type":"array"}},"required":["op","args"],"additionalProperties":false},"minItems":1,"maxItems":64,"examples":[[{"op":"load","args":["a","mesh"]}],"load(\"a\",\"mesh\")"]},"strict":{"const":true},"output":{"type":"object","properties":{"key":{"$ref":"#/properties/key"},"kind":{"const":"export"},"q":{"type":"object","properties":{"path":{"$ref":"#/properties/key"},"verify":{"enum":["mesh-v1","gs-v1","gs-spz-v1","obj-bundle-v1"]}},"required":["path","verify"],"maxProperties":2}},"required":["key","kind","q"],"maxProperties":3}},"required":["key","p"],"additionalProperties":false}},{"name":"tx","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"action":{"enum":["undo","redo"]},"head":{"type":"string","minLength":1}},"required":["key","action","head"],"additionalProperties":false}},{"name":"output","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"enum":["render","export"]},"at":{"type":"object"},"q":{"type":"object"},"scene_rev":{"type":"integer","minimum":0}},"required":["key","kind","at","q"],"additionalProperties":false}}]}"##;
 
 #[derive(Clone)]
 struct SelectionState {
@@ -3600,10 +3600,23 @@ mod output_state_tests {
             child["required"],
             parse_value(r#"["key","kind","q"]"#).unwrap()
         );
-        assert_eq!(child["additionalProperties"], parse_value("false").unwrap());
+        assert!(
+            child["properties"]
+                .object()
+                .is_ok_and(|fields| fields.keys().map(String::as_str).eq(["key", "kind", "q"]))
+        );
+        assert_eq!(
+            child["maxProperties"],
+            crate::json::Value::Number("3".into())
+        );
         let q = child["properties"].object().unwrap()["q"].object().unwrap();
         assert_eq!(q["required"], parse_value(r#"["path","verify"]"#).unwrap());
-        assert_eq!(q["additionalProperties"], parse_value("false").unwrap());
+        assert!(
+            q["properties"]
+                .object()
+                .is_ok_and(|fields| fields.keys().map(String::as_str).eq(["path", "verify"]))
+        );
+        assert_eq!(q["maxProperties"], crate::json::Value::Number("2".into()));
         for topic in ["gs", "export", "errors"] {
             let result = hub.dispatch("s", "inspect", &format!(r#"{{"topic":"{topic}"}}"#));
             assert_eq!(

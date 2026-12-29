@@ -14,7 +14,7 @@ import time
 PAGE = 16384
 LIMIT = 2**31
 # Frozen protocol, capability list, registry, session and tool schemas.
-CORE_SHA = "712681b905a3c2ac9f9c6222adbb3b00926b2fc61874b5364f5364e8259ec362"
+CORE_SHA = "0f713f3a8e4f33d9922aa85f9cb99e310945fbc4fa683e283f2e646f841a6f6d"
 
 
 def canonical(value):
