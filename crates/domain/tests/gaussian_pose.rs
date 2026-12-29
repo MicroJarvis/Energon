@@ -273,3 +273,138 @@ fn exact_orientation_precedes_rounding_and_invalid_data_fail_closed() {
         ));
     }
 }
+
+#[test]
+fn exact_axis_permutations_and_their_neighbours() {
+    let t = std::f32::consts::FRAC_1_SQRT_2;
+    let mut cases = 0;
+    for i in 0..3 {
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        for sign in [-1., 1.] {
+            for half in [false, true] {
+                let mut raw = [0.; 4];
+                raw[0] = if half { 0. } else { t };
+                raw[1 + i] = sign * if half { 1. } else { t };
+                let p = pose(raw.map(f64::from), [0.; 3]);
+                let r = p.rotation.to_rotation_matrix();
+                let mut expected = Mat3::IDENTITY;
+                if half {
+                    expected.cols[j][j] = -1.;
+                    expected.cols[k][k] = -1.;
+                } else {
+                    expected.cols[j][j] = 0.;
+                    expected.cols[k][k] = 0.;
+                    expected.cols[j][k] = f64::from(sign);
+                    expected.cols[k][j] = -f64::from(sign);
+                    let mut near = raw.map(f64::from);
+                    near[0] = near[0].next_up();
+                    let other = pose(near, [0.; 3]).rotation;
+                    assert!(other.to_rotation_matrix().at(j, j) > 0.);
+                    assert!(p.rotation.angular_error_deg(other) > 0.);
+                    assert_eq!(p.rotation.angular_error_deg(p.rotation), 0.);
+                }
+                assert!(r.max_abs_diff(&expected) < 5e-16);
+                let back = QuaternionWxyz::from_rotation_matrix(expected)
+                    .unwrap()
+                    .to_rotation_matrix();
+                for (n, logs) in [(30, [21., -21.]), (40, [0., -28.]), (60, [0., -42.])] {
+                    let mut stretch = [1.; 3];
+                    stretch[j] = 2f64.powi(n);
+                    if n == 30 {
+                        stretch[k] = 2f64.powi(-30);
+                    }
+                    let mut log = [0f32; 3];
+                    log[j] = logs[0];
+                    log[k] = logs[1];
+                    let d = jet(Mat3::from_diagonal(stretch));
+                    let mut g = splats(1);
+                    g.set_rotation_wxyz(0, raw).unwrap();
+                    g.set_log_scale(0, log).unwrap();
+                    let out = deform(&g, |_, _| Ok(d)).unwrap();
+                    let reference =
+                        stretch[j].powi(2) * (2. * f64::from(log[if half { j } else { k }])).exp();
+                    for (pose, tol) in [
+                        (stored(&g, 0).transformed(d).unwrap(), 5e-14),
+                        (stored(&out, 0), 5e-6),
+                    ] {
+                        let c = covariance(pose);
+                        assert_eq!(c.at(j, k), 0.);
+                        assert!((c.at(j, j) / reference - 1.).abs() < tol);
+                        if !half {
+                            assert_eq!(
+                                (
+                                    r.at(j, j),
+                                    back.at(j, j),
+                                    pose.rotation.to_rotation_matrix().at(j, j)
+                                ),
+                                (0., 0., 0.)
+                            );
+                        }
+                    }
+                    cases += 1;
+                }
+            }
+        }
+    }
+    for mask in 0..16 {
+        let raw = from_fn(|i| if mask & (1 << i) == 0 { 0.5 } else { -0.5 });
+        let p = pose(raw, [21., -21., 0.]);
+        let d = jet(Mat3::from_diagonal([2f64.powi(30), 2f64.powi(-30), 1.]));
+        let out = p.transformed(d).unwrap();
+        assert_eq!(
+            out.rotation.to_rotation_matrix(),
+            p.rotation.to_rotation_matrix()
+        );
+        assert!(error(p, out, d.f) < 1e-14);
+        let c = covariance(out);
+        assert_eq!([c.at(0, 1), c.at(0, 2), c.at(1, 2)], [0.; 3]);
+    }
+    println!(
+        "axis_stretches={cases} symmetric_signs=16 exact_off_diagonal=0 neighbours_preserved=true"
+    );
+}
+
+#[test]
+fn compressed_shears_preserve_the_smallest_axis_and_volume() {
+    let mut g = splats(1);
+    g.set_log_scale(0, [0.; 3]).unwrap();
+    g.set_rotation_wxyz(0, [0.6, 0., 0., 0.8]).unwrap();
+    for n in [40, 80] {
+        let eps = 2f64.powi(-n);
+        let d = jet(Mat3::from_rows([
+            [1., 0., 0.],
+            [0.75, eps, 0.],
+            [0., 0., 1.],
+        ]));
+        let draft = deform(&g, |_, _| Ok(d)).unwrap();
+        // Largest singular value differs from 5/4 by O(eps²), below
+        // binary64 resolution. The third axis is exactly one.
+        for (stage, p, tol) in [
+            ("Pose", stored(&g, 0).transformed(d).unwrap(), 2e-14),
+            ("f32", stored(&draft, 0), 3e-6),
+        ] {
+            let scales = p.scale.to_linear();
+            let min = scales.into_iter().fold(f64::INFINITY, f64::min);
+            let ratio = scales.iter().product::<f64>() / eps;
+            assert!((min / (eps / 1.25) - 1.).abs() < tol && (ratio - 1.).abs() < tol);
+            assert!(error(stored(&g, 0), p, d.f) < tol);
+            println!("compression=2^-{n} stage={stage} sigma_min={min:e} volume_ratio={ratio}");
+        }
+    }
+    // Both binary64 products round to one. The exact determinant is e².
+    let e = f64::EPSILON;
+    let f = Mat3::from_rows([[1., 1. - e, 0.], [1. + e, 1., 0.], [0., 0., 1.]]);
+    assert_eq!(f.determinant(), 0.);
+    // At -700 the compression puts the smallest log below -770.
+    assert!(matches!(
+        pose(Q, [-700., 0., 700.]).transformed(jet(f)),
+        Err(Error::Attribute(
+            energon_domain::ContractError::InvalidScale { .. }
+        ))
+    ));
+    for log in [[0.; 3], [-650., 0., 700.], [400., -400., -400.]] {
+        let out = pose(Q, log).transformed(jet(f)).unwrap();
+        let gain = out.scale.as_log_array().iter().sum::<f64>() - log.iter().sum::<f64>();
+        assert!((gain - 2. * e.ln()).abs() < 5e-13);
+    }
+}

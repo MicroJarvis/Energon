@@ -184,7 +184,15 @@ impl Number {
         }
     }
 
-    // Approximate mantissa and exponent only seed the exact midpoint test.
+    /// Log of a positive ratio without rounding the quotient to zero or
+    /// infinity. Subtract exponents before conversion to avoid cancellation.
+    pub(crate) fn ln_ratio(&self, denominator: &Self) -> f64 {
+        let (n, ne) = self.leading();
+        let (d, de) = denominator.leading();
+        f64::from(ne - de).mul_add(std::f64::consts::LN_2, (n / d).ln())
+    }
+
+    // Approximate mantissa and exponent. Division refines this estimate.
     fn leading(&self) -> (f64, i32) {
         match self {
             Self::Normal(x) => {

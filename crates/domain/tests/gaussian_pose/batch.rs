@@ -344,3 +344,65 @@ fn x01_million() {
         "X01 triangles=200000 vertices={V} SH3={N} sampling_and_mesh={sampling:?} batch={elapsed:?} fixed={fixed} fixed_drift=0 binding_drift=0 max_f32_covariance={max_error:e}"
     );
 }
+
+#[test]
+fn nonunit_rotations_and_unrepresentable_f32_scales_abort_on_the_last_page() {
+    let row = PAGE_LEN as u32;
+    let g = splats(PAGE_LEN + 1);
+    let mut bad = g.clone();
+    bad.set_rotation_wxyz(row, [2., 0., 0., 0.]).unwrap();
+    let stretch = jet(Mat3::from_diagonal([2., 1., 1.]));
+    let check = |src: &Gaussians, tail| {
+        let err = deform(src, |i, _| Ok(if i == row { tail } else { stretch }))
+            .err()
+            .unwrap();
+        assert_eq!(err.row, row);
+        assert_eq!(stored(src, 0), stored(&g, 0));
+        err.cause
+    };
+    for d in [
+        Differential::IDENTITY,
+        Differential {
+            v: [1.; 3],
+            ..Differential::IDENTITY
+        },
+        stretch,
+        jet(SHEAR),
+    ] {
+        assert_eq!(check(&bad, d), Error::NonUnitRotation);
+    }
+    bad.set_rotation_wxyz(row, [1., 0., 0., 0.]).unwrap();
+    // The true upper boundary is below the nearest f32 log. Neighboring
+    // values across both boundaries must follow the actual f32 activation.
+    let high = f64::from(f32::MAX).ln();
+    let low = -150. * std::f64::consts::LN_2;
+    assert!((high as f32).exp().is_infinite());
+    assert_eq!((low as f32).next_down().exp(), 0.);
+    for (input, k) in [
+        (88., 4.),
+        (88., (high - 1e-6 - 88.).exp()),
+        (-103., 0.25),
+        (400., 1.),
+        (-400., 1.),
+    ] {
+        bad.set_log_scale(row, [input, 0., 0.]).unwrap();
+        let d = jet(Mat3::from_diagonal([k, 1., 1.]));
+        let x = stored(&bad, row)
+            .transformed(d)
+            .unwrap()
+            .scale
+            .as_log_array()[0];
+        let sigma = (x as f32).exp();
+        assert!(sigma == 0. || !sigma.is_finite());
+        assert!(matches!(
+            check(&bad, d),
+            Error::Attribute(energon_domain::ContractError::InvalidScale { .. })
+        ));
+        println!("rejected_log={x} f32_exp={sigma} row={row}");
+    }
+    let valid = [(high as f32).next_down(), low as f32, 0.];
+    bad.set_log_scale(row, valid).unwrap();
+    let out = deform(&bad, |_, _| Ok(Differential::IDENTITY)).unwrap();
+    assert_eq!(out.log_scale(row), Ok(valid));
+    println!("nonunit_rejections=4 late_scale_rejections=5 original_unchanged=true");
+}

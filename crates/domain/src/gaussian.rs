@@ -105,37 +105,36 @@ impl QuaternionWxyz {
         let m11 = r.at(1, 1);
         let m22 = r.at(2, 2);
         let trace = m00 + m11 + m22;
+        // Keep the common scale until normalization. Taking a square root
+        // for one component and dividing the others by it can split equal
+        // components of a quarter-turn by one ulp.
         let raw = if trace > 0.0 {
-            let s = (trace + 1.0).sqrt() * 2.0;
             [
-                0.25 * s,
-                (r.at(2, 1) - r.at(1, 2)) / s,
-                (r.at(0, 2) - r.at(2, 0)) / s,
-                (r.at(1, 0) - r.at(0, 1)) / s,
+                trace + 1.,
+                r.at(2, 1) - r.at(1, 2),
+                r.at(0, 2) - r.at(2, 0),
+                r.at(1, 0) - r.at(0, 1),
             ]
         } else if m00 > m11 && m00 > m22 {
-            let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
             [
-                (r.at(2, 1) - r.at(1, 2)) / s,
-                0.25 * s,
-                (r.at(0, 1) + r.at(1, 0)) / s,
-                (r.at(0, 2) + r.at(2, 0)) / s,
+                r.at(2, 1) - r.at(1, 2),
+                1. + m00 - m11 - m22,
+                r.at(0, 1) + r.at(1, 0),
+                r.at(0, 2) + r.at(2, 0),
             ]
         } else if m11 > m22 {
-            let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
             [
-                (r.at(0, 2) - r.at(2, 0)) / s,
-                (r.at(0, 1) + r.at(1, 0)) / s,
-                0.25 * s,
-                (r.at(1, 2) + r.at(2, 1)) / s,
+                r.at(0, 2) - r.at(2, 0),
+                r.at(0, 1) + r.at(1, 0),
+                1. + m11 - m00 - m22,
+                r.at(1, 2) + r.at(2, 1),
             ]
         } else {
-            let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
             [
-                (r.at(1, 0) - r.at(0, 1)) / s,
-                (r.at(0, 2) + r.at(2, 0)) / s,
-                (r.at(1, 2) + r.at(2, 1)) / s,
-                0.25 * s,
+                r.at(1, 0) - r.at(0, 1),
+                r.at(0, 2) + r.at(2, 0),
+                r.at(1, 2) + r.at(2, 1),
+                1. + m22 - m00 - m11,
             ]
         };
         Self::from_raw(raw)
@@ -168,21 +167,24 @@ impl QuaternionWxyz {
     /// Convert to an active right-handed 3x3 rotation matrix (`SO(3)`).
     pub fn to_rotation_matrix(self) -> Mat3 {
         let [w, x, y, z] = self.wxyz;
+        // Factor differences of squares so exact axis exchanges retain
+        // zero diagonals, without snapping any nearby angle to zero.
+        let diff = |a: f64, b: f64| (a - b) * (a + b);
         Mat3::from_cols([
             [
-                1.0 - 2.0 * (y * y + z * z),
+                diff(w, z) + diff(x, y),
                 2.0 * (x * y + w * z),
                 2.0 * (x * z - w * y),
             ],
             [
                 2.0 * (x * y - w * z),
-                1.0 - 2.0 * (x * x + z * z),
+                diff(w, x) + diff(y, z),
                 2.0 * (y * z + w * x),
             ],
             [
                 2.0 * (x * z + w * y),
                 2.0 * (y * z - w * x),
-                1.0 - 2.0 * (x * x + y * y),
+                diff(w, y) + diff(z, x),
             ],
         ])
     }
@@ -219,13 +221,20 @@ impl QuaternionWxyz {
 
     /// Geodesic angular error in degrees between `self` and `other`, treating `q` and `-q` as equal.
     pub fn angular_error_deg(self, other: Self) -> f64 {
-        let dot = (self.wxyz[0] * other.wxyz[0]
-            + self.wxyz[1] * other.wxyz[1]
-            + self.wxyz[2] * other.wxyz[2]
-            + self.wxyz[3] * other.wxyz[3])
-            .abs()
-            .min(1.0);
-        2.0 * dot.acos().to_degrees()
+        // acos(dot) loses small rotations and can report a nonzero angle
+        // even between identical rounded quaternions. Use both chord lengths
+        // and choose the shorter one to account for the double cover.
+        let mut sum = 0.;
+        let mut diff = 0.;
+        for (a, b) in self.wxyz.into_iter().zip(other.wxyz) {
+            sum += (a + b).powi(2);
+            diff += (a - b).powi(2);
+        }
+        4. * diff
+            .min(sum)
+            .sqrt()
+            .atan2(diff.max(sum).sqrt())
+            .to_degrees()
     }
 }
 

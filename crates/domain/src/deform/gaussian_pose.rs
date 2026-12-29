@@ -1,5 +1,7 @@
 //! Direct left singular vectors and log singular values of F R diag(s).
 //! These axes describe shape only. They are not the polar rotation of F.
+mod precise;
+
 use super::{Differential, LocalField, Orientation, finite};
 use crate::{
     ContractError, Gaussians, LogScale, Mat3, QuaternionWxyz, StorageError,
@@ -22,7 +24,7 @@ pub enum Error {
     Field(super::Error),
     Orientation(Orientation),
     NonFinite,
-    /// Leaving this row untouched would preserve a non-unit storage quaternion.
+    /// The stored quaternion is outside the rounding envelope of a unit vector.
     NonUnitRotation,
     /// Rounded F lost rank or the singular directions could not be resolved.
     IllConditioned,
@@ -123,48 +125,82 @@ impl Pose {
         if d.f == Mat3::IDENTITY {
             return Ok(self);
         }
-        let factor = d.f.max_abs();
-        if factor == 0. {
-            return Err(Error::IllConditioned);
-        }
-        // Divide componentwise, since the reciprocal may overflow for a tiny F.
-        let f = Mat3::from_cols(d.f.cols.map(|v| v.map(|x| x / factor)));
-        let m = f.mul_mat(&self.rotation.to_rotation_matrix());
         let log = self.scale.as_log_array();
-        let axis = |i| Axis::new(m.col(i), 0.);
-        let mut axes = [axis(0)?, axis(1)?, axis(2)?];
-        // P1-positive jets can still lose rank in storage. A small relative
-        // volume after R alone is inconclusive for a strong axial stretch,
-        // so check the column directions before rotation as well.
-        if Mat3::from_cols(axes.map(|a| a.direction))
-            .determinant()
-            .abs()
-            <= 8. * f64::EPSILON
+        let volume = precise::log_det(d.f)?;
+        let factor = d.f.max_abs();
+        let offset = factor.ln();
+        // A signed axis permutation followed by positive diagonal stretch
+        // is already an SVD. Preserve the frame even for tied singular values.
+        let r = self.rotation.to_rotation_matrix();
+        let diagonal = [0, 1, 2].map(|i| d.f.at(i, i));
+        if d.f == Mat3::from_diagonal(diagonal)
+            && diagonal.iter().all(|&x| x > 0.)
+            && r.cols
+                .iter()
+                .all(|col| col.iter().filter(|&&x| x != 0.).count() == 1)
         {
-            let mut basis = f;
-            for v in &mut basis.cols {
-                *v = Axis::new(*v, 0.)?.direction;
+            let scale = LogScale::new(from_fn(|i| {
+                let col = r.col(i);
+                let j = if col[0] != 0. {
+                    0
+                } else if col[1] != 0. {
+                    1
+                } else {
+                    2
+                };
+                log[i] + diagonal[j].ln()
+            }))?;
+            return Ok(Self {
+                rotation: self.rotation.canonicalize(),
+                scale,
+            });
+        }
+        // Use the ordinary product only when det(F / max_abs(F)) has at
+        // most eight leading zero bits. Otherwise even a unit-length input
+        // column can lose decisive bits in F R. This only selects precision.
+        if volume - 3. * offset > -8. * std::f64::consts::LN_2 {
+            let f = Mat3::from_cols(d.f.cols.map(|v| v.map(|x| x / factor)));
+            let m = f.mul_mat(&r);
+            let axis = |i| Axis::new(m.col(i), 0.);
+            let axes = [axis(0)?, axis(1)?, axis(2)?];
+            if let Ok(pose) = solve(axes, log, offset, volume) {
+                return Ok(pose);
             }
-            if basis.determinant().abs() <= 8. * f64::EPSILON {
+        }
+        // The precise columns already include the scales and F's magnitude.
+        solve(
+            precise::axes(self, d.f)?,
+            [0.; 3],
+            0.,
+            volume + log.iter().sum::<f64>(),
+        )
+    }
+}
+
+fn solve(mut axes: [Axis; 3], log: Point, offset: f64, expected_gain: f64) -> Result<Pose, Error> {
+    for _ in 0..16 {
+        let mut changed = false;
+        for (i, j) in [(0, 1), (0, 2), (1, 2)] {
+            changed |= orthogonalize(&mut axes, log, i, j)?;
+        }
+        if !changed {
+            // All pair rotations have determinant +1. Reject any loss of
+            // handedness rather than turning a failed solve into a reflection.
+            // Product of singular values must be det(F) times the input
+            // scale product. Compare log gains to avoid overflow and
+            // cancellation of large input logs on the common path.
+            let gain = axes.map(|a| a.log_gain + offset);
+            let budget = 64. * f64::EPSILON * (1. + gain.iter().map(|x| x.abs()).sum::<f64>());
+            if (gain.iter().sum::<f64>() - expected_gain).abs() > budget {
                 return Err(Error::IllConditioned);
             }
+            let u = Mat3::from_cols(axes.map(|a| a.direction));
+            let rotation = QuaternionWxyz::from_rotation_matrix(u)?;
+            let scale = LogScale::new(from_fn(|i| log[i] + gain[i]))?;
+            return Ok(Pose { rotation, scale });
         }
-        for _ in 0..16 {
-            let mut changed = false;
-            for (i, j) in [(0, 1), (0, 2), (1, 2)] {
-                changed |= orthogonalize(&mut axes, log, i, j)?;
-            }
-            if !changed {
-                // All pair rotations have determinant +1. Reject any loss of
-                // handedness rather than turning a failed solve into a reflection.
-                let u = Mat3::from_cols(axes.map(|a| a.direction));
-                let rotation = QuaternionWxyz::from_rotation_matrix(u)?;
-                let scale = LogScale::new(from_fn(|i| log[i] + (axes[i].log_gain + factor.ln())))?;
-                return Ok(Self { rotation, scale });
-            }
-        }
-        Err(Error::IllConditioned)
     }
+    Err(Error::IllConditioned)
 }
 
 /// On failure no draft escapes. For page errors row is the first physical
@@ -221,6 +257,11 @@ impl Page {
             rotation: QuaternionWxyz::from_raw(raw)?,
             scale: LogScale::new(from_fn(|i| f64::from(self.scales[i][k])))?,
         };
+        // Validate the stored bits before normalization can hide invalid
+        // input. Keep the same rounding allowance for every gradient.
+        if (raw.iter().map(|x| x * x).sum::<f64>() - 1.).abs() > 2. * f64::from(f32::EPSILON) {
+            return Err(Error::NonUnitRotation);
+        }
         let d = sample(p).map_err(Error::Field)?;
         let next = pose.transformed(d)?;
         for (i, col) in self.centers.iter_mut().enumerate() {
@@ -233,18 +274,23 @@ impl Page {
                 self.moved = true;
             }
         }
-        if d.f == Mat3::IDENTITY {
-            // Preserve every original bit, including the quaternion sign. Allow
-            // for rounding the four components of a unit quaternion to f32.
-            if (raw.iter().map(|x| x * x).sum::<f64>() - 1.).abs() > 2. * f64::from(f32::EPSILON) {
-                return Err(Error::NonUnitRotation);
+        let stored = next.scale.as_log_array().map(|x| x as f32);
+        // The f64 Pose has a wider domain than a renderable f32 draft.
+        // Test the actual activation after rounding, including unchanged rows.
+        for x in stored {
+            let sigma = x.exp();
+            if !sigma.is_finite() || sigma <= 0. {
+                return Err(ContractError::InvalidScale {
+                    value: x.into(),
+                    detail: "f32 exp(log_scale) must be finite and strictly positive",
+                    index: None,
+                }
+                .into());
             }
+        }
+        if d.f == Mat3::IDENTITY {
             return Ok(());
         }
-        let stored = next.scale.as_log_array().map(|x| x as f32);
-        // Rounding a valid log to storage precision can cross an exponential
-        // range boundary. Check before publication.
-        LogScale::new(stored.map(f64::from))?;
         for (col, x) in self.scales.iter_mut().zip(stored) {
             col[k] = x;
         }
