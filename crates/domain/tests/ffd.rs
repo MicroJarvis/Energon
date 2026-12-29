@@ -666,14 +666,11 @@ fn face_alignment_is_cyclic_with_no_epsilon_dead_zone() {
         let mut old = [[0.; 3], [0., s, 1.], [1., 1., 0.]];
         let mut new = [old[0], old[1], [1., -1., 1.]];
         for _ in 0..3 {
-            let change = FaceChange::reversed(old, new).unwrap();
-            assert_eq!(change.is_some(), s >= 0.);
-            if let Some(change) = change {
-                assert_eq!(
-                    change.transported_alignment(&Deformation::identity()),
-                    (-s).partial_cmp(&0.).unwrap()
-                );
-            }
+            let change = FaceChange::reversed(old, new).unwrap().unwrap();
+            assert_eq!(
+                change.transported_alignment(&Deformation::identity()),
+                (-s).partial_cmp(&0.).unwrap()
+            );
             // Rotate the destination by 180 degrees about x. Its dot with
             // the transported source normal still has sign(-s+s²).
             let rotated = new.map(|[x, y, z]| [x, -y, -z]);
@@ -686,4 +683,53 @@ fn face_alignment_is_cyclic_with_no_epsilon_dead_zone() {
             new.rotate_left(1);
         }
     }
+}
+
+#[test]
+fn positive_raw_alignment_does_not_prove_orientation() {
+    use energon_domain::deform::ffd::{Deformation, FaceChange};
+    use std::cmp::Ordering::{Greater, Less};
+
+    let s = 2f32.powi(-20);
+    let thin = [[0.; 3], [1., 3. * s, 0.], [2., 6.5 * s, 0.]];
+    let cases = [
+        // The cubic maps y=2 to 1 but has derivative -1 at both y=0 and y=2.
+        (
+            [[0.; 3], [1., 0., 0.], [0., 2., 0.]],
+            [5., -3.75, 1., -1.],
+            [0., 0., 1.],
+            Less,
+        ),
+        // Half-turn plus translation. Rounding the stored y values flips the thin face.
+        (
+            thin,
+            [-14., -16., -18., -20.],
+            [-16., -16. - 4. * s, -16. - 6. * s],
+            Less,
+        ),
+        (thin, [2., 0., -2., -4.], [0., -3. * s, -6.5 * s], Greater),
+    ];
+    for (before, dy, stored_y, expected) in cases {
+        let offsets = (0..64)
+            .map(|k| [0., dy[k / 4 % 4], -2. * ((k / 16) as f64 - 1.)])
+            .collect();
+        let lattice = Lattice::new([4; 3], [-1.; 3], [2.; 3], offsets).unwrap();
+        let fields = before.map(|p| {
+            lattice
+                .deformation(p.map(f64::from), [0.; 3], control())
+                .unwrap()
+        });
+        let after = from_fn(|i| from_fn(|j| (f64::from(before[i][j]) + fields[i].u[j]) as f32));
+        assert_eq!(after.map(|p| p[1]), stored_y);
+        let face = FaceChange::reversed(before, after).unwrap().unwrap();
+        assert_eq!(
+            face.transported_alignment(&Deformation::identity()),
+            expected.reverse()
+        );
+        for f in &fields {
+            assert_eq!(f.gradient().unwrap().determinant(), 1.);
+            assert_eq!(face.transported_alignment(f), expected);
+        }
+    }
+    assert!(FaceChange::reversed([[0.; 3]; 3], thin).unwrap().is_none());
 }

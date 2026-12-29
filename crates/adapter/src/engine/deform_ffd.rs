@@ -66,7 +66,7 @@ fn guard(s: &Deformation, row: u32) -> Result<f64, Error> {
 
 // A discrete triangle can flip even with positive pointwise determinants
 // (e.g. moving just one handle past a fixed edge). Check stored f32 positions.
-// For large rotations compare against the transported normal instead.
+// Compare every changed face with the normal transported at each corner.
 fn guard_faces(
     before: &Mesh,
     after: &Mesh,

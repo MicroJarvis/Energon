@@ -721,3 +721,53 @@ fn signed_face_alignment_is_independent_of_starting_corner() {
         }
     }
 }
+
+#[test]
+fn changed_faces_always_check_transported_normals() {
+    let s = 2f64.powi(-20);
+    for named in [false, true] {
+        for tri in ["1 2 3", "2 3 1", "3 1 2"] {
+            for thin in [false, true] {
+                compare_routes(|bin, pipe| {
+                    let (b, x, y) = if thin {
+                        (3. * s, 2, 6.5 * s)
+                    } else {
+                        (0., 0, 2.)
+                    };
+                    let obj =
+                        format!("v 0 0 0\nv 1 {b} 0\nv {x} {y} 0\nv 0 -1 0\nf {tri}\nf 2 1 4\n");
+                    let mut c = mesh_pair(bin, pipe, &obj);
+                    let deform = |dy: [f64; 4]| {
+                        let offsets = (0..64)
+                            .map(|k| format!("[0,{},{}]", dy[k / 4 % 4], 2 - 2 * (k as i32 / 16)))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let cage = format!("[[4,4,4],[-1,-1,-1],[2,2,2],[{offsets}]]");
+                        world_edit(named, "whole", &cage, "[0,1,2,3]")
+                    };
+                    let clean = |c: &mut Client| {
+                        let health = c.call("inspect", HEALTH).object().unwrap();
+                        assert_eq!(health["self_intersection_pairs"], parse("[]"));
+                        assert_eq!(health["degenerate_faces"], parse("0"));
+                    };
+                    clean(&mut c);
+                    // Either the cubic folds the face or f32 rounding flips it after translation.
+                    let op = if thin {
+                        deform([-14., -16., -18., -20.])
+                    } else {
+                        deform([5., -3.75, 1., -1.])
+                    };
+                    check_conflict(&mut c, "single", &[on("m1", 1), op.clone()], "rolled_back");
+                    reject_and_check(&mut c, "batch", &[op]);
+                    // The same half-turn without the large translation must still commit.
+                    let ops = [on("m1", 1), deform([2., 0., -2., -4.])];
+                    let result = c.eval("rotate", &ops, "").object().unwrap();
+                    assert_eq!(result["scene"].text().unwrap(), "committed");
+                    assert_eq!(result["changed"], parse(if thin { "3" } else { "2" }));
+                    clean(&mut c);
+                    c.finish()
+                });
+            }
+        }
+    }
+}

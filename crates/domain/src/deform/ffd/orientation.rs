@@ -81,7 +81,7 @@ fn normal([a, b, c]: [[f32; 3]; 3]) -> Vector {
     cross(&edge(b), &edge(c))
 }
 
-/// Nondegenerate original face with a nonpositive normal dot product.
+/// Stored normals for checking a face with a nondegenerate original triangle.
 /// Coordinates are the actual stored f32 values before and after the edit.
 pub struct FaceChange {
     old: Vector,
@@ -89,6 +89,8 @@ pub struct FaceChange {
 }
 
 impl FaceChange {
+    /// Prepare a reversal check. Only a degenerate source lacks a reference
+    /// normal. Even a positive raw dot product can hide a flip after rotation.
     pub fn reversed(before: [[f32; 3]; 3], after: [[f32; 3]; 3]) -> Result<Option<Self>, Error> {
         if !before.iter().chain(&after).flatten().all(|x| x.is_finite()) {
             return Err(Error::NonFinite);
@@ -98,7 +100,7 @@ impl FaceChange {
             return Ok(None);
         }
         let new = normal(after);
-        Ok((!dot(&old, &new).sign().is_gt()).then_some(Self { old, new }))
+        Ok(Some(Self { old, new }))
     }
 
     /// (F u) × (F v) = cofactor(F) (u × v). The omitted squared
