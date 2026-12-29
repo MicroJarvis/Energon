@@ -1,4 +1,4 @@
-use super::{A, Axis, Editor, error_receipt_scene};
+use super::{A, Axis, Editor, ObjectHandle, error_receipt_scene};
 use energon_domain::{
     Fault, Field, Gaussians, Mesh,
     arap::{Error, Solver},
@@ -10,6 +10,7 @@ pub(super) const HELP: &str = r#"{"ok":true,"topic":"mesh.arap","scope":"working
 pub(super) fn edit(
     editor: &mut Editor<'_, '_, Mesh, Gaussians>,
     solver: &mut Solver,
+    handle: ObjectHandle,
     step: usize,
     args: &[A],
 ) -> Result<Result<(u64, String), Error>, Fault> {
@@ -30,10 +31,11 @@ pub(super) fn edit(
         controls,
         fixed,
     };
-    let solution = match solver.solve(&editor.mesh()?, spec, deltas, *limit as u32) {
-        Ok(value) => value,
-        Err(error) => return Ok(Err(error)),
-    };
+    let solution =
+        match solver.solve_for(Some(handle), &editor.mesh()?, spec, deltas, *limit as u32) {
+            Ok(value) => value,
+            Err(error) => return Ok(Err(error)),
+        };
     for &(row, xyz) in &solution.edits {
         for (axis, x) in [Axis::X, Axis::Y, Axis::Z].into_iter().zip(xyz) {
             editor.write(Field::Position(axis), row, x)?;

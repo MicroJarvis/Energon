@@ -151,3 +151,66 @@ fn arap_cold_hit_checks_every_page_and_recovers() {
     drop((root, d, pins));
     fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn arap_cloned_assets_rollback_tiny_request_and_preserve_redo() {
+    let mut scene = Scene::default();
+    let mesh = square();
+    for m in [mesh.clone(), mesh] {
+        scene.insert(Object::Mesh(m)).unwrap();
+    }
+    let mut d = Dispatcher::new("arap");
+    d.store = Some(SceneStore::new(scene, 0, usize::MAX, metadata).unwrap());
+    let drag = r#"mesh.arap(\"geodesic\",4,[3],[0,1],[[0.01,0,0]],128)"#;
+    let zero = r#"mesh.arap(\"geodesic\",4,[3],[0,1],[[0,0,0]],0)"#;
+    let tiny = r#"mesh.arap(\"geodesic\",4,[3],[0,1],[[1e-200,0,0]],0)"#;
+    let eval = |d: &mut Dispatcher, key: &str, p: &str| {
+        d.dispatch("eval", &format!(r#"{{"key":"{key}","p":"{p}"}}"#))
+    };
+    assert!(eval(&mut d, "do", &format!("m1@1|{drag}")).contains("committed"));
+    assert!(
+        d.dispatch("tx", r#"{"key":"undo","action":"undo","head":"t1"}"#)
+            .contains("t2")
+    );
+    assert!(eval(&mut d, "warm", &format!("m1@3|{zero}")).contains("unchanged"));
+    let root = d.store.as_ref().unwrap().snapshot();
+    let stats = d.arap.stats();
+    assert_eq!((stats.builds, stats.hits, stats.invalidations), (2, 0, 1));
+    assert_eq!((root.undo_len(), root.redo_len()), (0, 1));
+    let before = d.dispatch("inspect", "{}");
+    for (key, path) in [
+        ("prefix", format!("m1@3|move_x(1)|{drag}|{tiny}")),
+        ("other", format!("m2@1|{drag}|{tiny}")),
+    ] {
+        let reply = eval(&mut d, key, &path);
+        assert!(
+            reply.contains("rolled_back")
+                && reply.contains("not_converged")
+                && reply.contains(r#""iterations":0"#),
+            "{reply}"
+        );
+        assert_eq!(reply, eval(&mut d, key, &path));
+        assert!(Arc::ptr_eq(&root, &d.store.as_ref().unwrap().snapshot()));
+        assert_eq!(before, d.dispatch("inspect", "{}"));
+        assert_eq!(stats, d.arap.stats());
+        println!("{key} same_root=true undo=0 redo=1 {stats:?} {reply}");
+    }
+    for (i, m) in ["m1@3", "m2@1", "m1@3"].into_iter().enumerate() {
+        let r = eval(&mut d, &format!("probe{i}"), &format!("{m}|{zero}"));
+        assert!(r.contains("unchanged"), "{r}");
+        let s = d.arap.stats();
+        assert_eq!(
+            (s.builds, s.hits, s.invalidations),
+            (2 + i as u64, 1, 1 + i as u64)
+        );
+    }
+    assert!(
+        d.dispatch("tx", r#"{"key":"redo","action":"redo","head":"t2"}"#)
+            .contains("t3")
+    );
+    let retry = eval(&mut d, "retry", &format!("m1@4|{drag}"));
+    assert!(
+        retry.contains("committed") && retry.contains(r#""cache_hit":false"#),
+        "{retry}"
+    );
+}

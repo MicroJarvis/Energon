@@ -7,8 +7,19 @@ pub(super) struct Factor {
     columns: Vec<Vec<(usize, f64)>>,
 }
 
+// Charge the entire request, even when many disconnected patches are built.
+#[derive(Default)]
+pub(super) struct Budget {
+    entries: usize,
+    work: u64,
+}
+
 impl Factor {
-    pub(super) fn build(adjacency: &[Vec<(usize, f64)>], free: usize) -> Result<Self> {
+    pub(super) fn build(
+        adjacency: &[Vec<(usize, f64)>],
+        free: usize,
+        budget: &mut Budget,
+    ) -> Result<Self> {
         let mut a = vec![BTreeMap::new(); free];
         let mut diagonal = vec![0.; free];
         let mut max_row = 0f64;
@@ -27,20 +38,19 @@ impl Factor {
             max_row = max_row.max(diagonal[i] + off_diagonal);
         }
         let mut columns = Vec::with_capacity(free);
-        let mut work = 0u64;
-        let mut entries = a.iter().map(BTreeMap::len).sum::<usize>();
+        budget.entries += a.iter().map(BTreeMap::len).sum::<usize>();
         for k in 0..free {
             let d = diagonal[k];
             if !d.is_finite() || d <= 1e-12 * max_row {
                 return Err(Error::IllConditioned);
             }
-            if entries > 4_000_000 {
+            if budget.entries > 4_000_000 {
                 return Err(Error::Limit);
             }
             let mut column: Vec<_> = std::mem::take(&mut a[k]).into_iter().collect();
             let n = column.len() as u64;
-            work += n * (n + 1) / 2;
-            if work > 100_000_000 {
+            budget.work += n * (n + 1) / 2;
+            if budget.work > 100_000_000 {
                 return Err(Error::Limit);
             }
             for i in 0..column.len() {
@@ -49,10 +59,10 @@ impl Factor {
                 diagonal[r] -= l * x;
                 for &(s, y) in &column[i + 1..] {
                     *a[r].entry(s).or_insert_with(|| {
-                        entries += 1;
+                        budget.entries += 1;
                         0.
                     }) -= l * y;
-                    if entries > 4_000_000 {
+                    if budget.entries > 4_000_000 {
                         return Err(Error::Limit);
                     }
                 }
@@ -96,12 +106,16 @@ mod tests {
     #[test]
     fn singular_ill_conditioned_and_residual() {
         assert!(matches!(
-            Factor::build(&[vec![(1, 1.)], vec![(0, 1.)]], 2),
+            Factor::build(&[vec![(1, 1.)], vec![(0, 1.)]], 2, &mut Budget::default()),
             Err(Error::IllConditioned)
         ));
         // Both pivots positive. The infinity condition is > 1e10.
         assert!(matches!(
-            Factor::build(&[vec![(1, 1.), (2, 1e-10)], vec![(0, 1.)]], 2),
+            Factor::build(
+                &[vec![(1, 1.), (2, 1e-10)], vec![(0, 1.)]],
+                2,
+                &mut Budget::default()
+            ),
             Err(Error::IllConditioned)
         ));
         let f = Factor::build(
@@ -111,6 +125,7 @@ mod tests {
                 vec![(0, 1.)],
             ],
             3,
+            &mut Budget::default(),
         )
         .unwrap();
         let mut x = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];

@@ -3,12 +3,13 @@ use crate::mesh_diagnostics::{
     Sets,
     intersection::{Face, Tree},
 };
-use std::collections::{BTreeMap, BTreeSet};
 
 // Exact equality, no digest or revision shortcut. Inactive rows are absent
 // from the live lists. Seams and attributes enter through N1 samples.
 #[derive(PartialEq)]
 pub(super) struct Reference {
+    object: Option<ObjectHandle>,
+    topology_ticket: u64,
     origin: Point,
     points: Vec<Point>,
     live: Vec<u32>,
@@ -33,7 +34,11 @@ fn quality(p: [Point; 3]) -> bool {
 }
 
 impl Reference {
-    pub(super) fn read(mesh: &Mesh, spec: Constraints<'_>) -> Result<Self> {
+    pub(super) fn read(
+        object: Option<ObjectHandle>,
+        mesh: &Mesh,
+        spec: Constraints<'_>,
+    ) -> Result<Self> {
         let field = WeightField::mesh(mesh, spec)?;
         let n = mesh.columns().positions[0].len();
         let mut points = vec![[0.; 3]; n];
@@ -62,6 +67,10 @@ impl Reference {
         fixed.sort_unstable();
         fixed.dedup();
         Ok(Self {
+            object,
+            // Independent Mesh::new calls have different tickets. Cloning
+            // and position-only edits preserve this lineage.
+            topology_ticket: mesh.stamp.revisions().1,
             origin: mesh.source_transform().origin_shift(),
             points,
             live,
@@ -91,35 +100,46 @@ impl Reference {
         for &r in &self.controls {
             seeded[components.root(r) as usize] = true;
         }
-        let mut selected = vec![false; n];
-        for &r in &self.live {
-            selected[r as usize] = positive(r) && seeded[components.root(r) as usize];
-        }
-        let mut included = vec![false; n];
-        let mut patch = Vec::new();
+        let mut groups = BTreeMap::<u32, Vec<[u32; 3]>>::new();
         for &(f, ids) in &self.faces {
-            if ids.iter().any(|&r| selected[r as usize]) {
-                let points = ids.map(|r| self.points[r as usize]);
-                if !quality(points) {
+            // All positive vertices of a triangle were joined above.
+            let Some(row) = ids.into_iter().find(|&r| positive(r)) else {
+                continue;
+            };
+            let root = components.root(row);
+            if seeded[root as usize] {
+                if !quality(ids.map(|r| self.points[r as usize])) {
                     return Err(Error::InvalidFace(f));
                 }
-                for r in ids {
-                    included[r as usize] = true;
-                }
-                patch.push(ids);
+                groups.entry(root).or_default().push(ids);
             }
         }
         for &r in &self.controls {
-            if !included[r as usize] {
+            if !groups.contains_key(&components.root(r)) {
                 return Err(Error::Underconstrained(r));
             }
         }
-        let mut rows: Vec<_> = self
-            .live
-            .iter()
-            .copied()
-            .filter(|&r| included[r as usize])
-            .collect();
+        let mut local = vec![0; n];
+        let mut budget = factor::Budget::default();
+        let patches = groups
+            .into_values()
+            .map(|faces| self.patch(faces, &mut local, &mut budget))
+            .collect::<Result<_>>()?;
+        Ok(System {
+            reference: self,
+            patches,
+        })
+    }
+
+    fn patch(
+        &self,
+        patch: Vec<[u32; 3]>,
+        local: &mut [usize],
+        budget: &mut factor::Budget,
+    ) -> Result<Patch> {
+        let mut rows = patch.as_flattened().to_vec();
+        rows.sort_unstable();
+        rows.dedup();
         let hard = |r: u32| matches!(self.weights[r as usize], 0. | 1.);
         // Geometric order fixes reduction and elimination order under row
         // and triangle permutations, including rotations of corner lists.
@@ -134,7 +154,6 @@ impl Reference {
             })
         });
         let free = rows.partition_point(|&r| !hard(r));
-        let mut local = vec![0; n];
         for (i, &r) in rows.iter().enumerate() {
             local[r as usize] = i;
         }
@@ -159,9 +178,8 @@ impl Reference {
             adjacency[i].push((j, w));
             adjacency[j].push((i, w));
         }
-        let factor = Factor::build(&adjacency, free)?;
-        Ok(System {
-            reference: self,
+        let factor = Factor::build(&adjacency, free, budget)?;
+        Ok(Patch {
             rows,
             rest,
             adjacency,
@@ -175,25 +193,20 @@ fn edges([a, b, c]: [u32; 3]) -> [[u32; 2]; 3] {
     [[a, b], [b, c], [c, a]]
 }
 
-impl System {
-    fn weight(&self, i: usize) -> f64 {
-        self.reference.weights[self.rows[i] as usize]
-    }
-
-    pub(super) fn displacements(&self, controls: &[u32], deltas: &[Point]) -> Result<Vec<Point>> {
-        let targets: BTreeMap<_, _> = controls
-            .iter()
-            .copied()
-            .zip(deltas.iter().copied().cycle())
-            .collect();
+impl Patch {
+    pub(super) fn displacements(
+        &self,
+        reference: &Reference,
+        targets: &BTreeMap<u32, Point>,
+    ) -> Result<Vec<Point>> {
         let mut u = vec![[0.; 3]; self.rows.len()];
         for (i, &row) in self.rows.iter().enumerate().skip(self.free) {
-            if self.weight(i) == 1. {
+            if reference.weights[row as usize] == 1. {
                 // Coincident Euclidean samples have the same hard target.
                 let mut matching = targets
                     .iter()
-                    .filter(|&(&r, _)| self.reference.points[r as usize] == self.rest[i]);
-                u[i] = match self.reference.mode {
+                    .filter(|&(&r, _)| reference.points[r as usize] == self.rest[i]);
+                u[i] = match reference.mode {
                     Mode::Geodesic => *targets.get(&row).ok_or(Error::BadTargets)?,
                     Mode::Euclidean => {
                         let (_, &first) = matching.next().ok_or(Error::BadTargets)?;
@@ -205,55 +218,34 @@ impl System {
                 };
             }
         }
-        let mut seen = vec![false; u.len()];
-        for start in 0..u.len() {
-            if seen[start] || self.weight(start) == 0. {
-                continue;
-            }
-            let mut island = vec![start];
-            seen[start] = true;
-            let mut pins = BTreeSet::new();
-            let mut index = 0;
-            while index < island.len() {
-                let i = island[index];
-                index += 1;
-                if i >= self.free {
-                    pins.insert(i);
-                }
-                for &(j, _) in &self.adjacency[i] {
-                    if self.weight(j) == 0. {
-                        pins.insert(j);
-                    } else if !seen[j] {
-                        seen[j] = true;
-                        island.push(j);
-                    }
-                }
-            }
-            self.initialize(&island, &pins, &mut u)?;
-        }
+        self.initialize(reference, &mut u)?;
         Ok(u)
     }
 
     // Three non-collinear hard points remove the rigid null modes. Seed
     // exact rigid drags with their polar fit; otherwise blend using N1.
-    fn initialize(&self, island: &[usize], pins: &BTreeSet<usize>, u: &mut [Point]) -> Result<()> {
-        let bad = Error::Underconstrained(self.rows[island[0]]);
-        let &first = pins.first().ok_or(bad)?;
+    fn initialize(&self, reference: &Reference, u: &mut [Point]) -> Result<()> {
+        let bad = Error::Underconstrained(self.rows[0]);
+        let pins = self.free..self.rows.len();
+        if pins.len() < 3 {
+            return Err(bad);
+        }
+        let first = self.free;
         let origin = self.rest[first];
         let mut covariance = [[0.; 3]; 3];
         let mut translation = [0.; 3];
         let mut count = 0;
         let mut size = 0f64;
-        for &i in pins {
+        for i in pins.clone() {
             let p = sub(self.rest[i], origin);
             size = size.max(norm(p));
             accumulate(&mut covariance, add(p, sub(u[i], u[first])), p, 1.);
-            if self.weight(i) == 1. {
+            if reference.weights[self.rows[i] as usize] == 1. {
                 translation = add(translation, u[i]);
                 count += 1;
             }
         }
-        if pins.len() < 3 || count == 0 {
+        if count == 0 {
             return Err(bad);
         }
         let rotation = polar(covariance).map_err(|_| bad)?;
@@ -263,47 +255,62 @@ impl System {
             add(offset, sub(apply(rotation, p), p))
         };
         let exact = pins
-            .iter()
-            .all(|&i| norm(sub(rigid(i), u[i])) <= 1e-12 * size);
-        for &i in island {
-            if i < self.free {
-                u[i] = if exact {
-                    rigid(i)
-                } else {
-                    scale(translation, self.weight(i) / count as f64)
-                };
-            }
+            .into_iter()
+            .all(|i| norm(sub(rigid(i), u[i])) <= 1e-12 * size);
+        for (i, value) in u.iter_mut().enumerate().take(self.free) {
+            *value = if exact {
+                rigid(i)
+            } else {
+                scale(
+                    translation,
+                    reference.weights[self.rows[i] as usize] / count as f64,
+                )
+            };
         }
         Ok(())
     }
 
-    pub(super) fn validate(&self, u: &[Point]) -> Result<Vec<(u32, [f32; 3])>> {
-        let mut edits = Vec::new();
-        let mut points = self.reference.points.clone();
+    pub(super) fn append_edits(
+        &self,
+        reference: &Reference,
+        u: &[Point],
+        edits: &mut Vec<(u32, [f32; 3])>,
+    ) -> Result<()> {
         for (i, &r) in self.rows.iter().enumerate() {
-            if self.weight(i) == 0. {
+            if reference.weights[r as usize] == 0. {
                 continue;
             }
             let target = add(self.rest[i], u[i]);
             let stored = target.map(|x| x as f32);
             let rounded = stored.map(f64::from);
             if !stored.into_iter().all(f32::is_finite)
-                || (self.weight(i) == 1. && norm(sub(sub(rounded, self.rest[i]), u[i])) > 0.0002)
+                || (reference.weights[r as usize] == 1.
+                    && norm(sub(sub(rounded, self.rest[i]), u[i])) > 0.0002)
             {
                 return Err(Error::Precision(r));
             }
             if rounded != self.rest[i] {
                 edits.push((r, stored));
-                points[r as usize] = rounded;
             }
         }
+        Ok(())
+    }
+}
+
+impl Reference {
+    // Check all patches together: independent motion can still collide.
+    pub(super) fn validate(&self, edits: &[(u32, [f32; 3])]) -> Result<()> {
         if edits.is_empty() {
-            return Ok(edits);
+            return Ok(());
+        }
+        let mut points = self.points.clone();
+        for &(r, p) in edits {
+            points[r as usize] = p.map(f64::from);
         }
         let mut moving = Vec::new();
         let mut obstacles = Vec::new();
-        for &(f, ids) in &self.reference.faces {
-            let old = ids.map(|r| self.reference.points[r as usize]);
+        for &(f, ids) in &self.faces {
+            let old = ids.map(|r| self.points[r as usize]);
             let new = ids.map(|r| points[r as usize]);
             let stored = new.map(|p| p.map(|x| x as f32));
             let face = Face::new(f, ids, stored);
@@ -332,6 +339,6 @@ impl System {
         if let Some(f) = collision {
             return Err(Error::Intersection(f));
         }
-        Ok(edits)
+        Ok(())
     }
 }

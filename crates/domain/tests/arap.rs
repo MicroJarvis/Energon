@@ -340,3 +340,130 @@ fn tilted_surface_proper_rotation_in_three_dimensions() {
         }
     }
 }
+
+#[test]
+fn zero_budget_checks_every_displacement_before_rounding() {
+    let mesh = mesh(&P, &F);
+    let mut solver = Solver::default();
+    let spec = Constraints {
+        controls: &[2, 3],
+        ..SPEC
+    };
+    let zeros = [[0., -0., 0.], [-0., 0., -0.]];
+    assert!(
+        solver
+            .solve(&mesh, spec, &zeros, 0)
+            .unwrap()
+            .edits
+            .is_empty()
+    );
+    let stats = solver.stats();
+    for x in [1e-160, 1e-162, 1e-200, f64::MIN_POSITIVE, f64::from_bits(1)] {
+        for sign in [-1., 1.] {
+            for d in [
+                [sign * x, 0., -0.],
+                [0., sign * x, 0.],
+                [0., 0., sign * x],
+                [sign * x, -sign * x, sign * x],
+            ] {
+                let error = solver.solve(&mesh, spec, &[zeros[0], d], 0).unwrap_err();
+                assert!(
+                    matches!(error, Error::NotConverged { iterations:0, residual_m, tolerance_m }
+                    if residual_m >= x && residual_m > tolerance_m)
+                );
+                assert_eq!(solver.stats(), stats);
+            }
+        }
+    }
+}
+
+#[test]
+fn identical_mesh_instances_have_independent_cache_keys() {
+    let (a, b) = (mesh(&P, &F), mesh(&P, &F));
+    let mut solver = Solver::default();
+    for (i, m) in [&a, &b, &a].into_iter().enumerate() {
+        assert!(!solver.solve(m, SPEC, &D, 128).unwrap().cache_hit);
+        let stats = solver.stats();
+        assert_eq!(
+            (stats.builds, stats.hits, stats.invalidations),
+            (i as u64 + 1, 0, i as u64)
+        );
+    }
+    assert!(solver.solve(&a, SPEC, &[[0.; 3]], 0).unwrap().cache_hit);
+}
+
+#[test]
+fn geodesic_seam_rotations_and_convergence_match_isolated_sides() {
+    let vertices = [
+        [0., 0., 0.],
+        [1., 0., 0.],
+        [2., 0., 0.],
+        [0., 1., 0.],
+        [1., 1., 0.],
+        [2., 1., 0.],
+    ];
+    let mut m = mesh(&vertices, &[[0, 1, 3], [1, 4, 3], [1, 2, 4], [2, 5, 4]]);
+    let mut solver = Solver::default();
+    let spec = Constraints {
+        mode: Geodesic,
+        radius_m: 3.,
+        controls: &[0, 5],
+        fixed: &[],
+    };
+    let anchored = Constraints {
+        fixed: &[1],
+        ..spec
+    };
+    let open = solver
+        .solve(&m, anchored, &[[0., 0.01, 0.], [0.; 3]], 512)
+        .unwrap();
+    assert!(open.edits.iter().any(|&(r, _)| r == 2));
+    m.mark_seam(3).unwrap();
+    let locked = solver
+        .solve(&m, anchored, &[[0., 0.01, 0.], [0.; 3]], 512)
+        .unwrap();
+    assert!(!locked.cache_hit && locked.edits.iter().all(|&(r, _)| r == 0 || r == 3));
+    for (i, [left, right]) in [[0.01, 0.], [0., -0.01], [0.01, -0.002], [0.0001, 0.02]]
+        .into_iter()
+        .enumerate()
+    {
+        let deltas = [[0., left, 0.], [0., right, 0.]];
+        let together = solver.solve(&m, spec, &deltas, 512).unwrap();
+        assert_eq!(together.cache_hit, i != 0);
+        assert_eq!(together.free, 2);
+        let mut expected = Vec::new();
+        let mut iterations = 0;
+        let mut residual = 0f64;
+        for (row, d) in [0, 5].into_iter().zip(deltas) {
+            let single = Solver::default()
+                .solve(
+                    &m,
+                    Constraints {
+                        controls: &[row],
+                        ..spec
+                    },
+                    &[d],
+                    512,
+                )
+                .unwrap();
+            assert_eq!(single.edits.len(), if d[1] == 0. { 0 } else { 2 });
+            iterations = iterations.max(single.iterations);
+            residual = residual.max(single.residual_m);
+            expected.extend(single.edits);
+        }
+        let mut actual = together.edits;
+        for edits in [&mut actual, &mut expected] {
+            edits.sort_by_key(|e| e.0);
+        }
+        assert_eq!(actual, expected);
+        assert!(actual.iter().all(|&(r, _)| r != 1 && r != 4));
+        assert_eq!(
+            (together.iterations, together.residual_m),
+            (iterations, residual)
+        );
+        println!(
+            "mark_seam left={left} right={right} isolated=joint {actual:?} {:?}",
+            solver.stats()
+        );
+    }
+}

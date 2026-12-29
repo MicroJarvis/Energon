@@ -6,11 +6,12 @@ mod surface;
 
 use crate::{
     Mesh, StorageError,
+    selection::ObjectHandle,
     weight_field::{self, Constraints, Mode, Point, WeightField},
 };
 use factor::Factor;
 use rotation::{accumulate, apply, polar};
-use std::{array::from_fn, sync::Arc};
+use std::{array::from_fn, collections::BTreeMap, sync::Arc};
 use surface::Reference;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -104,6 +105,19 @@ impl Solver {
         deltas: &[Point],
         limit: u32,
     ) -> Result<Solution> {
+        self.solve_for(None, mesh, spec, deltas, limit)
+    }
+
+    /// Scene callers supply the session's generation-bearing handle, even
+    /// when two entries started from clones of the very same asset.
+    pub fn solve_for(
+        &mut self,
+        object: Option<ObjectHandle>,
+        mesh: &Mesh,
+        spec: Constraints<'_>,
+        deltas: &[Point],
+        limit: u32,
+    ) -> Result<Solution> {
         if limit > 512 {
             return Err(Error::Limit);
         }
@@ -119,7 +133,7 @@ impl Solver {
         }
         // Read even on a hit: a cold page failure must never be hidden by
         // a previously materialized reference or an unchanged revision.
-        let reference = Reference::read(mesh, spec)?;
+        let reference = Reference::read(object, mesh, spec)?;
         let hit = self.cached.as_ref().filter(|s| s.reference == reference);
         let system = match hit {
             Some(s) => Arc::clone(s),
@@ -140,6 +154,12 @@ impl Solver {
 
 struct System {
     reference: Reference,
+    patches: Vec<Patch>,
+}
+
+// One positive component plus its own copies of all incident fixed rows.
+// Even fixed-fixed edges belong to a particular rotation neighbourhood.
+struct Patch {
     rows: Vec<u32>,
     rest: Vec<Point>,
     adjacency: Vec<Vec<(usize, f64)>>,
@@ -160,13 +180,13 @@ fn dot(a: Point, b: Point) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 fn norm(a: Point) -> f64 {
-    dot(a, a).sqrt()
+    a[0].hypot(a[1]).hypot(a[2])
 }
 fn cross([x, y, z]: Point, [a, b, c]: Point) -> Point {
     [y * c - z * b, z * a - x * c, x * b - y * a]
 }
 
-impl System {
+impl Patch {
     // Work in displacements. This avoids cancellation of a large constant
     // reference translation in the global right-hand side.
     fn step(&self, u: &[Point]) -> Result<Vec<Point>> {
@@ -192,46 +212,81 @@ impl System {
         Ok(rhs)
     }
 
+    fn relax(&self, u: &mut [Point], distance: f64, limit: u32) -> Result<(u32, f64)> {
+        let tolerance_m = tolerance(distance);
+        let mut residual_m = distance;
+        for iterations in 1..=limit {
+            let next = self.step(u)?;
+            residual_m = 0.;
+            for (old, new) in u.iter_mut().zip(next) {
+                let delta = norm(sub(new, *old));
+                if !delta.is_finite() {
+                    return Err(Error::IllConditioned);
+                }
+                residual_m = residual_m.max(delta);
+                *old = new;
+            }
+            if residual_m <= tolerance_m {
+                return Ok((iterations, residual_m));
+            }
+        }
+        Err(Error::NotConverged {
+            iterations: limit,
+            residual_m,
+            tolerance_m,
+        })
+    }
+}
+
+fn tolerance(distance: f64) -> f64 {
+    (distance * 1e-4).min(1e-6)
+}
+
+impl System {
     fn iterate(&self, controls: &[u32], deltas: &[Point], limit: u32) -> Result<Solution> {
-        let mut u = self.displacements(controls, deltas)?;
+        let targets: BTreeMap<_, _> = controls
+            .iter()
+            .copied()
+            .zip(deltas.iter().copied().cycle())
+            .collect();
+        // Validate every component before considering the iteration budget.
+        let mut initial = self
+            .patches
+            .iter()
+            .map(|patch| patch.displacements(&self.reference, &targets))
+            .collect::<Result<Vec<_>>>()?;
         let distance = deltas.iter().copied().map(norm).fold(0., f64::max);
-        let tolerance_m = (distance * 1e-4).min(1e-6);
-        if distance == 0. {
-            u.fill([0.; 3]);
+        let tolerance_m = tolerance(distance);
+        // Never infer identity from a squared length, rounded target or edit count.
+        if limit == 0 && deltas.iter().flatten().any(|&x| x != 0.) {
+            return Err(Error::NotConverged {
+                iterations: 0,
+                residual_m: distance,
+                tolerance_m,
+            });
         }
         let mut iterations = 0;
-        let mut residual_m = distance;
-        if distance > 0. {
-            while iterations < limit {
-                let next = self.step(&u)?;
-                iterations += 1;
-                residual_m = 0.;
-                for (old, new) in u.iter_mut().zip(next) {
-                    let delta = norm(sub(new, *old));
-                    if !delta.is_finite() {
-                        return Err(Error::IllConditioned);
-                    }
-                    residual_m = residual_m.max(delta);
-                    *old = new;
-                }
-                if residual_m <= tolerance_m {
-                    break;
-                }
+        let mut residual_m = 0f64;
+        let mut edits = Vec::new();
+        for (patch, u) in self.patches.iter().zip(&mut initial) {
+            let pins = &u[patch.free..];
+            if pins.iter().flatten().all(|&x| x == 0.) {
+                // The exact identity fixed point needs no numerical polar fit.
+                continue;
             }
-            if residual_m > tolerance_m {
-                return Err(Error::NotConverged {
-                    iterations,
-                    residual_m,
-                    tolerance_m,
-                });
-            }
+            let local = pins.iter().copied().map(norm).fold(0., f64::max);
+            let (steps, last) = patch.relax(u, local, limit)?;
+            iterations = iterations.max(steps);
+            residual_m = residual_m.max(last);
+            patch.append_edits(&self.reference, u, &mut edits)?;
         }
+        self.reference.validate(&edits)?;
         Ok(Solution {
-            edits: self.validate(&u)?,
+            edits,
             iterations,
             residual_m,
             tolerance_m,
-            free: self.free,
+            free: self.patches.iter().map(|p| p.free).sum(),
             cache_hit: false,
         })
     }

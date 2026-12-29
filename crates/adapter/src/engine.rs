@@ -1152,7 +1152,7 @@ impl Dispatcher {
             let mut arap_error = None;
             let result = if step.command.op == Op::Arap {
                 batch.step(|editor| {
-                    match arap::edit(editor, &mut arap, step_number, &step.args)? {
+                    match arap::edit(editor, &mut arap, handle, step_number, &step.args)? {
                         Ok((count, report)) => {
                             mesh_changes = Some(count);
                             if count != 0 {

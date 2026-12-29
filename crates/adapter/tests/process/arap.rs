@@ -197,3 +197,112 @@ fn arap_failure_rolls_back_prefix_and_does_not_publish_cache() {
         c.finish()
     });
 }
+
+#[test]
+fn arap_tiny_nonzero_rejects_prefix_export_and_preserves_history() {
+    compare_routes(|bin, pipe| {
+        let mut c = start(bin, pipe);
+        let history = r#"{"topic":"history"}"#;
+        let before = c.transcript.len();
+        c.call("inspect", history);
+        for (i, x) in [
+            "1e-200",
+            "-1e-160",
+            "1e-162",
+            "-2.2250738585072014e-308",
+            "5e-324",
+            "-5e-324",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("tiny{i}");
+            let args = format!(r#""geodesic",4,[2,3],[0,1],[[0,-0.0,0],[-0.0,{x},5e-324]],0"#);
+            let ops = [on(1), ("move_x", "1".into()), arap(&args)];
+            let child = format!(
+                r#","output":{{"key":"export{i}","kind":"export","q":{{"path":"post.obj","verify":"mesh-v1"}}}}"#
+            );
+            let index = c.transcript.len();
+            let failed = c.eval(&key, &ops, &child);
+            reject(failed, "not_converged", 3, "rolled_back");
+            let obj = failed.object().unwrap();
+            assert_eq!(obj["iterations"], parse("0"));
+            assert!(
+                obj["residual_m"].number().unwrap().parse::<f64>().unwrap()
+                    >= x.parse::<f64>().unwrap().abs()
+            );
+            c.eval(&key, &ops, &child);
+            assert_eq!(c.transcript.last(), c.transcript.get(index));
+            c.call("inspect", history);
+            assert_eq!(c.transcript.last(), c.transcript.get(before));
+            c.files(&["m.obj"]);
+        }
+        let zero = c.eval(
+            "zero",
+            &[
+                on(1),
+                arap(r#""geodesic",4,[2,3],[0,1],[[0,-0.0,0],[-0.0,0,0]],0"#),
+            ],
+            "",
+        );
+        assert_eq!(report(zero, 0)["builds"], parse("1"));
+        assert_eq!(zero.object().unwrap()["changed"], parse("0"));
+        c.finish()
+    });
+}
+
+#[test]
+fn arap_identical_objects_rebuild_and_same_object_target_hits() {
+    compare_routes(|bin, pipe| {
+        let mut c = start(bin, pipe);
+        for (i, (m, counts)) in [
+            (1, [1, 0, 0]),
+            (2, [2, 0, 1]),
+            (1, [3, 0, 2]),
+            (1, [3, 1, 2]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ops = [
+                ("on", format!(r#""m{m}",1"#)),
+                arap(if i == 3 { MOVE } else { ZERO }),
+            ];
+            let value = report(c.eval(&format!("key{i}"), &ops, ""), 0);
+            assert_eq!(value["cache_hit"], Value::Bool(i == 3));
+            for (name, n) in ["builds", "hits", "invalidations"].into_iter().zip(counts) {
+                assert_eq!(value[name], parse(&n.to_string()));
+            }
+        }
+        c.finish()
+    });
+}
+
+#[test]
+fn arap_uv_seam_keeps_opposite_transition_exactly_still() {
+    compare_routes(|bin, pipe| {
+        let mut c = Client::new(bin, pipe);
+        let obj = "v 0 0 0\nv 1 0 0\nv 2 0 0\nv 0 1 0\nv 1 1 0\nv 2 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nvt 1 1\nf 1/1 2/2 4/3\nf 2/2 5/4 4/3\nf 2/1 3/2 5/3\nf 3/2 6/4 5/3\n";
+        fs::write(c.dir.join("uv.obj"), obj).unwrap();
+        let value=c.eval("drag",&[("load",r#""uv.obj","mesh""#.into()),arap(r#""geodesic",3,[0,5],[],[[0,0.01,0],[0,0,0]],512"#)],r#","output":{"key":"publish","kind":"export","q":{"path":"post.obj","verify":"mesh-v1"}}"#);
+        assert_eq!(report(value, 0)["free"], parse("2"));
+        assert_eq!(value.object().unwrap()["changed"], parse("2"));
+        let output = fs::read_to_string(c.dir.join("post.obj")).unwrap();
+        let vertices = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("v "))
+            .map(|s| {
+                s.split_whitespace()
+                    .map(|v| v.parse::<f64>().unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(vertices[0], [0., 0.01f32 as f64, 0.]);
+        assert_ne!(vertices[3], [0., 1., 0.]);
+        assert_eq!(vertices[1], [1., 0., 0.]);
+        assert_eq!(vertices[4], [1., 1., 0.]);
+        assert_eq!(vertices[2], [2., 0., 0.]);
+        assert_eq!(vertices[5], [2., 1., 0.]);
+        (c.finish(), output)
+    });
+}
