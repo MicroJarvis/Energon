@@ -1,13 +1,13 @@
 //! Compact 3-D Wendland C² interpolation in local metres. No polynomial
 //! tail, regularization or nearest-point extrapolation outside the balls.
 use crate::{
-    expansion::Exact,
+    expansion::{Exact, wide::Number as N},
     selection::geometry::{
         cross, dot,
         integer::{Int, Unit},
         sub,
     },
-    weight_field::{self, Point, Sample, WeightField},
+    weight_field::{self, Offset, Point, Position, Sample, WeightField},
 };
 use std::{array::from_fn, cmp::Ordering, collections::BTreeMap};
 
@@ -159,6 +159,29 @@ fn support(x: Point, centre: Point, radius: f64) -> Option<(f64, Point)> {
     Some((r, d))
 }
 
+// Return K(r), 1-r and the normalized offset. Near the cutoff, computing
+// 1-r from a rounded norm can erase an interior value or admit an exterior one.
+fn query_support(x: &Position, centre: Point, radius: f64) -> Option<(f64, f64, Point)> {
+    let p = match x {
+        Position::Local(p) => {
+            let (r, d) = support(*p, centre, radius)?;
+            return Some((weight_field::kernel_value(r), 1. - r, d));
+        }
+        Position::Registered(p) => p,
+    };
+    let offset = Offset::new(p, centre);
+    let d = offset.scaled(radius);
+    let r = norm(d);
+    if r > 1. + 8. * f64::EPSILON {
+        return None;
+    }
+    if r >= 1. - 8. * f64::EPSILON {
+        let gap = offset.support_gap(radius);
+        return (gap > 0.).then_some((gap.powi(4) * (1. + 4. * r), gap, d));
+    }
+    Some((weight_field::kernel_value(r), 1. - r, d))
+}
+
 fn norm([x, y, z]: Point) -> f64 {
     x.hypot(y).hypot(z)
 }
@@ -214,6 +237,27 @@ fn cell(x: Point, radius: f64) -> Option<Cell> {
         // with one fused remainder, including q = -0 for tiny negatives.
         let floor = q.floor();
         result[i] = floor as i64 - i64::from((-floor).mul_add(radius, v) < 0.);
+    }
+    Some(result)
+}
+
+// The grid is an optimization only. Use the exact side of integer cell
+// boundaries even when the rebased position itself cannot fit in binary64.
+fn query_cell(x: &Position, radius: f64) -> Option<Cell> {
+    let p = match x {
+        Position::Local(y) => return cell(*y, radius),
+        Position::Registered(p) => p,
+    };
+    let mut result = [0; 3];
+    let width = N::new(radius);
+    for (i, coordinate) in p.iter().enumerate() {
+        let q = coordinate.ratio(&width);
+        if q.abs() >= (1u64 << 52) as f64 {
+            return None;
+        }
+        let floor = q.floor();
+        let remainder = coordinate.clone().sub(&N::new(floor).mul(&width));
+        result[i] = floor as i64 - i64::from(remainder.sign().is_lt());
     }
     Some(result)
 }
@@ -278,7 +322,7 @@ impl CompactRbf {
         for c in &field.controls {
             // Derivatives can overflow even with exact interpolation. Only
             // the row evaluation has the context to report that failure.
-            let u = field.displacement(c.centre, None)?;
+            let u = field.displacement(&Position::Local(c.centre), None)?;
             let error = norm(from_fn(|a| u[a] - c.delta[a]));
             field.residual = field.residual.max(error);
             scale = scale.max(norm(c.delta));
@@ -298,8 +342,12 @@ impl CompactRbf {
     }
 
     pub fn evaluate(&self, x: Point) -> Result<Evaluation> {
+        self.evaluate_position(&Position::Local(checked(x)?))
+    }
+
+    pub(crate) fn evaluate_position(&self, x: &Position) -> Result<Evaluation> {
         let mut jacobian = [[0.; 3]; 3];
-        let displacement = self.displacement(checked(x)?, Some(&mut jacobian))?;
+        let displacement = self.displacement(x, Some(&mut jacobian))?;
         Evaluation {
             displacement,
             jacobian,
@@ -307,9 +355,9 @@ impl CompactRbf {
         .checked_jacobian()
     }
 
-    fn displacement(&self, x: Point, jacobian: Option<&mut [Point; 3]>) -> Result<Point> {
+    fn displacement(&self, x: &Position, jacobian: Option<&mut [Point; 3]>) -> Result<Point> {
         let value = if let Some(grid) = &self.grid
-            && let Some(key) = cell(x, self.radius)
+            && let Some(key) = query_cell(x, self.radius)
         {
             match grid.get(&key) {
                 Some(ids) => self.sum(x, ids.iter().copied(), jacobian),
@@ -318,26 +366,28 @@ impl CompactRbf {
         } else {
             self.sum(x, 0..self.controls.len(), jacobian)
         };
-        checked(value).map_err(|_| Error::NonFiniteDisplacement(x))
+        checked(value).map_err(|_| match x {
+            Position::Local(p) => Error::NonFiniteDisplacement(*p),
+            Position::Registered(_) => Error::NonFinite,
+        })
     }
 
     fn sum(
         &self,
-        x: Point,
+        x: &Position,
         ids: impl Iterator<Item = usize>,
         mut jacobian: Option<&mut [Point; 3]>,
     ) -> Point {
         let mut value = [0.; 3];
         for i in ids {
-            let Some((r, d)) = support(x, self.controls[i].centre, self.radius) else {
+            let Some((phi, gap, d)) = query_support(x, self.controls[i].centre, self.radius) else {
                 continue;
             };
-            let phi = weight_field::kernel_value(r);
             for (v, coefficient) in value.iter_mut().zip(self.coefficients[i]) {
                 *v += coefficient * phi;
             }
             if let Some(rows) = jacobian.as_deref_mut() {
-                let factor = -20. * (1. - r).powi(3);
+                let factor = -20. * gap.powi(3);
                 let gradient = d.map(|v| (factor * v) / self.radius);
                 for (row, coefficient) in rows.iter_mut().zip(self.coefficients[i]) {
                     for (entry, derivative) in row.iter_mut().zip(gradient) {

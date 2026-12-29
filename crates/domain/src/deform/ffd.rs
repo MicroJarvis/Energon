@@ -160,25 +160,28 @@ impl Lattice {
         self.evaluate(p, origin)?.weighted(w).deformation()
     }
 
-    pub(super) fn evaluate(&self, p: Point, origin: Point) -> Result<Jet, Error> {
+    fn evaluate(&self, p: Point, origin: Point) -> Result<Jet, Error> {
         if !finite(p) || !finite(origin) {
             return Err(Error::NonFinite);
         }
+        Ok(self.evaluate_exact(from_fn(|i| N::new(origin[i]).add(&N::new(p[i])))))
+    }
+
+    pub(super) fn evaluate_exact(&self, x: Vector) -> Jet {
         let mut axes = from_fn::<_, 3, _>(|_| Basis::constant());
-        for i in 0..3 {
-            let world = N::new(origin[i]).add(&N::new(p[i]));
+        for (i, world) in x.into_iter().enumerate() {
             let lo = N::new(self.min[i]);
             let hi = N::new(self.max[i]);
             let distance = world.clone().sub(&lo);
             if distance.sign().is_lt() || world.sub(&hi).sign().is_gt() {
-                return Ok(Jet::constant([0.; 3]));
+                return Jet::constant([0.; 3]);
             }
             if self.varying[i] {
                 axes[i] = Basis::new(self.resolution[i] - 3, distance, hi.sub(&lo));
             }
         }
         if self.varying == [false; 3] {
-            return Ok(Jet::constant(self.offsets[0]));
+            return Jet::constant(self.offsets[0]);
         }
         let [x, y, z] = &axes;
         let [nx, ny, _] = self.resolution;
@@ -198,11 +201,11 @@ impl Lattice {
         if self.varying[2] {
             cols[2] = y.blend(|j| x.blend(|i| z.derivative(|k| at(i, j, k))));
         }
-        Ok(Jet {
+        Jet {
             u,
             cols,
             den: x.den.mul(&y.den).mul(&z.den),
-        })
+        }
     }
 }
 

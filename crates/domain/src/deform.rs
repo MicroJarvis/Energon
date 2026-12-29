@@ -8,7 +8,7 @@ use crate::{
     Gaussians, Mat3,
     expansion::wide::Number as N,
     rbf::CompactRbf,
-    weight_field::{self, Point, Sample, WeightField},
+    weight_field::{self, Point, Position, Sample, WeightField},
 };
 pub use ffd::Sample as Displacement;
 use std::{array::from_fn, cmp::Ordering};
@@ -90,9 +90,9 @@ impl Affine {
         Ok(map)
     }
 
-    fn jet(self, x: Point) -> Jet {
+    fn jet(self, x: Vector) -> Jet {
         let mut jet = Jet::constant(self.translation);
-        for (j, coordinate) in x.map(N::new).iter().enumerate() {
+        for (j, coordinate) in x.iter().enumerate() {
             let mut col = self.linear.col(j).map(N::new);
             // Preserve tiny diagonal entries through subtraction and addition of I.
             col[j] = col[j].clone().sub(&jet.den);
@@ -113,12 +113,12 @@ pub enum Field<'a> {
 }
 
 impl Field<'_> {
-    fn jet(&self, x: Point) -> Result<Jet, Error> {
+    fn jet(&self, x: &Position) -> Result<Jet, Error> {
         match self {
-            Self::Affine(map) => Ok(map.jet(x)),
-            Self::Lattice(cage) => cage.evaluate(x, [0.; 3]).map_err(|_| Error::NonFinite),
+            Self::Affine(map) => Ok(map.jet(x.coordinates())),
+            Self::Lattice(cage) => Ok(cage.evaluate_exact(x.coordinates())),
             Self::Rbf(rbf) => {
-                let raw = rbf.evaluate(x).map_err(|_| Error::NonFinite)?;
+                let raw = rbf.evaluate_position(x).map_err(|_| Error::NonFinite)?;
                 Ok(Jet::from(Displacement {
                     u: raw.displacement,
                     ju: Mat3::from_rows(raw.jacobian),
@@ -132,13 +132,22 @@ impl Field<'_> {
         if !finite(x) {
             return Err(Error::NonFinite);
         }
-        self.jet(x)?.sample().map_err(|_| Error::NonFinite)
+        self.jet(&Position::Local(x))?
+            .sample()
+            .map_err(|_| Error::NonFinite)
     }
 
     /// Apply a previously evaluated N1 sample. Keep affine and lattice
     /// numerators unrounded. For RBF the input is N3's binary64 (u, Ju).
     pub fn weighted(&self, x: Point, w: Sample) -> Result<Differential, Error> {
-        if !finite(x) || !w.weight.is_finite() || !finite(w.gradient) {
+        if !finite(x) {
+            return Err(Error::NonFinite);
+        }
+        self.weighted_position(&Position::Local(x), w)
+    }
+
+    fn weighted_position(&self, x: &Position, w: Sample) -> Result<Differential, Error> {
+        if !w.weight.is_finite() || !finite(w.gradient) {
             return Err(Error::NonFinite);
         }
         if !(0. ..=1.).contains(&w.weight)
@@ -193,7 +202,9 @@ impl LocalField<'_> {
         row: u32,
         proxy: Option<u32>,
     ) -> Result<Differential, Error> {
-        self.evaluate(self.weights.center_position(gs, row)?, proxy)
+        let x = self.weights.center_position(gs, row)?;
+        let w = self.weights.evaluate_position(&x, proxy)?;
+        self.field.weighted_position(&x, w)
     }
 }
 

@@ -198,34 +198,38 @@ impl Graph {
         })
     }
 
-    fn distance(&self, paths: &[Option<Path>], x: Point, v: u32) -> Result<Option<Distance>> {
+    fn distance<'a>(
+        &self,
+        paths: &'a [Option<Path>],
+        x: &Position,
+        v: u32,
+    ) -> Result<Option<position::RadialDistance<'a>>> {
         let Some(path) = paths.get(v as usize).and_then(Option::as_ref) else {
             return Ok(None);
         };
         let prev = path.previous as usize;
-        let mut d = radial(x, self.points[prev])?;
-        d.metres = if x == self.points[v as usize] {
-            path.length.rounded()
-        } else {
-            // An off-vertex query varies only the last segment in f64.
-            let prefix = paths[prev].as_ref().ok_or(Error::InvalidSurface)?;
-            prefix.length.clone().add(&Exact::new(d.metres)).rounded()
-        };
-        if !d.metres.is_finite() {
-            return Err(Error::NonFinite);
+        let vertex = self.points[v as usize];
+        if x.at(vertex) {
+            let mut d = radial(vertex, self.points[prev])?;
+            d.metres = path.length.rounded();
+            return Ok(Some(position::RadialDistance::vertex(d)));
         }
-        Ok(Some(d))
+        // Only vary the final segment of the selected branch.
+        let prefix = paths[prev].as_ref().ok_or(Error::InvalidSurface)?;
+        Ok(Some(x.distance(self.points[prev], Some(&prefix.length))?))
     }
 
-    pub(super) fn evaluate(&self, x: Point, v: u32) -> Result<Sample> {
-        let Some(d) = self.distance(&self.controls, x, v)? else {
+    pub(super) fn evaluate(&self, x: &Position, v: u32) -> Result<Sample> {
+        let Some(radius) = self.distance(&self.controls, x, v)? else {
             return Sample::checked(None, 0., [0.; 3]);
         };
-        let (w, dw) = kernel(d.metres / self.radius);
+        let d = radius.distance;
+        let (w, dw) = radius.kernel(self.radius);
         let g = d.gradient.map(|a| a * (dw / self.radius));
         let Some(f) = self.distance(&self.fixed, x, v)? else {
             return Sample::checked(Some(d), w, g);
         };
+        let f = f.distance;
         // A second front tends to zero at explicit fixed anchors, even
         // inside the support. Differentiate the normalized ratio as well.
         let sum = d.metres + f.metres;
@@ -334,7 +338,11 @@ mod tests {
                         v
                     );
                     assert_eq!(graph.fixed[v as usize].as_ref().unwrap().previous, ids[2]);
-                    let samples = ids.map(|i| graph.evaluate(graph.points[i as usize], i).unwrap());
+                    let samples = ids.map(|i| {
+                        graph
+                            .evaluate(&Position::Local(graph.points[i as usize]), i)
+                            .unwrap()
+                    });
                     assert_eq!(samples, *reference.get_or_insert(samples));
                     let s = samples[1];
                     let d = s.distance.unwrap();
@@ -343,7 +351,8 @@ mod tests {
                     // Hold both direct prefixes fixed. Positive offsets only
                     // move away from row 3, so the short edge never collapses.
                     let h = 2f64.powi(-16);
-                    let [b, c] = [h, 2. * h].map(|x| graph.evaluate([x, 0., 0.], v).unwrap());
+                    let [b, c] = [h, 2. * h]
+                        .map(|x| graph.evaluate(&Position::Local([x, 0., 0.]), v).unwrap());
                     let fd = |a, b, c| (-3. * a + 4. * b - c) / (2. * h);
                     let fd_d = fd(
                         d.metres,
@@ -393,7 +402,9 @@ mod tests {
                         fixed: vec![],
                         radius: 2.,
                     };
-                    let s = graph.evaluate(points[n], n as u32).unwrap();
+                    let s = graph
+                        .evaluate(&Position::Local(points[n]), n as u32)
+                        .unwrap();
                     assert_eq!(s.distance.unwrap().gradient, [-1., 0., 0.]);
                     assert!((s.gradient[0] - 0.625).abs() < 2e-15);
                 }
@@ -442,9 +453,13 @@ mod tests {
                 assert_eq!(last.previous, 2);
                 assert_eq!(last.length, through);
                 let x = graph.points[3];
-                let d = graph.distance(front, x, 3).unwrap().unwrap();
+                let d = graph
+                    .distance(front, &Position::Local(x), 3)
+                    .unwrap()
+                    .unwrap()
+                    .distance;
                 assert_eq!((d.metres, d.gradient), (1f64.next_up(), [-1., 0., 0.]));
-                let s = graph.evaluate(x, 3).unwrap();
+                let s = graph.evaluate(&Position::Local(x), 3).unwrap();
                 let expected = if fixed { -0.05859375 } else { 0.625 };
                 assert!((s.gradient[0] - expected).abs() < 1e-15);
                 eprintln!(

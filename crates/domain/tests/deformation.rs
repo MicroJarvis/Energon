@@ -661,3 +661,6 @@ fn x01_full_gradient_on_bound_centers() {
         gs.sh_degree()
     );
 }
+
+#[path = "deformation/registered.rs"]
+mod registered;

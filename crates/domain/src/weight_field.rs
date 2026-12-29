@@ -1,8 +1,10 @@
 //! Read-only soft selection on the current edit columns, in local metres.
 //! No cache survives a change of geometry, active rows, seam data or generation.
 mod graph;
+mod position;
 use crate::{Gaussians, Mesh, Object, Scene, StorageError, selection::ObjectHandle};
 use energon_core::ActiveRows;
+pub(crate) use position::{Offset, Position};
 use std::array::from_fn;
 
 pub type Point = [f64; 3];
@@ -293,19 +295,22 @@ impl<'a> WeightField<'a> {
     /// Evaluate another registered asset in this field's local frame. A
     /// geodesic query needs the caller's explicit proxy vertex association.
     pub fn center(&self, gs: &Gaussians, row: u32, proxy: Option<u32>) -> Result<Sample> {
-        self.evaluate(self.center_position(gs, row)?, proxy)
+        self.evaluate_position(&self.center_position(gs, row)?, proxy)
     }
 
-    pub(crate) fn center_position(&self, gs: &Gaussians, row: u32) -> Result<Point> {
+    pub(crate) fn center_position(&self, gs: &Gaussians, row: u32) -> Result<Position> {
         let origin = gs.origin_shift().ok_or(Error::UnitUnknown)?;
-        let p = gs.center(row)?;
-        Ok(from_fn(|i| (origin[i] - self.origin[i]) + f64::from(p[i])))
+        let p = finite(gs.center(row)?.map(f64::from))?;
+        Ok(Position::registered(p, finite(origin)?, self.origin))
     }
 
     /// Spatial evaluation in local metres. A graph chart holds the shortest
     /// prefix fixed and varies its last endpoint, never searching by proximity.
     pub fn evaluate(&self, x: Point, chart: Option<u32>) -> Result<Sample> {
-        let x = finite(x)?;
+        self.evaluate_position(&Position::Local(finite(x)?), chart)
+    }
+
+    pub(crate) fn evaluate_position(&self, x: &Position, chart: Option<u32>) -> Result<Sample> {
         match &self.metric {
             Metric::Graph(graph) => {
                 let v = chart.ok_or(Error::MissingBinding)?;
@@ -317,11 +322,12 @@ impl<'a> WeightField<'a> {
                 let mut odds = 0.;
                 let mut gradient = [0.; 3];
                 for ball in balls {
-                    let d = radial(x, ball.centre)?;
+                    let radius = x.distance(ball.centre, None)?;
+                    let d = radius.distance;
                     if distance.is_none_or(|old: Distance| d.metres < old.metres) {
                         distance = Some(d);
                     }
-                    let (k, dk) = kernel(d.metres / ball.radius);
+                    let (k, dk) = radius.kernel(ball.radius);
                     // For a single support the normalized odds reduce to K.
                     // Avoid overflowing the unnormalized derivative near its centre.
                     if balls.len() == 1 {
