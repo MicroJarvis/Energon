@@ -238,11 +238,90 @@ impl Graph {
         // but their scaled sum lies in [1,2]. Never form 1-t by subtraction.
         let sum = d.metres / m + f.metres / m;
         let scale = Scaled::new(m) * Scaled::new(sum);
-        let front = Kernel::new(Scaled::new(d.metres) / scale, Scaled::new(f.metres) / scale);
-        let dt = radius.ratio_gradient(&fixed, x, m, sum);
-        let gradient =
-            from_fn(|i| (front.value * g[i] + radial.value * front.slope * dt[i]).rounded());
+        let t = Scaled::new(d.metres) / scale;
+        let c = Scaled::new(f.metres) / scale;
+        let front = Kernel::new(t, c);
+        let along = radial.value * front.slope / scale;
+        // The two terms along ∇d have the same sign. Screen the opposing
+        // ∇f term against their sum, never using the screen as a zero test.
+        let mut gradient = [0.; 3];
+        for i in 0..3 {
+            if d.gradient[i] == 0. && f.gradient[i] == 0. {
+                continue;
+            }
+            let a = front.value * g[i];
+            let b = along * c * Scaled::new(d.gradient[i]);
+            let opposite = along * t * Scaled::new(f.gradient[i]);
+            let left = a.wide().add(&b.wide());
+            let right = opposite.wide();
+            let residual = left.clone().sub(&right);
+            if !left.sign().is_eq()
+                && left.sign() == right.sign()
+                && residual
+                    .mul(&residual)
+                    .mul(&N::new(16.))
+                    .sub(&left.mul(&left))
+                    .sign()
+                    .is_lt()
+            {
+                gradient = product_gradient(x, &radius, &fixed, self.radius);
+                break;
+            }
+            gradient[i] = residual.ratio(&N::new(1.));
+        }
         Sample::checked(Some(d), (radial.value * front.value).rounded(), gradient)
+    }
+}
+
+// Put both kernels over a common denominator before differentiating.
+// Let a,b be last offsets, A=|a|, B=|b|, s=d+f, q=R-d, H=q(R+4d).
+// ∇w = 20 d q³ f³ [ d H A b − f (s(f+5d)+H) B a ] / (R⁵ s⁶ A B).
+// This branch needs two nonzero last segments. The product at a stationary
+// point cancels inside the bracket, before any quotient is rounded.
+fn product_gradient(
+    x: &Position,
+    control: &position::RadialDistance<'_>,
+    fixed: &position::RadialDistance<'_>,
+    radius: f64,
+) -> Point {
+    use bounds::Bounds;
+    let p = x.coordinates();
+    let a = Offset::new(&p, control.centre);
+    let b = Offset::new(&p, fixed.centre);
+    let prefix = |path: &position::RadialDistance<'_>| {
+        Bounds::exact(path.prefix.cloned().map_or_else(|| N::new(0.), N::Normal))
+    };
+    let r = Bounds::exact(N::new(radius));
+    let r2 = r.mul(&r);
+    let r5 = r2.mul(&r2).mul(&r);
+    let lengths = [a.length(), b.length()];
+    let mut steps = 1;
+    loop {
+        let la = Bounds::root(&a.square, lengths[0], steps);
+        let lb = Bounds::root(&b.square, lengths[1], steps);
+        let d = la.add(&prefix(control));
+        let f = lb.add(&prefix(fixed));
+        let s = d.add(&f);
+        let q = r.gap(&d);
+        let h = q.mul(&r.add(&d.scale(4.)));
+        let cube = |v: &Bounds| v.mul(v).mul(v);
+        let factor = d.scale(20.).mul(&cube(&q)).mul(&cube(&f));
+        let left = factor.mul(&d).mul(&h).mul(&la);
+        let right = factor
+            .mul(&f)
+            .mul(&s.mul(&f.add(&d.scale(5.))).add(&h))
+            .mul(&lb);
+        let s3 = cube(&s);
+        let den = r5.mul(&s3).mul(&s3).mul(&la).mul(&lb);
+        let g = from_fn(|i| {
+            left.signed(&b.delta[i])
+                .add(&right.signed(&N::new(0.).sub(&a.delta[i])))
+                .rounded_ratio(&den, steps)
+        });
+        if let [Some(gx), Some(gy), Some(gz)] = g {
+            return [gx, gy, gz];
+        }
+        steps *= 2;
     }
 }
 

@@ -667,3 +667,6 @@ mod registered;
 
 #[path = "deformation/fronts.rs"]
 mod fronts;
+
+#[path = "deformation/cancellation.rs"]
+mod cancellation;

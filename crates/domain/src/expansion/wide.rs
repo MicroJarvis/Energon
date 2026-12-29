@@ -158,6 +158,32 @@ impl Number {
         self.digits().product(&rhs.digits())
     }
 
+    /// An exact binary scale, including exponents outside binary64.
+    pub(crate) fn scaled(value: f64, power: i32) -> Self {
+        if power == 0 || value == 0. {
+            return Self::new(value);
+        }
+        let scale = Digits {
+            base: power.div_euclid(32),
+            limbs: vec![1i128 << power.rem_euclid(32)],
+        };
+        Self::new(value).digits().product(&scale)
+    }
+
+    /// A correction seed for refinement. Callers bound the error by
+    /// substituting back into the original polynomial with exact arithmetic.
+    pub(crate) fn estimate_ratio(&self, denominator: &Self) -> Self {
+        let (n, ne) = self.leading();
+        let (d, de) = denominator.leading();
+        let power = ne - de;
+        let q = n / d;
+        if (-900..=900).contains(&power) {
+            Self::new(q * 2f64.powi(power))
+        } else {
+            Self::scaled(q, power)
+        }
+    }
+
     // Approximate mantissa and exponent only seed the exact midpoint test.
     fn leading(&self) -> (f64, i32) {
         match self {

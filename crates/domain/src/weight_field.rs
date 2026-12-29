@@ -1,7 +1,9 @@
 //! Read-only soft selection on the current edit columns, in local metres.
 //! No cache survives a change of geometry, active rows, seam data or generation.
+mod bounds;
 mod graph;
 mod kernel;
+mod overlap;
 mod position;
 use crate::expansion::wide::Number as N;
 use crate::{Gaussians, Mesh, Object, Scene, StorageError, selection::ObjectHandle};
@@ -169,6 +171,13 @@ struct Ball {
 }
 
 impl Ball {
+    fn square(&self) -> N {
+        self.fixed_square.clone().unwrap_or_else(|| {
+            let r = N::new(self.radius);
+            r.mul(&r)
+        })
+    }
+
     fn clip(&mut self, anchor: Point, row: u32) -> Result<()> {
         let d = radial(self.centre, anchor)?.metres;
         if d == 0. {
@@ -178,11 +187,7 @@ impl Ball {
             return Ok(());
         }
         let offset = Offset::new(&anchor.map(N::new), self.centre);
-        let bound = self
-            .fixed_square
-            .clone()
-            .unwrap_or_else(|| N::new(self.radius).mul(&N::new(self.radius)));
-        if bound.sub(&offset.square).sign().is_gt() {
+        if self.square().sub(&offset.square).sign().is_gt() {
             self.radius = offset.length();
             self.fixed_square = Some(offset.square);
         }
@@ -336,39 +341,19 @@ impl<'a> WeightField<'a> {
                 graph.evaluate(x, v)
             }
             Metric::Balls(balls) => {
-                let mut distance = None;
-                let mut odds = Scaled::default();
-                let mut gradient = [Scaled::default(); 3];
-                for ball in balls {
+                if let [ball] = balls.as_slice() {
                     let radius = x.distance(ball.centre, None, ball.radius)?;
-                    let d = radius.distance;
-                    if d.metres == 0. {
-                        return Sample::checked(Some(d), 1., [0.; 3]);
-                    }
-                    if distance.is_none_or(|old: Distance| d.metres < old.metres) {
-                        distance = Some(d);
-                    }
                     let k = radius.kernel(ball.radius, ball.fixed_square.as_ref());
                     let slope = k.slope / Scaled::new(ball.radius);
-                    if balls.len() == 1 {
-                        return Sample::checked(
-                            Some(d),
-                            k.value.rounded(),
-                            d.gradient.map(|a| (Scaled::new(a) * slope).rounded()),
-                        );
-                    }
-                    // Differentiate S = sum K/C before normalizing by (1+S)².
-                    // C is evaluated analytically, even for K rounded to one.
-                    odds = odds + k.value / k.complement;
-                    let factor = slope / (k.complement * k.complement);
-                    gradient = from_fn(|i| gradient[i] + factor * Scaled::new(d.gradient[i]));
+                    let d = radius.distance;
+                    Sample::checked(
+                        Some(d),
+                        k.value.rounded(),
+                        d.gradient.map(|a| (Scaled::new(a) * slope).rounded()),
+                    )
+                } else {
+                    overlap::evaluate(x, balls)
                 }
-                let den = Scaled::ONE + odds;
-                Sample::checked(
-                    distance,
-                    (odds / den).rounded(),
-                    gradient.map(|a| (a / (den * den)).rounded()),
-                )
             }
         }
     }

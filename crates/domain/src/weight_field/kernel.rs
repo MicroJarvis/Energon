@@ -1,14 +1,13 @@
 //! Wendland factors need more exponent range than the returned sample.
 //! Keep a binary64 significand and carry the power of two separately until
 //! all factors (including the inverse length scale) have been applied.
-use std::ops::{Add, Div, Mul};
+use super::N;
+use std::ops::{Div, Mul};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Scaled(f64, i32);
 
 impl Scaled {
-    pub(super) const ONE: Self = Self(1., 0);
-
     pub(crate) fn new(x: f64) -> Self {
         Self::normalize(x, 0)
     }
@@ -58,28 +57,19 @@ impl Div for Scaled {
     }
 }
 
-impl Add for Scaled {
-    type Output = Self;
-    fn add(self, rhs: Self) -> Self {
-        let (a, b) = if self.1 >= rhs.1 {
-            (self, rhs)
+impl Scaled {
+    pub(super) fn wide(self) -> N {
+        if (-1022..=1023).contains(&self.1) {
+            N::new(self.rounded())
         } else {
-            (rhs, self)
-        };
-        if a.0 == 0. {
-            return b;
+            N::scaled(self.0, self.1)
         }
-        if b.0 == 0. || a.1 - b.1 > 54 {
-            return a;
-        }
-        Self::normalize(a.0 + b.0 * power_of_two(b.1 - a.1), a.1)
     }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Kernel {
     pub value: Scaled,
-    pub complement: Scaled,
     // K'(t) = t * radial. RBF uses the normalized offset directly.
     pub radial: Scaled,
     pub slope: Scaled,
@@ -88,7 +78,6 @@ pub(crate) struct Kernel {
 impl Kernel {
     pub(super) const OUTSIDE: Self = Self {
         value: Scaled(0., 0),
-        complement: Scaled::ONE,
         radial: Scaled(0., 0),
         slope: Scaled(0., 0),
     };
@@ -111,7 +100,6 @@ impl Kernel {
         };
         Self {
             value,
-            complement,
             radial: Scaled::new(-20.) * cube,
             slope: Scaled::new(-20.) * t * cube,
         }
