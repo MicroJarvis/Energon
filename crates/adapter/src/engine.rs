@@ -4,6 +4,7 @@
 mod arap;
 mod deform_ffd;
 mod deform_rbf;
+mod diagnostic;
 mod journal;
 mod mesh_clip;
 mod mesh_health;
@@ -586,7 +587,7 @@ impl Dispatcher {
         match topic {
             "core" => self.core_json(),
             "history" => self.history_json(),
-            "render" => r#"{"ok":true,"topic":"render","commands":["output"],"mesh":["flat","wire","shaded"],"shaded":"requires vertex or corner normals","gs":"color (framed PLY)","views":["front","right","back","left","top","bottom","iso"],"mixed":"front,right,back,left in order","tile":384}"#.into(),
+            "render" => diagnostic::HELP.into(),
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
             "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1, gs-spz-v1 or obj-bundle-v1"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
@@ -2030,6 +2031,15 @@ impl Dispatcher {
         mode: String,
         tile: u64,
     ) -> String {
+        // Keep the single-object renderer for color views outside the X02 grid.
+        if mode == "hybrid"
+            || (mode == "color"
+                && !views.iter().any(|v| {
+                    matches!(v, request::View::Preset(s) if matches!(s.as_str(), "top" | "bottom" | "iso"))
+                }))
+        {
+            return self.diagnostic(key, scene_rev, at, views, &mode);
+        }
         if matches!(mode.as_str(), "flat" | "shaded") && at.len() == 2 {
             return self.render_mixed(key, scene_rev, at, views, tile, &mode);
         }
@@ -2244,13 +2254,13 @@ impl Dispatcher {
         let Some(gpu) = trusted_gpu_sibling() else {
             return error_receipt_scene("unchanged", "render_failed", 1);
         };
-        let mut dir = match render_directory(key) {
+        let dir = match render_directory(key) {
             Ok(dir) => dir,
             Err(_) => return error_receipt_scene("unchanged", "render_failed", 1),
         };
         let mesh_input = dir.path.join("scene.ply");
         let gaussian_input = dir.path.join("gaussian.ply");
-        let png = dir.path.join("render.png");
+
         let mesh_receipt = energon_domain::output::publish(
             store,
             At {
@@ -2297,90 +2307,20 @@ impl Dispatcher {
         if names != ["front", "right", "back", "left"] {
             return error_receipt_scene("unchanged", "bad_args", 1);
         }
-        let child = match Command::new(gpu)
-            .args([
-                "--render-four-view",
-                mesh_input.to_string_lossy().as_ref(),
-                gaussian_input.to_string_lossy().as_ref(),
-                &root.state().rev().to_string(),
-                &names.join(","),
-                "0",
-                "100000",
-                mode,
-                &mesh_rev.to_string(),
-                &gs_rev.to_string(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(mut child) => {
-                let deadline = Instant::now() + Duration::from_secs(30);
-                let status = loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => break status,
-                        Ok(None) if Instant::now() < deadline => {
-                            thread::sleep(Duration::from_millis(5))
-                        }
-                        Ok(None) | Err(_) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return error_receipt_scene("unchanged", "render_failed", 1);
-                        }
-                    }
-                };
-                let mut body = String::new();
-                if let Some(mut stdout) = child.stdout.take()
-                    && std::io::Read::read_to_string(&mut stdout, &mut body).is_err()
-                {
-                    return error_receipt_scene("unchanged", "render_failed", 1);
-                }
-                (status, body)
-            }
-            Err(_) => return error_receipt_scene("unchanged", "render_failed", 1),
-        };
-        let (status, body) = child;
-        let Ok(Value::Object(mut result)) = parse_value(body.trim()) else {
-            return error_receipt_scene("unchanged", "render_failed", 1);
-        };
-        if !status.success()
-            || result.get("mode").and_then(|v| v.text().ok()) != Some(mode)
-            || result.get("ok") != Some(&Value::Bool(true))
-            || result.get("render") != Some(&Value::String("ready".into()))
-            || result.get("staged_readback") != Some(&Value::String("passed".into()))
-            || result.get("readback") != Some(&Value::String("passed".into()))
-        {
-            let code = result
-                .get("code")
-                .and_then(|value| value.text().ok())
-                .unwrap_or("render_failed");
-            return error_receipt_scene("unchanged", code, 1);
-        }
-        let _ = fs::remove_file(&gaussian_input);
-        result.insert("scene".into(), Value::String("unchanged".into()));
-        result.insert("changed".into(), Value::Number("0".into()));
-        result.insert(
-            "at".into(),
-            Value::Object(
-                at.into_iter()
-                    .map(|(id, rev)| (id, Value::Number(rev.to_string())))
-                    .collect(),
-            ),
-        );
-        result.insert(
-            "scene_rev".into(),
-            Value::Number(root.state().rev().to_string()),
-        );
-        if result.get("path").and_then(|v| v.text().ok()) != png.to_str() {
-            return error_receipt_scene("unchanged", "render_failed", 1);
-        }
-        let bytes = result.get("png_bytes").and_then(|v| v.positive().ok());
-        let body = value_json(&Value::Object(result));
-        if dir.deliver(&png, bytes).is_err() {
-            return error_receipt_scene("unchanged", "render_failed", 1);
-        }
-        body
+        let mut command = Command::new(gpu);
+        command.args([
+            "--render-four-view",
+            mesh_input.to_string_lossy().as_ref(),
+            gaussian_input.to_string_lossy().as_ref(),
+            &root.state().rev().to_string(),
+            &names.join(","),
+            "0",
+            "100000",
+            mode,
+            &mesh_rev.to_string(),
+            &gs_rev.to_string(),
+        ]);
+        diagnostic::finish(command, dir, mode, &names, at, root.state().rev())
     }
 
     fn status_body(store: Option<&SceneStore>, status: Status, fallback_step: usize) -> String {

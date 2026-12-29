@@ -9,6 +9,18 @@ use energon_domain::{Gaussians, Mesh, Object, Scene, SceneSnapshot};
 use std::{str::FromStr, sync::OnceLock};
 use wgpu::*;
 
+mod exact;
+mod plane;
+mod refine;
+use plane::{Expansion, Rays, area_vector};
+pub use refine::DepthStats;
+
+#[derive(Debug, PartialEq)]
+struct Prepared {
+    data: Vec<f32>,
+    pending: Vec<refine::Pending>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeshMode {
     Shaded,
@@ -48,49 +60,11 @@ pub struct MeshFrame {
     pub pixels: Readback,
 }
 
-type Corner = [f32; 6];
+const CORNER_FLOATS: usize = 6;
+const FACE_FLOATS: usize = 3 * 3 + 3 + 4 + 4 + 2;
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| a[i] - b[i])
-}
-
-// Expand (B-A) x (C-A) before subtracting. Each product of two finite
-// f32 coordinates is exact in f64 (at most 48 significant bits). Grow a
-// nonoverlapping expansion with TwoSum so even total cancellation of the
-// leading terms preserves the exact zero test. No area cutoff is needed.
-fn area_vector(points: [[f32; 3]; 3]) -> [f64; 3] {
-    let [a, b, c] = points.map(|p| p.map(f64::from));
-    std::array::from_fn(|axis| {
-        let i = (axis + 1) % 3;
-        let j = (axis + 2) % 3;
-        let terms = [
-            a[i] * b[j],
-            -a[j] * b[i],
-            b[i] * c[j],
-            -b[j] * c[i],
-            c[i] * a[j],
-            -c[j] * a[i],
-        ];
-        let mut parts = [0.; 6];
-        let mut len = 0;
-        for mut high in terms {
-            let mut next = 0;
-            for k in 0..len {
-                let x = parts[k];
-                let sum = high + x;
-                let large = sum - x;
-                let low = (high - large) + (x - (sum - large));
-                if low != 0. {
-                    parts[next] = low;
-                    next += 1;
-                }
-                high = sum;
-            }
-            parts[next] = high;
-            len = next + 1;
-        }
-        parts[..len].iter().sum()
-    })
 }
 
 // A zero inside the normal triangle makes normalization undefined. Test for
@@ -125,26 +99,34 @@ fn corners(
     mode: MeshMode,
     camera: &CameraUniform,
     view: Option<&energon_domain::Mat4>,
+    rays: Option<&Rays>,
     budget: u64,
     max_buffer: u64,
-) -> Result<Vec<Corner>, Failure> {
-    let count = mesh.faces().count()? * 3;
+) -> Result<Prepared, Failure> {
+    let stride = if rays.is_some() {
+        FACE_FLOATS
+    } else {
+        3 * CORNER_FLOATS
+    };
+    let count = mesh.faces().count()? * stride;
     if count == 0 {
         return Err(Failure::InvalidMesh("no active triangles".into()));
     }
-    let size = count as u64 * size_of::<Corner>() as u64;
+    let size = count as u64 * size_of::<f32>() as u64;
     if size > max_buffer || size + size_of::<CameraUniform>() as u64 > budget {
         return Err(Failure::ResourceLimit);
     }
     let mut out = Vec::new();
     out.try_reserve_exact(count)
         .map_err(|_| Failure::ResourceLimit)?;
+    let mut pending = Vec::new();
     for face in mesh.faces().iter()? {
         let invalid = |reason: &str| Failure::InvalidMesh(format!("face {face}: {reason}"));
         let ids = mesh.triangle(face)?;
         let mut points = [[0.; 3]; 3];
         let mut normals = [[0.; 3]; 3];
         let mut positions = [[0.; 3]; 3];
+        let mut view_points = [[0.; 3]; 3];
         for (i, id) in ids.into_iter().enumerate() {
             let p = mesh.position(id)?;
             if !p.iter().all(|x| x.is_finite()) {
@@ -154,12 +136,13 @@ fn corners(
             // transform exactly as G3 does, including origin cancellation.
             points[i] = p;
             let p = view.map_or(p, |v| {
-                crate::camera::view_center(
+                let point = crate::camera::view_center(
                     v,
                     p.map(f64::from),
                     mesh.source_transform().origin_shift(),
-                )
-                .map(|x| x as f32)
+                );
+                view_points[i] = point;
+                point.map(|x| x as f32)
             });
             let bound = |[x, y, z, t]: [f32; 4]| {
                 t.abs() + (x * p[0]).abs() + (y * p[1]).abs() + (z * p[2]).abs()
@@ -178,7 +161,8 @@ fn corners(
                     .ok_or_else(|| invalid("shaded requires vertex normals"))?;
             }
         }
-        let n = area_vector(points);
+        let area = area_vector(points);
+        let n = area.each_ref().map(Expansion::value);
         let length = norm3(n);
         if length == 0. {
             return Err(invalid("degenerate triangle"));
@@ -190,11 +174,33 @@ fn corners(
             MeshMode::Flat => normals = [n.map(|v| (v / length) as f32); 3],
             MeshMode::Wire | MeshMode::Shaded => {}
         }
+        if let Some(rays) = rays {
+            // One instance per triangle. Preserve the residual of each
+            // coefficient so an off-axis tie survives cancellation.
+            let plane = match rays.plane(&area, points, view_points) {
+                Some(p) => p,
+                None => plane::Plane::uncertain(),
+            };
+            out.extend(positions.into_iter().flatten());
+            out.extend(normals[0]);
+            out.extend(plane.high);
+            out.extend(plane.low);
+            out.extend(plane.origin);
+            if plane.needs_check(rays.perspective) {
+                pending.try_reserve(1).map_err(|_| Failure::ResourceLimit)?;
+                pending.push(refine::Pending {
+                    index: (out.len() / FACE_FLOATS - 1) as u32,
+                    points,
+                    plane,
+                });
+            }
+            continue;
+        }
         for ([x, y, z], [nx, ny, nz]) in positions.into_iter().zip(normals) {
-            out.push([x, y, z, nx, ny, nz]);
+            out.extend([x, y, z, nx, ny, nz]);
         }
     }
-    Ok(out)
+    Ok(Prepared { data: out, pending })
 }
 
 #[derive(Default)]
@@ -202,6 +208,9 @@ pub(crate) struct Pipelines {
     flat: OnceLock<Pipeline>,
     shaded: OnceLock<Pipeline>,
     wire: OnceLock<Pipeline>,
+    hybrid: OnceLock<Pipeline>,
+    collect: OnceLock<Pipeline>,
+    corrected: OnceLock<Pipeline>,
 }
 
 struct Pipeline {
@@ -229,23 +238,46 @@ impl Pipelines {
 
 impl Pipeline {
     fn new(device: &Device, mode: MeshMode) -> Self {
-        let entry = match mode {
-            MeshMode::Flat => "flat_face",
-            MeshMode::Shaded => "shaded",
-            MeshMode::Wire => "wire",
+        Self::build(device, mode, None)
+    }
+    fn hybrid(device: &Device, entry: &str) -> Self {
+        Self::build(device, MeshMode::Flat, Some(entry))
+    }
+    fn build(device: &Device, mode: MeshMode, mixed: Option<&str>) -> Self {
+        let hybrid = mixed.is_some();
+        let entry = match mixed {
+            Some(entry) => entry,
+            None => match mode {
+                MeshMode::Flat => "flat_face",
+                MeshMode::Shaded => "shaded",
+                MeshMode::Wire => "wire",
+            },
         };
+        const CORNER: [VertexAttribute; 2] = vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+        const FACE: [VertexAttribute; 7] = vertex_attr_array![
+            0 => Float32x3, 1 => Float32x3, 2 => Float32x3,
+            3 => Float32x3, 4 => Float32x4, 5 => Float32x4, 6 => Float32x2
+        ];
         let shader = device.create_shader_module(include_wgsl!("../shaders/mesh.wgsl"));
         let render = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some(entry),
             layout: None,
             vertex: VertexState {
                 module: &shader,
-                entry_point: Some("vs"),
+                entry_point: Some(if hybrid { "opaque_vs" } else { "vs" }),
                 compilation_options: Default::default(),
-                buffers: &[Some(VertexBufferLayout {
-                    array_stride: size_of::<Corner>() as u64,
-                    step_mode: VertexStepMode::Vertex,
-                    attributes: &vertex_attr_array![0=>Float32x3, 1=>Float32x3],
+                buffers: &[Some(if hybrid {
+                    VertexBufferLayout {
+                        array_stride: (FACE_FLOATS * size_of::<f32>()) as u64,
+                        step_mode: VertexStepMode::Instance,
+                        attributes: &FACE,
+                    }
+                } else {
+                    VertexBufferLayout {
+                        array_stride: (CORNER_FLOATS * size_of::<f32>()) as u64,
+                        step_mode: VertexStepMode::Vertex,
+                        attributes: &CORNER,
+                    }
                 })],
             },
             primitive: PrimitiveState {
@@ -255,8 +287,12 @@ impl Pipeline {
             },
             depth_stencil: Some(DepthStencilState {
                 format: target::DEPTH,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(CompareFunction::Less),
+                depth_write_enabled: Some(entry != "collect"),
+                depth_compare: Some(if entry == "collect" {
+                    CompareFunction::Always
+                } else {
+                    CompareFunction::Less
+                }),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -265,7 +301,14 @@ impl Pipeline {
                 module: &shader,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                targets: &[Some(target::COLOR.into())],
+                targets: &[Some(
+                    if hybrid {
+                        TextureFormat::Rgba32Uint
+                    } else {
+                        target::COLOR
+                    }
+                    .into(),
+                )],
             }),
             multiview_mask: None,
             cache: None,
@@ -303,6 +346,41 @@ impl Headless {
         request: MeshRequest<'_>,
         camera_relative: bool,
     ) -> Result<MeshFrame, Failure> {
+        let (target, encoder, upload_bytes, _) =
+            self.draw_mesh(scene, request, camera_relative, false)?;
+        let pixels = target.read(self, encoder)?;
+        Ok(MeshFrame {
+            revision: request.revision,
+            camera: request.camera,
+            mode: request.mode,
+            backend: self.backend,
+            upload_bytes,
+            pixels,
+        })
+    }
+
+    pub(crate) fn opaque(
+        &self,
+        scene: &Scene,
+        request: MeshRequest<'_>,
+    ) -> Result<(TextureView, u64, DepthStats), Failure> {
+        let (target, encoder, upload_bytes, stats) = self.draw_mesh(scene, request, true, true)?;
+        self.queue.submit([encoder.finish()]);
+        self.check()?;
+        Ok((
+            target.color.create_view(&Default::default()),
+            upload_bytes,
+            stats,
+        ))
+    }
+
+    fn draw_mesh(
+        &self,
+        scene: &Scene,
+        request: MeshRequest<'_>,
+        camera_relative: bool,
+        hybrid: bool,
+    ) -> Result<(target::Target, CommandEncoder, u64, DepthStats), Failure> {
         self.check()?;
         let Ok(Object::Mesh(mesh)) = scene.get(request.object) else {
             return Err(Failure::InvalidMesh(format!(
@@ -316,23 +394,25 @@ impl Headless {
         } else {
             camera.uniform(mesh.source_transform().origin_shift())?
         };
-        let data = corners(
+        let Prepared { data, pending } = corners(
             mesh,
             request.mode,
             &parameters,
             camera_relative.then_some(&camera.world_to_view),
+            hybrid
+                .then(|| Rays::new(camera, mesh.source_transform().origin_shift()))
+                .transpose()?
+                .as_ref(),
             request.upload_budget,
             self.device.limits().max_buffer_size,
         )?;
-        let target = target::Target::new(self, camera)?;
-        let pipeline = self.mesh_pipelines.get(&self.device, request.mode)?;
-        self.check()?;
+        let target = target::Target::new(self, camera, hybrid)?;
         let vertices = self.upload_buffer(
             data.len(),
             std::iter::once(data.as_slice()),
             BufferUsages::VERTEX,
         )?;
-        let count = data.len() as u32;
+        let count = (data.len() / if hybrid { FACE_FLOATS } else { CORNER_FLOATS }) as u32;
         let upload_bytes = (size_of_val(data.as_slice()) + size_of::<CameraUniform>()) as u64;
         drop(data);
         let uniform = self.upload_buffer(
@@ -340,17 +420,54 @@ impl Headless {
             std::iter::once(parameters.as_slice()),
             BufferUsages::UNIFORM,
         )?;
+        let mut stats = DepthStats::default();
+        let patches = refine::Query {
+            gpu: self,
+            target: &target,
+            vertices: &vertices,
+            uniform: &uniform,
+            faces: &pending,
+            camera,
+            shift: mesh.source_transform().origin_shift(),
+        }
+        .corrections(request.upload_budget - upload_bytes, &mut stats)?;
+        let pipeline = if patches.is_some() {
+            self.mesh_pipelines
+                .corrected
+                .get_or_init(|| Pipeline::hybrid(&self.device, "corrected"))
+        } else if hybrid {
+            self.mesh_pipelines
+                .hybrid
+                .get_or_init(|| Pipeline::hybrid(&self.device, "opaque"))
+        } else {
+            self.mesh_pipelines.get(&self.device, request.mode)?
+        };
+        let mut entries = vec![BindGroupEntry {
+            binding: 0,
+            resource: uniform.as_entire_binding(),
+        }];
+        if let Some(patches) = &patches {
+            entries.push(BindGroupEntry {
+                binding: 2,
+                resource: patches.as_entire_binding(),
+            });
+        }
         let group = self.device.create_bind_group(&BindGroupDescriptor {
             label: None,
             layout: &pipeline.render.get_bind_group_layout(0),
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
+            entries: &entries,
         });
         self.check()?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
+        // Map positive f32 distance ranks to normal Depth32Float codes
+        // below 1. A single band covers 126 binades. For exceptionally wide
+        // frusta draw far to near, clearing only the key between bands.
+        let bands = if hybrid {
+            (parameters[3][1].to_bits() - parameters[3][0].to_bits()).div_ceil(0x3f00_0000)
+        } else {
+            1
+        };
+        for band in (0..bands).rev() {
             let color = target.color.create_view(&Default::default());
             let depth = target.depth.create_view(&Default::default());
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -359,7 +476,15 @@ impl Headless {
                     depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
-                        load: LoadOp::Clear(target::BACKGROUND),
+                        load: if band + 1 < bands {
+                            LoadOp::Load
+                        } else {
+                            LoadOp::Clear(if hybrid {
+                                Color::TRANSPARENT
+                            } else {
+                                target::BACKGROUND
+                            })
+                        },
                         store: StoreOp::Store,
                     },
                 })],
@@ -376,17 +501,13 @@ impl Headless {
             pass.set_pipeline(&pipeline.render);
             pass.set_bind_group(0, &group, &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
-            pass.draw(0..count, 0..1);
+            if hybrid {
+                pass.draw(3 * band..3 * band + 3, 0..count);
+            } else {
+                pass.draw(0..count, 0..1);
+            }
         }
-        let pixels = target.read(self, encoder)?;
-        Ok(MeshFrame {
-            revision: request.revision,
-            camera,
-            mode: pipeline.mode,
-            backend: self.backend,
-            upload_bytes,
-            pixels,
-        })
+        Ok((target, encoder, upload_bytes + stats.patch_bytes, stats))
     }
 }
 
@@ -428,9 +549,15 @@ mod tests {
             let mut expected = [0., 0., z];
             for _ in 0..3 {
                 for _ in 0..3 {
-                    assert_eq!(area_vector(points), expected);
+                    assert_eq!(
+                        area_vector(points).each_ref().map(Expansion::value),
+                        expected
+                    );
                     let [a, b, c] = points;
-                    assert_eq!(area_vector([b, a, c]), expected.map(|v| -v));
+                    assert_eq!(
+                        area_vector([b, a, c]).each_ref().map(Expansion::value),
+                        expected.map(|v| -v)
+                    );
                     points.rotate_left(1);
                 }
                 for p in &mut points {
@@ -456,15 +583,15 @@ mod tests {
     #[test]
     fn reject_invalid_active_geometry_and_missing_or_undefined_shading() {
         let parameters = test_camera().uniform([0.; 3]).unwrap();
-        let prepare = |mesh: &Mesh, mode| corners(mesh, mode, &parameters, None, 136, 72);
+        let prepare = |mesh: &Mesh, mode| corners(mesh, mode, &parameters, None, None, 136, 72);
         let mut mesh = Mesh::new(triangle()).unwrap();
         assert!(prepare(&mesh, Flat).is_ok());
         assert_eq!(
-            corners(&mesh, Flat, &parameters, None, 135, 72),
+            corners(&mesh, Flat, &parameters, None, None, 135, 72),
             Err(Failure::ResourceLimit)
         );
         assert_eq!(
-            corners(&mesh, Flat, &parameters, None, 136, 71),
+            corners(&mesh, Flat, &parameters, None, None, 136, 71),
             Err(Failure::ResourceLimit)
         );
         assert!(matches!(

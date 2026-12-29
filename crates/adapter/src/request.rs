@@ -238,15 +238,15 @@ fn render(q: &Object, kinds: &[Kind], context: Option<&Context>) -> Check<Output
     closed(q, &["mode", "tile", "views"])?;
     let mode = field(q, "mode")?.text()?;
     let required = match mode {
-        "flat" | "shaded" | "wire" => Kind::Mesh,
+        "flat" | "shaded" | "wire" | "hybrid" => Kind::Mesh,
         "color" => Kind::Gaussian,
         _ => return Err(BadArgs),
     };
-    let mixed = matches!(mode, "flat" | "shaded")
+    let mixed = matches!(mode, "flat" | "shaded" | "hybrid")
         && kinds.len() == 2
         && kinds.contains(&Kind::Mesh)
         && kinds.contains(&Kind::Gaussian);
-    if !mixed && kinds.iter().any(|k| *k != required) {
+    if !mixed && (mode == "hybrid" || kinds.len() != 1 || kinds[0] != required) {
         return Err(BadArgs);
     }
     let tile = q

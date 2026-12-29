@@ -24,25 +24,42 @@ fn chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) -> io::Result<()> {
 }
 
 pub(super) fn encode(rgba: &[u8], json: &str) -> io::Result<Vec<u8>> {
-    if rgba.len() != SIDE * SIDE * 4 {
+    encode_grid(rgba, json, SIDE, SIDE, None)
+}
+
+pub(super) fn encode_grid(
+    rgba: &[u8],
+    json: &str,
+    width: usize,
+    height: usize,
+    diagnostics: Option<&[u8]>,
+) -> io::Result<Vec<u8>> {
+    if ![super::TILE, SIDE].contains(&width)
+        || ![super::TILE, SIDE].contains(&height)
+        || rgba.len() != width * height * 4
+        || diagnostics.is_some_and(|bytes| bytes.len() != width * height * 5)
+    {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut header = [0u8; 13];
-    header[..4].copy_from_slice(&(SIDE as u32).to_be_bytes());
-    header[4..8].copy_from_slice(&(SIDE as u32).to_be_bytes());
+    header[..4].copy_from_slice(&(width as u32).to_be_bytes());
+    header[4..8].copy_from_slice(&(height as u32).to_be_bytes());
     header[8..10].copy_from_slice(&[8, 6]);
     chunk(&mut out, b"IHDR", &header)?;
     chunk(&mut out, b"sRGB", &[0])?;
     let mut manifest = b"energon.view\0\0\0\0\0".to_vec();
     manifest.extend(json.as_bytes());
     chunk(&mut out, b"iTXt", &manifest)?;
+    if let Some(bytes) = diagnostics {
+        chunk(&mut out, b"enDZ", bytes)?;
+    }
     let mut stream = vec![0x78, 0x01];
     let (mut a, mut b) = (1u32, 0u32);
     // One independently byte-aligned stored block per filtered row.
-    let len = (1 + SIDE * 4) as u16;
-    for (y, row) in rgba.as_chunks::<{ 4 * SIDE }>().0.iter().enumerate() {
-        stream.push(u8::from(y + 1 == SIDE));
+    let len = (1 + width * 4) as u16;
+    for (y, row) in rgba.chunks_exact(4 * width).enumerate() {
+        stream.push(u8::from(y + 1 == height));
         stream.extend(len.to_le_bytes());
         stream.extend((!len).to_le_bytes());
         stream.push(0);

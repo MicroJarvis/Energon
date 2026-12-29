@@ -1,5 +1,6 @@
 //! Keep the offline CPU check separate from the hardware probe.
 
+mod diagnostic;
 use energon_domain::{DisplayColumns, DisplaySnapshot};
 use std::{env, fs, path::Path, process::ExitCode};
 
@@ -23,6 +24,15 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err((code, detail)) => {
                 println!(r#"{{"ok":false,"code":{code:?},"detail":{detail:?}}}"#);
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if env::args_os().nth(1).as_deref() == Some("--render-diagnostic".as_ref()) {
+        return match diagnostic::run(&env::args_os().skip(2).collect::<Vec<_>>()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(code) => {
+                println!(r#"{{"ok":false,"code":{code:?}}}"#);
                 ExitCode::FAILURE
             }
         };

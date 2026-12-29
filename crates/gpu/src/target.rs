@@ -29,7 +29,7 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    pub fn new(gpu: &Headless, camera: Camera) -> Result<Self, Failure> {
+    pub fn new(gpu: &Headless, camera: Camera, hybrid: bool) -> Result<Self, Failure> {
         let limits = gpu.device.limits();
         let size = Extent3d {
             width: camera.width,
@@ -41,7 +41,7 @@ impl Target {
         }
         let stride = (size.width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT);
         let plane = u64::from(stride) * u64::from(size.height);
-        if plane * 2 > limits.max_buffer_size {
+        if !hybrid && plane * 2 > limits.max_buffer_size {
             return Err(Failure::ResourceLimit);
         }
         let texture = |format| {
@@ -52,12 +52,21 @@ impl Target {
                 sample_count: 1,
                 dimension: TextureDimension::D2,
                 format,
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                usage: TextureUsages::RENDER_ATTACHMENT
+                    | if hybrid {
+                        TextureUsages::TEXTURE_BINDING
+                    } else {
+                        TextureUsages::COPY_SRC
+                    },
                 view_formats: &[],
             })
         };
         let target = Self {
-            color: texture(COLOR),
+            color: texture(if hybrid {
+                TextureFormat::Rgba32Uint
+            } else {
+                COLOR
+            }),
             depth: texture(DEPTH),
             stride,
             plane,

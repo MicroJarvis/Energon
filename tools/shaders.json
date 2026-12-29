@@ -1,13 +1,13 @@
 {
   "crates/gpu/shaders/gaussian.wgsl": {
     "license": "MIT",
-    "sha256": "9e61de654ee852db16a03e7e21e52f223d4a92c79e7647ba7bd2b7d845fe48f2",
-    "source": "Energon M0-G3/G4 Gaussian projection, layer masks and depth compositing"
+    "sha256": "f43f3f3ab7ea79265e0f098561eb81e2a9db4d0fc58c05b52906e580b8175f73",
+    "source": "Energon M0-G3/G4 and M2-U1 Gaussian projection, layer masks and depth compositing"
   },
   "crates/gpu/shaders/mesh.wgsl": {
     "license": "MIT",
-    "sha256": "8f540f1d54a1f56b21fea5f6d20765407ae34691aa5a3b30c0fc029e474a6fda",
-    "source": "Energon M0-G2 mesh diagnostics"
+    "sha256": "ee7643977f1aaab2ff746c2752d57310aefc14c6d6c1597f88ea0f96df42fc6a",
+    "source": "Energon M0-G2 mesh diagnostics and M2-U1 pixel-center depth with integer plane accumulation, pre-depth hardware coverage queries and exact per-face corrections"
   },
   "crates/gpu/shaders/probe.wgsl": {
     "license": "MIT",

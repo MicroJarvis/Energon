@@ -118,7 +118,9 @@ fn ndc_depth(d: f32) -> f32 {
     return min(1.0 - gap / w, bitcast<f32>(0x3f7fffffu));
 }
 
-fn accumulate(id: vec3u, tile: vec3u, mixed: bool) {
+@group(0) @binding(6) var opaque_layer: texture_2d<u32>;
+
+fn accumulate(id: vec3u, tile: vec3u, mixed: bool, hybrid: bool, mesh: vec4f) {
     let size = vec2u(camera.viewport.xy);
     if any(id.xy >= size) { return; }
     let xy = vec2f(id.xy) + 0.5;
@@ -136,6 +138,9 @@ fn accumulate(id: vec3u, tile: vec3u, mixed: bool) {
                                 c / 12.92, c <= vec3f(0.04045));
         }
     }
+    if hybrid && mesh.w > 0.0 {
+        background = mesh.rgb;
+    }
     var weighted: Sum; // (RGB, distance from first contributor)
     var opacity: Sum; // x only
     var transmittance = 1.0;
@@ -144,7 +149,13 @@ fn accumulate(id: vec3u, tile: vec3u, mixed: bool) {
     var mask = 0u;
     for (var k = tiles[block]; k < tiles[block + 1u]; k++) {
         let e = ellipses[tiles[k]];
-        let stopped = transmittance < 1.0 / 255.0;
+        // U1 compares the actual view distances. Even when far/near is
+        // large, adjacent centers can have distinct d and identical NDC.
+        // Do not drop a faint tail or the transmitted surface color.
+        if hybrid && (transmittance == 0.0 || (mesh.w > 0.0 && e.center_depth_alpha.z >= mesh.w)) {
+            break;
+        }
+        let stopped = !hybrid && transmittance < 1.0 / 255.0;
         // Mesh wins equal depths. Test each sorted splat, never its mean.
         if mixed && (stopped || (surface < 1.0 && ndc_depth(e.center_depth_alpha.z) >= surface)) {
             break;
@@ -180,15 +191,28 @@ fn accumulate(id: vec3u, tile: vec3u, mixed: bool) {
     var mean = 0.0;
     if weight > 0.0 { mean = clamp(first + result.w / weight, first, last); }
     let color = srgb(result.xyz + transmittance * background);
+    if hybrid {
+        // Reuse the two diagnostic words for the nearest contributor and
+        // its class (0 clear, 1 mesh, 2 Gaussian), independent of opacity.
+        mean = select(mesh.w, first, first > 0.0);
+        mask = select(select(0u, 1u, mesh.w > 0.0), 2u, first > 0.0);
+    }
     pixels[index] = Pixel(pack4x8unorm(vec4f(color, 1)), mean, mask);
 }
 
 @compute @workgroup_size(16, 16)
 fn blend(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: vec3u) {
-    accumulate(id, tile, false);
+    accumulate(id, tile, false, false, vec4f(0));
 }
 
 @compute @workgroup_size(16, 16)
 fn composite(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: vec3u) {
-    accumulate(id, tile, true);
+    accumulate(id, tile, true, false, vec4f(0));
+}
+
+@compute @workgroup_size(16, 16)
+fn hybrid_blend(@builtin(global_invocation_id) id: vec3u, @builtin(workgroup_id) tile: vec3u) {
+    if any(id.xy >= vec2u(camera.viewport.xy)) { return; }
+    let mesh = bitcast<vec4f>(textureLoad(opaque_layer, id.xy, 0));
+    accumulate(id, tile, false, true, mesh);
 }

@@ -1,6 +1,8 @@
 //! Exact, single-view DC diagnostics over one pinned CPU revision.
 //! See GAUSSIAN.md for the pixel, budget and replay contracts.
 mod compute;
+mod hybrid;
+pub use hybrid::{HybridFrame, HybridRequest};
 #[cfg(test)]
 mod tests;
 mod tiles;
@@ -243,7 +245,13 @@ impl Headless {
         let plan = compute::Plan::new(request, count, &self.device.limits())?;
         let mut rows = prepare(g, count, request.camera, &uniform, members, request.heatmap)?;
         if full_sh {
-            shade_orthographic(g, request.camera, &mut rows)?;
+            if !matches!(
+                request.camera.projection,
+                crate::Projection::Orthographic { .. }
+            ) {
+                return Err(Failure::InvalidCamera("G04 requires orthographic rays"));
+            }
+            shade(g, request.camera, &mut rows)?;
         }
         let result = plan.run(self, request, uniform, rows, mesh)?;
         self.check()?;
@@ -478,12 +486,9 @@ pub(crate) fn prepare(
 // Orthographic rays have a single world-space camera-to-center direction.
 // Re-read unclamped DC and all planar coefficients, including higher bands
 // that differ between otherwise identical consecutive preparation keys.
-fn shade_orthographic(g: &Gaussians, camera: Camera, rows: &mut [Splat]) -> Result<(), Failure> {
-    if !matches!(camera.projection, crate::Projection::Orthographic { .. }) {
-        return Err(Failure::InvalidCamera("G04 requires orthographic rays"));
-    }
+fn shade(g: &Gaussians, camera: Camera, rows: &mut [Splat]) -> Result<(), Failure> {
     let direction = camera.world_to_view.linear().cols.map(|c| -c[2]);
-    let basis = energon_domain::eval_sh_basis(direction)
+    let parallel = energon_domain::eval_sh_basis(direction)
         .map_err(|_| Failure::InvalidCamera("invalid viewing direction"))?;
     let columns = g.columns();
     let stride = columns.sh_rest.len() / 3;
@@ -502,6 +507,22 @@ fn shade_orthographic(g: &Gaussians, camera: Camera, rows: &mut [Splat]) -> Resu
         for row in g.active().iter_page(page)? {
             let i = row as usize % energon_core::PAGE_LEN;
             let splat = output.next().ok_or(Failure::Readback)?;
+            let basis = if matches!(camera.projection, crate::Projection::Perspective { .. }) {
+                let [x, y, z, _] = splat[0].map(f64::from);
+                if !((camera.near_m as f32)..(camera.far_m as f32)).contains(&(-splat[0][2])) {
+                    continue;
+                }
+                let inv = 1. / x.hypot(y).hypot(z);
+                let ray = camera
+                    .world_to_view
+                    .linear()
+                    .cols
+                    .map(|c| (c[0] * x + c[1] * y + c[2] * z) * inv);
+                energon_domain::eval_sh_basis(ray)
+                    .map_err(|_| Failure::InvalidCamera("invalid viewing ray"))?
+            } else {
+                parallel
+            };
             for channel in 0..3 {
                 let mut raw = f64::from(data[channel][i]) * basis[0];
                 let start = 3 + channel * stride;
