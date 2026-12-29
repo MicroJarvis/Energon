@@ -97,11 +97,74 @@ struct Surface {
     @builtin(frag_depth) depth: f32,
 }
 
-// Preserve the linear normal color and perspective-correct view distance
-// without a transfer curve or an inverse of a quantized NDC value.
-@fragment fn opaque(v: Vertex) -> Surface {
-    let face = fragment(v, vec4f(0.5 * (v.face_normal + 1.0), 1));
-    let d = clamp(v.distances.w, camera.planes.x,
-                  bitcast<f32>(bitcast<u32>(camera.planes.y) - 1u));
-    return Surface(bitcast<vec4u>(vec4f(face.color.rgb, d)), face.depth);
+struct OpaqueVertex {
+    @builtin(position) position: vec4f,
+    @location(0) @interpolate(flat) normal: vec3f,
+    @location(1) @interpolate(flat) plane: vec4f,
+    @location(2) @interpolate(flat) center: vec2f,
+    @location(3) @interpolate(flat) residual: vec4f,
+    @location(4) @interpolate(flat) band: u32,
+}
+
+@vertex fn opaque_vs(@location(0) a: vec3f, @location(1) b: vec3f, @location(2) c: vec3f,
+                     @location(3) normal: vec3f, @location(4) plane: vec4f,
+                     @location(5) residual: vec4f, @location(6) center: vec2f,
+                     @builtin(vertex_index) index: u32) -> OpaqueVertex {
+    let p = vec4f(array(a, b, c)[index % 3u], 1);
+    let perspective = camera.planes.w != 0.0;
+    let w = select(1.0, -p.z, perspective);
+    // Keep the clipper safely in front of the eye. Deciding [near,far) below avoids
+    // snapping a sloping plane's intersection with a clip plane to the grid.
+    let z = select(0.0, 0.5 * camera.planes.x, perspective);
+    let clip = vec4f(dot(camera.clip_x, p), dot(camera.clip_y, p), z, w);
+    return OpaqueVertex(clip, normal, plane, center, residual, index / 3u);
+}
+
+// Split the arithmetic, never the final depth. Twelve significant bits
+// in each high part let their product fit a 24-bit significand. Keep the
+// low part separate across fast-math reassociation, as in G3 add_term.
+fn split_add(x: f32, y: f32) -> vec2f {
+    let high = bitcast<f32>(bitcast<u32>(x + y) & 0xfffff000u);
+    let low = select((y - high) + x, (x - high) + y, abs(x) >= abs(y));
+    return vec2f(high, bitcast<f32>(bitcast<u32>(low) & 0xfffffffeu));
+}
+
+@fragment fn opaque(v: OpaqueVertex) -> Surface {
+    // Coverage uses hardware rasterization, but no interpolated attribute
+    // contributes to depth. Solve n.z*d = k + w*offset at the pixel center.
+    let xy = v.position.xy - v.center;
+    let p = v.plane;
+    let r = v.residual;
+    let prod = bitcast<vec2f>(bitcast<vec2u>(p.xy * xy) & vec2u(0xfffff000u));
+    let err = fma(p.xy, xy, -prod) + r.xy * xy;
+    let offset = split_add(prod.x, prod.y);
+    let tail = offset.y + (err.x + err.y);
+    var d = 0.0;
+    if camera.planes.w == 0.0 {
+        if p.z <= 0.0 { discard; }
+        let sum = split_add(p.w, offset.x);
+        d = (sum.x + (sum.y + (r.w + tail))) / p.z;
+    } else {
+        let den = split_add(p.z, -offset.x);
+        let low = den.y + (r.z - tail);
+        if den.x + low <= 0.0 { discard; }
+        let divisor = den.x + low;
+        // Correct the coarse quotient with the residual of the plane equation.
+        let q = bitcast<f32>(bitcast<u32>(p.w / divisor) & 0xfffff000u);
+        let rem = fma(-q, den.x, p.w) + (r.w - q * low);
+        d = q + rem / divisor;
+    }
+    // Positive normal f32 endpoints make this test reject nonfinite
+    // values, negative distances and both out-of-range intervals.
+    let bits = bitcast<u32>(d);
+    if bits < bitcast<u32>(camera.planes.x) || bits >= bitcast<u32>(camera.planes.y) { discard; }
+
+    // Distinct positive f32 distances can round to identical perspective
+    // NDC. Use their ordered bit ranks as private depth keys instead. Each
+    // band fits in [min_normal,1); public NDC is derived from d in unpack.
+    let rank = bits - bitcast<u32>(camera.planes.x) - v.band * 0x3f000000u;
+    if rank >= 0x3f000000u { discard; }
+    let key = bitcast<f32>(rank + 0x00800000u);
+    let rgb = 0.5 * (v.normal + 1.0);
+    return Surface(bitcast<vec4u>(vec4f(rgb, d)), key);
 }

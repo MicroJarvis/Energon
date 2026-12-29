@@ -6,8 +6,8 @@
   },
   "crates/gpu/shaders/mesh.wgsl": {
     "license": "MIT",
-    "sha256": "7a3d8f9e664e678451e0b726de460bcee8ab5805419914fbbca0007effd39a41",
-    "source": "Energon M0-G2 and M2-U1 mesh diagnostics"
+    "sha256": "e096f8c27d841b984463e93f4690b51f05ae8a0c9ee220ea1d1bd74901f1b19d",
+    "source": "Energon M0-G2 mesh diagnostics and M2-U1 pixel-center ray/plane depth and opaque ordering"
   },
   "crates/gpu/shaders/probe.wgsl": {
     "license": "MIT",

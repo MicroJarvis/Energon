@@ -48,7 +48,8 @@ pub struct MeshFrame {
     pub pixels: Readback,
 }
 
-type Corner = [f32; 6];
+const CORNER_FLOATS: usize = 6;
+const FACE_FLOATS: usize = 3 * 3 + 3 + 4 + 4 + 2;
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| a[i] - b[i])
@@ -120,19 +121,69 @@ fn check_normals(normals: [[f32; 3]; 3]) -> bool {
     separated(plane) || separated(plane.map(|x| -x))
 }
 
+// In view coordinates the undistorted plane is n·(x,y,-d) = -k.
+// One pixel at w=1 spans s metres. Hence d*n.z = k + w*s*(n.x*u - n.y*v)
+// for a sample (u,v) relative to the viewport centre, w = 1 or d.
+struct Rays {
+    normals: energon_domain::Mat3,
+    step: f64,
+    center: [f32; 2],
+}
+
+impl Rays {
+    fn new(camera: Camera) -> Result<Self, Failure> {
+        let projection = camera.view_to_clip()?;
+        let normals = camera
+            .world_to_view
+            .linear()
+            .try_inverse()
+            .map_err(|_| Failure::InvalidCamera("singular view"))?
+            .transpose();
+        Ok(Self {
+            normals,
+            step: 2. / (camera.height as f64 * projection.cols[1][1]),
+            center: [camera.width as f32 * 0.5, camera.height as f32 * 0.5],
+        })
+    }
+
+    fn plane(&self, normal: [f64; 3], point: [f64; 3]) -> [f64; 4] {
+        let n = self.normals.mul_vec3(normal);
+        let terms = [n[0] * self.step, -n[1] * self.step, n[2], -dot3(n, point)];
+        // Normalize the usual case to a unit constant denominator. A perspective
+        // ray can also hit a plane parallel to the optical axis (n.z == 0).
+        // Bound the complete numerator/denominator over the viewport
+        // before choosing a scale, even for a nearly edge-on triangle.
+        let bound = terms[0].abs() * f64::from(self.center[0])
+            + terms[1].abs() * f64::from(self.center[1])
+            + terms[2].abs().max(terms[3].abs());
+        let scale = if n[2].abs() * f64::from(f32::MAX) > bound {
+            n[2].abs()
+        } else {
+            bound
+        };
+        terms.map(|v| v / scale)
+    }
+}
+
 fn corners(
     mesh: &Mesh,
     mode: MeshMode,
     camera: &CameraUniform,
     view: Option<&energon_domain::Mat4>,
+    rays: Option<&Rays>,
     budget: u64,
     max_buffer: u64,
-) -> Result<Vec<Corner>, Failure> {
-    let count = mesh.faces().count()? * 3;
+) -> Result<Vec<f32>, Failure> {
+    let stride = if rays.is_some() {
+        FACE_FLOATS
+    } else {
+        3 * CORNER_FLOATS
+    };
+    let count = mesh.faces().count()? * stride;
     if count == 0 {
         return Err(Failure::InvalidMesh("no active triangles".into()));
     }
-    let size = count as u64 * size_of::<Corner>() as u64;
+    let size = count as u64 * size_of::<f32>() as u64;
     if size > max_buffer || size + size_of::<CameraUniform>() as u64 > budget {
         return Err(Failure::ResourceLimit);
     }
@@ -145,6 +196,7 @@ fn corners(
         let mut points = [[0.; 3]; 3];
         let mut normals = [[0.; 3]; 3];
         let mut positions = [[0.; 3]; 3];
+        let mut anchor = [0.; 3];
         for (i, id) in ids.into_iter().enumerate() {
             let p = mesh.position(id)?;
             if !p.iter().all(|x| x.is_finite()) {
@@ -154,12 +206,15 @@ fn corners(
             // transform exactly as G3 does, including origin cancellation.
             points[i] = p;
             let p = view.map_or(p, |v| {
-                crate::camera::view_center(
+                let point = crate::camera::view_center(
                     v,
                     p.map(f64::from),
                     mesh.source_transform().origin_shift(),
-                )
-                .map(|x| x as f32)
+                );
+                if i == 0 {
+                    anchor = point;
+                }
+                point.map(|x| x as f32)
             });
             let bound = |[x, y, z, t]: [f32; 4]| {
                 t.abs() + (x * p[0]).abs() + (y * p[1]).abs() + (z * p[2]).abs()
@@ -190,8 +245,21 @@ fn corners(
             MeshMode::Flat => normals = [n.map(|v| (v / length) as f32); 3],
             MeshMode::Wire | MeshMode::Shaded => {}
         }
+        if let Some(rays) = rays {
+            // One instance per triangle. Preserve the residual of each
+            // coefficient so an off-axis tie survives cancellation.
+            let plane = rays.plane(n, anchor);
+            let high = plane.map(|v| v as f32);
+            let low: [f32; 4] = std::array::from_fn(|i| (plane[i] - f64::from(high[i])) as f32);
+            out.extend(positions.into_iter().flatten());
+            out.extend(normals[0]);
+            out.extend(high);
+            out.extend(low);
+            out.extend(rays.center);
+            continue;
+        }
         for ([x, y, z], [nx, ny, nz]) in positions.into_iter().zip(normals) {
-            out.push([x, y, z, nx, ny, nz]);
+            out.extend([x, y, z, nx, ny, nz]);
         }
     }
     Ok(out)
@@ -242,18 +310,31 @@ impl Pipeline {
                 MeshMode::Wire => "wire",
             }
         };
+        const CORNER: [VertexAttribute; 2] = vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+        const FACE: [VertexAttribute; 7] = vertex_attr_array![
+            0 => Float32x3, 1 => Float32x3, 2 => Float32x3,
+            3 => Float32x3, 4 => Float32x4, 5 => Float32x4, 6 => Float32x2
+        ];
         let shader = device.create_shader_module(include_wgsl!("../shaders/mesh.wgsl"));
         let render = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some(entry),
             layout: None,
             vertex: VertexState {
                 module: &shader,
-                entry_point: Some("vs"),
+                entry_point: Some(if hybrid { "opaque_vs" } else { "vs" }),
                 compilation_options: Default::default(),
-                buffers: &[Some(VertexBufferLayout {
-                    array_stride: size_of::<Corner>() as u64,
-                    step_mode: VertexStepMode::Vertex,
-                    attributes: &vertex_attr_array![0=>Float32x3, 1=>Float32x3],
+                buffers: &[Some(if hybrid {
+                    VertexBufferLayout {
+                        array_stride: (FACE_FLOATS * size_of::<f32>()) as u64,
+                        step_mode: VertexStepMode::Instance,
+                        attributes: &FACE,
+                    }
+                } else {
+                    VertexBufferLayout {
+                        array_stride: (CORNER_FLOATS * size_of::<f32>()) as u64,
+                        step_mode: VertexStepMode::Vertex,
+                        attributes: &CORNER,
+                    }
                 })],
             },
             primitive: PrimitiveState {
@@ -367,6 +448,7 @@ impl Headless {
             request.mode,
             &parameters,
             camera_relative.then_some(&camera.world_to_view),
+            hybrid.then(|| Rays::new(camera)).transpose()?.as_ref(),
             request.upload_budget,
             self.device.limits().max_buffer_size,
         )?;
@@ -384,7 +466,7 @@ impl Headless {
             std::iter::once(data.as_slice()),
             BufferUsages::VERTEX,
         )?;
-        let count = data.len() as u32;
+        let count = (data.len() / if hybrid { FACE_FLOATS } else { CORNER_FLOATS }) as u32;
         let upload_bytes = (size_of_val(data.as_slice()) + size_of::<CameraUniform>()) as u64;
         drop(data);
         let uniform = self.upload_buffer(
@@ -402,7 +484,15 @@ impl Headless {
         });
         self.check()?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
+        // Map positive f32 distance ranks to normal Depth32Float codes
+        // below 1. A single band covers 126 binades. For exceptionally wide
+        // frusta draw far to near, clearing only the key between bands.
+        let bands = if hybrid {
+            (parameters[3][1].to_bits() - parameters[3][0].to_bits()).div_ceil(0x3f00_0000)
+        } else {
+            1
+        };
+        for band in (0..bands).rev() {
             let color = target.color.create_view(&Default::default());
             let depth = target.depth.create_view(&Default::default());
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -411,11 +501,15 @@ impl Headless {
                     depth_slice: None,
                     resolve_target: None,
                     ops: Operations {
-                        load: LoadOp::Clear(if hybrid {
-                            Color::TRANSPARENT
+                        load: if band + 1 < bands {
+                            LoadOp::Load
                         } else {
-                            target::BACKGROUND
-                        }),
+                            LoadOp::Clear(if hybrid {
+                                Color::TRANSPARENT
+                            } else {
+                                target::BACKGROUND
+                            })
+                        },
                         store: StoreOp::Store,
                     },
                 })],
@@ -432,7 +526,11 @@ impl Headless {
             pass.set_pipeline(&pipeline.render);
             pass.set_bind_group(0, &group, &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
-            pass.draw(0..count, 0..1);
+            if hybrid {
+                pass.draw(3 * band..3 * band + 3, 0..count);
+            } else {
+                pass.draw(0..count, 0..1);
+            }
         }
         Ok((target, encoder, upload_bytes))
     }
@@ -504,15 +602,15 @@ mod tests {
     #[test]
     fn reject_invalid_active_geometry_and_missing_or_undefined_shading() {
         let parameters = test_camera().uniform([0.; 3]).unwrap();
-        let prepare = |mesh: &Mesh, mode| corners(mesh, mode, &parameters, None, 136, 72);
+        let prepare = |mesh: &Mesh, mode| corners(mesh, mode, &parameters, None, None, 136, 72);
         let mut mesh = Mesh::new(triangle()).unwrap();
         assert!(prepare(&mesh, Flat).is_ok());
         assert_eq!(
-            corners(&mesh, Flat, &parameters, None, 135, 72),
+            corners(&mesh, Flat, &parameters, None, None, 135, 72),
             Err(Failure::ResourceLimit)
         );
         assert_eq!(
-            corners(&mesh, Flat, &parameters, None, 136, 71),
+            corners(&mesh, Flat, &parameters, None, None, 136, 71),
             Err(Failure::ResourceLimit)
         );
         assert!(matches!(

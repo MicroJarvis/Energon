@@ -410,3 +410,273 @@ fn rotated_perspective_plane_stays_coplanar() -> Result<(), String> {
     );
     Ok(())
 }
+
+fn triangles(points: &[[f32; 3]], indices: &[u32]) -> Result<Mesh, String> {
+    ok(Mesh::new(MeshColumns {
+        positions: columns(points),
+        corner_vertices: Column::from_slice(indices),
+        ..Default::default()
+    }))
+}
+
+fn green(center: [f32; 3], scale: f32) -> Result<Gaussians, String> {
+    ok(Gaussians::new(
+        0,
+        GaussianColumns {
+            centers: columns(&[center]),
+            log_scales: std::array::from_fn(|_| Column::filled(1, scale)),
+            rotations_wxyz: [1., 0., 0., 0.].map(|x| Column::filled(1, x)),
+            opacity_logits: Column::filled(1, 0.),
+            sh_dc: columns(&[[-2., 2., -2.]]),
+            sh_rest: vec![],
+        },
+    ))
+}
+
+#[test]
+#[ignore = "requires hardware Metal or Vulkan"]
+fn subpixel_fan_preserves_slopes_and_adjacent_distances() -> Result<(), String> {
+    let mut gpu = ok(Headless::open())?;
+    let mut req = request();
+    req.camera = Camera {
+        width: 384,
+        height: 384,
+        far_m: 17.,
+        projection: Projection::Orthographic { height_m: 6. },
+        world_to_view: Mat4::from_linear_translation(energon_domain::Mat3::IDENTITY, [0., 0., -8.]),
+        ..req.camera
+    };
+    for slope in [-4., 4.] {
+        // x=192.5 hits d=8 exactly. Only the central vertex moves.
+        for d in [
+            8. - 1. / 32768.,
+            8f32.next_down(),
+            8.,
+            8f32.next_up(),
+            8. + 1. / 32768.,
+            9.,
+        ] {
+            let mut reference = None;
+            for delta in [0., 1. / 1024.] {
+                let points = [
+                    (-32., -32.),
+                    (32., -32.),
+                    (32., 32.),
+                    (-32., 32.),
+                    (delta, 0.),
+                ]
+                .map(|(u, v)| [(u + 0.5) / 64., (v - 0.5) / 64., -slope * u / 64.]);
+                let mesh = triangles(&points, &[0, 1, 4, 1, 2, 4, 2, 3, 4, 3, 0, 4])?;
+                let scene = store(mesh, green([1. / 128., -1. / 128., 8. - d], -3.)?)?;
+                let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+                for y in 183..=201 {
+                    let i = y * 384 + 192;
+                    let front = d < 8.;
+                    assert_eq!(
+                        f.owner[i],
+                        if front { 2 } else { 1 },
+                        "slope={slope} d={d} y={y}"
+                    );
+                    assert_eq!(f.depth_m[i], d.min(8.));
+                    assert_eq!(f.pixels.depth[i], (d.min(8.) - 1.) / 16.);
+                    let r = (y as f64 - 192.) / (64. * (-3f64).exp());
+                    let alpha = if front {
+                        0.5 * (-0.5 * r * r).exp()
+                    } else {
+                        0.
+                    };
+                    for (c, n) in [slope as f64, 0., 1.].into_iter().enumerate() {
+                        let mesh = 0.5 * (1. + n / 17f64.sqrt());
+                        let rgb = srgb((1. - alpha) * mesh + if c == 1 { alpha } else { 0. });
+                        assert!(f.pixels.rgba[i * 4 + c].abs_diff(rgb) <= 1);
+                    }
+                }
+                if let Some((pixels, owner, depth)) = reference {
+                    assert_eq!(f.owner, owner);
+                    assert_eq!(f.depth_m, depth);
+                    assert_eq!(f.pixels, pixels);
+                }
+                reference = Some((f.pixels, f.owner, f.depth_m));
+            }
+        }
+        println!("slope={slope} 6 depths x 2 fans x 19 samples, full frames identical");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Metal or Vulkan"]
+fn perspective_slanted_ties_follow_camera() -> Result<(), String> {
+    let mut gpu = ok(Headless::open())?;
+    let mut req = request();
+    req.camera = Camera {
+        width: 101,
+        height: 81,
+        far_m: 32.,
+        projection: Projection::Perspective {
+            fov_y_radians: std::f64::consts::FRAC_PI_2,
+        },
+        ..req.camera
+    };
+    for turn in [false, true] {
+        if turn {
+            req.camera.world_to_view = Mat4::from_cols([
+                [0., 1., 0., 0.],
+                [-1., 0., 0., 0.],
+                [0., 0., 1., 0.],
+                [0., 0., -1., 1.],
+            ]);
+        }
+        let world = |x: f32, y: f32, z: f32| if turn { [y, -x, z + 1.] } else { [x, y, z] };
+        let h = 1.53125;
+        let points = [(-h, -h), (h, -h), (h, h), (-h, h)].map(|(x, y)| world(x, y, -4. - x / 2.));
+        let scene = store(
+            triangles(&points, &[0, 1, 2, 0, 2, 3])?,
+            green(world(0., 0., -4.), -0.5)?,
+        )?;
+        let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+        let rgb = if turn {
+            [188, 143, 249]
+        } else {
+            [221, 188, 249]
+        };
+        for y in 25..=55 {
+            let i = y * 101 + 50;
+            assert_eq!(f.owner[i], 1);
+            assert_eq!(f.depth_m[i], 4.);
+            assert_eq!(f.pixels.depth[i], 24. / 31.);
+            assert_eq!(f.pixels.rgba[i * 4..i * 4 + 3], rgb);
+        }
+        // The same plane away from the optical axis. On its near side
+        // d=4/(1-x/81) is closer than the Gaussian, including at ties.
+        for x in -19..=0 {
+            let i = (40 * 101 + 50 + x) as usize;
+            let exact = (4. / (1. - f64::from(x) / 81.)) as f32;
+            assert_eq!(f.owner[i], 1);
+            assert_eq!(f.depth_m[i], exact, "rotated={turn} x={x}");
+        }
+        println!("perspective rotated={turn} ties=31/31 depth=4 rgb={rgb:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Metal or Vulkan"]
+fn overlapping_faces_use_linear_order_even_when_ndc_rounds_to_a_tie() -> Result<(), String> {
+    let mut gpu = ok(Headless::open())?;
+    let mut req = request();
+    req.camera.projection = Projection::Perspective {
+        fov_y_radians: std::f64::consts::FRAC_PI_2,
+    };
+    req.camera.far_m = 32.;
+    let i = 32 * 65 + 32;
+    let ndc = |d: f32| ((d as f64 - 1.) * 32. / (31. * d as f64)) as f32;
+    let d = 8f32;
+    assert_eq!(ndc(d), ndc(d.next_down()));
+    // Sloping, flat and back-facing triangles. The two visible faces cross
+    // near the centre. The closest geometric triangle is back-facing.
+    for flat in [d.next_down(), d, d.next_up()] {
+        let points = [
+            [-2., -2., -7.],
+            [2., -2., -9.],
+            [0., 2., -8.],
+            [-2., -2., -flat],
+            [2., -2., -flat],
+            [0., 2., -flat],
+            [-2., -2., -2.],
+            [2., -2., -2.],
+            [0., 2., -2.],
+        ];
+        for first in [true, false] {
+            let indices = if first {
+                [0, 1, 2, 3, 4, 5, 8, 7, 6]
+            } else {
+                [8, 7, 6, 3, 4, 5, 0, 1, 2]
+            };
+            let scene = store(triangles(&points, &indices)?, splats(&[1., 12.])?)?;
+            let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+            let slope = [221, 188, 249];
+            let horizontal = [188, 188, 255];
+            let expected = if d < flat || (d == flat && first) {
+                slope
+            } else {
+                horizontal
+            };
+            assert_eq!(f.owner[i], 1);
+            assert_eq!(f.depth_m[i], d.min(flat));
+            assert_eq!(f.pixels.depth[i], ndc(d.min(flat)));
+            for (pixel, rgb) in [(i - 1, slope), (i, expected), (i + 1, horizontal)] {
+                assert_eq!(f.pixels.rgba[pixel * 4..pixel * 4 + 3], rgb);
+            }
+        }
+    }
+    // An exceptionally wide frustum needs multiple private depth bands.
+    // A far fragment must survive in pixels without nearer coverage.
+    req.camera.near_m = 2f64.powi(-100);
+    req.camera.far_m = 2f64.powi(32);
+    let h = 2f32.powi(27);
+    let mesh = triangles(
+        &[
+            [-h, -h, -h],
+            [h, -h, -h],
+            [0., h, -h],
+            [-1., -1., -4.],
+            [1., -1., -4.],
+            [0., 1., -4.],
+        ],
+        &[3, 4, 5, 0, 1, 2],
+    )?;
+    let scene = store(mesh, splats(&[1., -2.])?)?;
+    let frame = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+    assert_eq!(frame.depth_m[i], 4.);
+    assert_eq!(frame.depth_m[i + 12], h);
+    assert_eq!(frame.pixels.depth[i], 1f32.next_down());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires hardware Metal or Vulkan"]
+fn sloping_clip_boundaries_and_parallel_planes() -> Result<(), String> {
+    let mut gpu = ok(Headless::open())?;
+    let mut req = request();
+    let center = 32 * 65 + 32;
+    for projection in [
+        req.camera.projection,
+        Projection::Perspective {
+            fov_y_radians: std::f64::consts::FRAC_PI_2,
+        },
+    ] {
+        req.camera.projection = projection;
+        for d in [1., 9.] {
+            let scene = store(panel(d - 2., d + 2.)?, splats(&[1., -2.])?)?;
+            let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+            if d == 1. {
+                assert_eq!(f.owner[center - 1..=center + 1], [0, 1, 1]);
+                assert_eq!(f.depth_m[center], 1.);
+            } else {
+                assert_eq!(f.owner[center - 1..=center + 1], [1, 0, 0]);
+                assert_eq!(f.depth_m[center], 0.);
+            }
+        }
+    }
+    // A visible plane parallel to -Z (n.z=0). The ray 8 pixels to the
+    // right crosses x=1 at d=32.5/8. Include a nonzero subpixel triangle.
+    let wall = triangles(
+        &[
+            [1., -2., -6.],
+            [1., -2., -2.],
+            [1., 2., -2.],
+            [1., 2., -6.],
+            [0., 0., -2.],
+            [1e-20, 0., -2.],
+            [0., 1e-20, -2.],
+        ],
+        &[0, 1, 2, 0, 2, 3, 4, 5, 6],
+    )?;
+    let scene = store(wall, splats(&[1., 32.5 / 8.])?)?;
+    let f = ok(gpu.render_hybrid_root(&scene.snapshot(), req))?;
+    assert_eq!(f.owner[center + 8], 1);
+    assert_eq!(f.depth_m[center + 8], 32.5 / 8.);
+    assert_eq!(f.owner[center], 2);
+    Ok(())
+}
