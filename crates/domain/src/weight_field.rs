@@ -310,6 +310,15 @@ impl<'a> WeightField<'a> {
                         distance = Some(d);
                     }
                     let (k, dk) = kernel(d.metres / ball.radius);
+                    // For a single support the normalized odds reduce to K.
+                    // Avoid overflowing the unnormalized derivative near its centre.
+                    if balls.len() == 1 {
+                        return Sample::checked(
+                            Some(d),
+                            k,
+                            d.gradient.map(|a| a * (dk / ball.radius)),
+                        );
+                    }
                     // Sum K/(1-K) then normalize. Unlike a product of
                     // complements this retains contrast in dense handle sets.
                     if d.metres == 0. {

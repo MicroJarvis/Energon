@@ -487,3 +487,24 @@ fn dense_handles_retain_a_transition_on_both_asset_types() {
         exact(f.sample(i).unwrap(), 1.);
     }
 }
+
+#[test]
+fn single_ball_derivative_stays_finite_at_tiny_radii() {
+    let m = mesh(&SQUARE, &FACES);
+    for radius_m in [1e-300, 1e-307] {
+        let field = WeightField::mesh(
+            &m,
+            Constraints {
+                radius_m,
+                ..spec(Euclidean)
+            },
+        )
+        .unwrap();
+        let x = radius_m * 1e-5;
+        let t = x / radius_m;
+        let expected = -20. * t * (1. - t).powi(3) / radius_m;
+        let s = field.evaluate([x, 0., 0.], None).unwrap();
+        assert_eq!(s.region(), Region::Transition);
+        assert_eq!(s.gradient, [expected, 0., 0.]);
+    }
+}

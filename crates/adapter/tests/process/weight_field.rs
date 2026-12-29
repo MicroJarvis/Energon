@@ -213,3 +213,75 @@ fn weights_follow_each_draft_masks_history_and_keys() {
         c.finish()
     });
 }
+
+#[test]
+fn geodesic_short_edges_keep_direct_gradients_after_reimport_and_relabel() {
+    compare_routes(|bin, pipe| {
+        let mut receipts = Vec::new();
+        // Rebuild at x = 0, h, 2h. The positive side keeps both faces
+        // nondegenerate and moves away from vertex 3. Both paths to 1
+        // stay direct, with d = 1-x and f = hypot(1+x, 1).
+        let h = 2f64.powi(-16);
+        for k in [53, 54, 60] {
+            let mut reference = None;
+            for reverse in [false, true] {
+                let samples = [0, 1, 2].map(|step| {
+                    let mut c = Client::new(bin, pipe);
+                    let x = f64::from(step) * h;
+                    let gap = 2f64.powi(-k);
+                    let (obj, rows) = if reverse {
+                        (
+                            format!(
+                                "v -{gap} 0 0\nv -1 1 0\nv {x} 0 0\nv 1 0 0\nf 2 1 3\nf 2 3 4\n"
+                            ),
+                            "[3],[1],[2,0]",
+                        )
+                    } else {
+                        (
+                            format!(
+                                "v 1 0 0\nv {x} 0 0\nv -1 1 0\nv -{gap} 0 0\nf 1 3 2\nf 2 3 4\n"
+                            ),
+                            "[0],[2],[1,3]",
+                        )
+                    };
+                    fs::write(c.dir.join("probe.obj"), obj).unwrap();
+                    let report = c.eval(
+                        "probe",
+                        &[
+                            ("load", r#""probe.obj","mesh""#.into()),
+                            ("weight.field", format!(r#""geodesic",2,{rows}"#)),
+                        ],
+                        "",
+                    );
+                    let field = read(report, 0);
+                    assert_eq!(field["validated"], Value::Bool(true));
+                    let probes = field["samples"].array().unwrap();
+                    for probe in probes {
+                        assert_eq!(
+                            probe.object().unwrap()["distance_gradient"],
+                            parse("[-1.0,0.0,0.0]")
+                        );
+                    }
+                    let s = probes[0].object().unwrap();
+                    let number = |v: &Value| v.number().unwrap().parse::<f64>().unwrap();
+                    let values = [
+                        number(&s["distance_m"]),
+                        number(&s["w"]),
+                        number(&s["gradient"].array().unwrap()[0]),
+                    ];
+                    receipts.extend(c.finish());
+                    values
+                });
+                assert_eq!(samples, *reference.get_or_insert(samples));
+                let [a, b, c] = samples;
+                assert_eq!(a[0], 1.);
+                assert!((a[1] - 0.058657865101413784).abs() < 1e-14);
+                assert!((a[2] - 0.3091654793800107).abs() < 1e-14);
+                let fd = |i: usize| (-3. * a[i] + 4. * b[i] - c[i]) / (2. * h);
+                assert_eq!(fd(0), -1.);
+                assert!((fd(1) - a[2]).abs() < 1e-9);
+            }
+        }
+        receipts
+    });
+}
