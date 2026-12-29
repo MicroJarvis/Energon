@@ -419,3 +419,159 @@ fn rounded_axis_at_vertex_and_neighbouring_rbf_cell() {
         relative(inside.jacobian[0][0], -20. * eps.powi(3) / scale);
     }
 }
+
+// The control path’s last segment starts at (0,y,0) after a unit prefix. A prefix
+// can hide length underflow in the weight but not in the directional slope.
+#[test]
+fn subnormal_geodesic_tip_with_and_without_fixed_front() {
+    let ply = write_gaussian_ply_bytes(
+        &splats(&[[0.; 3]]),
+        &SourceTransform::identity(),
+        &GaussianPlyExportOptions::default().with_frame_comments(false),
+    )
+    .unwrap();
+    let surface = |y| {
+        mesh(
+            &[[-1., y, 0.], [0., y, 0.], [1., y, 0.], [0., y + 2., 0.]],
+            &[[0, 1, 3], [1, 2, 3]],
+        )
+    };
+    let m = surface(0.);
+    let shifted = surface(1.);
+    // 800-digit references, including the binary64 value of 1.9.
+    for (axes, fixed, shift, gy, det) in [
+        (2, true, 7., -0.12429611388044781, 0.12992720283686535),
+        (2, false, 1.9, -0.4419417382415922, 0.16031069734097486),
+        (3, true, 10.5, -0.1014873520059889, -0.06561719606288349),
+        (3, false, 3., -0.3608439182435161, -0.08253175473054832),
+    ] {
+        let dy = (1. / f64::from(axes)).sqrt();
+        let spec = Constraints {
+            mode: Mode::Geodesic,
+            radius_m: 2.,
+            controls: &[0],
+            fixed: if fixed { &[2] } else { &[] },
+        };
+        let w = WeightField::mesh(&m, spec).unwrap();
+        let registered = WeightField::mesh(&shifted, spec).unwrap();
+        let field = Field::Affine(Affine::new(Mat3::IDENTITY, [0., shift, 0.]).unwrap());
+        let local = LocalField { weights: &w, field };
+        for u in [
+            f64::from_bits(1),
+            f64::from_bits(2),
+            f64::MIN_POSITIVE,
+            2f64.powi(-80),
+        ] {
+            let x = [u, u, if axes == 3 { u } else { 0. }];
+            let s = w.evaluate(x, Some(2)).unwrap();
+            let d = local.evaluate(x, Some(2)).unwrap();
+            let distance = s.distance.unwrap();
+            assert_eq!(distance.metres, 1.);
+            assert_eq!(s.weight, if fixed { 9. / 256. } else { 3. / 16. });
+            let check = |actual: f64, expected: f64| {
+                assert!(
+                    (actual - expected).abs() <= 2e-15 * expected.abs(),
+                    "{actual:e} vs {expected:e}"
+                )
+            };
+            for (i, v) in x.into_iter().enumerate() {
+                check(distance.gradient[i], if v == 0. { 0. } else { dy });
+            }
+            // At this scale the fixed distance points along -x. Its
+            // derivative contributes 15/256 times that direction.
+            check(s.gradient[0], if fixed { gy - 15. / 256. } else { gy });
+            check(s.gradient[1], gy);
+            check(s.gradient[2], if axes == 3 { gy } else { 0. });
+            check(d.determinant.unwrap(), det);
+            assert_eq!(
+                d.orientation,
+                if axes == 3 {
+                    Orientation::Folded
+                } else {
+                    Orientation::Positive
+                }
+            );
+
+            // y=1+u cannot be represented as a single f64.
+            let opts = GaussianPlyImportOptions::default().with_frame(FrameMetadata {
+                origin_shift: x,
+                ..FrameMetadata::canonical_world()
+            });
+            let mut gs = read_gaussian_ply_bytes(&ply, &opts).unwrap().gaussians;
+            for (y, weights) in [(0., &w), (1., &registered)] {
+                gs.set_center(0, [0., y, 0.]).unwrap();
+                assert_eq!(weights.center(&gs, 0, Some(2)).unwrap(), s);
+                assert_eq!(
+                    LocalField { weights, field }
+                        .center(&gs, 0, Some(2))
+                        .unwrap(),
+                    d
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn direction_is_scale_invariant_across_exponent_boundaries() {
+    let m = mesh(&[[0.; 3], [0., 1., 0.], [1., 0., 0.]], &[[0, 1, 2]]);
+    for (mode, controls) in [
+        (Mode::Geodesic, &[0][..]),
+        (Mode::Euclidean, &[0][..]),
+        (Mode::Euclidean, &[0, 1][..]),
+    ] {
+        let w = WeightField::mesh(
+            &m,
+            Constraints {
+                mode,
+                radius_m: 1.,
+                controls,
+                fixed: &[],
+            },
+        )
+        .unwrap();
+        let zero = w.evaluate([-0., 0., -0.], Some(0)).unwrap();
+        assert_eq!(zero.distance.unwrap().gradient, [0.; 3]);
+        assert_eq!(zero.gradient, [0.; 3]);
+        for unit in [
+            f64::from_bits(1),
+            f64::MIN_POSITIVE / 4.,
+            f64::MIN_POSITIVE.next_down(),
+            f64::MIN_POSITIVE,
+            f64::MIN_POSITIVE.next_up(),
+            2f64.powi(1021),
+        ] {
+            for ray in [[-1., -2., 2.], [2., -1., -2.], [-2., -2., 1.]] {
+                let x = ray.map(|v| v * unit);
+                let s = w.evaluate(x, Some(0)).unwrap();
+                let d = s.distance.unwrap();
+                relative(d.metres, 3. * unit);
+                for (actual, v) in d.gradient.into_iter().zip(ray) {
+                    relative(actual, v / 3.);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn subnormal_radius_ratio_preserves_unprefixed_kernel_slope() {
+    let m = mesh(&[[0.; 3], [1., 0., 0.], [0., 1., 0.]], &[[0, 1, 2]]);
+    let r = f64::MIN_POSITIVE;
+    let u = f64::from_bits(1);
+    for mode in MODES {
+        let w = weights(&m, mode, r);
+        for x in [[u, u, 0.], [2. * u; 3]] {
+            let s = w.evaluate(x, Some(0)).unwrap();
+            // Differentiate K directly in x/R, without dividing by |x|.
+            let t = x.map(|v| (v / r).powi(2)).into_iter().sum::<f64>().sqrt();
+            for (v, g) in x.into_iter().zip(s.gradient) {
+                if v == 0. {
+                    assert_eq!(g, 0.);
+                } else {
+                    relative(g, -20. * (v / r) * (1. - t).powi(3) / r);
+                }
+            }
+        }
+    }
+}

@@ -59,7 +59,7 @@ pub(super) fn evaluate(x: &Position, balls: &[Ball]) -> Result<Sample> {
                 offset.square.clone(),
                 Distance {
                     metres: length,
-                    gradient: offset.scaled(length),
+                    gradient: offset.direction(length).0,
                 },
             ));
         }

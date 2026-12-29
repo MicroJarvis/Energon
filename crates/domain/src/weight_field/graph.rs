@@ -238,8 +238,8 @@ impl Graph {
         // but their scaled sum lies in [1,2]. Never form 1-t by subtraction.
         let sum = d.metres / m + f.metres / m;
         let scale = Scaled::new(m) * Scaled::new(sum);
-        let t = Scaled::new(d.metres) / scale;
-        let c = Scaled::new(f.metres) / scale;
+        let t = radius.magnitude() / scale;
+        let c = fixed.magnitude() / scale;
         let front = Kernel::new(t, c);
         let along = radial.value * front.slope / scale;
         // The two terms along ∇d have the same sign. Screen the opposing

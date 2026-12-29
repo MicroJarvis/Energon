@@ -142,18 +142,39 @@ pub(crate) fn order(a: &Point, b: &Point) -> std::cmp::Ordering {
         .unwrap_or(std::cmp::Ordering::Equal)
 }
 
-fn radial(x: Point, centre: Point) -> Result<Distance> {
-    let [a, b, c] = from_fn(|i| x[i] - centre[i]);
-    let metres = a.hypot(b).hypot(c);
+// A common power of two preserves the significands. Divide directly:
+// the reciprocal of the smallest nonzero component need not be finite.
+// Even the smallest subnormal divided by MIN_POSITIVE is normal (2^-52).
+fn direction_scale(bound: f64) -> f64 {
+    f64::from_bits(bound.to_bits() & (2047 << 52)).max(f64::MIN_POSITIVE)
+}
+
+// Compute the unit vector before restoring metres. Keep the scaled length
+// for kernel slopes too: a subnormal norm can round by a large fraction.
+fn normalized([x, y, z]: Point, scale: f64) -> (Point, Scaled) {
+    let length = x.hypot(y).hypot(z);
+    if length == 0. {
+        return ([0.; 3], Scaled::default());
+    }
+    (
+        [x, y, z].map(|v| v / length),
+        Scaled::new(length) * Scaled::new(scale),
+    )
+}
+
+fn radial(x: Point, centre: Point) -> Result<(Distance, Scaled)> {
+    let delta: Point = from_fn(|i| x[i] - centre[i]);
+    let largest = delta.into_iter().map(f64::abs).fold(0., f64::max);
+    if !largest.is_finite() {
+        return Err(Error::NonFinite);
+    }
+    let scale = direction_scale(largest);
+    let (gradient, length) = normalized(delta.map(|v| v / scale), scale);
+    let metres = length.rounded();
     if !metres.is_finite() {
         return Err(Error::NonFinite);
     }
-    let gradient = if metres == 0. {
-        [0.; 3]
-    } else {
-        [a, b, c].map(|v| v / metres)
-    };
-    Ok(Distance { metres, gradient })
+    Ok((Distance { metres, gradient }, length))
 }
 
 // When the cutoff is close, subtracting a rounded norm loses significant
@@ -179,7 +200,8 @@ impl Ball {
     }
 
     fn clip(&mut self, anchor: Point, row: u32) -> Result<()> {
-        let d = radial(self.centre, anchor)?.metres;
+        let (distance, _) = radial(self.centre, anchor)?;
+        let d = distance.metres;
         if d == 0. {
             return Err(Error::Conflict(row));
         }

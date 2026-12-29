@@ -2,7 +2,10 @@
 //! Keep that coordinate exact until subtraction of a control, graph predecessor
 //! or cage bound, or application of an affine map. A representable position
 //! can still have a non-representable distance to a support boundary.
-use super::{Distance, Error, Kernel, Point, Result, Scaled, near_cutoff, radial};
+use super::{
+    Distance, Error, Kernel, Point, Result, Scaled, direction_scale, near_cutoff, normalized,
+    radial,
+};
 use crate::expansion::{Exact, wide::Number as N};
 use std::array::from_fn;
 
@@ -57,22 +60,22 @@ impl Position {
             if !metres.is_finite() {
                 return Err(Error::NonFinite);
             }
-            let gradient = if metres == 0. {
-                [0.; 3]
-            } else {
-                offset.scaled(metres)
-            };
-            Ok((Distance { metres, gradient }, Some((offset.square, metres))))
+            let (gradient, segment) = offset.direction(metres);
+            Ok((
+                Distance { metres, gradient },
+                segment,
+                Some((offset.square, metres)),
+            ))
         };
-        let (mut distance, square) = match self {
+        let (mut distance, segment, square) = match self {
             Self::Registered(p) => exact(p)?,
             Self::Local(p) => {
-                let d = radial(*p, centre)?;
+                let (d, segment) = radial(*p, centre)?;
                 let total = prefix.map_or(0., Exact::rounded) + d.metres;
                 if near_cutoff(total / radius) {
                     exact(&p.map(N::new))?
                 } else {
-                    (d, None)
+                    (d, segment, None)
                 }
             }
         };
@@ -84,6 +87,7 @@ impl Position {
         }
         Ok(RadialDistance {
             distance,
+            segment,
             square,
             prefix,
             centre,
@@ -95,14 +99,26 @@ impl Position {
 // prefix is independent of the position on the selected last edge.
 pub(super) struct RadialDistance<'a> {
     pub distance: Distance,
+    segment: Scaled,
     square: Option<(N, f64)>,
     pub(super) prefix: Option<&'a Exact>,
     pub(super) centre: Point,
 }
 
 impl RadialDistance<'_> {
+    pub(super) fn magnitude(&self) -> Scaled {
+        // Any nonzero graph prefix spans distinct f32 vertices and is at
+        // least 2^-149 m. A subnormal total therefore has no prefix.
+        if self.distance.metres.is_subnormal() {
+            self.segment
+        } else {
+            Scaled::new(self.distance.metres)
+        }
+    }
+
     pub(super) fn kernel(&self, radius: f64, fixed_square: Option<&N>) -> Kernel {
-        let t = self.distance.metres / radius;
+        let ratio = self.magnitude() / Scaled::new(radius);
+        let t = ratio.rounded();
         let gap = if let Some((square, length)) = &self.square
             && near_cutoff(t)
         {
@@ -113,10 +129,7 @@ impl RadialDistance<'_> {
         if gap <= 0. {
             Kernel::OUTSIDE
         } else {
-            Kernel::new(
-                Scaled::new(self.distance.metres) / Scaled::new(radius),
-                Scaled::new(gap),
-            )
+            Kernel::new(ratio, Scaled::new(gap))
         }
     }
 }
@@ -136,6 +149,13 @@ impl Offset {
     pub(crate) fn scaled(&self, divisor: f64) -> Point {
         let d = N::new(divisor);
         from_fn(|i| self.delta[i].ratio(&d))
+    }
+
+    pub(super) fn direction(&self, metres: f64) -> (Point, Scaled) {
+        // Only the exponent is needed from the reported length. Divide
+        // the exact differences by that power before rounding components.
+        let scale = direction_scale(metres);
+        normalized(self.scaled(scale), scale)
     }
 
     /// Hypot supplies a seed. Compare the exact squared length against
