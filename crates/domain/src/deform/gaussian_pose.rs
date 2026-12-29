@@ -276,7 +276,7 @@ impl Page {
     fn update(
         &mut self,
         k: usize,
-        sample: impl FnOnce(Point) -> Result<Differential, super::Error>,
+        sample: impl FnOnce(Point) -> Result<(Differential, Point), super::Error>,
     ) -> Result<(), Error> {
         let p = from_fn(|i| f64::from(self.centers[i][k]));
         if !finite(p) {
@@ -299,10 +299,10 @@ impl Page {
             rotation: QuaternionWxyz::from_raw_preserve_sign(raw)?,
             scale: LogScale::new(from_fn(|i| f64::from(self.scales[i][k])))?,
         };
-        let d = sample(p).map_err(Error::Field)?;
+        let (d, target) = sample(p).map_err(Error::Field)?;
         let next = pose.transformed(d)?;
         for (i, col) in self.centers.iter_mut().enumerate() {
-            let value = (p[i] + d.v[i]) as f32;
+            let value = target[i] as f32;
             if !value.is_finite() {
                 return Err(Error::NonFinite);
             }
@@ -345,6 +345,18 @@ impl Page {
 pub fn deform(
     gs: &Gaussians,
     mut sample: impl FnMut(u32, Point) -> Result<Differential, super::Error>,
+) -> Result<Gaussians, BatchError> {
+    deform_to(gs, |row, p| {
+        let d = sample(row, p)?;
+        Ok((d, from_fn(|i| p[i] + d.v[i])))
+    })
+}
+
+// Proxy transport already knows the absolute destination. Subtracting and
+// re-adding a distant source could erase a small destination completely.
+pub(crate) fn deform_to(
+    gs: &Gaussians,
+    mut sample: impl FnMut(u32, Point) -> Result<(Differential, Point), super::Error>,
 ) -> Result<Gaussians, BatchError> {
     let mut draft = gs.clone();
     let n = gs.columns().centers[0].len();

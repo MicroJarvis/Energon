@@ -149,7 +149,7 @@ impl Field<'_> {
         self.weighted_position(&Position::Local(x), w)
     }
 
-    fn weighted_position(&self, x: &Position, w: Sample) -> Result<Differential, Error> {
+    fn deformation(&self, x: &Position, w: Sample) -> Result<ffd::Deformation, Error> {
         if !w.weight.is_finite() || !finite(w.gradient) {
             return Err(Error::NonFinite);
         }
@@ -164,13 +164,16 @@ impl Field<'_> {
             return Err(Error::InvalidWeight);
         }
         if w.is_fixed() {
-            return Ok(Differential::IDENTITY);
+            return Ok(ffd::Deformation::identity());
         }
-        let d = self
-            .jet(x)?
+        self.jet(x)?
             .weighted(w)
             .deformation()
-            .map_err(|_| Error::NonFinite)?;
+            .map_err(|_| Error::NonFinite)
+    }
+
+    fn weighted_position(&self, x: &Position, w: Sample) -> Result<Differential, Error> {
+        let d = self.deformation(x, w)?;
         let f = d.gradient().map_err(|_| Error::NonFinite)?;
         let (sign, det) = d.determinant();
         Ok(Differential {
@@ -200,6 +203,13 @@ impl LocalField<'_> {
     /// An active Mesh vertex or Gaussian centre in the weight source.
     pub fn sample(&self, row: u32) -> Result<Differential, Error> {
         self.evaluate(self.weights.position(row)?, Some(row))
+    }
+
+    /// Preserve the common denominator through the proxy volume test.
+    pub(crate) fn deformation(&self, row: u32) -> Result<ffd::Deformation, Error> {
+        let x = self.weights.position(row)?;
+        self.field
+            .deformation(&Position::Local(x), self.weights.evaluate(x, Some(row))?)
     }
 
     /// A registered Gaussian. Geodesic queries require an explicit proxy
