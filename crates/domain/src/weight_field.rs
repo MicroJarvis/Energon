@@ -369,8 +369,16 @@ impl<'a> WeightField<'a> {
 
     pub(crate) fn center_position(&self, gs: &Gaussians, row: u32) -> Result<Position> {
         let origin = gs.origin_shift().ok_or(Error::UnitUnknown)?;
-        let p = finite(gs.center(row)?.map(f64::from))?;
-        Ok(Position::registered(p, finite(origin)?, self.origin))
+        self.registered_position(gs.center(row)?.map(f64::from), origin)
+    }
+
+    /// Also used with centres read a page at a time from cold storage.
+    pub(crate) fn registered_position(&self, p: Point, origin: Point) -> Result<Position> {
+        Ok(Position::registered(
+            finite(p)?,
+            finite(origin)?,
+            self.origin,
+        ))
     }
 
     /// Spatial evaluation in local metres. A graph chart holds the shortest
