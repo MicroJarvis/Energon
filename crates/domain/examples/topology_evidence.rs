@@ -10,7 +10,13 @@ use energon_domain::{
     },
     mesh_remesh, mesh_simplify, read_mesh_glb_bytes, read_mesh_obj_bytes,
 };
-use std::{collections::HashMap, fs, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{BufWriter, Write},
+    path::Path,
+    time::Instant,
+};
 
 type Result<T> = std::result::Result<T, String>;
 fn get<T>(r: std::result::Result<T, impl std::fmt::Debug>) -> Result<T> {
@@ -83,7 +89,9 @@ fn m02(path: &Path) -> Result<()> {
             }
         }
     }
+    let start = Instant::now();
     let (b, r) = get(mesh_simplify::simplify(&a, 250000, None))?;
+    println!("simplify_ns={}", start.elapsed().as_nanos());
     println!(
         "M02 input={} output={} collapsed={} locks={:?} blocked={:?}",
         r.input_faces,
@@ -121,6 +129,36 @@ fn m02(path: &Path) -> Result<()> {
         }
     }
     println!("strip_faces={counts:?} uv_flips=0");
+    if let Some(path) = std::env::var_os("ENERGON_L5_CORNERS") {
+        let health = get(diagnose(&b))?;
+        println!("M02 health={health:?}");
+        check(
+            health.self_intersections == Metric::Measured(0)
+                && health.non_manifold_edges == 0
+                && health.non_manifold_vertices.is_empty()
+                && health.inconsistent_winding_edges == 0,
+            "M02 topology",
+        )?;
+        // Capture pre-serialization positions, UV, normals and material for both writers.
+        let mut out = BufWriter::new(get(fs::File::create(path))?);
+        for f in get(b.faces().iter())? {
+            for k in 3 * f..3 * f + 3 {
+                let v = get(b.corner_vertex(k))?;
+                let n = get(b.corner_normal(k))?
+                    .or(get(b.vertex_normal(v))?)
+                    .ok_or("missing normal")?;
+                for x in get(b.position(v))?
+                    .into_iter()
+                    .chain(get(b.corner_uv(0, k))?)
+                    .chain(n)
+                {
+                    get(out.write_all(&x.to_le_bytes()))?;
+                }
+                get(out.write_all(&get(b.face_material(f))?.ok_or("material")?.to_le_bytes()))?;
+            }
+        }
+        get(out.flush())?;
+    }
     measure(&a, &b, d, texture)?;
     // Corrupt the real output without changing its provenance or D.
     let mut displaced = b.clone();
@@ -203,9 +241,11 @@ fn m03(path: &Path, n: u32) -> Result<()> {
         (d - (68. + 4. * half * half).sqrt()).abs() < 1e-12,
         "original D",
     )?;
+    let start = Instant::now();
     let a = get(mesh_clip::clip_box(&src, [-1., -2., -2.], [1., 2., 2.]))?
         .0
         .ok_or("clip")?;
+    println!("clip_ns={}", start.elapsed().as_nanos());
     let mut local = Vec::new();
     for f in get(a.faces().iter())? {
         if selected(&a, f)? {
@@ -213,6 +253,7 @@ fn m03(path: &Path, n: u32) -> Result<()> {
         }
     }
     let (b, r) = get(mesh_remesh::remesh(&a, &local, h))?;
+    println!("clip_remesh_ns={}", start.elapsed().as_nanos());
     println!("M03-{n} h={h} local={} {r:?}", local.len());
     let b = b.ok_or("no remesh")?;
     let external = outside(&a)?;
@@ -224,15 +265,17 @@ fn m03(path: &Path, n: u32) -> Result<()> {
     for (ids, f) in external {
         let g = *after.get(&ids).ok_or("changed exterior")?;
         check(
-            uvs(&a, f)? == uvs(&b, g)? && group(&a, f)? == group(&b, g)?,
+            uvs(&a, f)?.map(|u| u.map(f32::to_bits)) == uvs(&b, g)?.map(|u| u.map(f32::to_bits))
+                && group(&a, f)? == group(&b, g)?,
             "exterior attributes",
         )?;
         for (i, v) in ids.into_iter().enumerate() {
             let k = 3 * f + i as u32;
             let l = 3 * g + i as u32;
             check(
-                get(a.position(v))? == get(b.position(v))?
-                    && get(a.corner_normal(k))? == get(b.corner_normal(l))?
+                get(a.position(v))?.map(f32::to_bits) == get(b.position(v))?.map(f32::to_bits)
+                    && get(a.corner_normal(k))?.map(|n| n.map(f32::to_bits))
+                        == get(b.corner_normal(l))?.map(|n| n.map(f32::to_bits))
                     && get(a.obj_corner_indices(k))? == get(b.obj_corner_indices(l))?,
                 "exterior corner",
             )?;
@@ -333,6 +376,13 @@ fn main() -> Result<()> {
             for n in 1..=5 {
                 m03(&path.join(format!("M03-{n}.obj")), n)?;
             }
+        } else if path.extension().is_some_and(|x| x == "obj") {
+            let n = path
+                .file_stem()
+                .and_then(|x| x.to_str())
+                .and_then(|x| x.strip_prefix("M03-"))
+                .ok_or("asset name")?;
+            m03(path, get(n.parse())?)?;
         } else {
             m02(path)?;
         }
