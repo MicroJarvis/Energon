@@ -198,47 +198,155 @@ impl Graph {
         })
     }
 
-    fn distance(&self, paths: &[Option<Path>], x: Point, v: u32) -> Result<Option<Distance>> {
+    fn distance<'a>(
+        &self,
+        paths: &'a [Option<Path>],
+        x: &Position,
+        v: u32,
+    ) -> Result<Option<position::RadialDistance<'a>>> {
         let Some(path) = paths.get(v as usize).and_then(Option::as_ref) else {
             return Ok(None);
         };
         let prev = path.previous as usize;
-        let mut d = radial(x, self.points[prev])?;
-        d.metres = if x == self.points[v as usize] {
-            path.length.rounded()
-        } else {
-            // An off-vertex query varies only the last segment in f64.
-            let prefix = paths[prev].as_ref().ok_or(Error::InvalidSurface)?;
-            prefix.length.clone().add(&Exact::new(d.metres)).rounded()
-        };
-        if !d.metres.is_finite() {
-            return Err(Error::NonFinite);
+        // Keep the prefix and the final segment separate even at a vertex:
+        // rounding the stored length alone can erase a sub-ulp support gap.
+        let prefix = paths[prev].as_ref().ok_or(Error::InvalidSurface)?;
+        let mut result = x.distance(self.points[prev], Some(&prefix.length), self.radius)?;
+        if x.at(self.points[v as usize]) {
+            result.distance.metres = path.length.rounded();
         }
-        Ok(Some(d))
+        Ok(Some(result))
     }
 
-    pub(super) fn evaluate(&self, x: Point, v: u32) -> Result<Sample> {
-        let Some(d) = self.distance(&self.controls, x, v)? else {
+    pub(super) fn evaluate(&self, x: &Position, v: u32) -> Result<Sample> {
+        let Some(radius) = self.distance(&self.controls, x, v)? else {
             return Sample::checked(None, 0., [0.; 3]);
         };
-        let (w, dw) = kernel(d.metres / self.radius);
-        let g = d.gradient.map(|a| a * (dw / self.radius));
-        let Some(f) = self.distance(&self.fixed, x, v)? else {
-            return Sample::checked(Some(d), w, g);
+        let d = radius.distance;
+        let radial = radius.kernel(self.radius, None);
+        let Some(fixed) = self.distance(&self.fixed, x, v)? else {
+            return radius.sample(x, radial, self.radius, None);
         };
-        // A second front tends to zero at explicit fixed anchors, even
-        // inside the support. Differentiate the normalized ratio as well.
-        let sum = d.metres + f.metres;
-        if sum == 0. || !sum.is_finite() {
+        let f = fixed.distance;
+        let m = d.metres.max(f.metres);
+        if m == 0. {
             return Err(Error::InvalidSurface);
         }
-        let t = d.metres / sum;
-        let (k, dk) = kernel(t);
-        let gradient = from_fn(|i| {
-            let dt = ((1. - t) * d.gradient[i] - t * f.gradient[i]) / sum;
-            k * g[i] + w * dk * dt
+        // Normalize before adding. The sum of finite distances may overflow,
+        // but their scaled sum lies in [1,2]. Never form 1-t by subtraction.
+        let sum = d.metres / m + f.metres / m;
+        let scale = Scaled::new(m) * Scaled::new(sum);
+        let t = radius.magnitude() / scale;
+        let c = fixed.magnitude() / scale;
+        let front = Kernel::new(t, c);
+        let value = (radial.value * front.value).rounded();
+        if radius.mixed_offset().is_some() || fixed.mixed_offset().is_some() {
+            return Sample::checked(
+                Some(d),
+                value,
+                product_gradient(x, &radius, &fixed, self.radius),
+            );
+        }
+        let slope = radial.slope / Scaled::new(self.radius);
+        let g = d.gradient.map(|a| Scaled::new(a) * slope);
+        let along = radial.value * front.slope / scale;
+        // The two terms along ∇d have the same sign. Screen the opposing
+        // ∇f term against their sum, never using the screen as a zero test.
+        let mut gradient = [0.; 3];
+        for i in 0..3 {
+            if d.gradient[i] == 0. && f.gradient[i] == 0. {
+                continue;
+            }
+            let a = front.value * g[i];
+            let b = along * c * Scaled::new(d.gradient[i]);
+            let opposite = along * t * Scaled::new(f.gradient[i]);
+            if [a, b, opposite].into_iter().any(Scaled::near_underflow) {
+                gradient = product_gradient(x, &radius, &fixed, self.radius);
+                break;
+            }
+            let left = a.wide().add(&b.wide());
+            let right = opposite.wide();
+            let residual = left.clone().sub(&right);
+            if !left.sign().is_eq()
+                && left.sign() == right.sign()
+                && residual
+                    .mul(&residual)
+                    .mul(&N::new(16.))
+                    .sub(&left.mul(&left))
+                    .sign()
+                    .is_lt()
+            {
+                gradient = product_gradient(x, &radius, &fixed, self.radius);
+                break;
+            }
+            gradient[i] = residual.ratio(&N::new(1.));
+            if gradient[i].abs() <= f64::MIN_POSITIVE && !residual.sign().is_eq() {
+                gradient = product_gradient(x, &radius, &fixed, self.radius);
+                break;
+            }
+        }
+        Sample::checked(Some(d), value, gradient)
+    }
+}
+
+// Put both kernels over a common denominator before differentiating.
+// Let a,b be last offsets, A=|a|, B=|b|, s=d+f, q=R-d, H=q(R+4d).
+// ∇w = 20 d q³ f³ [ d H A b − f (s(f+5d)+H) B a ] / (R⁵ s⁶ A B).
+// A zero last segment has zero direction by convention. Keep its actual
+// length in d or f and use one only for its direction denominator.
+fn product_gradient(
+    x: &Position,
+    control: &position::RadialDistance<'_>,
+    fixed: &position::RadialDistance<'_>,
+    radius: f64,
+) -> Point {
+    use bounds::Bounds;
+    let p = x.coordinates();
+    let a = Offset::new(&p, control.centre);
+    let b = Offset::new(&p, fixed.centre);
+    let prefix = |path: &position::RadialDistance<'_>| {
+        Bounds::exact(path.prefix.cloned().map_or_else(|| N::new(0.), N::Normal))
+    };
+    let r = Bounds::exact(N::new(radius));
+    let r2 = r.mul(&r);
+    let r5 = r2.mul(&r2).mul(&r);
+    let lengths = [a.length(), b.length()];
+    let mut steps = 1;
+    loop {
+        let la = Bounds::root(&a.square, lengths[0], steps);
+        let lb = Bounds::root(&b.square, lengths[1], steps);
+        let d = la.add(&prefix(control));
+        let f = lb.add(&prefix(fixed));
+        let divisor = |length, seed| {
+            if seed == 0. {
+                Bounds::exact(N::new(1.))
+            } else {
+                length
+            }
+        };
+        let la = divisor(la, lengths[0]);
+        let lb = divisor(lb, lengths[1]);
+        let s = d.add(&f);
+        let q = r.gap(&d);
+        let h = q.mul(&r.add(&d.scale(4.)));
+        let cube = |v: &Bounds| v.mul(v).mul(v);
+        let factor = d.scale(20.).mul(&cube(&q)).mul(&cube(&f));
+        let left = factor.mul(&d).mul(&h).mul(&la);
+        let right = factor
+            .mul(&f)
+            .mul(&s.mul(&f.add(&d.scale(5.))).add(&h))
+            .mul(&lb);
+        let s3 = cube(&s);
+        let den = r5.mul(&s3).mul(&s3).mul(&la).mul(&lb);
+        let g = from_fn(|i| {
+            left.signed(&b.delta[i])
+                .add(&right.signed(&N::new(0.).sub(&a.delta[i])))
+                .rounded_ratio(&den, steps)
         });
-        Sample::checked(Some(d), w * k, gradient)
+        if let [Some(gx), Some(gy), Some(gz)] = g {
+            return [gx, gy, gz];
+        }
+        steps *= 2;
     }
 }
 
@@ -334,7 +442,11 @@ mod tests {
                         v
                     );
                     assert_eq!(graph.fixed[v as usize].as_ref().unwrap().previous, ids[2]);
-                    let samples = ids.map(|i| graph.evaluate(graph.points[i as usize], i).unwrap());
+                    let samples = ids.map(|i| {
+                        graph
+                            .evaluate(&Position::Local(graph.points[i as usize]), i)
+                            .unwrap()
+                    });
                     assert_eq!(samples, *reference.get_or_insert(samples));
                     let s = samples[1];
                     let d = s.distance.unwrap();
@@ -343,7 +455,8 @@ mod tests {
                     // Hold both direct prefixes fixed. Positive offsets only
                     // move away from row 3, so the short edge never collapses.
                     let h = 2f64.powi(-16);
-                    let [b, c] = [h, 2. * h].map(|x| graph.evaluate([x, 0., 0.], v).unwrap());
+                    let [b, c] = [h, 2. * h]
+                        .map(|x| graph.evaluate(&Position::Local([x, 0., 0.]), v).unwrap());
                     let fd = |a, b, c| (-3. * a + 4. * b - c) / (2. * h);
                     let fd_d = fd(
                         d.metres,
@@ -393,7 +506,9 @@ mod tests {
                         fixed: vec![],
                         radius: 2.,
                     };
-                    let s = graph.evaluate(points[n], n as u32).unwrap();
+                    let s = graph
+                        .evaluate(&Position::Local(points[n]), n as u32)
+                        .unwrap();
                     assert_eq!(s.distance.unwrap().gradient, [-1., 0., 0.]);
                     assert!((s.gradient[0] - 0.625).abs() < 2e-15);
                 }
@@ -442,9 +557,13 @@ mod tests {
                 assert_eq!(last.previous, 2);
                 assert_eq!(last.length, through);
                 let x = graph.points[3];
-                let d = graph.distance(front, x, 3).unwrap().unwrap();
+                let d = graph
+                    .distance(front, &Position::Local(x), 3)
+                    .unwrap()
+                    .unwrap()
+                    .distance;
                 assert_eq!((d.metres, d.gradient), (1f64.next_up(), [-1., 0., 0.]));
-                let s = graph.evaluate(x, 3).unwrap();
+                let s = graph.evaluate(&Position::Local(x), 3).unwrap();
                 let expected = if fixed { -0.05859375 } else { 0.625 };
                 assert!((s.gradient[0] - expected).abs() < 1e-15);
                 eprintln!(

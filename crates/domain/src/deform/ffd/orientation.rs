@@ -23,7 +23,7 @@ pub struct Deformation {
 }
 
 impl Jet {
-    pub(super) fn deformation(mut self) -> Result<Deformation, Error> {
+    pub(in crate::deform) fn deformation(mut self) -> Result<Deformation, Error> {
         let u = canonical(self.u.map(|x| x.ratio(&self.den)));
         if !finite(u) {
             return Err(Error::NonFinite);
@@ -63,6 +63,12 @@ impl Deformation {
 
     pub fn determinant_sign(&self) -> Ordering {
         self.determinant_numerator().sign()
+    }
+
+    pub(in crate::deform) fn determinant(&self) -> (Ordering, f64) {
+        let n = self.determinant_numerator();
+        let scale = self.den.mul(&self.den).mul(&self.den);
+        (n.sign(), n.ratio(&scale))
     }
 
     /// Strict comparison against the protocol threshold 0.05 = 1/20.

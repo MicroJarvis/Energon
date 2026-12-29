@@ -1,8 +1,15 @@
 //! Read-only soft selection on the current edit columns, in local metres.
 //! No cache survives a change of geometry, active rows, seam data or generation.
+mod bounds;
 mod graph;
+mod kernel;
+mod overlap;
+mod position;
+use crate::expansion::wide::Number as N;
 use crate::{Gaussians, Mesh, Object, Scene, StorageError, selection::ObjectHandle};
 use energon_core::ActiveRows;
+pub(crate) use kernel::{Kernel, Scaled};
+pub(crate) use position::{Offset, Position};
 use std::array::from_fn;
 
 pub type Point = [f64; 3];
@@ -81,11 +88,19 @@ pub struct Sample {
 
 impl Sample {
     pub fn region(self) -> Region {
-        match self.weight {
-            0. => Region::Fixed,
-            1. => Region::Control,
-            _ => Region::Transition,
+        if self.is_fixed() {
+            Region::Fixed
+        } else if self.weight == 1. {
+            Region::Control
+        } else {
+            Region::Transition
         }
+    }
+
+    // A positive interior weight can round to zero while its spatial
+    // derivative is still representable. Only the zero jet is fixed.
+    pub(crate) fn is_fixed(self) -> bool {
+        self.weight == 0. && self.gradient == [0.; 3]
     }
 
     fn checked(distance: Option<Distance>, weight: f64, gradient: Point) -> Result<Self> {
@@ -99,7 +114,7 @@ impl Sample {
             1.
         };
         let weight = weight.clamp(0., upper);
-        let gradient = if weight == 0. || weight == 1. {
+        let gradient = if weight == 1. {
             [0.; 3]
         } else {
             finite(gradient)?
@@ -127,44 +142,103 @@ pub(crate) fn order(a: &Point, b: &Point) -> std::cmp::Ordering {
         .unwrap_or(std::cmp::Ordering::Equal)
 }
 
-fn radial(x: Point, centre: Point) -> Result<Distance> {
-    let [a, b, c] = from_fn(|i| x[i] - centre[i]);
-    let metres = a.hypot(b).hypot(c);
+// Leave ordinary lengths alone: a right shift can round a small component
+// to a subnormal before the division. At the low end even 2^-1074 scales
+// to 2^-52. At the high end the scaled norm stays below 2^513.
+const SMALL: f64 = f64::from_bits((1023 - 500) << 52);
+const LARGE: f64 = f64::from_bits((1023 + 500) << 52);
+const UP: f64 = f64::from_bits((1023 + 1022) << 52);
+const DOWN: f64 = f64::from_bits((1023 - 512) << 52);
+
+fn direction_scale(compare_max: impl Fn(f64) -> std::cmp::Ordering) -> f64 {
+    if compare_max(SMALL).is_lt() {
+        UP
+    } else if compare_max(LARGE).is_gt() {
+        DOWN
+    } else {
+        1.
+    }
+}
+
+fn radial(x: Point, centre: Point) -> Result<(Distance, Scaled)> {
+    let delta: Point = from_fn(|i| x[i] - centre[i]);
+    let largest = delta.into_iter().map(f64::abs).fold(0., f64::max);
+    if !largest.is_finite() {
+        return Err(Error::NonFinite);
+    }
+    let scale = direction_scale(|bound| largest.total_cmp(&bound));
+    let [a, b, c] = delta.map(|v| v * scale);
+    let norm = a.hypot(b).hypot(c);
+    if norm == 0. {
+        return Ok((
+            Distance {
+                metres: 0.,
+                gradient: [0.; 3],
+            },
+            Scaled::default(),
+        ));
+    }
+    let length = Scaled::new(norm) / Scaled::new(scale);
+    let metres = length.rounded();
     if !metres.is_finite() {
         return Err(Error::NonFinite);
     }
-    let gradient = if metres == 0. {
-        [0.; 3]
-    } else {
-        [a, b, c].map(|v| v / metres)
-    };
-    Ok(Distance { metres, gradient })
+    let gradient = delta.map(|v| {
+        if scale == DOWN && v.abs() < SMALL {
+            // Restore the normal, finite denominator exactly. Scaling the
+            // quotient instead could round twice at a subnormal midpoint.
+            v / metres
+        } else {
+            (v * scale) / norm
+        }
+    });
+    Ok((Distance { metres, gradient }, length))
 }
 
-// Value alone is sufficient for the RBF system and interpolation residuals.
-pub(crate) fn kernel_value(t: f64) -> f64 {
-    if t >= 1. {
-        return 0.;
-    }
-    // Near the origin, evaluate the small complement directly.
-    if t < 0.25 {
-        1. - t * t * (10. - t * (20. - t * (15. - 4. * t)))
-    } else {
-        (1. - t).powi(4) * (1. + 4. * t)
-    }
-}
-
-// Wendland C² and dK/dt. Explicit end branches also avoid 0 * infinity.
-fn kernel(t: f64) -> (f64, f64) {
-    if t >= 1. {
-        return (0., 0.);
-    }
-    (kernel_value(t), -20. * t * (1. - t).powi(3))
+// When the cutoff is close, subtracting a rounded norm loses significant
+// digits in the gap (cubed for the slope, raised to four for the value).
+// Switch to the squared residual before cancellation costs more than ten bits.
+pub(crate) fn near_cutoff(t: f64) -> bool {
+    (1. - t).abs() <= 1. / 1024.
 }
 
 struct Ball {
     centre: Point,
     radius: f64,
+    // A fixed anchor can clip the radius to a non-representable length.
+    fixed_square: Option<N>,
+}
+
+impl Ball {
+    fn sample(&self, x: &Position) -> Result<Sample> {
+        let distance = x.distance(self.centre, None, self.radius)?;
+        let k = distance.kernel(self.radius, self.fixed_square.as_ref());
+        distance.sample(x, k, self.radius, self.fixed_square.as_ref())
+    }
+
+    fn square(&self) -> N {
+        self.fixed_square.clone().unwrap_or_else(|| {
+            let r = N::new(self.radius);
+            r.mul(&r)
+        })
+    }
+
+    fn clip(&mut self, anchor: Point, row: u32) -> Result<()> {
+        let (distance, _) = radial(self.centre, anchor)?;
+        let d = distance.metres;
+        if d == 0. {
+            return Err(Error::Conflict(row));
+        }
+        if d > self.radius && !near_cutoff(d / self.radius) {
+            return Ok(());
+        }
+        let offset = Offset::new(&anchor.map(N::new), self.centre);
+        if self.square().sub(&offset.square).sign().is_gt() {
+            self.radius = offset.length();
+            self.fixed_square = Some(offset.square);
+        }
+        Ok(())
+    }
 }
 
 enum Metric {
@@ -251,18 +325,15 @@ impl<'a> WeightField<'a> {
                 // field is smooth even at a bisector of two control points.
                 let mut balls = Vec::with_capacity(centres.len());
                 for centre in centres {
-                    let mut support = radius;
-                    for &row in &fixed {
-                        let d = radial(centre, point(&source, row)?)?.metres;
-                        if d == 0. {
-                            return Err(Error::Conflict(row));
-                        }
-                        support = support.min(d);
-                    }
-                    balls.push(Ball {
+                    let mut ball = Ball {
                         centre,
-                        radius: support,
-                    });
+                        radius,
+                        fixed_square: None,
+                    };
+                    for &row in &fixed {
+                        ball.clip(point(&source, row)?, row)?;
+                    }
+                    balls.push(ball);
                 }
                 Metric::Balls(balls)
             }
@@ -293,18 +364,22 @@ impl<'a> WeightField<'a> {
     /// Evaluate another registered asset in this field's local frame. A
     /// geodesic query needs the caller's explicit proxy vertex association.
     pub fn center(&self, gs: &Gaussians, row: u32, proxy: Option<u32>) -> Result<Sample> {
+        self.evaluate_position(&self.center_position(gs, row)?, proxy)
+    }
+
+    pub(crate) fn center_position(&self, gs: &Gaussians, row: u32) -> Result<Position> {
         let origin = gs.origin_shift().ok_or(Error::UnitUnknown)?;
-        let p = gs.center(row)?;
-        self.evaluate(
-            from_fn(|i| (origin[i] - self.origin[i]) + f64::from(p[i])),
-            proxy,
-        )
+        let p = finite(gs.center(row)?.map(f64::from))?;
+        Ok(Position::registered(p, finite(origin)?, self.origin))
     }
 
     /// Spatial evaluation in local metres. A graph chart holds the shortest
     /// prefix fixed and varies its last endpoint, never searching by proximity.
     pub fn evaluate(&self, x: Point, chart: Option<u32>) -> Result<Sample> {
-        let x = finite(x)?;
+        self.evaluate_position(&Position::Local(finite(x)?), chart)
+    }
+
+    pub(crate) fn evaluate_position(&self, x: &Position, chart: Option<u32>) -> Result<Sample> {
         match &self.metric {
             Metric::Graph(graph) => {
                 let v = chart.ok_or(Error::MissingBinding)?;
@@ -312,36 +387,11 @@ impl<'a> WeightField<'a> {
                 graph.evaluate(x, v)
             }
             Metric::Balls(balls) => {
-                let mut distance = None;
-                let mut odds = 0.;
-                let mut gradient = [0.; 3];
-                for ball in balls {
-                    let d = radial(x, ball.centre)?;
-                    if distance.is_none_or(|old: Distance| d.metres < old.metres) {
-                        distance = Some(d);
-                    }
-                    let (k, dk) = kernel(d.metres / ball.radius);
-                    // For a single support the normalized odds reduce to K.
-                    // Avoid overflowing the unnormalized derivative near its centre.
-                    if balls.len() == 1 {
-                        return Sample::checked(
-                            Some(d),
-                            k,
-                            d.gradient.map(|a| a * (dk / ball.radius)),
-                        );
-                    }
-                    // Sum K/(1-K) then normalize. Unlike a product of
-                    // complements this retains contrast in dense handle sets.
-                    if d.metres == 0. {
-                        return Sample::checked(Some(d), 1., [0.; 3]);
-                    }
-                    let complement = (1. - k).max(f64::EPSILON / 2.);
-                    odds += k / complement;
-                    let factor = (dk / ball.radius) / complement.powi(2);
-                    gradient = from_fn(|i| gradient[i] + factor * d.gradient[i]);
+                if let [ball] = balls.as_slice() {
+                    ball.sample(x)
+                } else {
+                    overlap::evaluate(x, balls)
                 }
-                let scale = 1. / (1. + odds);
-                Sample::checked(distance, odds * scale, gradient.map(|a| a * scale.powi(2)))
             }
         }
     }

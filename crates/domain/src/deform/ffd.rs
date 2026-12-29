@@ -1,5 +1,6 @@
 //! Open uniform tensor cubic displacement splines. All coordinates and
 //! displacements are in canonical metres. No object or row handles are cached.
+use super::{Jet, Vector};
 use crate::{
     Mat3,
     expansion::wide::Number as N,
@@ -46,7 +47,7 @@ impl Sample {
         if !w.weight.is_finite() || !finite(w.gradient) {
             return Err(Error::NonFinite);
         }
-        if w.weight == 0. {
+        if w.is_fixed() {
             return Ok(Self::ZERO);
         }
         if !finite(self.u) || !self.ju.is_finite() {
@@ -55,13 +56,7 @@ impl Sample {
         if w.weight == 1. && w.gradient == [0.; 3] {
             return Ok(self);
         }
-        Jet {
-            u: self.u.map(N::new),
-            cols: self.ju.cols.map(|c| c.map(N::new)),
-            den: N::new(1.),
-        }
-        .weighted(w)
-        .sample()
+        Jet::from(self).weighted(w).sample()
     }
 }
 
@@ -159,7 +154,7 @@ impl Lattice {
         if !finite(p) || !finite(origin) || !w.weight.is_finite() || !finite(w.gradient) {
             return Err(Error::NonFinite);
         }
-        if w.weight == 0. {
+        if w.is_fixed() {
             return Ok(Deformation::identity());
         }
         self.evaluate(p, origin)?.weighted(w).deformation()
@@ -169,21 +164,24 @@ impl Lattice {
         if !finite(p) || !finite(origin) {
             return Err(Error::NonFinite);
         }
+        Ok(self.evaluate_exact(from_fn(|i| N::new(origin[i]).add(&N::new(p[i])))))
+    }
+
+    pub(super) fn evaluate_exact(&self, x: Vector) -> Jet {
         let mut axes = from_fn::<_, 3, _>(|_| Basis::constant());
-        for i in 0..3 {
-            let world = N::new(origin[i]).add(&N::new(p[i]));
+        for (i, world) in x.into_iter().enumerate() {
             let lo = N::new(self.min[i]);
             let hi = N::new(self.max[i]);
             let distance = world.clone().sub(&lo);
             if distance.sign().is_lt() || world.sub(&hi).sign().is_gt() {
-                return Ok(Jet::constant([0.; 3]));
+                return Jet::constant([0.; 3]);
             }
             if self.varying[i] {
                 axes[i] = Basis::new(self.resolution[i] - 3, distance, hi.sub(&lo));
             }
         }
         if self.varying == [false; 3] {
-            return Ok(Jet::constant(self.offsets[0]));
+            return Jet::constant(self.offsets[0]);
         }
         let [x, y, z] = &axes;
         let [nx, ny, _] = self.resolution;
@@ -203,15 +201,13 @@ impl Lattice {
         if self.varying[2] {
             cols[2] = y.blend(|j| x.blend(|i| z.derivative(|k| at(i, j, k))));
         }
-        Ok(Jet {
+        Jet {
             u,
             cols,
             den: x.den.mul(&y.den).mul(&z.den),
-        })
+        }
     }
 }
-
-type Vector = [N; 3];
 
 fn zero() -> Vector {
     [0.; 3].map(N::new)
@@ -302,44 +298,10 @@ fn contract(weights: &[N], at: impl Fn(usize) -> Vector) -> Vector {
     sum
 }
 
-// Value and first spatial derivatives with one common denominator.
-struct Jet {
-    u: Vector,
-    cols: [Vector; 3],
-    den: N,
-}
-
 impl Jet {
-    fn constant(u: Point) -> Self {
-        Self {
-            u: u.map(N::new),
-            cols: from_fn(|_| zero()),
-            den: N::new(1.),
-        }
-    }
-
-    fn sample(&self) -> Result<Sample, Error> {
+    pub(super) fn sample(&self) -> Result<Sample, Error> {
         let round = |v: &Vector| from_fn(|i| v[i].ratio(&self.den));
         Sample::checked(round(&self.u), from_fn(|j| round(&self.cols[j])))
-    }
-
-    fn weighted(self, w: weight_field::Sample) -> Self {
-        if w.weight == 1. && w.gradient == [0.; 3] {
-            return self;
-        }
-        let weight = N::new(w.weight);
-        let cols = from_fn(|j| {
-            from_fn(|i| {
-                self.cols[j][i]
-                    .mul(&weight)
-                    .add(&self.u[i].mul(&N::new(w.gradient[j])))
-            })
-        });
-        Self {
-            u: self.u.map(|v| v.mul(&weight)),
-            cols,
-            den: self.den,
-        }
     }
 }
 
