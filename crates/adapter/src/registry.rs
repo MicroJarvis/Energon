@@ -8,7 +8,7 @@ pub const TOOLS: [&str; 4] = ["inspect", "eval", "tx", "output"];
 pub const MESH_HEALTH: &str = "mesh.health";
 pub const MESH_WALL: &str = "mesh.wall";
 pub const MESH_DISTANCE: &str = "mesh.distance";
-pub const CAPABILITIES: [&str; 18] = [
+pub const CAPABILITIES: [&str; 19] = [
     "eval.output",
     "gs.floaters",
     "gs.crop_world_box",
@@ -27,6 +27,7 @@ pub const CAPABILITIES: [&str; 18] = [
     "weight.field",
     "mesh.arap",
     "deform.rbf",
+    "deform.ffd",
 ];
 
 /// Read-only inspection topics do not add operations to the edit grammar.
@@ -97,6 +98,9 @@ pub enum Parameter {
     Displacements,
     PositionsOnly,
     RbfControls,
+    DeformParams,
+    CageSpace,
+    FfdCage,
     WeightMode,
     Rows,
     Domain,
@@ -183,6 +187,8 @@ commands! {
     Delete, "delete", Selection, Mixed, "select", true, [];
     MoveX, "move_x", Object, Mesh, "deform", true, [Distance];
     MoveSelectionX, "move_x", Selection, Mesh, "deform", true, [SelectionLiteral, Distance];
+    Deform, "deform", Object, Mixed, "deform", true, [EditScope, DeformParams];
+    DeformFfd, "deform.ffd", Object, Mixed, "deform.ffd", true, [EditScope, CageSpace, FfdCage, WeightMode, Distance, Rows, Rows];
     ClipBox, "mesh.clip_box", Object, Mesh, "mesh.clip_box", true, [Point, Point];
     FillHoles, "mesh.fill_holes", Selection, Mesh, "mesh.fill_holes", true, [];
     FillById, "mesh.fill_holes", Object, Mesh, "mesh.fill_holes", true, [NonemptyName];

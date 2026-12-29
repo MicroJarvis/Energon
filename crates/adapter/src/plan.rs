@@ -107,6 +107,7 @@ pub enum Argument {
     Selection(String),
     Rows(Vec<u32>),
     RbfControls(Vec<(u32, [f64; 3])>),
+    Ffd(Box<energon_domain::deform::ffd::Lattice>),
     WeightMode(energon_domain::weight_field::Mode),
     Scope(Scope),
     Metres(f64),
@@ -298,6 +299,13 @@ fn predicate(domain: Domain, s: &str) -> Check<Argument> {
     })
 }
 
+fn point(v: &Value) -> Check<[f64; 3]> {
+    let [x, y, z] = v.array()? else {
+        return Err(BadArgs);
+    };
+    Ok([metres(x)?, metres(y)?, metres(z)?])
+}
+
 fn parameter(p: Parameter, v: &Value, prior: &[Argument]) -> Check<Argument> {
     use Argument as A;
     use Parameter::*;
@@ -321,6 +329,26 @@ fn parameter(p: Parameter, v: &Value, prior: &[Argument]) -> Check<Argument> {
                 })
                 .collect::<Check<_>>()?,
         ),
+        DeformParams => return Err(BadArgs), // Expanded by decode before scalar validation.
+        CageSpace if matches!(v.text()?, "local" | "world") => A::Text(v.text()?.into()),
+        CageSpace => return Err(BadArgs),
+        FfdCage => {
+            let [shape, min, max, offsets] = v.array()? else {
+                return Err(BadArgs);
+            };
+            let [x, y, z] = shape.array()? else {
+                return Err(BadArgs);
+            };
+            let count = |n: &Value| n.number()?.parse::<usize>().map_err(|_| BadArgs);
+            let lattice = energon_domain::deform::ffd::Lattice::new(
+                [count(x)?, count(y)?, count(z)?],
+                point(min)?,
+                point(max)?,
+                offsets.array()?.iter().map(point).collect::<Check<_>>()?,
+            )
+            .map_err(|_| BadArgs)?;
+            A::Ffd(Box::new(lattice))
+        }
         WeightMode => A::WeightMode(match v.text()? {
             "euclidean" => energon_domain::weight_field::Mode::Euclidean,
             "geodesic" => energon_domain::weight_field::Mode::Geodesic,
@@ -397,12 +425,7 @@ fn parameter(p: Parameter, v: &Value, prior: &[Argument]) -> Check<Argument> {
             }
         }
         Distance => A::Metres(metres(v)?),
-        Point => {
-            let [x, y, z] = v.array()? else {
-                return Err(BadArgs);
-            };
-            A::Point([metres(x)?, metres(y)?, metres(z)?])
-        }
+        Point => A::Point(point(v)?),
         PositiveU32 => {
             let n = v.positive()?;
             if n > u64::from(u32::MAX) {
@@ -466,6 +489,24 @@ fn decode(name: &str, values: &[Value]) -> Check<Step> {
     let command = registry::lookup(name, values.len()).ok_or(BadArgs)?;
     if !command.reversible {
         return Err(NonAtomic);
+    }
+    // Lower the protocol's named form to exactly the positional IR, including
+    // key fingerprints. A new solver must declare its own closed parameter set.
+    if command.op == registry::Op::Deform {
+        let [scope, params] = values else {
+            return Err(BadArgs);
+        };
+        let params = params.object()?;
+        let keys = ["space", "cage", "mode", "radius", "controls", "fixed"];
+        if params.len() != keys.len() + 1 || field(params, "kind")?.text()? != "ffd" {
+            return Err(BadArgs);
+        }
+        let command = registry::lookup("deform.ffd", keys.len() + 1).ok_or(BadArgs)?;
+        let mut args = vec![parameter(Parameter::EditScope, scope, &[])?];
+        for (key, &p) in keys.into_iter().zip(&command.parameters[1..]) {
+            args.push(parameter(p, field(params, key)?, &args)?);
+        }
+        return Ok(Step { command, args });
     }
     let mut args = Vec::with_capacity(values.len());
     for (&p, v) in command.parameters.iter().zip(values) {
@@ -622,6 +663,8 @@ impl<'a> Builder<'a> {
             args.push(match param {
                 Parameter::Body => self.body(r.take_array()?),
                 Parameter::Displacements
+                | Parameter::DeformParams
+                | Parameter::FfdCage
                 | Parameter::Point
                 | Parameter::Predicate
                 | Parameter::Rows

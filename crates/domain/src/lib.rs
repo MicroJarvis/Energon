@@ -3,6 +3,9 @@
 //! Column::chunks together with the domain's active mask.
 
 pub mod arap;
+pub mod deform {
+    pub mod ffd;
+}
 mod expansion;
 pub mod gaussian;
 pub mod gaussian_diagnostics;

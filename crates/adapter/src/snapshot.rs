@@ -86,6 +86,7 @@ pub(crate) fn consumes_selection(step: &Step) -> bool {
             Op::Arap
                 | Op::MoveX
                 | Op::DeformRbf
+                | Op::DeformFfd
                 | Op::MoveSelectionX
                 | Op::Delete
                 | Op::Rename

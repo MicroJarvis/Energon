@@ -2,6 +2,7 @@
 //! The transport is deliberately small and dependency-free. Both the CLI JSONL
 //! loop and the MCP JSON-RPC loop call the same Dispatcher.
 mod arap;
+mod deform_ffd;
 mod deform_rbf;
 mod journal;
 mod mesh_clip;
@@ -590,6 +591,8 @@ impl Dispatcher {
             "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1, gs-spz-v1 or obj-bundle-v1"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
             "mesh.arap" => arap::HELP.into(),
+            "deform" => format!(r#"{{"ok":true,"topic":"deform","commands":{},"signature":"deform(scope,params)","params":["kind=ffd","space","cage","mode","radius","controls","fixed"],"details":"deform.ffd"}}"#,command_names("deform")),
+            "deform.ffd" => deform_ffd::HELP.into(),
             "weight.field" => weight_field::HELP.into(),
             "deform.rbf" => deform_rbf::HELP.into(),
             "errors" => r#"{"ok":true,"topic":"errors","codes":["underconstrained","ill_conditioned","fold","foldover","self_intersection","not_converged","precision_loss","constraint_conflict","invalid_radius","invalid_surface","non_finite","missing_binding","target_conflict","bad_args","unsupported","non_atomic","stale_rev","stale_selection","ambiguous_mapping","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","cold_quota","cancelled","roundtrip_mismatch","history_conflict"]}"#.into(),
@@ -999,6 +1002,7 @@ impl Dispatcher {
                     Op::Arap
                         | Op::MoveX
                         | Op::DeformRbf
+                        | Op::DeformFfd
                         | Op::MoveSelectionX
                         | Op::ClipBox
                         | Op::Repair
@@ -1017,7 +1021,7 @@ impl Dispatcher {
             }
             if matches!(step.command.op, Op::Select | Op::Floaters) {
                 let result = if step.command.op == Op::Floaters {
-                    floaters(&root, handle, step)
+                    floaters(&root, handle, step, local.splats.as_ref())
                 } else {
                     make_selection(
                         &root,
@@ -1262,6 +1266,7 @@ impl Dispatcher {
             };
             let mut rbf_error = None;
             let mut mesh_changes = None;
+            let mut ffd_error = None;
             let mut arap_error = None;
             let result = if step.command.op == Op::Arap {
                 batch.step(|editor| {
@@ -1274,6 +1279,31 @@ impl Dispatcher {
                             measurements.push(report);
                         }
                         Err(error) => arap_error = Some(error),
+                    }
+                    Ok(())
+                })
+            } else if step.command.op == Op::DeformFfd {
+                batch.step(|editor| {
+                    match deform_ffd::apply(
+                        editor,
+                        &root,
+                        handle,
+                        &step.args,
+                        selection.as_ref(),
+                        local,
+                    ) {
+                        Ok(report) => {
+                            mesh_changes = Some(report.changed);
+                            if report.max_stretch > 5. {
+                                measurements.push(format!(
+                                    r#"{{"step":{step_number},"warning":"max_stretch_ratio","max_stretch_ratio":{:?}}}"#, report.max_stretch));
+                            }
+                        }
+                        Err(deform_ffd::Failure::Fault(fault)) => return Err(fault),
+                        Err(deform_ffd::Failure::Field(error)) => {
+                            ffd_error = Some(error);
+                            return Err(energon_domain::Fault::AssertFailed);
+                        }
                     }
                     Ok(())
                 })
@@ -1501,6 +1531,7 @@ impl Dispatcher {
                                     | Op::CropWorldBox
                                     | Op::SoftClip
                                     | Op::Tint
+                                    | Op::Floaters
                             )
                         })
                     {
@@ -1562,6 +1593,10 @@ impl Dispatcher {
                     if let Some(error) = rbf_error {
                         let scene = Status::Rejected(failure).scene().unwrap_or("aborted");
                         return error.receipt(scene, step);
+                    }
+                    if let Some(error) = ffd_error {
+                        let scene = Status::Rejected(failure).scene().unwrap_or("aborted");
+                        return weight_field::failure(scene, error, step);
                     }
                     if conflict && failure.fault == energon_domain::Fault::AssertFailed {
                         if let Some(diag) = simplifications.diagnostic(false) {
@@ -2520,6 +2555,7 @@ fn floaters(
     root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
     step: &plan::Step,
+    draft: Option<&energon_domain::Gaussians>,
 ) -> Result<(FrozenSelection, usize), &'static str> {
     use energon_domain::{FloaterCleanupConfig, FloaterError, preview_floating_cleanup_at};
     let [A::Count(start), A::Count(end), limit @ A::Ratio { .. }] = step.args.as_slice() else {
@@ -2528,6 +2564,7 @@ fn floaters(
     let Ok(Object::Gaussians(gs)) = root.state().objects().get(handle) else {
         return Err("bad_args");
     };
+    let gs = draft.unwrap_or(gs);
     if *end > gs.columns().opacity_logits.len() as u64 {
         return Err("bad_args");
     }
@@ -2800,6 +2837,8 @@ fn execute_real_step(
             Ok(())
         }
         Op::Arap
+        | Op::Deform
+        | Op::DeformFfd
         | Op::ClipBox
         | Op::Remesh
         | Op::Repair
@@ -3747,6 +3786,8 @@ mod output_state_tests {
             "weight.field",
             "mesh.arap",
             "deform.rbf",
+            "deform",
+            "deform.ffd",
         ] {
             let result = hub.dispatch("s", "inspect", &format!(r#"{{"topic":"{topic}"}}"#));
             assert_eq!(
