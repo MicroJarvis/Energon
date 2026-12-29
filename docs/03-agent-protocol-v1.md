@@ -247,6 +247,23 @@ g1@7 | use("s1") | assert("fraction","<=",0.05) | delete()
 
 控制集空报 `empty_selection`，控制与固定重叠、欧氏锚点同坐标、控制落在锁定缝点报 `constraint_conflict` 并给出 `row`。非正或不可用半径报 `invalid_radius`，非法数字、行号或模式报 `bad_args`，非有限坐标报 `non_finite`，退化图面报 `invalid_surface`。其他错误包括 `resource_limit`、`unit_unknown`、`missing_binding`、`stale_rev`、`cold_io` 与 `cold_corrupt`。任一步失败丢弃整批草稿，不发布中间测量。
 
+### 紧支集局部位移（M2-N3）
+
+通过 `inspect({"topic":"deform.rbf"})` 发现位置编辑。JSON 与管道示例等价，在同一会话用同一 key 重放只执行一次。
+
+```jsonl
+{"key":"pull","p":"m1@1|deform.rbf(\"positions\",\"euclidean\",\"40mm\",[[0,\"10mm\",0,0]],[3],[0,1,3])"}
+{"key":"pull","p":[{"op":"on","args":["m1",1]},{"op":"deform.rbf","args":["positions","euclidean","40mm",[[0,"10mm",0,0]],[3],[0,1,3]]}]}
+```
+
+`deform.rbf("positions",mode,radius,controls,fixed,probes)` 作用于当前工作对象的全部活跃行，拒绝叠加显式选区。每项控制为 `[row,dx,dy,dz]`，1–512 项，位移与半径用有限米数或带单位长度。半径及其倒数须为有限正数。行号为这一步草稿上的零基物理顶点或世界坐标高斯行，前序拓扑修改、位移与删除立即生效。`mode`、固定行约束及最多 256 个探针沿用 `weight.field`。独立高斯只支持 `euclidean`。必须明确选择 `positions`，只写顶点位置或高斯中心，保留法线、UV、尺度、姿态与 SH 等原列。此操作不保证变形后外观，也不执行代理绑定、椭球或方向颜色更新。
+
+控制点中心取草稿局部米制坐标，规范化坐标和位移的 ±0 后按中心坐标字典序求解。精确同点同位移合并，同点不同位移报 `constraint_conflict` 并给出该坐标的最小控制行号。半径 R 的 Wendland C² 核为 `K(r)=(1-r)^4(1+4r)`，`r=‖x-c‖/R`，r ≥ 1 时值和梯度均为正零。支撑内梯度为 `-20(1-r)^3 ((x-c)/R)/R`。以 R 为格距预排邻域，按规范序累加，格坐标不安全时遍历全部控制。没有全局多项式尾项。对三个分量共用 Cholesky 分解，单位对角 Gram 矩阵的开方前主元 ≤ 10⁻¹⁰ 或最大插值残差大于最大目标位移范数的 10⁻⁹ 倍均报 `ill_conditioned`。拒绝非有限求解、导数和写回结果。
+
+成功时 `measurements[]` 按步骤给出 `step` 和 `deform_rbf`。后者含批入口 `src`、`scene_rev`，请求 `policy`、`mode`、`radius_m`，去重后的 `controls` 数、f64 求解的 `max_residual_m`、活跃数 `active`、实际改变 f32 位置的行数 `changed` 及按请求顺序的 `samples`。探针含 `row`、步前局部 `position_m`、`w`、权重梯度 `gradient`、原始 `u_m` 和 `j_u`、组合 `v_m` 和 `j_v`。矩阵按行返回，第 a 行第 b 列为位移分量 a 对坐标 b 的偏导。Rust 接口 `rbf::CompactRbf::fit`、`evaluate`、`evaluate_weighted` 分别完成拟合、原始求值与同坐标系下的组合。已有权重样本可用 `Evaluation::weighted`。组合公式为 `v=wu` 和 `J_v=wJ_u+u(∇w)ᵀ`，固定区两者严格为零。
+
+对每个活跃位置检查 `det(I+J_v)>0`，对移动所及三角形用写回前后坐标精确检查两法向点积为正，折叠、塌缩或转至垂直及以上报 `foldover` 并返回 `row` 或 `face`。这些检查不证明连续域无折叠或全局无自交。参数、权重及存储错误沿用前节与历史错误码。任何失败均丢弃全批写入和测量。净零写入不产生新历史，跨对象提交、撤销与重做沿用严格事务规则。
+
 ### 网格修复与定向（M1-R1 / R2）
 
 CLI 与 MCP 共用 `eval` 计划。整网格清理 `mesh.repair()` 去退化面和重复面、焊接、分拆非流形扇区，拒绝显式选区。输入绕序冲突时可先执行独立步骤 `mesh.orient()`。它只改变有把握的面绕序，保留设计开口。以下两条 eval 写法等价，实际调用任选其一，键和对象版本由调用方提供。

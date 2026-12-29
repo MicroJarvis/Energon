@@ -1,6 +1,7 @@
 //! Shared process adapters for the four-entry protocol.
 //! The transport is deliberately small and dependency-free. Both the CLI JSONL
 //! loop and the MCP JSON-RPC loop call the same Dispatcher.
+mod deform_rbf;
 mod mesh_clip;
 mod mesh_health;
 mod mesh_repair;
@@ -550,7 +551,8 @@ impl Dispatcher {
             "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1, gs-spz-v1 or obj-bundle-v1"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
             "weight.field" => weight_field::HELP.into(),
-            "errors" => r#"{"ok":true,"topic":"errors","codes":["constraint_conflict","invalid_radius","invalid_surface","non_finite","missing_binding","target_conflict","bad_args","unsupported","non_atomic","stale_rev","stale_selection","ambiguous_mapping","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","cold_quota","cancelled","roundtrip_mismatch","history_conflict"]}"#.into(),
+            "deform.rbf" => deform_rbf::HELP.into(),
+            "errors" => r#"{"ok":true,"topic":"errors","codes":["constraint_conflict","ill_conditioned","foldover","invalid_radius","invalid_surface","non_finite","missing_binding","target_conflict","bad_args","unsupported","non_atomic","stale_rev","stale_selection","ambiguous_mapping","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","cold_quota","cancelled","roundtrip_mismatch","history_conflict"]}"#.into(),
             _ => format!("{{\"ok\":true,\"topic\":{:?},\"commands\":{}}}", topic, command_names(topic)),
         }
     }
@@ -892,6 +894,7 @@ impl Dispatcher {
                 && matches!(
                     step.command.op,
                     Op::MoveX
+                        | Op::DeformRbf
                         | Op::MoveSelectionX
                         | Op::ClipBox
                         | Op::Repair
@@ -1081,7 +1084,7 @@ impl Dispatcher {
             if let Some(active) = &selection
                 && (matches!(
                     step.command.op,
-                    Op::ClipBox | Op::CropWorldBox | Op::SoftClip | Op::Repair
+                    Op::ClipBox | Op::CropWorldBox | Op::SoftClip | Op::Repair | Op::DeformRbf
                 ) || (step.command.op == Op::MoveSelectionX
                     && active.binding().domain != SelectionDomain::Vertex)
                     || (step.command.op == Op::FillById && !step.lists_boundaries())
@@ -1100,7 +1103,7 @@ impl Dispatcher {
                 );
             }
             let soft_clip_plan = if step.command.op == Op::SoftClip {
-                match soft_clip_plan(&root, handle, step) {
+                match soft_clip_plan(&root, handle, local.splats.as_ref(), step) {
                     Ok(plan) => Some(plan),
                     Err(code) => {
                         return error_receipt_scene(
@@ -1114,7 +1117,7 @@ impl Dispatcher {
                 None
             };
             let crop_rows = if step.command.op == Op::CropWorldBox {
-                match crop_rows(&root, handle, step) {
+                match crop_rows(&root, handle, local.splats.as_ref(), step) {
                     Ok(rows) => Some(rows),
                     Err(code) => {
                         return error_receipt_scene(
@@ -1128,7 +1131,14 @@ impl Dispatcher {
                 None
             };
             let tint_preview = if step.command.op == Op::Tint {
-                match make_tint_preview(store, &root, handle, step, selection.as_ref()) {
+                match make_tint_preview(
+                    store,
+                    &root,
+                    handle,
+                    local.splats.as_ref(),
+                    step,
+                    selection.as_ref(),
+                ) {
                     Ok(preview) => Some(preview),
                     Err(code) => {
                         return error_receipt_scene(
@@ -1141,6 +1151,7 @@ impl Dispatcher {
             } else {
                 None
             };
+            let mut rbf_error = None;
             let mut mesh_changes = None;
             let result = if step.command.op == Op::ClipBox
                 && let [A::Point(lo), A::Point(hi)] = step.args.as_slice()
@@ -1171,7 +1182,27 @@ impl Dispatcher {
                 })
             } else {
                 batch.step(|editor| {
-                    if let Some(plan) = &soft_clip_plan {
+                    if step.command.op == Op::DeformRbf {
+                        match deform_rbf::apply(
+                            editor,
+                            &root,
+                            handle,
+                            step_number,
+                            &step.args,
+                            local,
+                        ) {
+                            Ok((changed, report)) => {
+                                mesh_changes = Some(changed);
+                                measurements.push(report);
+                                preview = None;
+                            }
+                            Err(deform_rbf::Error::Fault(error)) => return Err(error),
+                            Err(error) => {
+                                rbf_error = Some(error);
+                                return Err(energon_domain::Fault::AssertFailed);
+                            }
+                        }
+                    } else if let Some(plan) = &soft_clip_plan {
                         for row in plan.rows() {
                             if row.removed {
                                 editor.delete_splat(row.id)?;
@@ -1319,10 +1350,17 @@ impl Dispatcher {
                     if matches!(
                         step.command.op,
                         Op::Delete | Op::CropWorldBox | Op::SoftClip | Op::Tint | Op::Opacity
-                    ) && plan.steps()[index + 1..]
-                        .iter()
-                        .any(|s| matches!(s.command.op, Op::Select | Op::Rebind | Op::Use))
-                    {
+                    ) && plan.steps()[index + 1..].iter().any(|s| {
+                        matches!(
+                            s.command.op,
+                            Op::Select
+                                | Op::Rebind
+                                | Op::Use
+                                | Op::CropWorldBox
+                                | Op::SoftClip
+                                | Op::Tint
+                        )
+                    }) {
                         local.splats = Some(editor.gaussians()?);
                     }
                     Ok(())
@@ -1372,6 +1410,10 @@ impl Dispatcher {
                 }
                 Err(failure) => {
                     let step = failure.step;
+                    if let Some(error) = rbf_error {
+                        let scene = Status::Rejected(failure).scene().unwrap_or("aborted");
+                        return error.receipt(scene, step);
+                    }
                     if conflict && failure.fault == energon_domain::Fault::AssertFailed {
                         if let Some(diag) = simplifications.diagnostic(false) {
                             self.simplify_maps.insert(key.into(), diag);
@@ -2537,6 +2579,7 @@ fn execute_real_step(
         | Op::Rebind
         | Op::Measure
         | Op::WeightField
+        | Op::DeformRbf
         | Op::Assert
         | Op::When => Ok(()),
         Op::Rename => {
@@ -2642,6 +2685,7 @@ fn execute_real_step(
 fn soft_clip_plan(
     root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
+    draft: Option<&energon_domain::Gaussians>,
     step: &plan::Step,
 ) -> Result<energon_domain::SoftClipPlan, &'static str> {
     let [
@@ -2657,6 +2701,7 @@ fn soft_clip_plan(
     else {
         return Err("bad_args");
     };
+    let source = draft.unwrap_or(source);
     energon_domain::SoftClipPlan::preview(
         source,
         energon_domain::SoftClipParams {
@@ -2672,6 +2717,7 @@ fn soft_clip_plan(
 fn crop_rows(
     root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
+    draft: Option<&energon_domain::Gaussians>,
     step: &plan::Step,
 ) -> Result<Vec<u32>, &'static str> {
     let [A::Point(min), A::Point(max)] = step.args.as_slice() else {
@@ -2681,6 +2727,7 @@ fn crop_rows(
     else {
         return Err("bad_args");
     };
+    let source = draft.unwrap_or(source);
     let mut cropped = source.clone();
     cropped
         .crop_world_box(*min, *max)
@@ -2698,6 +2745,7 @@ fn make_tint_preview(
     store: &SceneStore,
     root: &SceneRoot,
     handle: energon_domain::selection::ObjectHandle,
+    draft: Option<&energon_domain::Gaussians>,
     step: &plan::Step,
     selected: Option<&FrozenSelection>,
 ) -> Result<LocalTintPreview, &'static str> {
@@ -2714,6 +2762,7 @@ fn make_tint_preview(
     else {
         return Err("bad_args");
     };
+    let source = draft.unwrap_or(source);
     // Front half-space, bounded by a half-open world-height interval.
     // An explicit selection can only narrow the band.
     let candidates: Box<dyn Iterator<Item = u32> + '_> = match selected {
@@ -3240,7 +3289,11 @@ fn recovery(code: &str) -> &'static str {
         "target_conflict" => {
             "inspect mesh.simplify with the eval key and choose a reachable target"
         }
-        "constraint_conflict" => "separate control and fixed rows and move controls off seam locks",
+        "constraint_conflict" => {
+            "resolve duplicate targets, separate control and fixed rows and move controls off seam locks"
+        }
+        "ill_conditioned" => "separate controls or reduce the radius and retry with a new key",
+        "foldover" => "reduce displacement and check the sampled geometry before retrying",
         "missing_binding" => "use a mesh for geodesic distance or choose euclidean",
         "assert_failed" => "inspect witness and revise the assertion",
         "key_conflict" => "inspect the original receipt and choose a new key",
@@ -3505,7 +3558,7 @@ mod output_state_tests {
         let core = parse_value(&hub.dispatch("s", "inspect", "{}")).unwrap();
         let core = core.object().unwrap();
         assert_eq!(core["tools"].array().unwrap(), tools);
-        assert_eq!(core["registry"].text(), Ok("1.3"));
+        assert_eq!(core["registry"].text(), Ok("1.4"));
         assert_eq!(
             core["protocol"],
             parse_value(r#"{"major":1,"minor":1}"#).unwrap()
@@ -3522,7 +3575,7 @@ mod output_state_tests {
         let q = child["properties"].object().unwrap()["q"].object().unwrap();
         assert_eq!(q["required"], parse_value(r#"["path","verify"]"#).unwrap());
         assert_eq!(q["additionalProperties"], parse_value("false").unwrap());
-        for topic in ["gs", "export", "errors", "weight.field"] {
+        for topic in ["gs", "export", "errors", "weight.field", "deform.rbf"] {
             let result = hub.dispatch("s", "inspect", &format!(r#"{{"topic":"{topic}"}}"#));
             assert_eq!(
                 parse_value(&result).unwrap().object().unwrap()["topic"]

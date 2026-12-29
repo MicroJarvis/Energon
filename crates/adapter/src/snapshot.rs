@@ -84,6 +84,7 @@ pub(crate) fn consumes_selection(step: &Step) -> bool {
         && matches!(
             step.command.op,
             Op::MoveX
+                | Op::DeformRbf
                 | Op::MoveSelectionX
                 | Op::Delete
                 | Op::Rename
@@ -250,7 +251,7 @@ impl State {
                 // A whole-surface operation never silently widens a selection.
                 if matches!(
                     command.op,
-                    Op::ClipBox | Op::SoftClip | Op::Repair | Op::FillById
+                    Op::ClipBox | Op::SoftClip | Op::DeformRbf | Op::Repair | Op::FillById
                 ) && self.selection.is_some()
                 {
                     return Err(if self.selection == Some(true) {

@@ -119,7 +119,7 @@ fn finite(p: Point) -> Result<Point> {
     Ok(p.map(|v| if v == 0. { 0. } else { v }))
 }
 
-fn order(a: &Point, b: &Point) -> std::cmp::Ordering {
+pub(crate) fn order(a: &Point, b: &Point) -> std::cmp::Ordering {
     a.iter()
         .zip(b)
         .map(|(a, b)| a.total_cmp(b))
@@ -142,7 +142,7 @@ fn radial(x: Point, centre: Point) -> Result<Distance> {
 }
 
 // Wendland C² and dK/dt. Explicit end branches also avoid 0 * infinity.
-fn kernel(t: f64) -> (f64, f64) {
+pub(crate) fn kernel(t: f64) -> (f64, f64) {
     if t >= 1. {
         return (0., 0.);
     }
@@ -275,8 +275,13 @@ impl<'a> WeightField<'a> {
         }
     }
 
+    /// Active vertex or centre in the same local frame as evaluate().
+    pub fn position(&self, row: u32) -> Result<Point> {
+        point(&self.source, row)
+    }
+
     pub fn sample(&self, row: u32) -> Result<Sample> {
-        self.evaluate(point(&self.source, row)?, Some(row))
+        self.evaluate(self.position(row)?, Some(row))
     }
 
     /// Evaluate another registered asset in this field's local frame. A

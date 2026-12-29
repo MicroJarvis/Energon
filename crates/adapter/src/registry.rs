@@ -1,6 +1,6 @@
 //! M0 planning capabilities. A signature is positional and exact.
 //! The registry describes accepted plans, not installed execution backends.
-pub const VERSION: &str = "1.3";
+pub const VERSION: &str = "1.4";
 pub const MAX_STEPS: usize = 64;
 /// Decimal places after removing trailing zeroes, for ratios in [0, 1].
 pub const RATIO_PLACES: u32 = 18;
@@ -8,7 +8,7 @@ pub const TOOLS: [&str; 4] = ["inspect", "eval", "tx", "output"];
 pub const MESH_HEALTH: &str = "mesh.health";
 pub const MESH_WALL: &str = "mesh.wall";
 pub const MESH_DISTANCE: &str = "mesh.distance";
-pub const CAPABILITIES: [&str; 16] = [
+pub const CAPABILITIES: [&str; 17] = [
     "eval.output",
     "gs.floaters",
     "gs.crop_world_box",
@@ -25,6 +25,7 @@ pub const CAPABILITIES: [&str; 16] = [
     "mesh.simplify",
     "mesh.fill_holes",
     "weight.field",
+    "deform.rbf",
 ];
 
 /// Read-only inspection topics do not add operations to the edit grammar.
@@ -92,6 +93,8 @@ pub enum Parameter {
     WorldFrame,
     LoadProfile,
     RowBoundary,
+    PositionsOnly,
+    RbfControls,
     WeightMode,
     Rows,
     Domain,
@@ -190,6 +193,7 @@ commands! {
     Opacity, "gs.opacity", Object, Gaussian, "gs", true, [EditScope, NormalizedOpacity];
     Tint, "tint", Object, Gaussian, "gs", true, [Distance, Distance, NonnegativeGain, NonnegativeGain];
     WeightField, "weight.field", Object, Mixed, "weight.field", true, [WeightMode, Distance, Rows, Rows, Rows];
+    DeformRbf, "deform.rbf", Object, Mixed, "deform.rbf", true, [PositionsOnly, WeightMode, Distance, RbfControls, Rows, Rows];
     Measure, "measure", Object, Mesh, "metrics", true, [Metric];
     Assert, "assert", Object, Mixed, "metrics", true, [Metric, Comparator, MetricLimit];
     When, "when", Object, Mixed, "metrics", true, [Metric, Comparator, MetricLimit, Body];
