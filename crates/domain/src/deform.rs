@@ -1,8 +1,9 @@
 //! First-order spatial deformation in the weight field's local metre frame.
 //! Supply a lattice, RBF centres or affine map in that same frame. A chart
 //! selects the N1 geodesic branch, including at off-surface Gaussian centres.
-//! This layer is read-only. Orientation describes just the evaluated point.
+//! Orientation describes just the evaluated point. SH edits return a new asset.
 pub mod ffd;
+pub mod sh_rotation;
 
 use crate::{
     Gaussians, Mat3,

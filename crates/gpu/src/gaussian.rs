@@ -2,6 +2,8 @@
 //! See GAUSSIAN.md for the pixel, budget and replay contracts.
 mod compute;
 mod hybrid;
+#[cfg(all(test, target_vendor = "apple"))]
+mod sh_rotation;
 pub use hybrid::{HybridFrame, HybridRequest};
 #[cfg(test)]
 mod tests;
