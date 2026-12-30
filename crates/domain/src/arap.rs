@@ -118,6 +118,30 @@ impl Solver {
         deltas: &[Point],
         limit: u32,
     ) -> Result<Solution> {
+        self.run(object, mesh, spec, deltas, limit, false)
+    }
+
+    // P5 owns the final full-surface checks, including the distinction
+    // between retained and newly intersecting face pairs. Keep standalone
+    // N4 on its original, stricter moving-face policy.
+    pub(crate) fn proxy_draft(
+        mesh: &Mesh,
+        spec: Constraints<'_>,
+        deltas: &[Point],
+        limit: u32,
+    ) -> Result<Solution> {
+        Self::default().run(None, mesh, spec, deltas, limit, true)
+    }
+
+    fn run(
+        &mut self,
+        object: Option<ObjectHandle>,
+        mesh: &Mesh,
+        spec: Constraints<'_>,
+        deltas: &[Point],
+        limit: u32,
+        proxy: bool,
+    ) -> Result<Solution> {
         if limit > 512 {
             return Err(Error::Limit);
         }
@@ -140,6 +164,9 @@ impl Solver {
             None => Arc::new(reference.build()?),
         };
         let mut result = system.iterate(spec.controls, deltas, limit)?;
+        if !proxy {
+            system.reference.validate(&result.edits)?;
+        }
         if hit.is_some() {
             result.cache_hit = true;
             self.stats.hits += 1;
@@ -280,7 +307,7 @@ impl System {
             residual_m = residual_m.max(last);
             patch.append_edits(&self.reference, u, &mut edits)?;
         }
-        self.reference.validate(&edits)?;
+
         Ok(Solution {
             edits,
             iterations,

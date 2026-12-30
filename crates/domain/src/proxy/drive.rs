@@ -7,6 +7,7 @@ use crate::{
     weight_field::{Constraints, WeightField},
 };
 
+#[derive(Clone, Copy)]
 pub enum Driver<'a> {
     /// x' = R x + t in the proxy's local metre frame. Only this path
     /// carries an independent proper rotation witness for turns >= 90°.
@@ -26,14 +27,36 @@ pub enum Driver<'a> {
     Positions(&'a [(u32, [f32; 3])]),
 }
 
+fn moves(rotation: Mat3, translation: Point, p: Exact) -> bool {
+    (0..3).any(|i| {
+        let delta = (0..3).fold(N::new(translation[i]).sub(&p[i]), |s, j| {
+            s.add(&N::new(rotation.at(i, j)).mul(&p[j]))
+        });
+        !delta.sign().is_eq()
+    })
+}
+
+struct Driven<'a> {
+    target: Mesh,
+    witness: Option<Mat3>,
+    weights: Option<WeightField<'a>>,
+}
+
 impl Driver<'_> {
-    fn apply(self, mesh: &Mesh) -> Result<(Mesh, Option<Mat3>)> {
+    fn apply<'a>(
+        self,
+        mesh: &'a Mesh,
+        masks: &mut gate::Masks,
+        count: &mut usize,
+    ) -> Result<Driven<'a>> {
+        let mut mask = None;
         let mut target = mesh.clone();
         let mut witness = None;
         let mut set = |row, x: [f32; 3]| -> Result<()> {
             if !finite(x.map(f64::from)) {
                 return Err(Error::NonFiniteVertex(row));
             }
+            mesh.vertices().require_active(row)?;
             if mesh.position(row)? != x {
                 target.set_position(row, x)?;
             }
@@ -50,6 +73,9 @@ impl Driver<'_> {
                 witness = Some(rotation);
                 for row in mesh.vertices().iter()? {
                     let p = mesh.position(row)?.map(f64::from);
+                    if masks.vertices[row as usize] && moves(rotation, translation, p.map(N::new)) {
+                        return Err(Error::FixedVertex(row));
+                    }
                     let x = crate::mesh::frame::affine_difference(
                         rotation,
                         p,
@@ -58,6 +84,7 @@ impl Driver<'_> {
                         [0.; 3],
                     );
                     set(row, x.map(|x| x as f32))?;
+                    *count += 1;
                 }
             }
             Self::Weighted { field, constraints } => {
@@ -69,24 +96,47 @@ impl Driver<'_> {
                 };
                 for row in mesh.vertices().iter()? {
                     let d = local.deformation(row).map_err(Error::Field)?;
+                    let sign = Orientation::from_sign(d.determinant_sign());
+                    if sign != Orientation::Positive {
+                        return Err(Error::VertexOrientation(row, sign));
+                    }
                     if !d.above_minimum_determinant() || d.gradient().is_err() {
                         return Err(Error::InvalidGradient(row));
                     }
                     let p = mesh.position(row)?.map(f64::from);
+                    masks.vertices[row as usize] |= weights
+                        .sample(row)
+                        .map_err(|e| Error::Field(e.into()))?
+                        .is_fixed();
+                    if masks.vertices[row as usize] && d.u != [0.; 3] {
+                        return Err(Error::FixedVertex(row));
+                    }
                     set(row, from_fn(|i| (p[i] + d.u[i]) as f32))?;
+                    *count += 1;
                 }
+                mask = Some(weights);
             }
             Self::Arap {
                 constraints,
                 displacements,
                 iterations,
             } => {
-                let solution = arap::Solver::default()
-                    .solve(mesh, constraints, displacements, iterations)
-                    .map_err(Error::Arap)?;
+                let solution =
+                    arap::Solver::proxy_draft(mesh, constraints, displacements, iterations)
+                        .map_err(Error::Arap)?;
+                let weights =
+                    WeightField::mesh(mesh, constraints).map_err(|e| Error::Field(e.into()))?;
+                for row in mesh.vertices().iter()? {
+                    masks.vertices[row as usize] |= weights
+                        .sample(row)
+                        .map_err(|e| Error::Field(e.into()))?
+                        .is_fixed();
+                    *count += 1;
+                }
                 for (row, p) in solution.edits {
                     set(row, p)?;
                 }
+                mask = Some(weights);
             }
             Self::Positions(edits) => {
                 let mut seen = std::collections::HashSet::new();
@@ -96,9 +146,17 @@ impl Driver<'_> {
                     }
                     set(row, p)?;
                 }
+                for row in mesh.vertices().iter()? {
+                    masks.vertices[row as usize] |= !seen.contains(&row);
+                    *count += 1;
+                }
             }
         }
-        Ok((target, witness))
+        Ok(Driven {
+            target,
+            witness,
+            weights: mask,
+        })
     }
 }
 
@@ -208,9 +266,13 @@ impl Basis {
         }
         // The rounded matrix must still have full rank and positive orientation.
         // Do not reapply the geometric volume threshold to rounded entries.
-        let [x, y, z] = f.cols.map(|col| col.map(N::new));
-        dot(&x, &cross(&y, &z)).sign().is_gt().then_some(f)
+        (orientation(f) == Orientation::Positive).then_some(f)
     }
+}
+
+fn orientation(f: Mat3) -> Orientation {
+    let [x, y, z] = f.cols.map(|col| col.map(N::new));
+    Orientation::from_sign(dot(&x, &cross(&y, &z)).sign())
 }
 
 struct Transport {
@@ -237,7 +299,7 @@ impl Transport {
         // translation. Check their agreement, then retain the analytic jet
         // so a rigid translation cannot rotate the SH or change the shape.
         if let Some(r) = witness
-            && f.max_abs_diff(&r) > 1e-4
+            && (f.max_abs_diff(&r) > 1e-4 || orientation(r) != Orientation::Positive)
         {
             return Err(Error::InvalidGradient(face));
         }
@@ -306,6 +368,7 @@ fn store_coordinate(x: &N) -> f64 {
 #[derive(Debug)]
 pub struct Follow {
     pub outcome: Outcome,
+    pub report: Report,
     pub active: usize,
     /// Maximum distance between the transported centre and its stored f32 value.
     pub max_error_m: f64,
@@ -320,29 +383,89 @@ pub fn follow(
     driver: Driver<'_>,
     options: Options,
 ) -> Result<Follow> {
-    let binding = binding.ok_or(Error::MissingBinding)?;
-    let root = store.snapshot();
-    let (mesh, gs) = binding.resolve(&root, version)?;
-    let reg = binding.registration;
-    let mut batch = store.begin(
-        options,
-        &[
-            Step::On(reg.mesh, reg.mesh_rev),
-            Step::On(reg.gs, reg.gs_rev),
-        ],
-    )?;
-    let (target, witness) = driver.apply(mesh)?;
-    let mut faces: Vec<Option<Transport>> = (0..mesh.columns().corner_vertices.len() / 3)
-        .map(|_| None)
-        .collect();
-    for face in mesh.faces().iter()? {
-        let (ids, before) = triangle(mesh, face)?;
-        let (next, after) = triangle(&target, face)?;
-        if ids != next {
-            return Err(Error::StaleFace(face));
-        }
-        faces[face as usize] = Some(Transport::new(face, before, after, witness)?);
+    follow_checked(store, binding, version, driver, Fixed::default(), options).map_err(|e| e.cause)
+}
+
+/// Additional fixed masks must belong to the same session, object and
+/// revision. All drivers, including explicit writes, use this same gate.
+pub fn follow_checked(
+    store: &SceneStore,
+    binding: Option<&ProxyBinding>,
+    version: u64,
+    driver: Driver<'_>,
+    fixed: Fixed<'_>,
+    options: Options,
+) -> std::result::Result<Follow, Box<Rejection>> {
+    let mut report = Report::new(binding, version);
+    match stage(store, binding, driver, fixed, options, &mut report) {
+        Ok((outcome, max_error_m)) => Ok(Follow {
+            outcome,
+            max_error_m,
+            active: binding.map_or(0, |b| b.rows.len()),
+            report,
+        }),
+        Err(cause) => Err(Box::new(Rejection { cause, report })),
     }
+}
+
+fn stage(
+    store: &SceneStore,
+    binding: Option<&ProxyBinding>,
+    driver: Driver<'_>,
+    fixed: Fixed<'_>,
+    options: Options,
+    report: &mut Report,
+) -> Result<(Outcome, f64)> {
+    let root = store.snapshot();
+    let version = report.version;
+    let (binding, mesh, gs, mut masks) = report.run(Check::Registration, |count| {
+        let b = binding.ok_or(Error::MissingBinding)?;
+        let (m, g) = b.resolve(&root, version)?;
+        let masks = gate::Masks::new(&root, b.registration, m, g, fixed)?;
+        *count = 1;
+        Ok((b, m, g, masks))
+    })?;
+    let reg = binding.registration;
+    let Driven {
+        target,
+        witness,
+        weights,
+    } = report.run(Check::DriverVertices, |n| driver.apply(mesh, &mut masks, n))?;
+    report.fixed_vertices = report.run(Check::FixedVertices, |count| {
+        let mut fixed = 0;
+        for id in mesh.vertices().iter()? {
+            let p = target.position(id)?;
+            if !finite(p.map(f64::from)) {
+                return Err(Error::NonFiniteVertex(id));
+            }
+            if masks.vertices[id as usize] {
+                if p != mesh.position(id)? {
+                    return Err(Error::FixedVertex(id));
+                }
+                fixed += 1;
+            }
+            *count += 1;
+        }
+        Ok(fixed)
+    })?;
+    let faces = report.run(Check::FaceOrientationAndGradient, |count| {
+        let mut faces: Vec<Option<Transport>> = (0..mesh.columns().corner_vertices.len() / 3)
+            .map(|_| None)
+            .collect();
+        for face in mesh.faces().iter()? {
+            let (ids, before) = triangle(mesh, face)?;
+            let (next, after) = triangle(&target, face)?;
+            if ids != next {
+                return Err(Error::StaleFace(face));
+            }
+            faces[face as usize] = Some(Transport::new(face, before, after, witness)?);
+            *count += 1;
+        }
+        Ok(faces)
+    })?;
+    report.retained_intersections = report.run(Check::NewIntersections, |n| {
+        gate::intersections(mesh, &target, n)
+    })?;
     let origins = Origins::new(mesh, gs)?;
     // Both consumers traverse active physical rows in increasing order.
     let lookup = || {
@@ -360,34 +483,116 @@ pub fn follow(
             Ok::<_, deform::Error>((row, face))
         }
     };
-    let mut next = lookup();
-    let mut precision_loss = None;
     let mut max_error_m = 0f64;
-    let posed = gaussian_pose::deform_to(gs, |id, p| {
-        let (row, face) = next(id)?;
-        let x = face.center(row.barycentric, p, origins);
-        let stored = x.each_ref().map(store_coordinate);
-        let Some(error) = measured_error(x, stored, &binding.diagonal_squared) else {
-            precision_loss = Some(Error::PrecisionLoss(id));
-            return Err(deform::Error::NonFinite);
-        };
-        max_error_m = max_error_m.max(error);
-        Ok((face.differential(sub(stored, p)), stored))
-    })
-    .map_err(|e| precision_loss.unwrap_or(Error::Pose(e)))?;
-    let mut next = lookup();
-    let colored = sh_rotation::rotate_sh(&posed, |id| {
-        let (_, face) = next(id)?;
-        Ok(face.differential([0.; 3]))
-    })
-    .map_err(Error::Appearance)?;
-    batch.step(|e| e.edit_mesh(|_| Ok(((mesh.stamp != target.stamp).then_some(target), ()))))?;
-    batch
-        .step(|e| e.edit_gaussians(|_| Ok(((gs.stamp != colored.stamp).then_some(colored), ()))))?;
-    Ok(Follow {
-        outcome: batch.commit()?,
-        active: binding.rows.len(),
-        max_error_m,
+    let posed = report.run(Check::CenterTransport, |count| {
+        let mut next = lookup();
+        let mut cause = None;
+        gaussian_pose::deform_to(gs, |id, p| {
+            let (row, face) = next(id)?;
+            let mut transport = || -> Result<_> {
+                let fixed = &mut masks.gs[id as usize];
+                *fixed |= row.vertices.iter().all(|&v| masks.vertices[v as usize]);
+                if let Some(w) = &weights {
+                    let x = w
+                        .registered_position(p, origins.gs)
+                        .map_err(|e| Error::Field(e.into()))?;
+                    // Geodesic chart of the largest barycentric component.
+                    // Respect binding corner order on exact ties.
+                    let k = (1..3).fold(0, |i, j| {
+                        if row.barycentric[j] > row.barycentric[i] {
+                            j
+                        } else {
+                            i
+                        }
+                    });
+                    let sample = w
+                        .evaluate_position(&x, Some(row.vertices[k]))
+                        .map_err(|e| Error::Field(e.into()))?;
+                    *fixed |= sample.is_fixed();
+                    if let Driver::Weighted { field, .. } = driver {
+                        let d = field.deformation(&x, sample).map_err(Error::Field)?;
+                        let sign = Orientation::from_sign(d.determinant_sign());
+                        if sign != Orientation::Positive {
+                            return Err(Error::CenterOrientation(id, sign));
+                        }
+                        if !d.above_minimum_determinant() || d.gradient().is_err() {
+                            return Err(Error::InvalidGradient(id));
+                        }
+                    }
+                }
+                if *fixed
+                    && let Driver::Rigid {
+                        rotation,
+                        translation,
+                    } = driver
+                    && moves(rotation, translation, origins.registered(p))
+                {
+                    return Err(Error::FixedGaussian(id, Attribute::Position));
+                }
+                let x = face.center(row.barycentric, p, origins);
+                if *fixed
+                    && x.iter()
+                        .zip(p)
+                        .any(|(a, b)| !a.clone().sub(&N::new(b)).sign().is_eq())
+                {
+                    return Err(Error::FixedGaussian(id, Attribute::Position));
+                }
+                let stored = x.each_ref().map(store_coordinate);
+                let error = measured_error(x, stored, &binding.diagonal_squared)
+                    .ok_or(Error::PrecisionLoss(id))?;
+                max_error_m = max_error_m.max(error);
+                *count += 1;
+                Ok((face.differential(sub(stored, p)), stored))
+            };
+            transport().map_err(|e| {
+                cause = Some(e);
+                deform::Error::NonFinite
+            })
+        })
+        .map_err(|e| cause.unwrap_or(Error::Pose(e)))
+    })?;
+    report.fixed_gaussians = masks.gs.iter().filter(|x| **x).count();
+    let colored = report.run(Check::Appearance, |count| {
+        let mut next = lookup();
+        sh_rotation::rotate_sh(&posed, |id| {
+            let (_, face) = next(id)?;
+            *count += 1;
+            Ok(face.differential([0.; 3]))
+        })
+        .map_err(Error::Appearance)
+    })?;
+    #[cfg(test)]
+    let colored = gate::tests::inject_draft(colored);
+    report.run(Check::FixedAndPositiveDefinite, |n| {
+        gate::draft(gs, &colored, &masks, n)
+    })?;
+    gate::mesh_readback(report, reg.mesh, &target)?;
+    report.run(Check::GaussianReadback, |n| {
+        gate::gaussian_readback(reg.gs, &colored, &masks, n)
+    })?;
+    #[cfg(test)]
+    gate::tests::inject_report(report);
+    report.require_complete()?;
+    report.run(Check::Publication, |count| {
+        // Delay even the reservation until both readbacks have passed. Recheck
+        // input pages and both revision fences at the publication boundary.
+        mesh.verify_pages()?;
+        gs.verify_pages()?;
+        let mut batch = store.begin(
+            options,
+            &[
+                Step::On(reg.mesh, reg.mesh_rev),
+                Step::On(reg.gs, reg.gs_rev),
+            ],
+        )?;
+        batch
+            .step(|e| e.edit_mesh(|_| Ok(((mesh.stamp != target.stamp).then_some(target), ()))))?;
+        batch.step(|e| {
+            e.edit_gaussians(|_| Ok(((gs.stamp != colored.stamp).then_some(colored), ())))
+        })?;
+        let outcome = batch.commit()?;
+        *count = 1;
+        Ok((outcome, max_error_m))
     })
 }
 

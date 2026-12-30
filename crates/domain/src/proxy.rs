@@ -2,7 +2,9 @@
 //! both assets and explicitly declares the maximum permitted shell radius.
 //! No registration is inferred. Bindings are immutable, session-local proofs.
 mod drive;
-pub use drive::{Driver, Follow, follow};
+mod gate;
+pub use drive::{Driver, Follow, follow, follow_checked};
+pub use gate::{Attribute, Check, Codec, Coverage, Fixed, Rejection, Report, Status};
 
 use crate::{
     Failure, Gaussians, Mat3, Mesh, Object, Root, StorageError, arap,
@@ -36,6 +38,16 @@ pub struct Registration {
 
 #[derive(Debug, PartialEq)]
 pub enum Error {
+    FixedSelection(Handle, crate::selection::SelectionError),
+    FixedVertex(u32),
+    FixedGaussian(u32, Attribute),
+    VertexOrientation(u32, deform::Orientation),
+    CenterOrientation(u32, deform::Orientation),
+    InvalidGaussian(u32, Attribute),
+    NewIntersection([u32; 2]),
+    Codec(Codec, String),
+    Mismatch(Handle, Option<u32>, Attribute),
+    Incomplete(Check),
     MissingBinding,
     MissingObject(Handle),
     MissingRow(u32),
@@ -97,6 +109,8 @@ pub struct ProxyBinding {
     registration: Registration,
     mesh_stamp: Stamp,
     gs_stamp: Stamp,
+    vertices: usize,
+    faces: usize,
     rows: Vec<Attachment>,
     max_error_m: f64,
     diagonal_squared: N,
@@ -359,6 +373,8 @@ pub fn bind(root: &Snapshot, registration: Registration) -> Result<ProxyBinding>
         registration,
         mesh_stamp: mesh.stamp,
         gs_stamp: gs.stamp,
+        vertices: mesh.vertices().count()?,
+        faces: mesh.faces().count()?,
         rows,
         max_error_m,
         diagonal_squared,
