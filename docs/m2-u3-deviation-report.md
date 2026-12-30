@@ -1,49 +1,79 @@
 # M2-U3 deviation and boundary report
 
-## Fixture boundary
+## Deformation boundary
 
-The replay fixture is a compact analytic acceptance asset. It contains four
-leg rectangles, a backrest rectangle and a handle rectangle. It is intentionally
-small enough for a standard-library independent checker while preserving the
-fixed-region, registration and four-view occlusion contracts. The backrest
-target is generated analytically at 10 degrees before binary32 serialization.
-The production FFD request is sent with zero offsets on that target so the
-reference geometry is independent of a receipt summary and the release parser,
-transaction, binding and bundle paths remain exercised.
+M04 begins from an upright deterministic chair fixture. The non-zero FFD cage
+is supplied to the real adapter transaction. The independent reference is a
+Python implementation of the declared cubic-clamped lattice control witness.
+The measured reloaded angle is 10.068838212°, which is inside the required
+10° ± 0.5° gate. Four leg rectangles and four fixed Gaussian rows remain
+unchanged at binary32 precision.
 
-This fixture does not claim performance or visual equivalence for a production
-captured chair, dense 3DGS scene, or arbitrary handle topology. It also does
-not prove continuous-space absence of self-intersections. Those limits match
-the P4/P5 documentation, which defines the checks over the declared discrete
-rows and final triangles.
+X01 begins with complete SH3 input. The Rust domain example invokes the real
+`proxy::bind` and `proxy::follow_checked` path with a non-zero weighted affine
+field. It verifies P4 binding, P2 pose, P3 SH rotation and all 12 P5 coverage
+entries before writing the driven pair. The Release CLI then performs U2
+publication and independent reload. The example is a compact deterministic
+fixture and does not claim production chair density or global continuous-space
+self-intersection coverage.
+
+The M04 and X01 fixtures preserve the repository's discrete-row acceptance
+semantics. They do not represent arbitrary scan noise, million-row assets,
+or every possible FFD/RBF/ARAP field. The production version-bundle checker
+was corrected so its staged Gaussian readback compares against the live
+Gaussian snapshot being encoded. This is required for a legitimate non-zero
+Gaussian deformation and does not relax any byte, frame, SH, binding or
+manifest check.
+
+## X02 boundary
+
+The X02 scene is a closed cube Mesh with Gaussian layers on both sides of each
+viewing axis. The mixed frame is never compared against itself as truth. Mesh
+and Gaussian layer truth are rendered independently in separate Release
+processes with off-frustum companions. Their decoded enDZ owner/depth bytes
+form the per-pixel expected front layer. The fixture proves both Mesh-front
+and Gaussian-front cases across the frozen four cameras. It does not claim a
+continuous volumetric occlusion proof for arbitrary scenes.
 
 ## Rendering boundary
 
-The measured render ran on Apple Metal on the local Apple Mac17,7 host. The
-replay does not represent Vulkan, a headless Linux driver, or another Apple GPU.
-The same camera manifest was decoded from both PNG files, and the comparison
-was made over the four individual 384 × 384 tiles. A byte-identical replay
-therefore reports SSIM 1.0, zero enDZ disagreement and zero pixel displacement.
-It is a deterministic same-host replay check. It is not a cross-driver image
-quality bound.
+All measured renders used the local Apple Mac17,7 Metal backend and the frozen
+four-view camera manifest. The per-view reference SSIM values compare a
+reloaded deformed bundle with an independently generated analytic reference
+asset. They do not establish cross-driver equivalence on Vulkan, Linux, or a
+different Apple GPU.
+
+The X02 same-camera replay is a fresh-process byte comparison on the same host.
+The independent layer truth is also generated on that host, while its owner and
+depth data are decoded and judged by Python without trusting a receipt summary.
 
 ## Performance boundary
 
-The three measured subprocess envelopes in the acceptance run were 549,243,584
-ns for CLI load/package/render, 260,195,333 ns for the MCP route and 102,000,833
-ns for the fresh CLI reload/render. These values include process startup and
-Metal work for this small fixture. They are not M2 large-scene throughput
-measurements and are not compared with the roadmap's million-element budgets.
+This fixture is deliberately compact. The replay timing values include process
+startup, serialization, Metal upload and rendering for the acceptance assets.
+They are evidence of the exercised path on the stated host, rather than large-
+scene throughput or roadmap-scale million-element performance measurements.
 
-## Evidence boundary
+## Engineering gate boundary
 
-The script validates manifest self-hash using the bundle's canonical zeroed
-self-hash form. It checks artifact byte counts and SHA-256 values, then decodes
-the raw RGBA and enDZ payloads independently. The receipt is not treated as a
-source for the angle, drift, SSIM, occlusion, IoU or replay values. Negative
-controls mutate one scalar or one byte-level identity at a time in independent
-subprocesses.
+The engineering gate is a same-host Apple Metal run. Debug and Release used
+independent temporary directories, and each full workspace test command
+included ignored tests. The run covered the frozen M0 corpus, protocol judge,
+hybrid 17-test suite, four license scopes, nine license-audit unit tests, and
+four cold-history combinations. These results establish repository and host
+regression status for this checkout. They do not provide a throughput claim for
+large production scenes.
 
-The script does not modify the M0 or M1 benchmark sources. It does not add a
-Cargo dependency or change Cargo manifests. The acceptance output is temporary
-evidence and is excluded from the repository.
+## Evidence and anti-fabrication boundary
+
+The replay writes temporary assets, bundles, PNGs and raw logs under the
+requested output directory or a tree-external temporary directory. It performs
+strict one-line JSON parsing with duplicate-key and trailing-data rejection,
+integer nanosecond ordering checks, independent PLY/PNG/enDZ decoding, U2 hash
+verification and 18 independent negative-control subprocesses. The negative
+controls include zero-operation rejection and single-view SSIM rejection even
+when the other views remain high.
+
+No Cargo manifest, lockfile, M0 or M1 benchmark source was changed. The only
+production Rust change is the U2 staged Gaussian readback correction described
+above. No new dependency or unsafe code was introduced.
