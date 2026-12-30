@@ -155,6 +155,8 @@ pub struct Dispatcher {
     gaussian_docs: HashMap<String, GaussianPlyDocument>,
     dual_bindings: HashMap<String, ProxyBinding>,
     dual_reports: HashMap<String, Report>,
+    dual_bind_calls: u64,
+    dual_follow_calls: u64,
     mesh_baselines: HashMap<String, energon_domain::Mesh>,
     selections: BTreeMap<String, SelectionState>,
     lineage: energon_domain::selection::Lineage,
@@ -373,6 +375,8 @@ impl Dispatcher {
             gaussian_docs: HashMap::new(),
             dual_bindings: HashMap::new(),
             dual_reports: HashMap::new(),
+            dual_bind_calls: 0,
+            dual_follow_calls: 0,
             mesh_baselines: HashMap::new(),
             selections: BTreeMap::new(),
             lineage: Default::default(),
@@ -2139,6 +2143,7 @@ impl Dispatcher {
         }
         let cache_key = format!("{mesh_id}@{mesh_rev}:{gs_id}@{gs_rev}:{distance:.17e}");
         if !self.dual_bindings.contains_key(&cache_key) {
+            self.dual_bind_calls = self.dual_bind_calls.saturating_add(1);
             let registration = Registration {
                 mesh,
                 mesh_rev,
@@ -2150,6 +2155,7 @@ impl Dispatcher {
                 Ok(binding) => binding,
                 Err(_) => return error_receipt("commit_gate_failed", 1),
             };
+            self.dual_follow_calls = self.dual_follow_calls.saturating_add(1);
             let report = match proxy::follow(
                 store,
                 Some(&binding),
@@ -2198,6 +2204,11 @@ impl Dispatcher {
         let code = receipt.code();
         let staged = bundle_readback_name(receipt.staged_readback);
         let readback = bundle_readback_name(receipt.readback);
+        let history_rev = store.snapshot().state().rev();
+        let compute_stats = format!(
+            r#""dual_bind_calls":{},"dual_follow_calls":{},"history_rev":{},"mesh_revision":{},"gaussians_revision":{}"#,
+            self.dual_bind_calls, self.dual_follow_calls, history_rev, mesh_rev, gs_rev
+        );
         let accepted = receipt.state == BundleState::Published
             && receipt.staged_readback == BundleReadback::Passed
             && receipt.readback == BundleReadback::Passed
@@ -2205,7 +2216,7 @@ impl Dispatcher {
         let at_json = format!(r#"{{"{mesh_id}":{mesh_rev},"{gs_id}":{gs_rev}}}"#);
         if !accepted {
             return format!(
-                r#"{{"ok":false,"scene":"unchanged","code":"{}","first_error_step":1,"step":1,"changed":0,"staged_readback":"{staged}","readback":"{readback}","recovery":"inspect target and receipt, retry only output with a fresh key and the same scene_rev and at","at":{at_json},"path":{},"verify":"dual-asset-v1","package_version":{package_version},"package_revision":{package_revision}}}"#,
+                r#"{{"ok":false,"scene":"unchanged","code":"{}","first_error_step":1,"step":1,"changed":0,"staged_readback":"{staged}","readback":"{readback}",{compute_stats},"recovery":"inspect target and receipt, retry only output with a fresh key and the same scene_rev and at","at":{at_json},"path":{},"verify":"dual-asset-v1","package_version":{package_version},"package_revision":{package_revision}}}"#,
                 code.unwrap_or("io_failed"),
                 quote(path),
             );
@@ -2214,7 +2225,7 @@ impl Dispatcher {
             .map(|rev| format!(r#","key":{},"scene_rev":{rev}"#, quote(key)))
             .unwrap_or_default();
         format!(
-            r#"{{"ok":true,"scene":"unchanged","changed":0,"at":{at_json},"staged_readback":"{staged}","readback":"{readback}","path":{},"verify":"dual-asset-v1","package_version":{package_version},"package_revision":{package_revision}{pin}}}"#,
+            r#"{{"ok":true,"scene":"unchanged","changed":0,"at":{at_json},"staged_readback":"{staged}","readback":"{readback}",{compute_stats},"path":{},"verify":"dual-asset-v1","package_version":{package_version},"package_revision":{package_revision}{pin}}}"#,
             quote(path),
         )
     }

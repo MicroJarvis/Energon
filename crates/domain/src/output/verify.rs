@@ -343,7 +343,11 @@ fn check_mesh_glb(src: &Mesh, live: &Mesh) -> Result<(), Cause> {
     Ok(())
 }
 
-fn check_gaussians(src: &Gaussians, live: &Gaussians, diagonal_m: f64) -> Result<(), Cause> {
+pub(super) fn check_gaussians(
+    src: &Gaussians,
+    live: &Gaussians,
+    diagonal_m: f64,
+) -> Result<(), Cause> {
     use Cause::Mismatch;
     if src.sh_degree() != live.sh_degree() || src.active_count()? != live.active_count()? {
         return Err(Mismatch("Gaussian layout"));

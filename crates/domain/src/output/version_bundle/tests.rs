@@ -9,6 +9,7 @@ use energon_core::{Column, transaction::Options as CoreOptions};
 use std::{
     fs,
     io::ErrorKind,
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -153,6 +154,89 @@ fn current_bytes(dir: &Path) -> Vec<u8> {
     fs::read(dir.join(CURRENT)).unwrap()
 }
 
+fn rewrite_package_hashes(package: &Path) {
+    let mut manifest = fs::read_to_string(package.join(MANIFEST)).unwrap();
+    for (key, name) in [
+        ("mesh", MESH),
+        ("gaussians", GAUSSIANS),
+        ("binding", BINDING),
+    ] {
+        let object = format!("\"{key}\":{{\"path\":\"{name}\",\"bytes\":");
+        let start = manifest.find(&object).unwrap();
+        let hash = start + manifest[start..].find("\"sha256\":\"").unwrap() + 10;
+        let value = sha256_hex(&fs::read(package.join(name)).unwrap());
+        manifest.replace_range(hash..hash + 64, &value);
+    }
+    let self_marker = "\"manifest\":{\"path\":\"manifest.json\",\"bytes\":";
+    let start = manifest.find(self_marker).unwrap();
+    let hash = start + manifest[start..].find("\"sha256\":\"").unwrap() + 10;
+    let canonical = format!(
+        "{}{}{}",
+        &manifest[..hash],
+        "0".repeat(64),
+        &manifest[hash + 64..]
+    );
+    let value = sha256_hex(canonical.as_bytes());
+    manifest.replace_range(hash..hash + 64, &value);
+    fs::write(package.join(MANIFEST), manifest).unwrap();
+}
+
+fn mutate_artifact(package: &Path, name: &str) {
+    let path = package.join(name);
+    let mut bytes = fs::read(&path).unwrap();
+    if name == MESH {
+        let index = bytes
+            .windows(b"end_header\n".len())
+            .position(|window| window == b"end_header\n")
+            .unwrap()
+            + b"end_header\n".len();
+        bytes[index] ^= 1;
+    } else if name == GAUSSIANS {
+        let index = bytes
+            .windows(5)
+            .position(|window| window == b"end_h")
+            .unwrap();
+        let index = bytes[index..]
+            .windows(b"end_header\n".len())
+            .position(|window| window == b"end_header\n")
+            .unwrap()
+            + index
+            + b"end_header\n".len();
+        bytes[index] ^= 1;
+    } else {
+        let mut text = String::from_utf8(bytes).unwrap();
+        let marker = "\"max_distance_m\":";
+        let start = text.find(marker).unwrap() + marker.len();
+        let end = start + text[start..].find(',').unwrap();
+        text.replace_range(start..end, "2.00000000000000000e+00");
+        bytes = text.into_bytes();
+    }
+    fs::write(path, bytes).unwrap();
+    rewrite_package_hashes(package);
+}
+
+fn truncate_artifact(package: &Path, name: &str) {
+    let path = package.join(name);
+    let mut bytes = fs::read(&path).unwrap();
+    if name == BINDING {
+        let mut text = String::from_utf8(bytes).unwrap();
+        let marker = "\"frame\":[";
+        let start = text.find(marker).unwrap() + marker.len();
+        let end = start + text[start..].find(']').unwrap();
+        text.replace_range(start..end, "1.0");
+        bytes = text.into_bytes();
+    } else {
+        let end_header = bytes
+            .windows(b"end_header\n".len())
+            .position(|window| window == b"end_header\n")
+            .unwrap()
+            + b"end_header\n".len();
+        bytes.truncate(end_header + 1);
+    }
+    fs::write(path, bytes).unwrap();
+    rewrite_package_hashes(package);
+}
+
 #[test]
 fn first_publish_and_upgrade_keep_four_files_and_manifest_hashes() {
     let fixture = fixture();
@@ -287,6 +371,75 @@ fn staged_hash_failure_and_switch_failure_leave_v1_byte_for_byte_intact() {
     );
     assert_eq!(switch.state, BundleState::Absent);
     assert_eq!(before, snapshot(&fixture.dir));
+}
+
+#[test]
+fn semantic_asset_tampering_with_rehashed_manifest_never_advances_current() {
+    for artifact in [MESH, GAUSSIANS, BINDING] {
+        let fixture = fixture();
+        publish(&fixture, 1, 1);
+        let before = snapshot(&fixture.dir);
+        let receipt = run_for_test(
+            &fixture.store,
+            VersionBundleSpec {
+                package_version: 2,
+                package_revision: 2,
+                ..fixture.spec
+            },
+            &fixture.dir,
+            |phase, path| {
+                if phase == BundlePhase::IndependentReadback
+                    && path.file_name().and_then(|name| name.to_str()) == Some("package")
+                {
+                    mutate_artifact(path, artifact);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(receipt.state, BundleState::Absent, "artifact={artifact}");
+        assert_eq!(before, snapshot(&fixture.dir), "artifact={artifact}");
+    }
+}
+
+#[test]
+fn truncation_and_binding_parse_mismatch_never_advance_current() {
+    for artifact in [MESH, GAUSSIANS, BINDING] {
+        let fixture = fixture();
+        publish(&fixture, 1, 1);
+        let before = snapshot(&fixture.dir);
+        let receipt = run_for_test(
+            &fixture.store,
+            VersionBundleSpec {
+                package_version: 2,
+                package_revision: 2,
+                ..fixture.spec
+            },
+            &fixture.dir,
+            |phase, path| {
+                if phase == BundlePhase::IndependentReadback
+                    && path.file_name().and_then(|name| name.to_str()) == Some("package")
+                {
+                    truncate_artifact(path, artifact);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(receipt.state, BundleState::Absent, "artifact={artifact}");
+        assert_eq!(before, snapshot(&fixture.dir), "artifact={artifact}");
+    }
+}
+
+#[test]
+fn symlinked_target_package_is_rejected_without_a_current_pointer() {
+    let fixture = fixture();
+    fs::create_dir(fixture.dir.join(VERSIONS)).unwrap();
+    let outside = fixture.dir.join("outside-package");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, fixture.dir.join(VERSIONS).join("v1-1")).unwrap();
+    let receipt = publish(&fixture, 1, 1);
+    assert_eq!(receipt.state, BundleState::Absent);
+    assert_eq!(receipt.code(), Some("bad_args"));
+    assert!(!fixture.dir.join(CURRENT).exists());
 }
 
 #[test]

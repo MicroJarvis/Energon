@@ -1,5 +1,0 @@
-started_utc=2026-12-30T06:29:41Z
-command=cargo clippy --workspace --all-targets --offline --locked -- -D warnings
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.19s
-exit_code=0
-finished_utc=2026-12-30T06:29:41Z

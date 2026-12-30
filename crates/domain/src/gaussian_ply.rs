@@ -272,6 +272,10 @@ impl fmt::Debug for GaussianPlyDocument {
 }
 
 impl GaussianPlyDocument {
+    pub(crate) fn diagonal_m(&self) -> f64 {
+        self.import.diagonal_m
+    }
+
     // Public document fields are retained for C4 callers. Never treat even a
     // self-consistent replacement frame or header as proof of provenance.
     pub(crate) fn import_for(&self, rows: &Gaussians) -> Option<&GaussianImport> {

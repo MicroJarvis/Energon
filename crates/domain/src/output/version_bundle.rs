@@ -7,11 +7,12 @@
 
 use super::{At, Cause, Format, Manifest};
 use crate::{
-    GaussianPlyDocument, Mesh, Object, SceneStore,
+    GaussianPlyDocument, Gaussians, Mesh, Object, SceneStore,
     proxy::{ProxyBinding, Report, Status as ProxyStatus},
     read_gaussian_ply_bytes, read_mesh_ply_bytes,
 };
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -255,7 +256,7 @@ fn run(
         let Object::Mesh(mesh) = state.objects().get(spec.mesh.object)? else {
             return Err(BundleError::BadArgs);
         };
-        let Object::Gaussians(_gaussians) = state.objects().get(spec.gaussians.object)? else {
+        let Object::Gaussians(gaussians) = state.objects().get(spec.gaussians.object)? else {
             return Err(BundleError::BadArgs);
         };
         if spec
@@ -343,9 +344,16 @@ fn run(
                 "{VERSIONS}/v{}-{}",
                 spec.package_version, spec.package_revision
             );
-            if path == &requested && target_package.symlink_metadata().is_ok() {
+            if path == &requested && existing_package(&target_package)? {
                 receipt.staged_readback = BundleReadback::Passed;
-                verify_package(&target_package, &encoded)?;
+                verify_package_from_disk(
+                    &target_package,
+                    spec,
+                    &encoded.mesh_id,
+                    &encoded.gs_id,
+                    mesh,
+                    gaussians,
+                )?;
                 receipt.staged_readback = BundleReadback::Passed;
                 receipt.state = BundleState::Published;
                 receipt.readback = BundleReadback::Passed;
@@ -358,8 +366,15 @@ fn run(
                 return Err(BundleError::BadArgs);
             }
         }
-        if target_package.symlink_metadata().is_ok() {
-            match verify_package(&target_package, &encoded) {
+        if existing_package(&target_package)? {
+            match verify_package_from_disk(
+                &target_package,
+                spec,
+                &encoded.mesh_id,
+                &encoded.gs_id,
+                mesh,
+                gaussians,
+            ) {
                 Ok(()) => {
                     switch_current(&dir, &target_package, &mut before)?;
                     receipt.state = BundleState::Published;
@@ -411,6 +426,18 @@ fn run(
         phase = BundlePhase::Switch;
         before(BundlePhase::Switch, &target_package)?;
         fs::rename(&staged.package, &target_package)?;
+        phase = BundlePhase::IndependentReadback;
+        receipt.readback = BundleReadback::Failed;
+        before(BundlePhase::IndependentReadback, &target_package)?;
+        verify_package_from_disk(
+            &target_package,
+            spec,
+            &encoded.mesh_id,
+            &encoded.gs_id,
+            mesh,
+            gaussians,
+        )?;
+        receipt.readback = BundleReadback::Passed;
         let root = stage.take().ok_or(BundleError::BadArgs)?;
         let mut root = root;
         root.owns_root = false;
@@ -418,17 +445,16 @@ fn run(
         switch_current(&dir, &target_package, &mut before)?;
         receipt.state = BundleState::Published;
         receipt.current = Some(dir.join(CURRENT));
-        phase = BundlePhase::IndependentReadback;
-        receipt.readback = BundleReadback::Failed;
-        before(BundlePhase::IndependentReadback, &target_package)?;
-        verify_package_from_disk(&target_package, spec, &encoded.mesh_id, &encoded.gs_id)?;
-        receipt.readback = BundleReadback::Passed;
         phase = BundlePhase::DirectorySync;
         before(BundlePhase::DirectorySync, &dir)?;
         File::open(&dir)?.sync_all()?;
         Ok::<(), BundleError>(())
     })();
     receipt.error = result.err().map(|error| (phase, error));
+    if receipt.error.is_some() && receipt.state == BundleState::Published {
+        receipt.state = BundleState::Absent;
+        receipt.current = None;
+    }
     let _ = fs::remove_file(directory.join(format!(".energon-current-{}", std::process::id())));
     if let Some(mut temp) = stage
         && temp.cleanup().is_err()
@@ -479,6 +505,15 @@ fn cleanup_stale_staging(dir: &Path, package_name: &str) -> Result<(), BundleErr
         }
     }
     Ok(())
+}
+
+fn existing_package(path: &Path) -> Result<bool, BundleError> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(BundleError::BadArgs),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn switch_current(
@@ -788,27 +823,28 @@ fn verify_package(path: &Path, encoded: &Encoded<'_>) -> Result<(), BundleError>
         .map_err(bundle_cause)?;
     let mesh_live = read_mesh_ply_bytes(&mesh_bytes, encoded.mesh_value.source_transform())
         .map_err(|_| BundleError::Mismatch("mesh geometry"))?;
-    if mesh_live.vertices().count().map_err(BundleError::Storage)?
-        != encoded
-            .mesh_value
-            .vertices()
-            .count()
-            .map_err(BundleError::Storage)?
-    {
-        return Err(BundleError::Mismatch("mesh geometry"));
-    }
+    super::verify::check_mesh(encoded.mesh_value, &mesh_live)
+        .map_err(|_| BundleError::Mismatch("mesh geometry"))?;
     let gs_live = read_gaussian_ply_bytes(&gs_bytes, &Default::default())
         .map_err(|_| BundleError::Mismatch("gaussian geometry"))?;
-    if gs_live.sh_degree() != encoded.document.sh_degree()
-        || gs_live.active_count()? != encoded.document.active_count()?
+    if gs_live.source_transform() != encoded.document.source_transform()
+        || gs_live.gaussians.origin_shift() != encoded.document.gaussians.origin_shift()
     {
-        return Err(BundleError::Mismatch("gaussian geometry"));
+        return Err(BundleError::Mismatch("gaussian frame"));
     }
-    verify_binding(
+    super::verify::check_gaussians(
+        &encoded.document.gaussians,
+        &gs_live.gaussians,
+        encoded.document.diagonal_m(),
+    )
+    .map_err(|_| BundleError::Mismatch("gaussian geometry"))?;
+    verify_binding_semantics(
         &binding_bytes,
         encoded.binding_value,
         &encoded.mesh_id,
         &encoded.gs_id,
+        encoded.mesh_value,
+        &gs_live.gaussians,
     )?;
     verify_manifest_text(&manifest_bytes, encoded)?;
     Ok(())
@@ -819,6 +855,8 @@ fn verify_package_from_disk(
     spec: VersionBundleSpec<'_>,
     mesh_id: &str,
     gs_id: &str,
+    expected_mesh: &Mesh,
+    expected_gaussians: &Gaussians,
 ) -> Result<(), BundleError> {
     let manifest_bytes = fs::read(path.join(MANIFEST))?;
     let manifest =
@@ -826,14 +864,52 @@ fn verify_package_from_disk(
     if field_string(manifest, "schema")? != SCHEMA
         || field_string(manifest, "mesh_id")? != mesh_id
         || field_string(manifest, "gaussians_id")? != gs_id
+        || field_u64(manifest, "package_version")? != spec.package_version as u64
+        || field_u64(manifest, "package_revision")? != spec.package_revision
         || field_u64(manifest, "mesh_revision")? != spec.mesh.rev
         || field_u64(manifest, "gaussians_revision")? != spec.gaussians.rev
+        || object_field_u64(manifest, "registration", "mesh_revision")? != spec.mesh.rev
+        || object_field_u64(manifest, "registration", "gaussians_revision")? != spec.gaussians.rev
+        || object_field_string(manifest, "registration", "mesh")? != mesh_id
+        || object_field_string(manifest, "registration", "gaussians")? != gs_id
+        || field_u64(manifest, "binding_version")? != spec.binding.version()
+        || (object_field_f64(manifest, "registration", "max_distance_m")?
+            - spec.binding.registration().max_distance_m)
+            .abs()
+            > f64::EPSILON
     {
         return Err(BundleError::Mismatch("manifest metadata"));
     }
     verify_manifest_and_hashes(path)?;
+    let mesh_bytes = fs::read(path.join(MESH))?;
+    let gs_bytes = fs::read(path.join(GAUSSIANS))?;
     let binding = fs::read(path.join(BINDING))?;
-    verify_binding(&binding, spec.binding, mesh_id, gs_id)
+    let mesh_live = read_mesh_ply_bytes(&mesh_bytes, expected_mesh.source_transform())
+        .map_err(|_| BundleError::Mismatch("mesh geometry"))?;
+    super::verify::check_mesh(expected_mesh, &mesh_live)
+        .map_err(|_| BundleError::Mismatch("mesh geometry"))?;
+    let gs_live = read_gaussian_ply_bytes(&gs_bytes, &Default::default())
+        .map_err(|_| BundleError::Mismatch("gaussian geometry"))?;
+    if gs_live.source_transform() != spec.document.source_transform()
+        || gs_live.gaussians.origin_shift() != spec.document.gaussians.origin_shift()
+    {
+        return Err(BundleError::Mismatch("gaussian frame"));
+    }
+    super::verify::check_gaussians(
+        expected_gaussians,
+        &gs_live.gaussians,
+        spec.document.diagonal_m(),
+    )
+    .map_err(|_| BundleError::Mismatch("gaussian geometry"))?;
+    verify_binding_semantics(
+        &binding,
+        spec.binding,
+        mesh_id,
+        gs_id,
+        expected_mesh,
+        &gs_live.gaussians,
+    )?;
+    Ok(())
 }
 
 fn verify_manifest_and_hashes(path: &Path) -> Result<(), BundleError> {
@@ -908,7 +984,11 @@ fn verify_binding(
         || field_string(text, "mesh")? != mesh_id
         || field_string(text, "gaussians")? != gs_id
         || field_u64(text, "version")? != expected.version()
+        || field_u64(text, "mesh_revision")? != expected.registration().mesh_rev
+        || field_u64(text, "gaussians_revision")? != expected.registration().gs_rev
         || field_u64(text, "row_count")? != expected.rows().len() as u64
+        || (field_f64(text, "max_distance_m")? - expected.registration().max_distance_m).abs()
+            > f64::EPSILON
     {
         return Err(BundleError::Mismatch("binding metadata"));
     }
@@ -920,6 +1000,51 @@ fn verify_binding(
         if actual != wanted {
             return Err(BundleError::Mismatch("binding row"));
         }
+    }
+    Ok(())
+}
+
+fn verify_binding_semantics(
+    bytes: &[u8],
+    expected: &ProxyBinding,
+    mesh_id: &str,
+    gs_id: &str,
+    mesh: &Mesh,
+    gaussians: &Gaussians,
+) -> Result<(), BundleError> {
+    verify_binding(bytes, expected, mesh_id, gs_id)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| BundleError::Mismatch("binding utf8"))?;
+    let rows = parse_rows(text)?;
+    if rows.len() != gaussians.active_count()? {
+        return Err(BundleError::Mismatch("binding statistics"));
+    }
+    let active = gaussians.active().iter()?.collect::<HashSet<_>>();
+    let face_count = u32::try_from(mesh.faces().count()?)
+        .map_err(|_| BundleError::Mismatch("binding statistics"))?;
+    let vertex_count = u32::try_from(mesh.columns().positions[0].len())
+        .map_err(|_| BundleError::Mismatch("binding statistics"))?;
+    let mut seen = HashSet::new();
+    for row in rows {
+        if !active.contains(&row.row)
+            || !seen.insert(row.row)
+            || row.face >= face_count
+            || row.vertices.iter().any(|&vertex| vertex >= vertex_count)
+            || row.barycentric.iter().any(|value| !value.is_finite())
+            || row.barycentric.iter().sum::<f64>() != 1.0
+            || !row.frame.is_finite()
+            || !row.frame.is_orthogonal(1e-12)
+            || row.frame.determinant() <= 0.0
+            || row.offset_m.iter().any(|value| !value.is_finite())
+            || row.offset_tail_m.iter().any(|value| !value.is_finite())
+        {
+            return Err(BundleError::Mismatch("binding geometry"));
+        }
+        if mesh.triangle(row.face)? != row.vertices {
+            return Err(BundleError::Mismatch("binding triangle"));
+        }
+    }
+    if seen.len() != active.len() {
+        return Err(BundleError::Mismatch("binding rows"));
     }
     Ok(())
 }
@@ -993,6 +1118,12 @@ fn object_field_u64(text: &str, object: &str, key: &str) -> Result<u64, BundleEr
         .parse()
         .map_err(|_| BundleError::Mismatch("object integer"))
 }
+fn object_field_f64(text: &str, object: &str, key: &str) -> Result<f64, BundleError> {
+    object_field_span(text, object, key)?
+        .trim()
+        .parse()
+        .map_err(|_| BundleError::Mismatch("object float"))
+}
 
 fn field_span<'a>(text: &'a str, key: &str) -> Result<&'a str, BundleError> {
     let needle = format!("\"{key}\":");
@@ -1009,8 +1140,7 @@ fn field_span<'a>(text: &'a str, key: &str) -> Result<&'a str, BundleError> {
     } else if tail.starts_with('[') {
         tail.find(']').ok_or(BundleError::Mismatch("field array"))?
     } else {
-        tail.find([',', '}'])
-            .ok_or(BundleError::Mismatch("field number"))?
+        tail.find([',', '}']).unwrap_or(tail.len())
     };
     Ok(&tail[..end])
 }
@@ -1028,6 +1158,12 @@ fn field_u64(text: &str, key: &str) -> Result<u64, BundleError> {
         .trim()
         .parse()
         .map_err(|_| BundleError::Mismatch("field integer"))
+}
+fn field_f64(text: &str, key: &str) -> Result<f64, BundleError> {
+    field_span(text, key)?
+        .trim()
+        .parse()
+        .map_err(|_| BundleError::Mismatch("field float"))
 }
 fn field_array_u64<const N: usize>(
     text: &str,
