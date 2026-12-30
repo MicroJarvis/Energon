@@ -1,0 +1,43 @@
+started_utc=2026-12-30T04:22:17Z
+corpus=/Users/tfjiang/m1-l2-evidence.u0AoVHQP/corpus
+command=python3 -B benchmarks/m0/verify.py /Users/tfjiang/m1-l2-evidence.u0AoVHQP/corpus
+G01-1 OK
+G01-2 OK
+G01-3 OK
+G01-4 OK
+G01-5 OK
+G02-1 OK
+G02-2 OK
+G02-3 OK
+G02-4 OK
+G02-5 OK
+G03-1 OK
+G03-2 OK
+G03-3 OK
+G03-4 OK
+G03-5 OK
+M03-1 OK
+M03-2 OK
+M03-3 OK
+M03-4 OK
+M03-5 OK
+X02-1 OK
+X02-2 OK
+X02-3 OK
+X02-4 OK
+X02-5 OK
+ambiguous.ply classify ply_kind
+bad_index.ply parse index
+illegal.ply parse magic
+infinite.ply import nonfinite_opacity
+invalid.obj parse index
+missing_transform.ply world_crop transform
+nan.ply import nonfinite_x
+partial_sh.ply classify sh_layout
+truncated_gs.ply parse length
+truncated_mesh.ply parse length
+unknown_units.ply absolute_edit units
+zero_quaternion.ply import zero_norm
+42 inputs verified
+exit_code=0
+finished_utc=2026-12-30T04:22:39Z

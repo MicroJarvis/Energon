@@ -1,0 +1,6 @@
+command=otool -L target/release/energon target/release/energon-mcp
+ target/release/energon:
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+ target/release/energon-mcp:
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.40.3)
+exit_code=0

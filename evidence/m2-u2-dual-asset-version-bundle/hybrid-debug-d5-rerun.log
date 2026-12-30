@@ -1,0 +1,42 @@
+started_utc=2026-12-30T04:19:08Z
+command=ENERGON_D5_BIN_DIR=target/debug cargo test --locked --offline -p energon-gpu --test hybrid -- --include-ignored --nocapture
+    Blocking waiting for file lock on package cache
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.12s
+     Running tests/hybrid.rs (target/debug/deps/hybrid-0c176419665dfd6c)
+
+running 17 tests
+adapter=Apple M5 Max
+backend=Metal uploaded=916 references=75
+crossing=2601/2601 max_rgb_error=0
+perspective rotated=false ties=31/31 depth=4 rgb=[221, 188, 249]
+perspective rotated=true ties=31/31 depth=4 rgb=[188, 143, 249]
+test perspective_slanted_ties_follow_camera ... ok
+test crossing_and_stable_ties ... ok
+test depth_midpoint_rounds_once_to_even ... ok
+test rotated_perspective_plane_stays_coplanar ... ok
+test perspective_neighbors_clip_and_limits ... ok
+test overlapping_faces_use_linear_order_even_when_ndc_rounds_to_a_tie ... ok
+test sloping_clip_boundaries_and_parallel_planes ... ok
+test exact_candidates_reenter_clip_order_and_transmittance ... ok
+slope=-4 6 depths x 2 fans x 19 samples, full frames identical
+test grazing_diagonal_preserves_neighbors_and_face_order ... ok
+slope=4 6 depths x 2 fans x 19 samples, full frames identical
+test subpixel_fan_preserves_slopes_and_adjacent_distances ... ok
+test perspective_large_depth_ratio_preserves_face_order_at_both_scales ... ok
+test original_midpoint_and_both_perturbations_round_once ... ok
+cold_reads=21 failures=42 restored=21
+test hybrid_cold_snapshot_and_corrupt_pages ... ok
+test expanded_planes_keep_the_same_interior_depth ... ok
+test equal_far_vertices_keep_the_visible_contour_under_permutation ... ok
+test lost_gradient_ratio_is_recovered_before_gaussians ... ok
+input mesh 63c7a207184ebb571a5eb5bce9b5e9f7847972c31320271ced742e3c80976b5f gaussian 7221a46deb602978111e251e83a56ff5f6b490507304997087736f5eeb73c3f5
+energon json ['bad_args', 'bad_args', 'bad_args', 'bad_args', 'bad_args', 'unsupported', 'bad_args', 'bad_args', 'stale_rev', 'stale_rev', 'stale_rev', 'bad_args', 'bad_args'] ['daf6622b9af719cfe6082f18bb058fbc9d1c93fdd8171afa13e2428603eabaa3', 'fac562d46fc14deb9fa9b3d66500b92ae63f6e7db1889457ae82ac95ebf036ae', 'b1ada3d80ebf0074d3296e2111afde89df96e2a23831e46889575bd0c40ff31f', 'f7f5e98bd7ecca5e662a9b36ee62a24ba721c6d6d3e652c7bca15fd1bc91283d']
+energon pipe ['bad_args', 'bad_args', 'bad_args', 'bad_args', 'bad_args', 'unsupported', 'bad_args', 'bad_args', 'stale_rev', 'stale_rev', 'stale_rev', 'bad_args', 'bad_args'] ['daf6622b9af719cfe6082f18bb058fbc9d1c93fdd8171afa13e2428603eabaa3', 'fac562d46fc14deb9fa9b3d66500b92ae63f6e7db1889457ae82ac95ebf036ae', 'b1ada3d80ebf0074d3296e2111afde89df96e2a23831e46889575bd0c40ff31f', 'f7f5e98bd7ecca5e662a9b36ee62a24ba721c6d6d3e652c7bca15fd1bc91283d']
+energon-mcp json ['bad_args', 'bad_args', 'bad_args', 'bad_args', 'bad_args', 'unsupported', 'bad_args', 'bad_args', 'stale_rev', 'stale_rev', 'stale_rev', 'bad_args', 'bad_args'] ['daf6622b9af719cfe6082f18bb058fbc9d1c93fdd8171afa13e2428603eabaa3', 'fac562d46fc14deb9fa9b3d66500b92ae63f6e7db1889457ae82ac95ebf036ae', 'b1ada3d80ebf0074d3296e2111afde89df96e2a23831e46889575bd0c40ff31f', 'f7f5e98bd7ecca5e662a9b36ee62a24ba721c6d6d3e652c7bca15fd1bc91283d']
+energon-mcp pipe ['bad_args', 'bad_args', 'bad_args', 'bad_args', 'bad_args', 'unsupported', 'bad_args', 'bad_args', 'stale_rev', 'stale_rev', 'stale_rev', 'bad_args', 'bad_args'] ['daf6622b9af719cfe6082f18bb058fbc9d1c93fdd8171afa13e2428603eabaa3', 'fac562d46fc14deb9fa9b3d66500b92ae63f6e7db1889457ae82ac95ebf036ae', 'b1ada3d80ebf0074d3296e2111afde89df96e2a23831e46889575bd0c40ff31f', 'f7f5e98bd7ecca5e662a9b36ee62a24ba721c6d6d3e652c7bca15fd1bc91283d']
+test cli_mcp_json_pipe ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.79s
+
+exit_code=0
+finished_utc=2026-12-30T04:19:12Z
