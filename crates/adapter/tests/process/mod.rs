@@ -108,8 +108,14 @@ impl Client {
             assert_eq!(content.len(), 1);
             let msg = content[0].object().unwrap();
             assert_eq!(msg["type"].text().unwrap(), "text");
-            let receipt = parse(msg["text"].text().unwrap());
-            assert_eq!(result["structuredContent"], receipt);
+            let summary = parse(msg["text"].text().unwrap());
+            let receipt = result["structuredContent"].clone();
+            let summary_object = summary.object().unwrap();
+            assert_eq!(summary_object["summary"], Value::Bool(true));
+            assert_eq!(summary_object["ok"], receipt.object().unwrap()["ok"]);
+            if let Some(scene) = summary_object.get("scene") {
+                assert_eq!(Some(scene), receipt.object().unwrap().get("scene"));
+            }
             assert_eq!(
                 result["isError"],
                 Value::Bool(receipt.object().unwrap()["ok"] == Value::Bool(false))
@@ -328,7 +334,17 @@ fn exercise(bin: &str, pipe: bool) -> (Vec<Value>, Vec<u8>, Vec<u8>) {
     c.pipe = !pipe;
     assert_eq!(c.eval("edit", &edit, &publish), &committed);
     c.pipe = pipe;
-    assert_eq!(c.call("output", &output("file", "clean.ply", 1, 2)), &file);
+    let output_success = if c.mcp {
+        parse(
+            r#"{"changed":0,"file":"published","ok":true,"path":"clean.ply","readback":"passed","scene":"unchanged","staged_readback":"passed","verify":"gs-v1"}"#,
+        )
+    } else {
+        file.clone()
+    };
+    assert_eq!(
+        c.call("output", &output("file", "clean.ply", 1, 2)),
+        &output_success
+    );
     assert!(!clean.exists());
     fs::write(&clean, &bytes).unwrap();
     for change in [
@@ -430,16 +446,24 @@ fn exercise(bin: &str, pipe: bool) -> (Vec<Value>, Vec<u8>, Vec<u8>) {
     assert_eq!(fs::read(&clean).unwrap(), bytes);
     let attempt = output("retry", "retry.ply", scene, rev);
     let success = parse(
+        r#"{"changed":0,"file":"published","ok":true,"path":"retry.ply","readback":"passed","scene":"unchanged","staged_readback":"passed","verify":"gs-v1"}"#,
+    );
+    let success_receipt = parse(
         r#"{"ok":true,"scene":"unchanged","changed":0,"scene_rev":2,"at":{"g1":3},"key":"retry","path":"retry.ply","verify":"gs-v1","file":"published","staged_readback":"passed","readback":"passed"}"#,
     );
-    assert_eq!(c.call("output", &attempt), &success);
+    let output_success = if c.mcp {
+        success.clone()
+    } else {
+        success_receipt.clone()
+    };
+    assert_eq!(c.call("output", &attempt), &output_success);
     for row in retained.as_chunks_mut::<STRIDE>().0 {
         row[51 * 4..52 * 4].copy_from_slice(&0f32.to_le_bytes());
     }
     let delivered = readback(&retry, &retained);
     c.core(2, 38);
     assert_eq!(c.receipt("blocked"), &failed);
-    assert_eq!(c.receipt("retry"), &success);
+    assert_eq!(c.receipt("retry"), &success_receipt);
     assert_eq!(
         c.eval("update", &update, &blocked).object().unwrap()["output"],
         failed
@@ -463,7 +487,12 @@ fn exercise(bin: &str, pipe: bool) -> (Vec<Value>, Vec<u8>, Vec<u8>) {
     assert_eq!(c.call("tx", undo), &undone);
     assert_eq!(c.call("tx", undo), &undone);
     assert_eq!(c.eval("edit", &edit, &publish), &committed);
-    assert_eq!(c.call("output", &attempt), &success);
+    let output_success = if c.mcp {
+        success.clone()
+    } else {
+        success_receipt.clone()
+    };
+    assert_eq!(c.call("output", &attempt), &output_success);
     assert_eq!(
         c.call("output", &output("blocked", "clean.ply", 2, 3)),
         &failed
@@ -675,13 +704,18 @@ fn empty_delete_preserves_the_batch_disposition_and_leaves_the_child_free() {
             assert_eq!(fs::read(c.dir.join("in.ply")).unwrap(), input);
             // Publishing the original pinned row under the unused key proves
             // both that no reservation survived and that the draft was lost.
+            let is_mcp = c.mcp;
             let proof = c.call("output", &output(&child, "proof.ply", 0, 1));
-            assert_eq!(
-                proof,
-                &parse(&format!(
+            let expected_proof = if is_mcp {
+                parse(
+                    r#"{"changed":0,"file":"published","ok":true,"path":"proof.ply","readback":"passed","scene":"unchanged","staged_readback":"passed","verify":"gs-v1"}"#,
+                )
+            } else {
+                parse(&format!(
                     r#"{{"ok":true,"scene":"unchanged","changed":0,"key":"{child}","at":{{"g1":1}},"scene_rev":0,"path":"proof.ply","verify":"gs-v1","file":"published","staged_readback":"passed","readback":"passed"}}"#
                 ))
-            );
+            };
+            assert_eq!(proof, &expected_proof);
             c.files(&["in.ply", "proof.ply"]);
             let proof = c.dir.join("proof.ply");
             let bytes = fs::read(&proof).unwrap();

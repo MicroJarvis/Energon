@@ -42,6 +42,33 @@ def p95(values: list[int]) -> int:
     return sorted(values)[max(0, math.ceil(len(values) * 0.95) - 1)]
 
 
+SUMMARY_KEYS = (
+    "ok", "topic", "scene", "changed", "render", "tx", "rev", "revisions", "file",
+    "staged_readback", "readback", "path", "verify",
+)
+ERROR_SUMMARY_KEYS = (
+    "ok", "scene", "code", "first_error_step", "step", "changed", "file",
+    "staged_readback", "readback", "reason", "detail", "recovery",
+)
+
+
+def summary_from_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+    keys = ERROR_SUMMARY_KEYS if receipt.get("ok") is False else SUMMARY_KEYS
+    summary = {"summary": True}
+    summary.update({key: receipt[key] for key in keys if key in receipt})
+    if isinstance(summary.get("path"), str):
+        summary["path"] = summary["path"].replace("\\", "/").rsplit("/", 1)[-1]
+    return summary
+
+
+def content_hint_from_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+    hint = {"summary": True}
+    for key in ("ok", "topic", "scene", "render"):
+        if key in receipt:
+            hint[key] = receipt[key]
+    return hint
+
+
 def wire(route: str, index: int, tool: str, args: dict[str, Any]) -> dict[str, Any]:
     if route.startswith("mcp"):
         return {"jsonrpc": "2.0", "id": index, "method": "tools/call",
@@ -49,24 +76,34 @@ def wire(route: str, index: int, tool: str, args: dict[str, Any]) -> dict[str, A
     return {"session": "m3-v1", "tool": tool, "args": args}
 
 
-def unwrap(route: str, line: str) -> dict[str, Any]:
+def decode_response(route: str, line: str) -> tuple[dict[str, Any], dict[str, Any]]:
     value = json.loads(line)
     if not route.startswith("mcp"):
         if not isinstance(value, dict) or "ok" not in value:
             raise ValueError("CLI receipt is not a structured object")
-        return value
+        return value, summary_from_receipt(value)
     result = value.get("result")
     if not isinstance(result, dict) or len(result.get("content", [])) != 1:
         raise ValueError("MCP result content wrapper")
     block = result["content"][0]
     if block.get("type") != "text":
         raise ValueError("MCP text content")
-    body = json.loads(block["text"])
-    if body != result.get("structuredContent"):
-        raise ValueError("MCP content and structuredContent differ")
+    summary = json.loads(block["text"])
+    body = result.get("structuredContent")
+    if not isinstance(body, dict) or not isinstance(summary, dict):
+        raise ValueError("MCP receipt objects")
+    if not result.get("isError") and body.get("ok") is True:
+        if summary != content_hint_from_receipt(body):
+            raise ValueError("MCP compact success channels differ")
+        return body, summary
+    if summary == body:
+        raise ValueError("MCP content repeats complete structuredContent")
+    expected = summary_from_receipt(body)
+    if summary != expected:
+        raise ValueError("MCP content summary differs from structured receipt")
     if result.get("isError") is not (body.get("ok") is False):
         raise ValueError("MCP isError mismatch")
-    return body
+    return body, summary
 
 
 def route_calls(route: str, root: Path, output: Path) -> list[tuple[str, dict[str, Any]]]:
@@ -136,9 +173,16 @@ def check_schema(definition: str) -> dict[str, Any]:
     visit(value)
     if refs and any(ref != "#/properties/key" for ref in refs):
         raise ValueError("non-standard JSON Pointer")
-    return {"tools": len(tools), "definition_utf8_bytes": len(definition.encode()),
-            "definition_chars": len(definition), "json_pointer_refs": refs,
-            "langchain_bind_tools": "compatible", "vercel_ai_sdk": "compatible"}
+    return {
+        "tools": len(tools),
+        "definition_utf8_bytes": len(definition.encode()),
+        "definition_chars": len(definition),
+        "json_pointer_refs": refs,
+        "json_schema_draft": "2020-12 offline structural checks passed",
+        "json_pointer_rfc": "6901 offline reference checks passed",
+        "langchain_bind_tools": "not_tested",
+        "vercel_ai_sdk": "not_tested",
+    }
 
 
 def measure_routes(bin_dir: Path, corpus: Path, out: Path) -> dict[str, Any]:
@@ -152,7 +196,7 @@ def measure_routes(bin_dir: Path, corpus: Path, out: Path) -> dict[str, Any]:
         if not binary.is_file():
             raise FileNotFoundError(binary)
         calls = route_calls(route, corpus, out)
-        requests, responses, receipts = [], [], []
+        requests, responses, response_lines, receipts, summaries = [], [], [], [], []
         with tempfile.TemporaryDirectory(prefix=f"m3-v1-{route}-") as work:
             proc = subprocess.Popen([str(binary)], cwd=work, stdin=subprocess.PIPE,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -185,7 +229,10 @@ def measure_routes(bin_dir: Path, corpus: Path, out: Path) -> dict[str, Any]:
                 if not response:
                     raise RuntimeError(f"empty response for {route} {tool}")
                 requests.append(encoded); responses.append(response)
-                receipts.append(unwrap(route, response))
+                receipt, summary = decode_response(route, response)
+                receipts.append(receipt)
+                summaries.append(summary)
+                response_lines.append(response)
             proc.stdin.close()
             if proc.wait(timeout=120) != 0:
                 raise RuntimeError(proc.stderr.read())
@@ -195,8 +242,12 @@ def measure_routes(bin_dir: Path, corpus: Path, out: Path) -> dict[str, Any]:
         route_reports.append({"route": route, "calls": len(calls),
                               "receipt_utf8_bytes": receipt_bytes,
                               "receipt_max_chars": max(map(len, map(compact, receipts))),
+                              "receipts": receipts,
+                              "call_tools": [tool for tool, _ in calls],
                               "success_receipts": [receipt for receipt in receipts if receipt.get("ok")],
-                              "failed_receipts": [receipt for receipt in receipts if receipt.get("ok") is False]})
+                              "failed_receipts": [receipt for receipt in receipts if receipt.get("ok") is False],
+                              "summaries": summaries,
+                              "response_lines": response_lines})
         (out / f"{route}.jsonl").write_text("\n".join(requests + responses) + "\n")
     if definition is None:
         raise RuntimeError("no tool definition")
@@ -217,8 +268,6 @@ def measure_routes(bin_dir: Path, corpus: Path, out: Path) -> dict[str, Any]:
     line_metrics.update({f"tokens_{encoding}": values[:-1]
                          for encoding, values in zip(ENCODINGS, counts)})
     definition_tokens = {encoding: values[-1] for encoding, values in zip(ENCODINGS, counts)}
-    if any(value > 1200 for value in definition_tokens.values()):
-        raise ValueError(f"tools/list exceeds 1200 tokens: {definition_tokens}")
     schema_report["definition_tokens"] = definition_tokens
     schema_report["character_upper_bound"] = 4800
     if schema_report["definition_utf8_bytes"] > schema_report["character_upper_bound"]:
@@ -233,17 +282,39 @@ def measure_routes(bin_dir: Path, corpus: Path, out: Path) -> dict[str, Any]:
         offset += count
     receipt_tokens = {encoding: [] for encoding in ENCODINGS}
     normal_receipt_tokens = {encoding: [] for encoding in ENCODINGS}
+    summary_tokens = {encoding: [] for encoding in ENCODINGS}
+    normal_wire_tokens = {encoding: [] for encoding in ENCODINGS}
+    success_summary_tokens = {encoding: [] for encoding in ENCODINGS}
     for raw in route_reports:
-        for receipt in raw["success_receipts"] + raw["failed_receipts"]:
+        for receipt, summary, wire_line, tool in zip(
+                raw["receipts"],
+                raw["summaries"], raw["response_lines"], raw["call_tools"]):
             text = compact(receipt)
+            summary_text = compact(summary)
             for encoding in ENCODINGS:
                 file = str(TOKENIZER / "dist" / f"{encoding}.js")
-                probe = subprocess.run(["node", "-e",
-                    "const t=require(process.argv[1]); console.log(t.encode(process.argv[2]).length)",
-                    file, text], check=True, capture_output=True, text=True)
-                receipt_tokens[encoding].append(int(probe.stdout))
-                if not (receipt.get("render") == "ready" or "cameras" in receipt):
-                    normal_receipt_tokens[encoding].append(int(probe.stdout))
+                probe = subprocess.run(
+                    ["node", "-e",
+                     "const t=require(process.argv[1]); console.log(t.encode(process.argv[2]).length)",
+                     file, text], check=True, capture_output=True, text=True)
+                receipt_count = int(probe.stdout)
+                receipt_tokens[encoding].append(receipt_count)
+                probe = subprocess.run(
+                    ["node", "-e",
+                     "const t=require(process.argv[1]); console.log(t.encode(process.argv[2]).length)",
+                     file, summary_text], check=True, capture_output=True, text=True)
+                summary_count = int(probe.stdout)
+                summary_tokens[encoding].append(summary_count)
+                if receipt.get("ok"):
+                    success_summary_tokens[encoding].append(summary_count)
+                if tool in ("eval", "output") and receipt.get("ok") and not (receipt.get("render") == "ready" or "cameras" in receipt):
+                    normal_receipt_tokens[encoding].append(receipt_count)
+                    wire_probe = subprocess.run(
+                        ["node", "-e",
+                         "const t=require(process.argv[1]); console.log(t.encode(process.argv[2]).length)",
+                         file, wire_line], check=True, capture_output=True, text=True)
+                    normal_wire_tokens[encoding].append(int(wire_probe.stdout))
+    wire_p95 = {encoding: p95(values) for encoding, values in normal_wire_tokens.items()}
     report = {"schema": schema_report, "routes": route_reports,
               "receipt_tokens": receipt_tokens,
               "receipt_p95_tokens": {encoding: p95(values) for encoding, values in receipt_tokens.items()},
@@ -251,21 +322,48 @@ def measure_routes(bin_dir: Path, corpus: Path, out: Path) -> dict[str, Any]:
               "normal_receipt_p95_tokens": {
                   encoding: p95(values) for encoding, values in normal_receipt_tokens.items()
               },
+              "summary_tokens": summary_tokens,
+              "success_summary_tokens": success_summary_tokens,
+              "success_summary_max_tokens": {
+                  encoding: max(values, default=0) for encoding, values in success_summary_tokens.items()
+              },
+              "normal_wire_tokens": normal_wire_tokens,
+              "normal_wire_p95_tokens": wire_p95,
               "line_metrics": line_metrics}
     (out / "m3-v1-measurements.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    enforce_thresholds(report)
     return report
+
+
+def enforce_thresholds(report: dict[str, Any]) -> None:
+    definition_tokens = report["schema"]["definition_tokens"]
+    if any(value > 1200 for value in definition_tokens.values()):
+        raise ValueError(f"tools/list exceeds 1200 tokens: {definition_tokens}")
+    success_summary = report["success_summary_max_tokens"]
+    if any(value > 80 for value in success_summary.values()):
+        raise ValueError(f"success summary exceeds 80 tokens: {success_summary}")
+    wire_p95 = report["normal_wire_p95_tokens"]
+    if any(value > 100 for value in wire_p95.values()):
+        raise ValueError(f"normal client wire P95 exceeds 100 tokens: {wire_p95}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--bin-dir", type=Path, required=True)
-    parser.add_argument("--corpus", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--bin-dir", type=Path)
+    parser.add_argument("--corpus", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--validate-report", type=Path)
     args = parser.parse_args()
+    if args.validate_report is not None:
+        enforce_thresholds(json.loads(args.validate_report.read_text()))
+        return 0
+    if args.bin_dir is None or args.corpus is None or args.output is None:
+        parser.error("--bin-dir, --corpus and --output are required for a replay")
     report = measure_routes(args.bin_dir.resolve(), args.corpus.resolve(), args.output.resolve())
     print(json.dumps({"definition": report["schema"],
                       "receipt_p95_tokens": report["receipt_p95_tokens"],
-                      "normal_receipt_p95_tokens": report["normal_receipt_p95_tokens"],
+                      "success_summary_max_tokens": report["success_summary_max_tokens"],
+                      "normal_wire_p95_tokens": report["normal_wire_p95_tokens"],
                       "routes": [row["route"] for row in report["routes"]]}, sort_keys=True))
     return 0
 

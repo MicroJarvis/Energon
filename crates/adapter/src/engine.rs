@@ -3554,16 +3554,105 @@ fn mcp_line(d: &mut Hub, line: &str) -> String {
             let body = d.dispatch(session, name, &args);
             d.unbind_request(&id);
             let is_error = matches!(parse_value(&body), Ok(Value::Object(ref o)) if o.get("ok") == Some(&Value::Bool(false)));
+            let is_dual = body.contains("\"dual_bind_calls\"");
+            let summary = mcp_receipt_summary(&body);
+            let content = if is_error {
+                summary.clone()
+            } else {
+                mcp_content_hint(&body)
+            };
+            let structured = if is_error || is_dual || matches!(name, "eval" | "inspect" | "tx") {
+                body.clone()
+            } else {
+                mcp_structured_success(&summary)
+            };
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"isError\":{},\"structuredContent\":{},\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}}}",
                 id,
                 is_error,
-                body,
-                quote(&body)
+                structured,
+                quote(&content)
             )
         }
         _ => rpc_error(&id, -32601, "Method not found"),
     }
+}
+fn mcp_structured_success(summary: &str) -> String {
+    let Ok(Value::Object(mut object)) = parse_value(summary) else {
+        return summary.to_owned();
+    };
+    object.remove("summary");
+    value_json(&Value::Object(object))
+}
+fn mcp_content_hint(body: &str) -> String {
+    let Ok(Value::Object(source)) = parse_value(body) else {
+        return body.to_owned();
+    };
+    let mut fields = vec![r#""summary":true"#.to_owned()];
+    for key in ["ok", "topic", "scene", "render"] {
+        if let Some(value) = source.get(key) {
+            fields.push(format!("{}:{}", quote(key), value_json(value)));
+        }
+    }
+    format!("{{{}}}", fields.join(","))
+}
+fn mcp_receipt_summary(body: &str) -> String {
+    let Ok(Value::Object(source)) = parse_value(body) else {
+        return body.to_owned();
+    };
+    let is_error = source.get("ok") == Some(&Value::Bool(false));
+    let keys: &[&str] = if is_error {
+        &[
+            "ok",
+            "topic",
+            "scene",
+            "code",
+            "first_error_step",
+            "step",
+            "changed",
+            "file",
+            "staged_readback",
+            "readback",
+            "reason",
+            "detail",
+            "recovery",
+        ]
+    } else {
+        &[
+            "ok",
+            "topic",
+            "scene",
+            "changed",
+            "render",
+            "tx",
+            "rev",
+            "revisions",
+            "file",
+            "staged_readback",
+            "readback",
+            "path",
+            "verify",
+        ]
+    };
+    let mut fields = vec![r#""summary":true"#.to_owned()];
+    for &key in keys {
+        if let Some(value) = source.get(key) {
+            let value = if key == "path" {
+                match value {
+                    Value::String(path) => path
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .map(quote)
+                        .unwrap_or_else(|| value_json(value)),
+                    _ => value_json(value),
+                }
+            } else {
+                value_json(value)
+            };
+            fields.push(format!("{}:{}", quote(key), value));
+        }
+    }
+    format!("{{{}}}", fields.join(","))
 }
 fn rpc_error(id: &str, code: i64, message: &str) -> String {
     format!(
@@ -4046,7 +4135,7 @@ mod output_state_tests {
     }
 
     #[test]
-    fn mcp_content_and_structured_receipts_share_one_json_body() {
+    fn mcp_content_is_a_summary_of_structured_receipt() {
         let mut hub = Hub::default();
         let reply = parse_value(&mcp_line(
             &mut hub,
@@ -4057,7 +4146,18 @@ mod output_state_tests {
         let text = result["content"].array().unwrap()[0].object().unwrap()["text"]
             .text()
             .unwrap();
-        assert_eq!(parse_value(text).unwrap(), result["structuredContent"]);
+        let summary = parse_value(text).unwrap();
+        let summary = summary.object().unwrap();
+        assert_eq!(summary["ok"], crate::json::Value::Bool(true));
+        assert_eq!(
+            summary["topic"],
+            result["structuredContent"].object().unwrap()["topic"]
+        );
+        assert_eq!(summary["summary"], crate::json::Value::Bool(true));
+        assert_eq!(
+            summary["topic"],
+            crate::json::Value::String("errors".into())
+        );
         assert_eq!(result["isError"], crate::json::Value::Bool(false));
     }
 
