@@ -29,6 +29,7 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
                 state.versions.set(id, 1, name.into());
                 names.push(name.to_owned());
             }
+            state.page_identity = Arc::new(());
             // Register the pre-edit pages now. A load followed by an edit
             // can retain them exclusively through history or a baseline.
             let visibility = live.spill.admit_import(&state)?;
