@@ -14,7 +14,7 @@ import time
 PAGE = 16384
 LIMIT = 2**31
 # Frozen protocol, capability list, registry, session and tool schemas.
-CORE_SHA = "c29810894da45ebdf11d327b41315261ba21180158d717f726399f7b02613d99"
+CORE_SHA = "07cc48b634f6efbad52c38bb748487195b1f128fdd2690f606a1ead0bef0ed9a"
 
 
 # Translate all three control rows in the same cage through all 9216 commits.
@@ -63,8 +63,11 @@ def refusal(key):
     missing = key == "missing"
     recovery = ("restore the missing block or free disk space and check access" if missing
                 else "restore the verified cold block from a trusted copy")
-    return dict(ok=False, scene="aborted", code="cold_io" if missing else "cold_corrupt",
-                first_error_step=1, step=1, changed=0, source="cold", cold_pages=1,
+    code = "cold_io" if missing else "cold_corrupt"
+    reason = ("the required cold page could not be read" if missing
+              else "the required cold page failed integrity validation")
+    return dict(ok=False, scene="aborted", code=code, first_error_step=1, step=1,
+                changed=0, reason=reason, source="cold", cold_pages=1,
                 verified_pages=0, recovery=recovery+" before retrying with a new key")
 
 

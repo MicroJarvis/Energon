@@ -52,7 +52,7 @@ use energon_domain::{
 
 use std::sync::atomic::AtomicU64;
 
-const TOOLS_JSON: &str = r##"{"tools":[{"name":"inspect","inputSchema":{"type":"object","properties":{"topic":{"type":"string"},"id":{"type":"string"},"q":{"type":"object"}},"additionalProperties":false}},{"name":"eval","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"p":{"type":["string","array"],"items":{"type":"object","properties":{"op":{"$ref":"#/properties/key"},"args":{"type":"array"}},"required":["op","args"],"additionalProperties":false},"minItems":1,"maxItems":64,"examples":[[{"op":"load","args":["a","mesh"]}],"load(\"a\",\"mesh\")"]},"strict":{"const":true},"output":{"type":"object","properties":{"key":{"$ref":"#/properties/key"},"kind":{"const":"export"},"q":{"type":"object","properties":{"path":{"$ref":"#/properties/key"},"verify":{"enum":["mesh-v1","gs-v1","gs-spz-v1","obj-bundle-v1"]}},"required":["path","verify"],"maxProperties":2}},"required":["key","kind","q"],"maxProperties":3}},"required":["key","p"],"additionalProperties":false}},{"name":"tx","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"action":{"enum":["undo","redo"]},"head":{"type":"string","minLength":1}},"required":["key","action","head"],"additionalProperties":false}},{"name":"output","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"enum":["render","export"]},"at":{"type":"object"},"q":{"type":"object"},"scene_rev":{"type":"integer","minimum":0}},"required":["key","kind","at","q"],"additionalProperties":false}}]}"##;
+const TOOLS_JSON: &str = r##"{"tools":[{"name":"inspect","inputSchema":{"type":"object","properties":{"topic":{"type":"string"},"id":{"type":"string"},"q":{"type":"object"}},"additionalProperties":false}},{"name":"eval","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"p":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"object","properties":{"op":{"$ref":"#/properties/key"},"args":{"type":"array"}},"required":["op","args"],"additionalProperties":false},"minItems":1,"maxItems":64}],"examples":[[{"op":"load","args":["a","mesh"]}],"load(\"a\",\"mesh\")"]},"strict":{"const":true},"output":{"type":"object","properties":{"key":{"$ref":"#/properties/key"},"kind":{"const":"export"},"q":{"type":"object","properties":{"path":{"$ref":"#/properties/key"},"verify":{"enum":["mesh-v1","gs-v1","gs-spz-v1","obj-bundle-v1"]}},"required":["path","verify"],"maxProperties":2}},"required":["key","kind","q"],"maxProperties":3}},"required":["key","p"],"additionalProperties":false}},{"name":"tx","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"action":{"enum":["undo","redo"]},"head":{"$ref":"#/properties/key"}},"required":["key","action","head"],"additionalProperties":false}},{"name":"output","inputSchema":{"type":"object","properties":{"key":{"type":"string","minLength":1},"kind":{"enum":["render","export"]},"at":{"type":"object"},"q":{"type":"object"},"scene_rev":{"type":"integer","minimum":0}},"required":["key","kind","at","q"],"additionalProperties":false}}]}"##;
 
 #[derive(Clone)]
 struct SelectionState {
@@ -166,6 +166,7 @@ pub struct Dispatcher {
     remesh_reports: HashMap<String, String>,
     repair_maps: HashMap<String, String>,
     simplify_maps: HashMap<String, String>,
+    topic_cache: BTreeMap<String, String>,
     arap: energon_domain::arap::Solver,
     next_selection: u64,
     controls: Arc<ControlRegistry>,
@@ -386,6 +387,7 @@ impl Dispatcher {
             remesh_reports: HashMap::new(),
             repair_maps: HashMap::new(),
             simplify_maps: HashMap::new(),
+            topic_cache: BTreeMap::new(),
             arap: Default::default(),
             next_selection: 1,
             controls,
@@ -542,7 +544,21 @@ impl Dispatcher {
         self.remember(key, fingerprint, body.clone());
         body
     }
-    fn inspect(&self, topic: Option<&str>, id: Option<&str>) -> String {
+    fn inspect(&mut self, topic: Option<&str>, id: Option<&str>) -> String {
+        if let (Some(topic), None) = (topic, id)
+            && topic_is_static(topic)
+        {
+            if let Some(body) = self.topic_cache.get(topic) {
+                return body.clone();
+            }
+            let body = self.inspect_uncached(Some(topic), None);
+            self.topic_cache.insert(topic.to_owned(), body.clone());
+            return body;
+        }
+        self.inspect_uncached(topic, id)
+    }
+
+    fn inspect_uncached(&self, topic: Option<&str>, id: Option<&str>) -> String {
         if let Some("receipt") = topic {
             let Some(id) = id else {
                 return error_receipt("bad_args", 1);
@@ -3613,13 +3629,37 @@ fn error_receipt(code: &str, step: usize) -> String {
     error_receipt_scene("aborted", code, step)
 }
 fn error_receipt_scene(scene: &str, code: &str, step: usize) -> String {
+    let reason = receipt_reason(code)
+        .map(|reason| format!(",\"reason\":{:?}", reason))
+        .unwrap_or_default();
     format!(
-        "{{\"ok\":false,\"scene\":{:?},\"code\":{:?},\"first_error_step\":{},\"step\":{},\"changed\":0,\"recovery\":{:?}}}",
+        "{{\"ok\":false,\"scene\":{:?},\"code\":{:?},\"first_error_step\":{},\"step\":{},\"changed\":0{},\"recovery\":{:?}}}",
         scene,
         code,
         step,
         step,
+        reason,
         recovery(code)
+    )
+}
+
+fn receipt_reason(code: &str) -> Option<&'static str> {
+    match code {
+        "bad_args" => Some("invalid arguments or unsupported parameter shape"),
+        "cold_io" => Some("the required cold page could not be read"),
+        "cold_corrupt" => Some("the required cold page failed integrity validation"),
+        "constraint_conflict" | "fold" | "foldover" => {
+            Some("deformation determinant or face orientation did not satisfy the gate")
+        }
+        "commit_gate_failed" => Some("the dual-asset commit gate did not pass all checks"),
+        _ => None,
+    }
+}
+
+fn topic_is_static(topic: &str) -> bool {
+    !matches!(
+        topic,
+        "core" | "history" | "receipt" | "mesh.health" | "mesh.wall" | "mesh.distance"
     )
 }
 fn error_key_conflict() -> String {
@@ -3700,8 +3740,8 @@ fn command_names(topic: &str) -> String {
 #[cfg(test)]
 mod output_state_tests {
     use super::{
-        Dispatcher, Hub, SelectionState, TOOLS_JSON, file_state_name, mcp_line, parse_value,
-        readback_name, request,
+        Dispatcher, Hub, SelectionState, TOOLS_JSON, error_receipt_scene, file_state_name,
+        mcp_line, parse_value, readback_name, request,
     };
     use energon_domain::{
         Axis, CanonicalPlan, Field, FrameMetadata, GaussianPlyImportOptions, Metadata, Object,
@@ -3908,7 +3948,7 @@ mod output_state_tests {
 
     #[test]
     fn schema_and_discovery_agree_on_the_closed_extension() {
-        assert!(TOOLS_JSON.is_ascii() && TOOLS_JSON.len() <= 1500);
+        assert!(TOOLS_JSON.is_ascii() && TOOLS_JSON.len() <= 1600);
         let list = parse_value(TOOLS_JSON).unwrap();
         let tools = list.object().unwrap()["tools"].array().unwrap();
         let mut hub = Hub::default();
@@ -3962,6 +4002,87 @@ mod output_state_tests {
                     .unwrap(),
                 topic
             );
+        }
+    }
+
+    #[test]
+    fn schema_keeps_standard_pointer_examples_and_all_tx_fields() {
+        let list = parse_value(TOOLS_JSON).unwrap();
+        let tools = list.object().unwrap()["tools"].array().unwrap();
+        let eval = tools[1].object().unwrap()["inputSchema"].object().unwrap();
+        let p = eval["properties"].object().unwrap()["p"].object().unwrap();
+        assert!(p["oneOf"].array().is_ok());
+        assert_eq!(
+            p["examples"],
+            parse_value(r##"[[{"op":"load","args":["a","mesh"]}],"load(\"a\",\"mesh\")"]"##)
+                .unwrap()
+        );
+        let encoded = TOOLS_JSON.as_bytes();
+        assert!(
+            encoded
+                .windows(b"$anchor".len())
+                .all(|window| window != b"$anchor")
+        );
+        assert!(encoded.windows(b"#s".len()).all(|window| window != b"#s"));
+        assert!(TOOLS_JSON.contains(r##"$ref":"#/properties/key"##));
+        let tx = tools[2].object().unwrap()["inputSchema"].object().unwrap();
+        assert_eq!(
+            tx["required"],
+            parse_value(r#"["key","action","head"]"#).unwrap()
+        );
+    }
+
+    #[test]
+    fn static_topic_details_are_cached_without_caching_scene_state() {
+        let mut dispatcher = Dispatcher::new("cache-test");
+        let first = dispatcher.inspect(Some("errors"), None);
+        let second = dispatcher.inspect(Some("errors"), None);
+        assert_eq!(first, second);
+        assert_eq!(dispatcher.topic_cache.len(), 1);
+        let _ = dispatcher.inspect(None, None);
+        assert_eq!(dispatcher.topic_cache.len(), 1);
+        let _ = dispatcher.inspect(Some("history"), None);
+        assert_eq!(dispatcher.topic_cache.len(), 1);
+    }
+
+    #[test]
+    fn mcp_content_and_structured_receipts_share_one_json_body() {
+        let mut hub = Hub::default();
+        let reply = parse_value(&mcp_line(
+            &mut hub,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"inspect","arguments":{"topic":"errors"}}}"#,
+        ))
+        .unwrap();
+        let result = reply.object().unwrap()["result"].object().unwrap();
+        let text = result["content"].array().unwrap()[0].object().unwrap()["text"]
+            .text()
+            .unwrap();
+        assert_eq!(parse_value(text).unwrap(), result["structuredContent"]);
+        assert_eq!(result["isError"], crate::json::Value::Bool(false));
+    }
+
+    #[test]
+    fn guarded_failures_keep_reason_step_state_and_recovery() {
+        for (code, scene) in [
+            ("bad_args", "aborted"),
+            ("cold_io", "aborted"),
+            ("cold_corrupt", "aborted"),
+            ("foldover", "rolled_back"),
+            ("commit_gate_failed", "aborted"),
+        ] {
+            let body = parse_value(&error_receipt_scene(scene, code, 4)).unwrap();
+            let object = body.object().unwrap();
+            assert_eq!(object["ok"], crate::json::Value::Bool(false));
+            assert_eq!(object["scene"].text(), Ok(scene));
+            assert_eq!(object["code"].text(), Ok(code));
+            assert_eq!(
+                object["first_error_step"],
+                crate::json::Value::Number("4".into())
+            );
+            assert_eq!(object["step"], crate::json::Value::Number("4".into()));
+            assert_eq!(object["changed"], crate::json::Value::Number("0".into()));
+            assert!(object["reason"].text().is_ok());
+            assert!(object["recovery"].text().is_ok());
         }
     }
 
