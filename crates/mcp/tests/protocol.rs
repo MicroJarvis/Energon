@@ -145,9 +145,13 @@ fn mcp_json_and_pipe_export_failure_preserves_independent_states() {
         );
         let lines = mcp_run(&request);
         assert_eq!(lines.len(), 3);
+        let expected_success = format!(
+            r#"{{"ok":true,"scene":"unchanged","changed":0,"at":{{"m1": 1}},"file":"published","staged_readback":"passed","readback":"passed","path":{:?},"verify":"mesh-v1"}}"#,
+            output.display()
+        );
         let expected_failure = r#"{"ok":false,"scene":"unchanged","code":"io_failed","first_error_step":1,"step":1,"changed":0,"file":"failed","staged_readback":"passed","readback":"not_requested","recovery":"inspect the output path and retry with a new key"}"#;
         assert!(
-            lines[1].contains("\"structuredContent\":{\"changed\":0"),
+            lines[1].contains(&format!("\"structuredContent\":{expected_success}")),
             "line={}",
             lines[1]
         );
@@ -162,26 +166,6 @@ fn mcp_json_and_pipe_export_failure_preserves_independent_states() {
             lines[2].contains(&format!("\"structuredContent\":{expected_failure}")),
             "line={}",
             lines[2]
-        );
-        assert!(
-            lines[1].contains("\"structuredContent\":{\"changed\":0"),
-            "line={}",
-            lines[1]
-        );
-        assert!(
-            lines[1].contains("\"file\":\"published\""),
-            "line={}",
-            lines[1]
-        );
-        assert!(
-            lines[1].contains("\"staged_readback\":\"passed\""),
-            "line={}",
-            lines[1]
-        );
-        assert!(
-            lines[1].contains("\"readback\":\"passed\""),
-            "line={}",
-            lines[1]
         );
         assert!(
             lines[2].contains("\"structuredContent\":{\"ok\":false"),

@@ -27,6 +27,17 @@ def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def mcp_content_summary(receipt):
+    if receipt.get("ok") is False:
+        keys = (
+            "ok", "topic", "scene", "code", "first_error_step", "step", "changed",
+            "file", "staged_readback", "readback", "reason", "detail", "recovery",
+        )
+    else:
+        keys = ("ok", "topic", "scene", "render")
+    return {"summary": True, **{key: receipt[key] for key in keys if key in receipt}}
+
+
 def same(actual, expected, field):
     # True, 1 and 1.0 must be distinct on the wire.
     if canonical(actual) != canonical(expected):
@@ -166,7 +177,9 @@ class History:
             result = reply["result"]
             row = result["structuredContent"]
             text = result["content"][0]["text"]
-            same(json.loads(text, object_pairs_hook=unique), row, "history MCP text")
+            summary = json.loads(text, object_pairs_hook=unique)
+            same(summary != row, True, "history MCP compact text")
+            same(summary, mcp_content_summary(row), "history MCP summary")
             same(reply, dict(jsonrpc="2.0", id=i, result=dict(isError=not row["ok"],
                  content=[dict(type="text", text=text)], structuredContent=row)), "history MCP")
         else:

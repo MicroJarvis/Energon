@@ -3554,35 +3554,22 @@ fn mcp_line(d: &mut Hub, line: &str) -> String {
             let body = d.dispatch(session, name, &args);
             d.unbind_request(&id);
             let is_error = matches!(parse_value(&body), Ok(Value::Object(ref o)) if o.get("ok") == Some(&Value::Bool(false)));
-            let is_dual = body.contains("\"dual_bind_calls\"");
             let summary = mcp_receipt_summary(&body);
             let content = if is_error {
                 summary.clone()
             } else {
                 mcp_content_hint(&body)
             };
-            let structured = if is_error || is_dual || matches!(name, "eval" | "inspect" | "tx") {
-                body.clone()
-            } else {
-                mcp_structured_success(&summary)
-            };
             format!(
                 "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"isError\":{},\"structuredContent\":{},\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}}}",
                 id,
                 is_error,
-                structured,
+                body,
                 quote(&content)
             )
         }
         _ => rpc_error(&id, -32601, "Method not found"),
     }
-}
-fn mcp_structured_success(summary: &str) -> String {
-    let Ok(Value::Object(mut object)) = parse_value(summary) else {
-        return summary.to_owned();
-    };
-    object.remove("summary");
-    value_json(&Value::Object(object))
 }
 fn mcp_content_hint(body: &str) -> String {
     let Ok(Value::Object(source)) = parse_value(body) else {
@@ -3735,12 +3722,15 @@ fn error_receipt_scene(scene: &str, code: &str, step: usize) -> String {
 fn receipt_reason(code: &str) -> Option<&'static str> {
     match code {
         "bad_args" => Some("invalid arguments or unsupported parameter shape"),
+        "assert_failed" => Some("an assertion over the requested result or selection failed"),
         "cold_io" => Some("the required cold page could not be read"),
         "cold_corrupt" => Some("the required cold page failed integrity validation"),
         "constraint_conflict" | "fold" | "foldover" => {
             Some("deformation determinant or face orientation did not satisfy the gate")
         }
         "commit_gate_failed" => Some("the dual-asset commit gate did not pass all checks"),
+        "empty_selection" => Some("the selected target contains no members"),
+        "stale_rev" => Some("the pinned scene revision no longer matches the current scene"),
         _ => None,
     }
 }
@@ -4137,6 +4127,8 @@ mod output_state_tests {
     #[test]
     fn mcp_content_is_a_summary_of_structured_receipt() {
         let mut hub = Hub::default();
+        let expected =
+            parse_value(&hub.dispatch("mcp", "inspect", r#"{"topic":"errors"}"#)).unwrap();
         let reply = parse_value(&mcp_line(
             &mut hub,
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"inspect","arguments":{"topic":"errors"}}}"#,
@@ -4149,6 +4141,7 @@ mod output_state_tests {
         let summary = parse_value(text).unwrap();
         let summary = summary.object().unwrap();
         assert_eq!(summary["ok"], crate::json::Value::Bool(true));
+        assert_eq!(result["structuredContent"], expected);
         assert_eq!(
             summary["topic"],
             result["structuredContent"].object().unwrap()["topic"]
@@ -4163,12 +4156,47 @@ mod output_state_tests {
 
     #[test]
     fn guarded_failures_keep_reason_step_state_and_recovery() {
-        for (code, scene) in [
-            ("bad_args", "aborted"),
-            ("cold_io", "aborted"),
-            ("cold_corrupt", "aborted"),
-            ("foldover", "rolled_back"),
-            ("commit_gate_failed", "aborted"),
+        for (code, scene, reason) in [
+            (
+                "bad_args",
+                "aborted",
+                "invalid arguments or unsupported parameter shape",
+            ),
+            (
+                "cold_io",
+                "aborted",
+                "the required cold page could not be read",
+            ),
+            (
+                "cold_corrupt",
+                "aborted",
+                "the required cold page failed integrity validation",
+            ),
+            (
+                "foldover",
+                "rolled_back",
+                "deformation determinant or face orientation did not satisfy the gate",
+            ),
+            (
+                "commit_gate_failed",
+                "aborted",
+                "the dual-asset commit gate did not pass all checks",
+            ),
+            (
+                "assert_failed",
+                "aborted",
+                "an assertion over the requested result or selection failed",
+            ),
+            (
+                "stale_rev",
+                "aborted",
+                "the pinned scene revision no longer matches the current scene",
+            ),
+            (
+                "empty_selection",
+                "aborted",
+                "the selected target contains no members",
+            ),
         ] {
             let body = parse_value(&error_receipt_scene(scene, code, 4)).unwrap();
             let object = body.object().unwrap();
@@ -4181,7 +4209,7 @@ mod output_state_tests {
             );
             assert_eq!(object["step"], crate::json::Value::Number("4".into()));
             assert_eq!(object["changed"], crate::json::Value::Number("0".into()));
-            assert!(object["reason"].text().is_ok());
+            assert_eq!(object["reason"].text(), Ok(reason));
             assert!(object["recovery"].text().is_ok());
         }
     }

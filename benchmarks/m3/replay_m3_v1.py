@@ -2,7 +2,10 @@
 """Measure M3-V1 tool definitions and ordinary receipts across four wire routes.
 
 The command writes raw request/response lines and derived JSON to the caller's
-output directory. The output directory should live outside the repository.
+output directory. The output directory should live outside the repository. MCP
+structuredContent is the canonical machine payload, so the client-envelope
+budget is measured with that payload removed and recorded separately in the
+full response evidence.
 """
 from __future__ import annotations
 
@@ -47,7 +50,7 @@ SUMMARY_KEYS = (
     "staged_readback", "readback", "path", "verify",
 )
 ERROR_SUMMARY_KEYS = (
-    "ok", "scene", "code", "first_error_step", "step", "changed", "file",
+    "ok", "topic", "scene", "code", "first_error_step", "step", "changed", "file",
     "staged_readback", "readback", "reason", "detail", "recovery",
 )
 
@@ -67,6 +70,20 @@ def content_hint_from_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
         if key in receipt:
             hint[key] = receipt[key]
     return hint
+
+
+def client_budget_line(route: str, response_line: str) -> str:
+    """Measure the outer client envelope separately from the canonical MCP payload."""
+    if not route.startswith("mcp"):
+        return response_line
+    value = json.loads(response_line)
+    result = value.get("result")
+    if isinstance(result, dict) and "structuredContent" in result:
+        result = dict(result)
+        result["structuredContent"] = {}
+        value = dict(value)
+        value["result"] = result
+    return compact(value)
 
 
 def wire(route: str, index: int, tool: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -312,7 +329,8 @@ def measure_routes(bin_dir: Path, corpus: Path, out: Path) -> dict[str, Any]:
                     wire_probe = subprocess.run(
                         ["node", "-e",
                          "const t=require(process.argv[1]); console.log(t.encode(process.argv[2]).length)",
-                         file, wire_line], check=True, capture_output=True, text=True)
+                         file, client_budget_line(raw["route"], wire_line)],
+                        check=True, capture_output=True, text=True)
                     normal_wire_tokens[encoding].append(int(wire_probe.stdout))
     wire_p95 = {encoding: p95(values) for encoding, values in normal_wire_tokens.items()}
     report = {"schema": schema_report, "routes": route_reports,

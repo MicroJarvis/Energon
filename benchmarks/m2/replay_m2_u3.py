@@ -415,12 +415,26 @@ def mcp_request(session, ident, tool, args):
     return json.dumps({"jsonrpc": "2.0", "id": ident, "method": "tools/call", "params": {"name": tool, "session": session, "arguments": args}}, separators=(",", ":"))
 
 
+def mcp_content_summary(receipt):
+    if receipt.get("ok") is False:
+        keys = (
+            "ok", "topic", "scene", "code", "first_error_step", "step", "changed",
+            "file", "staged_readback", "readback", "reason", "detail", "recovery",
+        )
+    else:
+        keys = ("ok", "topic", "scene", "render")
+    return {"summary": True, **{key: receipt[key] for key in keys if key in receipt}}
+
+
 def receipt_from_mcp(row):
     require(row.get("id") is not None and "result" in row, "MCP envelope")
     result = row["result"]
     require(result.get("content") and "structuredContent" in result, "MCP result")
-    value = strict_json_line(result["content"][0]["text"])
-    require(value == result["structuredContent"], "MCP structured content")
+    value = result["structuredContent"]
+    summary = strict_json_line(result["content"][0]["text"])
+    require(summary != value, "MCP content repeats structured content")
+    require(summary == mcp_content_summary(value), "MCP content summary")
+    require(result["isError"] is (value.get("ok") is False), "MCP error flag")
     return value
 
 
