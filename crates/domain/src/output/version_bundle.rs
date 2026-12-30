@@ -143,6 +143,7 @@ struct Encoded<'a> {
     binding: Artifact,
     manifest: Artifact,
     mesh_value: &'a Mesh,
+    gaussians_value: &'a Gaussians,
     document: &'a GaussianPlyDocument,
     binding_value: &'a ProxyBinding,
     mesh_expected: Manifest<'a>,
@@ -325,6 +326,7 @@ fn run(
             binding: artifact(BINDING, binding_bytes),
             manifest: artifact(MANIFEST, manifest_bytes),
             mesh_value: mesh,
+            gaussians_value: gaussians,
             document: spec.document,
             binding_value: spec.binding,
             mesh_expected: mesh_manifest,
@@ -1015,7 +1017,7 @@ fn verify_package(path: &Path, encoded: &Encoded<'_>) -> Result<(), BundleError>
         return Err(BundleError::Mismatch("gaussian frame"));
     }
     super::verify::check_gaussians(
-        &encoded.document.gaussians,
+        encoded.gaussians_value,
         &gs_live.gaussians,
         encoded.document.diagonal_m(),
     )
