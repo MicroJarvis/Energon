@@ -9,7 +9,12 @@ energon-domain.workspace = true
 energon-core.workspace = true
 bytemuck = "1"
 pollster = "0.4"
-wgpu = { version = "30.0.2", default-features = false, features = ["std", "metal", "vulkan", "wgsl"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "metal", "wgsl"] }
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "wgsl"] }
 
 [lints]
 workspace = true
