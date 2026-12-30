@@ -157,11 +157,14 @@ struct Stage {
 }
 
 impl Stage {
-    fn create(dir: &Path) -> io::Result<Self> {
+    fn create(dir: &Path, package_name: &str) -> io::Result<Self> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         for _ in 0..32 {
             let id = SEQ.fetch_add(1, Ordering::Relaxed);
-            let root = dir.join(format!(".energon-u2-{}-{id}", std::process::id()));
+            let root = dir.join(format!(
+                ".energon-u2-{package_name}-{}-{id}",
+                std::process::id()
+            ));
             match fs::DirBuilder::new().mode(0o700).create(&root) {
                 Ok(()) => {
                     let package = root.join("package");
@@ -241,7 +244,6 @@ fn run(
     };
     let mut phase = BundlePhase::Pin;
     let mut stage = None;
-    let mut final_package = None;
     let result = (|| {
         let root = store.snapshot();
         let state = root.state();
@@ -332,7 +334,8 @@ fn run(
             return Err(BundleError::Unsupported("cross-volume versions directory"));
         }
         let package_name = format!("v{}-{}", spec.package_version, spec.package_revision);
-        let target_package = versions.join(package_name);
+        let target_package = versions.join(&package_name);
+        cleanup_stale_staging(&dir, &package_name)?;
         let old_current = read_current(&dir)?;
         if let Some(path) = old_current.as_ref() {
             let (old_version, old_revision) = read_manifest_revision(&dir.join(path))?;
@@ -356,9 +359,19 @@ fn run(
             }
         }
         if target_package.symlink_metadata().is_ok() {
-            return Err(BundleError::Io(ErrorKind::AlreadyExists));
+            match verify_package(&target_package, &encoded) {
+                Ok(()) => {
+                    switch_current(&dir, &target_package, &mut before)?;
+                    receipt.state = BundleState::Published;
+                    receipt.current = Some(dir.join(CURRENT));
+                    receipt.staged_readback = BundleReadback::Passed;
+                    receipt.readback = BundleReadback::Passed;
+                    return Ok(());
+                }
+                Err(_) => fs::remove_dir_all(&target_package)?,
+            }
         }
-        stage = Some(Stage::create(&dir)?);
+        stage = Some(Stage::create(&dir, &package_name)?);
         let staged = stage.as_ref().ok_or(BundleError::BadArgs)?;
         write_artifact(
             &mut before,
@@ -402,12 +415,7 @@ fn run(
         let mut root = root;
         root.owns_root = false;
         fs::remove_dir(&root.root)?;
-        final_package = Some(target_package.clone());
-        let pointer_temp = dir.join(format!(".energon-current-{}", std::process::id()));
-        write_pointer(&pointer_temp, &relative_package(&dir, &target_package)?)?;
-        before(BundlePhase::Switch, &pointer_temp)?;
-        fs::rename(&pointer_temp, dir.join(CURRENT))?;
-        File::open(&dir)?.sync_all()?;
+        switch_current(&dir, &target_package, &mut before)?;
         receipt.state = BundleState::Published;
         receipt.current = Some(dir.join(CURRENT));
         phase = BundlePhase::IndependentReadback;
@@ -426,12 +434,6 @@ fn run(
         && temp.cleanup().is_err()
     {
         receipt.staging_clean = false;
-    }
-    if let Some(path) = final_package
-        && receipt.state != BundleState::Published
-        && path.exists()
-    {
-        let _ = fs::remove_dir_all(path);
     }
     receipt
 }
@@ -462,6 +464,34 @@ fn canonical_directory(directory: &Path) -> Result<PathBuf, BundleError> {
         return Err(BundleError::BadArgs);
     }
     Ok(path.canonicalize()?)
+}
+
+fn cleanup_stale_staging(dir: &Path, package_name: &str) -> Result<(), BundleError> {
+    let prefix = format!(".energon-u2-{package_name}-");
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|name| name.starts_with(&prefix)) {
+            let metadata = entry.path().symlink_metadata()?;
+            if metadata.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn switch_current(
+    dir: &Path,
+    target_package: &Path,
+    before: &mut impl FnMut(BundlePhase, &Path) -> io::Result<()>,
+) -> Result<(), BundleError> {
+    let pointer_temp = dir.join(format!(".energon-current-{}", std::process::id()));
+    write_pointer(&pointer_temp, &relative_package(dir, target_package)?)?;
+    before(BundlePhase::Switch, &pointer_temp)?;
+    fs::rename(&pointer_temp, dir.join(CURRENT))?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 fn artifact(path: &'static str, bytes: Vec<u8>) -> Artifact {
@@ -563,13 +593,103 @@ fn encode_manifest(
     let gs_hash = sha256_hex(gaussians);
     let binding_hash = sha256_hex(binding);
     let gate = gate_json(spec.report);
+    let self_hash = "0".repeat(64);
+    let mut self_bytes = 0usize;
+    for _ in 0..4 {
+        let candidate = format_manifest(
+            spec,
+            ManifestParts {
+                mesh_id,
+                gs_id,
+                mesh_bytes: mesh.len(),
+                mesh_hash: &mesh_hash,
+                gs_bytes: gaussians.len(),
+                gs_hash: &gs_hash,
+                binding_bytes: binding.len(),
+                binding_hash: &binding_hash,
+                manifest_bytes: self_bytes,
+                manifest_hash: &self_hash,
+                gate: &gate,
+            },
+        );
+        let next = candidate.len();
+        if next == self_bytes {
+            break;
+        }
+        self_bytes = next;
+    }
+    let canonical = format_manifest(
+        spec,
+        ManifestParts {
+            mesh_id,
+            gs_id,
+            mesh_bytes: mesh.len(),
+            mesh_hash: &mesh_hash,
+            gs_bytes: gaussians.len(),
+            gs_hash: &gs_hash,
+            binding_bytes: binding.len(),
+            binding_hash: &binding_hash,
+            manifest_bytes: self_bytes,
+            manifest_hash: &self_hash,
+            gate: &gate,
+        },
+    );
+    let self_hash = sha256_hex(canonical.as_bytes());
+    format_manifest(
+        spec,
+        ManifestParts {
+            mesh_id,
+            gs_id,
+            mesh_bytes: mesh.len(),
+            mesh_hash: &mesh_hash,
+            gs_bytes: gaussians.len(),
+            gs_hash: &gs_hash,
+            binding_bytes: binding.len(),
+            binding_hash: &binding_hash,
+            manifest_bytes: canonical.len(),
+            manifest_hash: &self_hash,
+            gate: &gate,
+        },
+    )
+    .into_bytes()
+}
+
+struct ManifestParts<'a> {
+    mesh_id: &'a str,
+    gs_id: &'a str,
+    mesh_bytes: usize,
+    mesh_hash: &'a str,
+    gs_bytes: usize,
+    gs_hash: &'a str,
+    binding_bytes: usize,
+    binding_hash: &'a str,
+    manifest_bytes: usize,
+    manifest_hash: &'a str,
+    gate: &'a str,
+}
+
+fn format_manifest(spec: VersionBundleSpec<'_>, parts: ManifestParts<'_>) -> String {
+    let ManifestParts {
+        mesh_id,
+        gs_id,
+        mesh_bytes,
+        mesh_hash,
+        gs_bytes,
+        gs_hash,
+        binding_bytes,
+        binding_hash,
+        manifest_bytes,
+        manifest_hash,
+        gate,
+    } = parts;
     format!(
-        "{{\n  \"schema\":\"{SCHEMA}\",\n  \"package_version\":{},\n  \"package_revision\":{},\n  \"mesh\":{{\"path\":\"{MESH}\",\"bytes\":{},\"sha256\":\"{mesh_hash}\"}},\n  \"gaussians\":{{\"path\":\"{GAUSSIANS}\",\"bytes\":{},\"sha256\":\"{gs_hash}\"}},\n  \"binding\":{{\"path\":\"{BINDING}\",\"bytes\":{},\"sha256\":\"{binding_hash}\"}},\n  \"manifest\":{{\"path\":\"{MANIFEST}\"}},\n  \"mesh_id\":\"{}\",\n  \"mesh_revision\":{},\n  \"gaussians_id\":\"{}\",\n  \"gaussians_revision\":{},\n  \"binding_version\":{},\n  \"registration\":{{\"mesh\":\"{}\",\"mesh_revision\":{},\"gaussians\":\"{}\",\"gaussians_revision\":{},\"max_distance_m\":{:.17e}}},\n  \"p5\":{}\n}}\n",
+        "{{\n  \"schema\":\"{SCHEMA}\",\n  \"package_version\":{},\n  \"package_revision\":{},\n  \"mesh\":{{\"path\":\"{MESH}\",\"bytes\":{},\"sha256\":\"{mesh_hash}\"}},\n  \"gaussians\":{{\"path\":\"{GAUSSIANS}\",\"bytes\":{},\"sha256\":\"{gs_hash}\"}},\n  \"binding\":{{\"path\":\"{BINDING}\",\"bytes\":{},\"sha256\":\"{binding_hash}\"}},\n  \"manifest\":{{\"path\":\"{MANIFEST}\",\"bytes\":{},\"sha256\":\"{manifest_hash}\"}},\n  \"mesh_id\":\"{}\",\n  \"mesh_revision\":{},\n  \"gaussians_id\":\"{}\",\n  \"gaussians_revision\":{},\n  \"binding_version\":{},\n  \"registration\":{{\"mesh\":\"{}\",\"mesh_revision\":{},\"gaussians\":\"{}\",\"gaussians_revision\":{},\"max_distance_m\":{:.17e}}},\n  \"p5\":{gate}\n}}\n",
         spec.package_version,
         spec.package_revision,
-        mesh.len(),
-        gaussians.len(),
-        binding.len(),
+        mesh_bytes,
+        gs_bytes,
+        binding_bytes,
+        manifest_bytes,
         json_escape(mesh_id),
         spec.mesh.rev,
         json_escape(gs_id),
@@ -579,10 +699,8 @@ fn encode_manifest(
         spec.mesh.rev,
         json_escape(gs_id),
         spec.gaussians.rev,
-        spec.binding.registration().max_distance_m,
-        gate
+        spec.binding.registration().max_distance_m
     )
-    .into_bytes()
 }
 
 fn gate_json(report: &Report) -> String {
@@ -729,6 +847,18 @@ fn verify_manifest_and_hashes(path: &Path) -> Result<(), BundleError> {
     {
         return Err(BundleError::Mismatch("manifest structure"));
     }
+    let manifest_bytes = object_field_u64(text, "manifest", "bytes")?;
+    let manifest_hash = object_field_string(text, "manifest", "sha256")?;
+    if manifest_bytes != bytes.len() as u64
+        || manifest_hash.len() != 64
+        || !manifest_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(BundleError::Mismatch("manifest hash"));
+    }
+    let canonical = canonical_manifest_bytes(text, &manifest_hash)?;
+    if sha256_hex(&canonical) != manifest_hash {
+        return Err(BundleError::Mismatch("manifest hash"));
+    }
     for (name, key) in [
         (MESH, "mesh"),
         (GAUSSIANS, "gaussians"),
@@ -742,6 +872,22 @@ fn verify_manifest_and_hashes(path: &Path) -> Result<(), BundleError> {
         }
     }
     Ok(())
+}
+
+fn canonical_manifest_bytes(text: &str, hash: &str) -> Result<Vec<u8>, BundleError> {
+    let marker = format!(
+        "\"manifest\":{{\"path\":\"{MANIFEST}\",\"bytes\":{},\"sha256\":\"{hash}\"}}",
+        object_field_u64(text, "manifest", "bytes")?
+    );
+    let replacement = format!(
+        "\"manifest\":{{\"path\":\"{MANIFEST}\",\"bytes\":{},\"sha256\":\"{}\"}}",
+        object_field_u64(text, "manifest", "bytes")?,
+        "0".repeat(64)
+    );
+    if text.matches(&marker).count() != 1 {
+        return Err(BundleError::Mismatch("manifest hash"));
+    }
+    Ok(text.replacen(&marker, &replacement, 1).into_bytes())
 }
 
 fn verify_manifest_text(bytes: &[u8], encoded: &Encoded<'_>) -> Result<(), BundleError> {

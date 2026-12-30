@@ -1,0 +1,15 @@
+started_utc=2026-12-30T06:29:54Z
+command=cargo test --offline --locked --release -p energon-domain --lib output::version_bundle -- --test-threads=1 --nocapture
+    Finished `release` profile [optimized] target(s) in 0.01s
+     Running unittests src/lib.rs (target/release/deps/energon_domain-aad8b393b91b35c5)
+
+running 4 tests
+test output::version_bundle::tests::each_of_four_writes_fails_without_a_staging_residue_or_pointer ... ok
+test output::version_bundle::tests::first_publish_and_upgrade_keep_four_files_and_manifest_hashes ... ok
+test output::version_bundle::tests::interrupted_switch_reuses_valid_orphan_and_keeps_v1_until_retry ... ok
+test output::version_bundle::tests::staged_hash_failure_and_switch_failure_leave_v1_byte_for_byte_intact ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 73 filtered out; finished in 0.21s
+
+exit_code=0
+finished_utc=2026-12-30T06:29:54Z

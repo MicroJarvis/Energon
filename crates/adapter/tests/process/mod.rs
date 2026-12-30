@@ -3,6 +3,7 @@
 mod arap;
 mod deform_ffd;
 mod deform_rbf;
+mod dual_asset;
 mod glb;
 #[allow(dead_code)]
 #[path = "../../src/json.rs"]

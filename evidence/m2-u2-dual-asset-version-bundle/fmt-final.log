@@ -1,0 +1,4 @@
+started_utc=2026-12-30T06:29:33Z
+command=cargo fmt --all -- --check
+exit_code=0
+finished_utc=2026-12-30T06:29:33Z

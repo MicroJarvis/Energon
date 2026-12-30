@@ -1,29 +1,49 @@
 # M2-U2 dual asset version bundle evidence
 
-The focused implementation tests cover first publication, idempotent retry, v1 to v2 upgrade, all four artifact write failures, independent hash/readback corruption, switch failure, staging cleanup, and byte-for-byte preservation of the prior package.
+This evidence set covers the independent review fixes for commit `2f85977a456d1835cc21989b58b7f42b74196b9f`.
 
-Focused commands passed in this worktree:
+The implementation now provides the following behavior.
+
+- The manifest records its own byte length and SHA-256. The self hash is calculated over the canonical manifest with the self-hash field replaced by 64 zeroes. Independent readback validates the manifest bytes, canonical self hash, and all three artifact byte lengths and hashes.
+- A version-keyed staging directory is cleaned before a retry. A valid orphaned target package is independently verified and reused, while an invalid orphan is removed and rebuilt. A switch interruption leaves the previous current pointer intact and permits a same-key retry.
+- The dual asset publication request is reachable through the shared adapter output path used by CLI JSON, CLI Pipe, MCP JSON, and MCP Pipe. It accepts `verify:"dual-asset-v1"`, two pinned assets, package version metadata, and an optional finite registration distance. The fixed `TOOLS_JSON` shape and `CORE_SHA` compatibility contract remain unchanged.
+
+Focused tests cover first publication, v1 to v2 upgrade, manifest self-hash tampering, all four artifact write failures, independent hash and parse corruption, switch failure, staging cleanup, orphan package reuse, and byte-for-byte preservation of v1. The CLI and MCP process test covers the dual asset output path and verifies all four package files and the current pointer.
+
+The focused commands used for this revision are
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 cargo test --offline --locked -p energon-domain --lib output::version_bundle -- --test-threads=1 --nocapture
 cargo test --offline --locked --release -p energon-domain --lib output::version_bundle -- --test-threads=1 --nocapture
-cargo test --workspace --all-targets --offline --locked -- --test-threads=1
+cargo test --offline --locked -p energon-adapter --test plans -- --test-threads=1
+cargo test --offline --locked -p energon-cli --test post_commit process::dual_asset -- --test-threads=1
+cargo test --offline --locked -p energon-mcp --test post_commit process::dual_asset -- --test-threads=1
 ```
 
-Cold history replay produced 16 route transcripts across Debug and Release, default and `--ffd`, covering CLI/MCP × JSON/Pipe. The frozen `CORE_SHA` check remained unchanged because the adapter was not modified.
+The full Debug and Release workspace runs used the local frozen corpus and the matching D5 endpoint directory.
 
-Four license audits passed and `PYTHONPATH="$PWD/tools" python3 -m unittest tools/test_license_audit.py -v` passed 9 tests. The hybrid test binaries were built in Debug and Release. The local Apple M5 Max Metal adapter was available, and the complete 17-test hybrid suite passed in both configurations after setting `ENERGON_D5_BIN_DIR` to the matching `target/debug` or `target/release` directory.
+```sh
+ENERGON_M0_CORPUS_DIR=/Users/tfjiang/m1-l2-evidence.u0AoVHQP/corpus \
+ENERGON_D5_BIN_DIR="$PWD/target/debug" \
+cargo test --workspace --all-targets --offline --locked -- \
+  --include-ignored --test-threads=1
 
-The first ignored-test attempt omitted `ENERGON_M0_CORPUS_DIR` and stopped at the pre-existing generated A3 corpus test in `crates/domain/tests/gaussian_diagnostics.rs:442`. The local frozen corpus at `/Users/tfjiang/m1-l2-evidence.u0AoVHQP/corpus` was then supplied explicitly. Debug and Release workspace `--include-ignored --nocapture` reruns passed with exit code 0, including the A3, M04/X01, GPU Metal, hybrid, X02, and D5 endpoint paths.
+ENERGON_M0_CORPUS_DIR=/Users/tfjiang/m1-l2-evidence.u0AoVHQP/corpus \
+ENERGON_D5_BIN_DIR="$PWD/target/release" \
+cargo test --workspace --all-targets --release --offline --locked -- \
+  --include-ignored --test-threads=1
+```
 
-## Follow-up rerun evidence
+`workspace-debug-full-rerun.log` records the Debug command with `exit_code=0` from 2026-12-30T06:04:52Z through 2026-12-30T06:25:12Z. `workspace-release-full-rerun.log` records the Release command with `exit_code=0` from 2026-12-30T06:25:31Z through 2026-12-30T06:28:42Z. Both runs include the generated A3 corpus, M04/X01, Metal, hybrid, X02, and D5 endpoint paths.
 
-- `m0-42-42-rerun.log` records the full frozen corpus verification and ends with `42 inputs verified` and exit code 0.
-- `ignored-workspace-debug-rerun.log` and `ignored-workspace-release-rerun.log` record workspace Debug and Release `--include-ignored` runs with the corpus and D5 endpoint variables set. Both exit with 0.
-- `hybrid-debug-d5-rerun.log` records the corrected Debug hybrid command and all 17 tests passing. The Release hybrid 17/17 result is included in `ignored-workspace-release-rerun.log`.
-- `cold-debug-default-rerun.log`, `cold-debug-ffd-rerun.log`, `cold-release-default-rerun.log`, and `cold-release-ffd-rerun.log` record four fresh cold-history output directories. Each command exits with 0 and emits four route summaries, for 16/16 total.
-- Release link checks for `target/release/energon` and `target/release/energon-mcp` each report only `/usr/lib/libSystem.B.dylib`.
+The earlier `ignored-workspace-debug-rerun.log` is retained only as a diagnostic record. It failed because the D5 endpoint variable was missing and must not be counted as a pass. The corrected full rerun supplied both required variables and passed with exit code 0.
 
-The follow-up commands did not alter production source. The only added files are reproducible logs and cold-history transcripts under this evidence directory.
+The M0 frozen negative corpus check is recorded in `m0-42-42-rerun.log` and ends with `42 inputs verified` and exit code 0. The corrected Debug hybrid run is recorded in `hybrid-debug-d5-rerun.log` with 17 passed tests and exit code 0. The Release hybrid 17-test result is included in the successful Release full rerun.
+
+Cold history replay produced 16 successful route transcripts across Debug and Release, default and `--ffd`, covering CLI and MCP over JSON and Pipe. The four logs are `cold-debug-default-rerun.log`, `cold-debug-ffd-rerun.log`, `cold-release-default-rerun.log`, and `cold-release-ffd-rerun.log`. Each ends with exit code 0 and has no remaining cold-history files after exit.
+
+The four scoped license audits are stored under `licenses/` and passed. `license-tests.log` records `PYTHONPATH="$PWD/tools" python3 -m unittest tools/test_license_audit.py -v` with 9 tests passing. `release-link-gate.log` records `otool -L` for both Release binaries, each with only `/usr/lib/libSystem.B.dylib`.
+
+No production source or frozen M0/M1 benchmark files were changed by the evidence reruns. Build caches and temporary cold-history directories are disposable and will be removed before the final clean-tree check.

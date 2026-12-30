@@ -1,6 +1,6 @@
 //! Closed non-eval argument shapes used by A4. These checks neither
 //! authorize a history change nor perform rendering or file access.
-use crate::json::{Object, Reader, Result as Check, Value, closed, field};
+use crate::json::{Object, Reader, Result as Check, Value, closed, field, finite};
 use crate::plan::{Code::*, Error, Prepared, compile_eval, id};
 use crate::registry::{Kind, MESH_DISTANCE, MESH_HEALTH, MESH_WALL, inspect_topic};
 use crate::snapshot::Context;
@@ -22,6 +22,9 @@ pub enum Output {
     Export {
         path: String,
         verify: String,
+        package_version: Option<u32>,
+        package_revision: Option<u64>,
+        max_distance_m: Option<f64>,
     },
 }
 
@@ -32,6 +35,9 @@ pub struct PostCommit {
     pub key: String,
     pub path: String,
     pub verify: String,
+    pub package_version: Option<u32>,
+    pub package_revision: Option<u64>,
+    pub max_distance_m: Option<f64>,
 }
 
 impl PostCommit {
@@ -52,17 +58,53 @@ fn profile(verify: &str, kinds: &[Kind]) -> Check<()> {
         ("mesh-v1" | "obj-bundle-v1", [Kind::Mesh]) | ("gs-v1" | "gs-spz-v1", [Kind::Gaussian]) => {
             Ok(())
         }
+        ("dual-asset-v1", [Kind::Mesh, Kind::Gaussian] | [Kind::Gaussian, Kind::Mesh]) => Ok(()),
         _ => Err(BadArgs),
     }
 }
 
-fn export(q: &Object) -> Check<(String, String)> {
-    closed(q, &["path", "verify"])?;
+#[derive(Debug, PartialEq)]
+struct ExportSpec {
+    path: String,
+    verify: String,
+    package_version: Option<u32>,
+    package_revision: Option<u64>,
+    max_distance_m: Option<f64>,
+}
+
+fn export(q: &Object) -> Check<ExportSpec> {
+    closed(
+        q,
+        &[
+            "path",
+            "verify",
+            "package_version",
+            "package_revision",
+            "max_distance_m",
+        ],
+    )?;
     let path = field(q, "path")?.text()?;
     if Path::new(path).file_name().is_none() || path.ends_with('/') || path.ends_with("/.") {
         return Err(BadArgs);
     }
-    Ok((path.into(), field(q, "verify")?.text()?.into()))
+    let package_version = q
+        .get("package_version")
+        .map(Value::positive)
+        .transpose()?
+        .map(|value| u32::try_from(value).map_err(|_| BadArgs))
+        .transpose()?;
+    let package_revision = q.get("package_revision").map(Value::positive).transpose()?;
+    let max_distance_m = q
+        .get("max_distance_m")
+        .map(|value| value.number().and_then(finite))
+        .transpose()?;
+    Ok(ExportSpec {
+        path: path.into(),
+        verify: field(q, "verify")?.text()?.into(),
+        package_version,
+        package_revision,
+        max_distance_m,
+    })
 }
 
 pub(crate) fn post_commit(value: &Value) -> Check<PostCommit> {
@@ -74,8 +116,18 @@ pub(crate) fn post_commit(value: &Value) -> Check<PostCommit> {
         "render" => return Err(Unsupported),
         _ => return Err(BadArgs),
     }
-    let (path, verify) = export(field(obj, "q")?.object()?)?;
-    Ok(PostCommit { key, path, verify })
+    let spec = export(field(obj, "q")?.object()?)?;
+    if spec.verify == "dual-asset-v1" {
+        return Err(BadArgs);
+    }
+    Ok(PostCommit {
+        key,
+        path: spec.path,
+        verify: spec.verify,
+        package_version: spec.package_version,
+        package_revision: spec.package_revision,
+        max_distance_m: spec.max_distance_m,
+    })
 }
 
 #[derive(Debug, PartialEq)]
@@ -217,9 +269,20 @@ fn other(tool: &str, args: &str, context: Option<&Context>) -> Check<Request> {
             let query = match field(obj, "kind")?.text()? {
                 "render" => render(q, &kinds, context)?,
                 "export" => {
-                    let (path, verify) = export(q)?;
-                    profile(&verify, &kinds)?;
-                    Output::Export { path, verify }
+                    let spec = export(q)?;
+                    profile(&spec.verify, &kinds)?;
+                    if spec.verify == "dual-asset-v1"
+                        && (spec.package_version.is_none() || spec.package_revision.is_none())
+                    {
+                        return Err(BadArgs);
+                    }
+                    Output::Export {
+                        path: spec.path,
+                        verify: spec.verify,
+                        package_version: spec.package_version,
+                        package_revision: spec.package_revision,
+                        max_distance_m: spec.max_distance_m,
+                    }
                 }
                 _ => return Err(BadArgs),
             };

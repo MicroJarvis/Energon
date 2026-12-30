@@ -168,6 +168,34 @@ fn first_publish_and_upgrade_keep_four_files_and_manifest_hashes() {
     let manifest = fs::read_to_string(package.join(MANIFEST)).unwrap();
     assert!(manifest.contains("energon.dual-asset.v1"));
     assert!(manifest.contains("m2-p5"));
+    for artifact in [MESH, GAUSSIANS, BINDING, MANIFEST] {
+        assert!(manifest.contains(&format!("\"path\":\"{artifact}\",\"bytes\":")));
+        assert!(manifest.contains(&format!(
+            "\"path\":\"{artifact}\",\"bytes\":{},\"sha256\":\"",
+            fs::metadata(package.join(artifact)).unwrap().len()
+        )));
+    }
+    let original_manifest = fs::read(package.join(MANIFEST)).unwrap();
+    let mut corrupted = original_manifest.clone();
+    let manifest_start = corrupted
+        .windows(b"\"manifest\":{".len())
+        .position(|window| window == b"\"manifest\":{")
+        .unwrap();
+    let hash_marker = b"\"sha256\":\"";
+    let hash_start = corrupted[manifest_start..]
+        .windows(hash_marker.len())
+        .position(|window| window == hash_marker)
+        .unwrap()
+        + manifest_start
+        + hash_marker.len();
+    corrupted[hash_start] = if corrupted[hash_start] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    };
+    fs::write(package.join(MANIFEST), corrupted).unwrap();
+    assert!(verify_manifest_and_hashes(&package).is_err());
+    fs::write(package.join(MANIFEST), original_manifest).unwrap();
     let retry = publish(&fixture, 1, 1);
     assert_eq!(retry.state, BundleState::Published);
     assert_eq!(retry.staged_readback, BundleReadback::Passed);
@@ -259,6 +287,48 @@ fn staged_hash_failure_and_switch_failure_leave_v1_byte_for_byte_intact() {
     );
     assert_eq!(switch.state, BundleState::Absent);
     assert_eq!(before, snapshot(&fixture.dir));
+}
+
+#[test]
+fn interrupted_switch_reuses_valid_orphan_and_keeps_v1_until_retry() {
+    let fixture = fixture();
+    publish(&fixture, 1, 1);
+    let before = snapshot(&fixture.dir);
+    let interrupted = run_for_test(
+        &fixture.store,
+        VersionBundleSpec {
+            package_version: 2,
+            package_revision: 2,
+            ..fixture.spec
+        },
+        &fixture.dir,
+        |phase, path| {
+            if phase == BundlePhase::Switch
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".energon-current-"))
+            {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(interrupted.state, BundleState::Absent);
+    assert_eq!(before, snapshot(&fixture.dir));
+    assert!(fixture.dir.join(VERSIONS).join("v2-2").is_dir());
+    let stale = fixture.dir.join(".energon-u2-v2-2-stale");
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join("partial"), b"partial").unwrap();
+    let retry = publish(&fixture, 2, 2);
+    assert_eq!(retry.state, BundleState::Published, "receipt={retry:?}");
+    assert_eq!(retry.readback, BundleReadback::Passed);
+    assert!(
+        fs::read_to_string(fixture.dir.join(CURRENT))
+            .unwrap()
+            .contains("v2-2")
+    );
+    assert!(!stale.exists());
 }
 
 #[derive(Debug, PartialEq, Eq)]

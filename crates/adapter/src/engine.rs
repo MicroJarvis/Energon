@@ -37,6 +37,7 @@ use std::{
 };
 
 use energon_domain::obj::{ObjBundle, read_obj_bundle};
+use energon_domain::output::version_bundle::{BundleReadback, BundleState};
 use energon_domain::output::{At, FileState, Format, Readback};
 use energon_domain::selection::{
     Attribute, Comparison as SelectionComparison, Domain as SelectionDomain, FrozenSelection,
@@ -46,6 +47,7 @@ use energon_domain::{
     Axis, Direction, Editor, GaussianPlyDocument, GaussianPlyImportOptions, LocalTintConfig,
     LocalTintPreview, Metadata, Object, Scene, SceneStore, SourceTransform, Status, Step,
     preview_local_tint,
+    proxy::{self, Driver, ProxyBinding, Registration, Report},
 };
 
 use std::sync::atomic::AtomicU64;
@@ -64,6 +66,14 @@ struct SelectionState {
 struct Receipt {
     fingerprint: String,
     body: String,
+}
+
+struct ExportParams<'a> {
+    path: &'a str,
+    verify: &'a str,
+    package_version: Option<u32>,
+    package_revision: Option<u64>,
+    max_distance_m: Option<f64>,
 }
 
 enum LoadError {
@@ -143,6 +153,8 @@ pub struct Dispatcher {
     store: Option<SceneStore>,
     obj_bundles: HashMap<String, ObjBundle>,
     gaussian_docs: HashMap<String, GaussianPlyDocument>,
+    dual_bindings: HashMap<String, ProxyBinding>,
+    dual_reports: HashMap<String, Report>,
     mesh_baselines: HashMap<String, energon_domain::Mesh>,
     selections: BTreeMap<String, SelectionState>,
     lineage: energon_domain::selection::Lineage,
@@ -359,6 +371,8 @@ impl Dispatcher {
             store: None,
             obj_bundles: HashMap::new(),
             gaussian_docs: HashMap::new(),
+            dual_bindings: HashMap::new(),
+            dual_reports: HashMap::new(),
             mesh_baselines: HashMap::new(),
             selections: BTreeMap::new(),
             lineage: Default::default(),
@@ -501,9 +515,24 @@ impl Dispatcher {
                     Output::Render { views, mode, tile } => {
                         self.render(&key, scene_rev, at, views, mode, tile)
                     }
-                    Output::Export { path, verify } => {
-                        self.publish(&key, scene_rev, at, &path, &verify)
-                    }
+                    Output::Export {
+                        path,
+                        verify,
+                        package_version,
+                        package_revision,
+                        max_distance_m,
+                    } => self.publish(
+                        &key,
+                        scene_rev,
+                        at,
+                        ExportParams {
+                            path: &path,
+                            verify: &verify,
+                            package_version,
+                            package_revision,
+                            max_distance_m,
+                        },
+                    ),
                 },
             };
         self.remember(key, fingerprint, body.clone());
@@ -589,7 +618,7 @@ impl Dispatcher {
             "history" => self.history_json(),
             "render" => diagnostic::HELP.into(),
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
-            "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1, gs-spz-v1 or obj-bundle-v1"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
+            "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1, gs-spz-v1 or obj-bundle-v1"}},"dual-asset-v1":{"at":["mesh@rev","gaussians@rev"],"path":"existing publication directory","q":{"package_version":"positive integer","package_revision":"positive integer","max_distance_m":"finite metres"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
             "mesh.arap" => arap::HELP.into(),
             "deform" => format!(r#"{{"ok":true,"topic":"deform","commands":{},"signature":"deform(scope,params)","params":["kind=ffd","space","cage","mode","radius","controls","fixed"],"details":"deform.ffd"}}"#,command_names("deform")),
@@ -1752,6 +1781,9 @@ impl Dispatcher {
             query: Output::Export {
                 path: child.path,
                 verify: child.verify,
+                package_version: child.package_version,
+                package_revision: child.package_revision,
+                max_distance_m: child.max_distance_m,
             },
         });
         attach(Self::status_body(Some(store), status, 1))
@@ -1917,20 +1949,42 @@ impl Dispatcher {
     }
 
     fn publish(
-        &self,
+        &mut self,
         key: &str,
         scene_rev: Option<u64>,
         at: BTreeMap<String, u64>,
-        path: &str,
-        verify: &str,
+        params: ExportParams<'_>,
     ) -> String {
+        let ExportParams {
+            path,
+            verify,
+            package_version,
+            package_revision,
+            max_distance_m,
+        } = params;
         let Some(store) = &self.store else {
             return error_receipt("stale_rev", 1);
         };
+        if verify == "dual-asset-v1" {
+            return self.publish_dual(
+                key,
+                scene_rev,
+                at,
+                ExportParams {
+                    path,
+                    verify,
+                    package_version,
+                    package_revision,
+                    max_distance_m,
+                },
+            );
+        }
         if at.len() != 1 {
             return error_receipt("bad_args", 1);
         }
-        let (id, rev) = at.into_iter().next().unwrap();
+        let Some((id, rev)) = at.into_iter().next() else {
+            return error_receipt("bad_args", 1);
+        };
         let root = store.snapshot();
         let Ok(handle) = root.state().objects().resolve(id.as_str()) else {
             return error_receipt("stale_rev", 1);
@@ -2019,6 +2073,149 @@ impl Dispatcher {
         }
         format!(
             r#"{{"ok":true,"scene":"unchanged","changed":0,"at":{{"{id}": {rev}}},{states},"path":{path},"verify":"{verify}"{pin}}}"#
+        )
+    }
+
+    fn publish_dual(
+        &mut self,
+        key: &str,
+        scene_rev: Option<u64>,
+        at: BTreeMap<String, u64>,
+        params: ExportParams<'_>,
+    ) -> String {
+        let ExportParams {
+            path,
+            package_version,
+            package_revision,
+            max_distance_m,
+            ..
+        } = params;
+        let Some(store) = &self.store else {
+            return error_receipt("stale_rev", 1);
+        };
+        let (Some(package_version), Some(package_revision)) = (package_version, package_revision)
+        else {
+            return error_receipt("bad_args", 1);
+        };
+        if at.len() != 2 {
+            return error_receipt("bad_args", 1);
+        }
+        let Some((mesh_name, &mesh_rev)) = at.iter().find(|(id, _)| id.starts_with('m')) else {
+            return error_receipt("bad_args", 1);
+        };
+        let mesh_id = mesh_name.clone();
+        let Some((gs_name, &gs_rev)) = at.iter().find(|(id, _)| id.starts_with('g')) else {
+            return error_receipt("bad_args", 1);
+        };
+        let gs_id = gs_name.clone();
+        let root = store.snapshot();
+        let Ok(mesh) = root.state().objects().resolve(mesh_id.as_str()) else {
+            return error_receipt("stale_rev", 1);
+        };
+        let Ok(gaussians) = root.state().objects().resolve(gs_id.as_str()) else {
+            return error_receipt("stale_rev", 1);
+        };
+        if scene_rev.is_some_and(|pin| root.state().rev() != pin)
+            || root.state().metadata(mesh).map(|metadata| metadata.rev) != Some(mesh_rev)
+            || root
+                .state()
+                .metadata(gaussians)
+                .map(|metadata| metadata.rev)
+                != Some(gs_rev)
+            || !matches!(root.state().objects().get(mesh), Ok(Object::Mesh(_)))
+            || !matches!(
+                root.state().objects().get(gaussians),
+                Ok(Object::Gaussians(_))
+            )
+        {
+            return error_receipt("stale_rev", 1);
+        }
+        let Some(document) = self.gaussian_docs.get(&gs_id) else {
+            return error_receipt("bad_args", 1);
+        };
+        let distance = max_distance_m.unwrap_or(1.0);
+        if !distance.is_finite() || distance < 0.0 {
+            return error_receipt("bad_args", 1);
+        }
+        let cache_key = format!("{mesh_id}@{mesh_rev}:{gs_id}@{gs_rev}:{distance:.17e}");
+        if !self.dual_bindings.contains_key(&cache_key) {
+            let registration = Registration {
+                mesh,
+                mesh_rev,
+                gs: gaussians,
+                gs_rev,
+                max_distance_m: distance,
+            };
+            let binding = match proxy::bind(&root, registration) {
+                Ok(binding) => binding,
+                Err(_) => return error_receipt("commit_gate_failed", 1),
+            };
+            let report = match proxy::follow(
+                store,
+                Some(&binding),
+                binding.version(),
+                Driver::Rigid {
+                    rotation: energon_domain::Mat3::IDENTITY,
+                    translation: [0.; 3],
+                },
+                energon_domain::Options {
+                    if_rev: Some(root.state().rev()),
+                    reserve_bytes: 0,
+                    budget_bytes: usize::MAX,
+                },
+            ) {
+                Ok(followed) => followed.report,
+                Err(_) => return error_receipt("commit_gate_failed", 1),
+            };
+            self.dual_bindings.insert(cache_key.clone(), binding);
+            self.dual_reports.insert(cache_key.clone(), report);
+        }
+        let Some(binding) = self.dual_bindings.get(&cache_key) else {
+            return error_receipt("commit_gate_failed", 1);
+        };
+        let Some(report) = self.dual_reports.get(&cache_key) else {
+            return error_receipt("commit_gate_failed", 1);
+        };
+        let receipt = energon_domain::output::version_bundle::publish_version_bundle(
+            store,
+            energon_domain::output::version_bundle::VersionBundleSpec {
+                mesh: At {
+                    object: mesh,
+                    rev: mesh_rev,
+                },
+                gaussians: At {
+                    object: gaussians,
+                    rev: gs_rev,
+                },
+                document,
+                binding,
+                report,
+                package_version,
+                package_revision,
+            },
+            Path::new(path),
+        );
+        let code = receipt.code();
+        let staged = bundle_readback_name(receipt.staged_readback);
+        let readback = bundle_readback_name(receipt.readback);
+        let accepted = receipt.state == BundleState::Published
+            && receipt.staged_readback == BundleReadback::Passed
+            && receipt.readback == BundleReadback::Passed
+            && code.is_none();
+        let at_json = format!(r#"{{"{mesh_id}":{mesh_rev},"{gs_id}":{gs_rev}}}"#);
+        if !accepted {
+            return format!(
+                r#"{{"ok":false,"scene":"unchanged","code":"{}","first_error_step":1,"step":1,"changed":0,"staged_readback":"{staged}","readback":"{readback}","recovery":"inspect target and receipt, retry only output with a fresh key and the same scene_rev and at","at":{at_json},"path":{},"verify":"dual-asset-v1","package_version":{package_version},"package_revision":{package_revision}}}"#,
+                code.unwrap_or("io_failed"),
+                quote(path),
+            );
+        }
+        let pin = scene_rev
+            .map(|rev| format!(r#","key":{},"scene_rev":{rev}"#, quote(key)))
+            .unwrap_or_default();
+        format!(
+            r#"{{"ok":true,"scene":"unchanged","changed":0,"at":{at_json},"staged_readback":"{staged}","readback":"{readback}","path":{},"verify":"dual-asset-v1","package_version":{package_version},"package_revision":{package_revision}{pin}}}"#,
+            quote(path),
         )
     }
 
@@ -3456,6 +3653,13 @@ fn readback_name(state: Readback) -> &'static str {
         Readback::NotRequested => "not_requested",
         Readback::Passed => "passed",
         Readback::Failed => "failed",
+    }
+}
+fn bundle_readback_name(state: BundleReadback) -> &'static str {
+    match state {
+        BundleReadback::NotRequested => "not_requested",
+        BundleReadback::Passed => "passed",
+        BundleReadback::Failed => "failed",
     }
 }
 fn tools_array() -> &'static str {
