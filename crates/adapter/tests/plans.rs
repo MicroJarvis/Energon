@@ -711,6 +711,40 @@ fn closed_tx_output_and_inspect_requests() {
 }
 
 #[test]
+fn dual_asset_output_accepts_two_pinned_assets_and_version_metadata() {
+    let ctx = scene();
+    let request = request::preflight(
+        "output",
+        r#"{"key":"bundle","kind":"export","scene_rev":9,"at":{"m1":4,"g1":7},"q":{"path":"published","verify":"dual-asset-v1","package_version":2,"package_revision":7,"max_distance_m":1.5}}"#,
+        &ctx,
+    )
+    .unwrap();
+    assert!(matches!(
+        request,
+        request::Request::Output {
+            query: request::Output::Export {
+                verify,
+                package_version: Some(2),
+                package_revision: Some(7),
+                max_distance_m: Some(value),
+                ..
+            },
+            ..
+        } if verify == "dual-asset-v1" && value == 1.5
+    ));
+    assert_eq!(
+        request::preflight(
+            "output",
+            r#"{"key":"bundle","kind":"export","at":{"m1":4,"g1":7},"q":{"path":"published","verify":"dual-asset-v1","package_version":2}}"#,
+            &ctx,
+        )
+        .unwrap_err()
+        .code,
+        BadArgs
+    );
+}
+
+#[test]
 fn mesh_health_requires_a_live_mesh_in_known_units() {
     let mut ctx = scene();
     let args = r#"{"topic":"mesh.health","id":"m1"}"#;

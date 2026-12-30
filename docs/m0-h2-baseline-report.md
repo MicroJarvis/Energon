@@ -12,8 +12,8 @@ The archive records the commit in `REVISION`. The tables use only `evidence/clea
 
 | Command | Path | Version |
 |---|---|---|
-| rustc | `/Users/tfjiang/.cargo/bin/rustc` | rustc 1.99.0 (b940084d7 2026-09-28) |
-| cargo | `/Users/tfjiang/.cargo/bin/cargo` | cargo 1.99.0 (5f94df478 2026-08-27) |
+| rustc | `${RUSTC_BIN:-rustc}` | rustc 1.99.0 (b940084d7 2026-09-28) |
+| cargo | `${CARGO_BIN:-cargo}` | cargo 1.99.0 (5f94df478 2026-08-27) |
 | node | `/opt/homebrew/bin/node` | v25.8.1 |
 | python3 | `/Library/Frameworks/Python.framework/Versions/3.11/bin/python3` | Python 3.11.2 |
 

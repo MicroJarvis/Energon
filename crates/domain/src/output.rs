@@ -7,6 +7,7 @@ mod render;
 #[cfg(test)]
 mod tests;
 mod verify;
+pub mod version_bundle;
 
 use crate::{GaussianPlyDocument, SceneStore};
 use energon_core::Handle;
