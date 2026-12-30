@@ -2708,18 +2708,16 @@ fn mesh_clip_no_overlap(
     }))
 }
 
-/// Keep the child in the receipt directory in full. On success only
-/// append the independent states and lookup key to the parent delta.
+/// Keep the child output receipt complete so CLI and MCP expose the same
+/// protocol evidence, including its pinned object revisions and path.
 fn combine(parent: String, child: String) -> String {
     let Value::Object(mut edit) = parse_value(&parent).expect("scene receipt") else {
         unreachable!()
     };
-    let Value::Object(mut output) = parse_value(&child).expect("output receipt") else {
+    let Value::Object(output) = parse_value(&child).expect("output receipt") else {
         unreachable!()
     };
-    if output.get("ok") == Some(&Value::Bool(true)) {
-        output.retain(|k, _| matches!(k.as_str(), "key" | "file" | "staged_readback" | "readback"));
-    } else {
+    if output.get("ok") != Some(&Value::Bool(true)) {
         edit.insert("ok".into(), Value::Bool(false));
     }
     edit.insert("output".into(), Value::Object(output));
@@ -3554,16 +3552,16 @@ fn mcp_line(d: &mut Hub, line: &str) -> String {
             let body = d.dispatch(session, name, &args);
             d.unbind_request(&id);
             let is_error = matches!(parse_value(&body), Ok(Value::Object(ref o)) if o.get("ok") == Some(&Value::Bool(false)));
-            let summary = mcp_receipt_summary(&body);
             let content = if is_error {
-                summary.clone()
+                mcp_receipt_summary(&body)
             } else {
-                mcp_content_hint(&body)
+                mcp_success_content(&body)
             };
+            let error_flag = if is_error { "\"isError\":true," } else { "" };
             format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"isError\":{},\"structuredContent\":{},\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{{}\"structuredContent\":{},\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}}}",
                 id,
-                is_error,
+                error_flag,
                 body,
                 quote(&content)
             )
@@ -3571,17 +3569,14 @@ fn mcp_line(d: &mut Hub, line: &str) -> String {
         _ => rpc_error(&id, -32601, "Method not found"),
     }
 }
-fn mcp_content_hint(body: &str) -> String {
+fn mcp_success_content(body: &str) -> String {
     let Ok(Value::Object(source)) = parse_value(body) else {
-        return body.to_owned();
+        return "ok".into();
     };
-    let mut fields = vec![r#""summary":true"#.to_owned()];
-    for key in ["ok", "topic", "scene", "render"] {
-        if let Some(value) = source.get(key) {
-            fields.push(format!("{}:{}", quote(key), value_json(value)));
-        }
+    match source.get("scene").and_then(|value| value.text().ok()) {
+        Some(scene) => format!("ok:{scene}"),
+        None => "ok".into(),
     }
-    format!("{{{}}}", fields.join(","))
 }
 fn mcp_receipt_summary(body: &str) -> String {
     let Ok(Value::Object(source)) = parse_value(body) else {
@@ -4138,20 +4133,9 @@ mod output_state_tests {
         let text = result["content"].array().unwrap()[0].object().unwrap()["text"]
             .text()
             .unwrap();
-        let summary = parse_value(text).unwrap();
-        let summary = summary.object().unwrap();
-        assert_eq!(summary["ok"], crate::json::Value::Bool(true));
+        assert_eq!(text, "ok");
         assert_eq!(result["structuredContent"], expected);
-        assert_eq!(
-            summary["topic"],
-            result["structuredContent"].object().unwrap()["topic"]
-        );
-        assert_eq!(summary["summary"], crate::json::Value::Bool(true));
-        assert_eq!(
-            summary["topic"],
-            crate::json::Value::String("errors".into())
-        );
-        assert_eq!(result["isError"], crate::json::Value::Bool(false));
+        assert!(result.get("isError").is_none());
     }
 
     #[test]

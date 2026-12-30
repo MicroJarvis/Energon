@@ -3,9 +3,9 @@
 
 The command writes raw request/response lines and derived JSON to the caller's
 output directory. The output directory should live outside the repository. MCP
-structuredContent is the canonical machine payload, so the client-envelope
-budget is measured with that payload removed and recorded separately in the
-full response evidence.
+structuredContent is the canonical machine payload and remains in every MCP
+response measured by this replay. Success content is a plain-text status while
+error content retains the compact error evidence.
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 ROUTES = ("cli-json", "cli-pipe", "mcp-json", "mcp-pipe")
 ENCODINGS = ("o200k_base", "cl100k_base")
+DEEP_PATH = "d" * 151 + ".ply"
 TOKENIZER = Path(os.environ.get(
     "GPT_TOKENIZER_DIR",
     "/opt/homebrew/lib/node_modules/@steipete/oracle/node_modules/gpt-tokenizer",
@@ -64,26 +65,14 @@ def summary_from_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
-def content_hint_from_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
-    hint = {"summary": True}
-    for key in ("ok", "topic", "scene", "render"):
-        if key in receipt:
-            hint[key] = receipt[key]
-    return hint
+def success_content_from_receipt(receipt: dict[str, Any]) -> str:
+    scene = receipt.get("scene")
+    return f"ok:{scene}" if isinstance(scene, str) else "ok"
 
 
 def client_budget_line(route: str, response_line: str) -> str:
-    """Measure the outer client envelope separately from the canonical MCP payload."""
-    if not route.startswith("mcp"):
-        return response_line
-    value = json.loads(response_line)
-    result = value.get("result")
-    if isinstance(result, dict) and "structuredContent" in result:
-        result = dict(result)
-        result["structuredContent"] = {}
-        value = dict(value)
-        value["result"] = result
-    return compact(value)
+    """Measure the complete client envelope, including MCP structuredContent."""
+    return response_line
 
 
 def wire(route: str, index: int, tool: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -105,28 +94,35 @@ def decode_response(route: str, line: str) -> tuple[dict[str, Any], dict[str, An
     block = result["content"][0]
     if block.get("type") != "text":
         raise ValueError("MCP text content")
-    summary = json.loads(block["text"])
+    content_text = block["text"]
     body = result.get("structuredContent")
-    if not isinstance(body, dict) or not isinstance(summary, dict):
-        raise ValueError("MCP receipt objects")
-    if not result.get("isError") and body.get("ok") is True:
-        if summary != content_hint_from_receipt(body):
-            raise ValueError("MCP compact success channels differ")
-        return body, summary
+    if not isinstance(body, dict):
+        raise ValueError("MCP receipt object")
+    is_error = body.get("ok") is False
+    if not is_error:
+        if "isError" in result:
+            raise ValueError("successful MCP result must omit isError")
+        if content_text != success_content_from_receipt(body):
+            raise ValueError("MCP success content differs from structured receipt")
+        return body, content_text
+    if result.get("isError") is not True:
+        raise ValueError("MCP error result must set isError")
+    try:
+        summary = json.loads(content_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("MCP error content must be JSON evidence") from exc
     if summary == body:
         raise ValueError("MCP content repeats complete structuredContent")
     expected = summary_from_receipt(body)
     if summary != expected:
         raise ValueError("MCP content summary differs from structured receipt")
-    if result.get("isError") is not (body.get("ok") is False):
-        raise ValueError("MCP isError mismatch")
     return body, summary
 
 
 def route_calls(route: str, root: Path, output: Path) -> list[tuple[str, dict[str, Any]]]:
     mesh = str(root / "X02-1-mesh.ply")
     gs = str(root / "X02-1.ply")
-    export = str(output / f"{route}-export.ply")
+    export = f"{route}-export.ply"
     load_json = [
         {"op": "load", "args": [mesh, "mesh"]},
         {"op": "load", "args": [gs, "gs", "world"]},
@@ -148,6 +144,8 @@ def route_calls(route: str, root: Path, output: Path) -> list[tuple[str, dict[st
         ("output", {"key": "export", "kind": "export", "at": {"m1": 2},
                      "scene_rev": 1, "q": {"path": export, "verify": "mesh-v1"}}),
         ("inspect", {"topic": "receipt", "id": "export"}),
+        ("output", {"key": "deep-export", "kind": "export", "at": {"m1": 2},
+                     "scene_rev": 1, "q": {"path": DEEP_PATH, "verify": "mesh-v1"}}),
     ]
 
 
@@ -302,6 +300,8 @@ def measure_routes(bin_dir: Path, corpus: Path, out: Path) -> dict[str, Any]:
     summary_tokens = {encoding: [] for encoding in ENCODINGS}
     normal_wire_tokens = {encoding: [] for encoding in ENCODINGS}
     success_summary_tokens = {encoding: [] for encoding in ENCODINGS}
+    deep_wire_tokens = {encoding: [] for encoding in ENCODINGS}
+    deep_summary_tokens = {encoding: [] for encoding in ENCODINGS}
     for raw in route_reports:
         for receipt, summary, wire_line, tool in zip(
                 raw["receipts"],
@@ -322,9 +322,12 @@ def measure_routes(bin_dir: Path, corpus: Path, out: Path) -> dict[str, Any]:
                      file, summary_text], check=True, capture_output=True, text=True)
                 summary_count = int(probe.stdout)
                 summary_tokens[encoding].append(summary_count)
-                if receipt.get("ok"):
+                is_deep_path = len(receipt.get("path", "")) == len(DEEP_PATH)
+                if receipt.get("ok") and not is_deep_path:
                     success_summary_tokens[encoding].append(summary_count)
-                if tool in ("eval", "output") and receipt.get("ok") and not (receipt.get("render") == "ready" or "cameras" in receipt):
+                if receipt.get("ok") and is_deep_path:
+                    deep_summary_tokens[encoding].append(summary_count)
+                if tool in ("eval", "output") and receipt.get("ok") and not (receipt.get("render") == "ready" or "cameras" in receipt) and not is_deep_path:
                     normal_receipt_tokens[encoding].append(receipt_count)
                     wire_probe = subprocess.run(
                         ["node", "-e",
@@ -332,6 +335,13 @@ def measure_routes(bin_dir: Path, corpus: Path, out: Path) -> dict[str, Any]:
                          file, client_budget_line(raw["route"], wire_line)],
                         check=True, capture_output=True, text=True)
                     normal_wire_tokens[encoding].append(int(wire_probe.stdout))
+                if tool == "output" and receipt.get("ok") and is_deep_path:
+                    wire_probe = subprocess.run(
+                        ["node", "-e",
+                         "const t=require(process.argv[1]); console.log(t.encode(process.argv[2]).length)",
+                         file, client_budget_line(raw["route"], wire_line)],
+                        check=True, capture_output=True, text=True)
+                    deep_wire_tokens[encoding].append(int(wire_probe.stdout))
     wire_p95 = {encoding: p95(values) for encoding, values in normal_wire_tokens.items()}
     report = {"schema": schema_report, "routes": route_reports,
               "receipt_tokens": receipt_tokens,
@@ -347,6 +357,19 @@ def measure_routes(bin_dir: Path, corpus: Path, out: Path) -> dict[str, Any]:
               },
               "normal_wire_tokens": normal_wire_tokens,
               "normal_wire_p95_tokens": wire_p95,
+              "deep_path_pressure": {
+                  "path_chars": len(DEEP_PATH),
+                  "wire_tokens": deep_wire_tokens,
+                  "wire_max_tokens": {
+                      encoding: max(values, default=0)
+                      for encoding, values in deep_wire_tokens.items()
+                  },
+                  "summary_tokens": deep_summary_tokens,
+                  "summary_max_tokens": {
+                      encoding: max(values, default=0)
+                      for encoding, values in deep_summary_tokens.items()
+                  },
+              },
               "line_metrics": line_metrics}
     (out / "m3-v1-measurements.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     enforce_thresholds(report)
@@ -382,6 +405,7 @@ def main() -> int:
                       "receipt_p95_tokens": report["receipt_p95_tokens"],
                       "success_summary_max_tokens": report["success_summary_max_tokens"],
                       "normal_wire_p95_tokens": report["normal_wire_p95_tokens"],
+                      "deep_path_pressure": report["deep_path_pressure"],
                       "routes": [row["route"] for row in report["routes"]]}, sort_keys=True))
     return 0
 

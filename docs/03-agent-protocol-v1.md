@@ -43,7 +43,7 @@
 
 `energon help` 和 `energon spec --topic core` 对应 `inspect({"topic":"core"})`。返回协议主次版本、能力目录、注册表版本、单位、限制与最短示例。按需加载 `select / mesh.simplify / gs / deform / metrics / render / export / errors`。单主题列参数类型、默认值、作用域、度量精度、可回滚性、资源上限和示例。按协议版本、能力集和注册表版本缓存，变化即失效。主版本不匹配拒绝执行。
 
-外层 MCP 使用 tools/list 与 tools/call。工具名或封装错误走 RPC 错误，操作失败用 isError 与结构化回执。`result.structuredContent` 是 CLI 回执的规范结构化载荷，成功和失败都完整保留原始回执字段，包括 `at`、`key`、`scene_rev` 及输出或错误证据。`content[0].text` 只提供带 `summary:true` 的短摘要，不能重复完整 JSON，错误摘要保留 code、首错步、状态、原因和恢复指导。客户端外层线缆预算单独计算包装和摘要，规范机器载荷按结构化通道计量并单独记录。客户端重复注入的内容计入任务总成本。嵌套 q、at 和每条 op 在执行前由注册表做封闭校验，未知字段、重复键、非有限数值、错误类型均拒绝。
+外层 MCP 使用 tools/list 与 tools/call。工具名或封装错误走 RPC 错误，操作失败用 `isError:true` 与结构化回执。成功回执省略默认的 `isError:false`。`result.structuredContent` 是 CLI 回执的规范结构化载荷，成功和失败都完整保留原始回执字段，包括 `at`、`key`、`scene_rev` 及输出或错误证据。成功的 `content[0].text` 是 `ok` 或 `ok:<scene>` 纯文本，错误内容保留带 `summary:true` 的短 JSON 摘要，不能重复完整 JSON，错误摘要保留 code、首错步、状态、原因和恢复指导。客户端外层线缆按完整包装、结构化载荷和内容计量。客户端重复注入的内容计入任务总成本。嵌套 q、at 和每条 op 在执行前由注册表做封闭校验，未知字段、重复键、非有限数值、错误类型均拒绝。
 
 ### 完整 tools/list 的 result · 1,499 ASCII 字节
 
@@ -512,7 +512,7 @@ eval 严格模式在执行首步前拒绝不可回滚操作和预算不足的计
 {"ok":false,"scene":"rolled_back","code":"assert_failed","step":5,"verified":true,"changed":0}
 ```
 
-step 从 1 起算，包含 on。写入前拒绝标 aborted，丢弃已产生的暂存变化并确认后标 rolled_back。MCP 的 `structuredContent` 直接承载完整 CLI 回执，`content[0].text` 只承载短摘要。常规成功摘要硬上限 80 tokens，错误摘要目标 ≤ 120。超限用计数和可追溯的 key 下钻，保留失败状态、首错及不可恢复警告。对象变更数过多时用 changed_objects 和 rev_ref 替代明细。安全信息优先，超预算记为评测失败。
+step 从 1 起算，包含 on。写入前拒绝标 aborted，丢弃已产生的暂存变化并确认后标 rolled_back。MCP 的 `structuredContent` 直接承载完整 CLI 回执，成功 `content[0].text` 使用 `ok` 或 `ok:<scene>`，错误内容承载短摘要。常规成功摘要硬上限 80 tokens，错误摘要目标 ≤ 120。超限用计数和可追溯的 key 下钻，保留失败状态、首错及不可恢复警告。对象变更数过多时用 changed_objects 和 rev_ref 替代明细。安全信息优先，超预算记为评测失败。
 
 | 独立状态 | 不允许推断的边界 |
 | --- | --- |

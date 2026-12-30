@@ -177,11 +177,20 @@ class History:
             result = reply["result"]
             row = result["structuredContent"]
             text = result["content"][0]["text"]
-            summary = json.loads(text, object_pairs_hook=unique)
-            same(summary != row, True, "history MCP compact text")
-            same(summary, mcp_content_summary(row), "history MCP summary")
-            same(reply, dict(jsonrpc="2.0", id=i, result=dict(isError=not row["ok"],
-                 content=[dict(type="text", text=text)], structuredContent=row)), "history MCP")
+            if row["ok"] is False:
+                summary = json.loads(text, object_pairs_hook=unique)
+                same(summary != row, True, "history MCP compact text")
+                same(summary, mcp_content_summary(row), "history MCP summary")
+                expected_result = dict(isError=True,
+                                       content=[dict(type="text", text=text)],
+                                       structuredContent=row)
+            else:
+                expected_text = (f"ok:{row['scene']}"
+                                 if "scene" in row else "ok")
+                same(text, expected_text, "history MCP success text")
+                expected_result = dict(content=[dict(type="text", text=text)],
+                                       structuredContent=row)
+            same(reply, dict(jsonrpc="2.0", id=i, result=expected_result), "history MCP")
         else:
             request = dict(session="s", tool=tool, args=args)
             row = reply
