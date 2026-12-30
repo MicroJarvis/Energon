@@ -28,7 +28,7 @@ FIRST_PACKET = {"session": "m3-v2", "tool": "inspect", "args": {"topic": "core"}
 CORE_LIMIT_BYTES = 15 * 1024 * 1024
 FIRST_PACKET_LIMIT_MS = 30.0
 BUSINESS_LIMIT_MS = 75.0
-METAL_RE = re.compile(r"(?:metal|iogu|agx|mtl|libgpu)", re.IGNORECASE)
+METAL_RE = re.compile(r"(?:metal|iogpu|agx|mtl|libgpu)", re.IGNORECASE)
 
 
 def parse_args() -> argparse.Namespace:
@@ -88,9 +88,13 @@ def target_dir(root: Path, args: argparse.Namespace) -> Path:
     return root / "target" / "release"
 
 
-def check_no_gpu_or_metal(stderr: bytes, marker: Path, label: str) -> None:
+def check_no_gpu_or_metal(
+    stderr: bytes, marker: Path, label: str, *, allow_rendering_libraries: bool = False
+) -> None:
     if marker.exists():
         raise RuntimeError(f"{label} launched energon-gpu, probe marker={marker}")
+    if allow_rendering_libraries:
+        return
     text = stderr.decode(errors="replace")
     match = METAL_RE.search(text)
     if match:
@@ -102,8 +106,8 @@ def probe_environment(directory: Path) -> tuple[dict[str, str], Path]:
     marker = directory / "gpu-probe-marker"
     probe.write_text(
         "#!/usr/bin/env python3\n"
-        "import pathlib, sys\n"
-        "pathlib.Path(sys.argv[1]).write_text('spawned') if len(sys.argv) > 1 else None\n",
+        "import pathlib\n"
+        f"pathlib.Path({str(marker)!r}).write_text('spawned')\n",
         encoding="utf-8",
     )
     probe.chmod(0o755)
@@ -118,7 +122,7 @@ def reset_marker(marker: Path) -> None:
     marker.unlink(missing_ok=True)
 
 
-def run_self_check(binary: Path, *, environment: dict[str, str] | None = None) -> None:
+def run_self_check(binary: Path, *, environment: dict[str, str] | None = None) -> bytes:
     result = subprocess.run(
         [str(binary), "--self-check"],
         stdin=subprocess.DEVNULL,
@@ -131,6 +135,7 @@ def run_self_check(binary: Path, *, environment: dict[str, str] | None = None) -
     if result.returncode != 0:
         detail = result.stderr.decode(errors="replace")
         raise RuntimeError(f"{binary.name} --self-check failed: {detail}")
+    return result.stderr
 
 
 def run_first_packet(binary: Path, environment: dict[str, str], marker: Path) -> None:
@@ -304,11 +309,17 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="energon-m3-probe-") as probe_name:
         probe_dir = Path(probe_name)
         environment, marker = probe_environment(probe_dir)
-        run_self_check(binaries["cli"], environment=environment)
-        check_no_gpu_or_metal(b"", marker, "CLI self-check")
-        run_self_check(binaries["mcp"], environment=environment)
-        check_no_gpu_or_metal(b"", marker, "MCP self-check")
-        run_self_check(binaries["gpu"])
+        cli_self_check_stderr = run_self_check(binaries["cli"], environment=environment)
+        check_no_gpu_or_metal(cli_self_check_stderr, marker, "CLI self-check")
+        mcp_self_check_stderr = run_self_check(binaries["mcp"], environment=environment)
+        check_no_gpu_or_metal(mcp_self_check_stderr, marker, "MCP self-check")
+        gpu_self_check_stderr = run_self_check(binaries["gpu"], environment=environment)
+        check_no_gpu_or_metal(
+            gpu_self_check_stderr,
+            marker,
+            "GPU self-check",
+            allow_rendering_libraries=True,
+        )
 
         with tempfile.TemporaryDirectory(prefix="energon-m3-asset-") as asset_name:
             asset = Path(asset_name) / "triangle.ply"
@@ -322,8 +333,8 @@ def main() -> int:
             cold_first_packet = samples(
                 lambda: run_first_packet(binaries["cli"], environment, marker), args.runs
             )
-            cold_cli = samples(lambda: run_self_check(binaries["cli"]), args.runs)
-            cold_gpu = samples(lambda: run_self_check(binaries["gpu"]), args.runs)
+            cold_cli = samples(lambda: run_self_check(binaries["cli"], environment=environment), args.runs)
+            cold_gpu = samples(lambda: run_self_check(binaries["gpu"], environment=environment), args.runs)
             for _ in range(args.warmup):
                 run_first_packet(binaries["cli"], environment, marker)
             hot_first_packet = samples(
