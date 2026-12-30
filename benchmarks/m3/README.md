@@ -19,7 +19,7 @@ python3 -B benchmarks/m3/bench_m3_v3.py --release \
   --out /private/tmp/energon-m3-v3-evidence/standard-release
 ```
 
-The standard fixture records five immediate frames across initial, edit, undo, redo, and redo-repeat. Each record includes scene revision, pixel hash, owner hash, depth hash, and logical GPU upload bytes. The fixture rejects a mismatched frame revision, compares undo and redo pixels with their semantic source frames, and requires the repeated redo frame to be byte-identical.
+The standard fixture records eight immediate frames across initial, two mixed edits, both undo steps, both redo steps, and redo-repeat. Each record includes scene revision, Mesh and Gaussian object revisions, marker geometry, pixel hash, owner hash, depth hash, and logical GPU upload bytes. The fixture rejects a mismatched frame revision, rejects reused hashes on forward edits with a stale-frame negative control, compares undo and redo payloads with their semantic source frames, and requires the repeated redo frame to be byte-identical.
 
 RSS is sampled across the Cargo process and descendants. It is reported in `summary.json` as `peak_rss_bytes`. GPU bytes are the explicit upload budget accounting returned by the frame and are reported as `gpu_peak_upload_bytes`. They are separate measurements on Apple unified memory.
 
