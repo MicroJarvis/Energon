@@ -39,6 +39,8 @@ fn dual_asset_bundle_is_reachable_from_cli_and_mcp_output() {
         assert_eq!(published["readback"].text().unwrap(), "passed");
         assert_eq!(published["dual_bind_calls"].number().unwrap(), "1");
         assert_eq!(published["dual_follow_calls"].number().unwrap(), "1");
+        assert_eq!(published["bytes_equal"], Value::Bool(true));
+        assert_eq!(published["current"].text().unwrap(), "versions/v1-1");
         assert_eq!(published["history_rev"].number().unwrap(), "0");
         assert_eq!(published["mesh_revision"].number().unwrap(), "1");
         assert_eq!(published["gaussians_revision"].number().unwrap(), "1");
@@ -69,6 +71,8 @@ fn dual_asset_bundle_is_reachable_from_cli_and_mcp_output() {
         assert_eq!(upgraded["ok"], Value::Bool(true), "{upgraded:?}");
         assert_eq!(upgraded["dual_bind_calls"].number().unwrap(), "1");
         assert_eq!(upgraded["dual_follow_calls"].number().unwrap(), "1");
+        assert_eq!(upgraded["bytes_equal"], Value::Bool(true));
+        assert_eq!(upgraded["current"].text().unwrap(), "versions/v2-2");
         assert_eq!(upgraded["history_rev"].number().unwrap(), "0");
         assert_eq!(upgraded["mesh_revision"].number().unwrap(), "1");
         assert_eq!(upgraded["gaussians_revision"].number().unwrap(), "1");

@@ -352,7 +352,9 @@ fn staged_hash_failure_and_switch_failure_leave_v1_byte_for_byte_intact() {
             Ok(())
         },
     );
-    assert_eq!(bad_readback.state, BundleState::Absent);
+    assert_eq!(bad_readback.state, BundleState::Published);
+    assert_eq!(bad_readback.current, Some(PathBuf::from("versions/v1-1")));
+    assert!(bad_readback.bytes_equal);
     assert_eq!(before, snapshot(&fixture.dir));
     let switch = run_for_test(
         &fixture.store,
@@ -369,7 +371,9 @@ fn staged_hash_failure_and_switch_failure_leave_v1_byte_for_byte_intact() {
             Ok(())
         },
     );
-    assert_eq!(switch.state, BundleState::Absent);
+    assert_eq!(switch.state, BundleState::Published);
+    assert_eq!(switch.current, Some(PathBuf::from("versions/v1-1")));
+    assert!(switch.bytes_equal);
     assert_eq!(before, snapshot(&fixture.dir));
 }
 
@@ -396,7 +400,9 @@ fn semantic_asset_tampering_with_rehashed_manifest_never_advances_current() {
                 Ok(())
             },
         );
-        assert_eq!(receipt.state, BundleState::Absent, "artifact={artifact}");
+        assert_eq!(receipt.state, BundleState::Published, "artifact={artifact}");
+        assert_eq!(receipt.current, Some(PathBuf::from("versions/v1-1")));
+        assert!(receipt.bytes_equal);
         assert_eq!(before, snapshot(&fixture.dir), "artifact={artifact}");
     }
 }
@@ -424,7 +430,9 @@ fn truncation_and_binding_parse_mismatch_never_advance_current() {
                 Ok(())
             },
         );
-        assert_eq!(receipt.state, BundleState::Absent, "artifact={artifact}");
+        assert_eq!(receipt.state, BundleState::Published, "artifact={artifact}");
+        assert_eq!(receipt.current, Some(PathBuf::from("versions/v1-1")));
+        assert!(receipt.bytes_equal);
         assert_eq!(before, snapshot(&fixture.dir), "artifact={artifact}");
     }
 }
@@ -467,7 +475,9 @@ fn interrupted_switch_reuses_valid_orphan_and_keeps_v1_until_retry() {
             Ok(())
         },
     );
-    assert_eq!(interrupted.state, BundleState::Absent);
+    assert_eq!(interrupted.state, BundleState::Published);
+    assert_eq!(interrupted.current, Some(PathBuf::from("versions/v1-1")));
+    assert!(interrupted.bytes_equal);
     assert_eq!(before, snapshot(&fixture.dir));
     assert!(fixture.dir.join(VERSIONS).join("v2-2").is_dir());
     let stale = fixture.dir.join(".energon-u2-v2-2-stale");
@@ -482,6 +492,158 @@ fn interrupted_switch_reuses_valid_orphan_and_keeps_v1_until_retry() {
             .contains("v2-2")
     );
     assert!(!stale.exists());
+}
+
+#[test]
+fn directory_sync_failure_before_switch_preserves_v1_receipt_and_bytes() {
+    let fixture = fixture();
+    publish(&fixture, 1, 1);
+    let before = snapshot(&fixture.dir);
+    let receipt = run_for_test(
+        &fixture.store,
+        VersionBundleSpec {
+            package_version: 2,
+            package_revision: 2,
+            ..fixture.spec
+        },
+        &fixture.dir,
+        |phase, path| {
+            if phase == BundlePhase::DirectorySync && path.ends_with(VERSIONS) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(receipt.state, BundleState::Published);
+    assert_eq!(receipt.current, Some(PathBuf::from("versions/v1-1")));
+    assert!(receipt.bytes_equal);
+    assert_eq!(before, snapshot(&fixture.dir));
+    assert!(!fixture.dir.join(VERSIONS).join("v2-2").exists());
+}
+
+#[test]
+fn first_publish_versions_directory_sync_failure_leaves_no_current_or_directory() {
+    let fixture = fixture();
+    let receipt = run_for_test(
+        &fixture.store,
+        VersionBundleSpec {
+            package_version: 1,
+            package_revision: 1,
+            ..fixture.spec
+        },
+        &fixture.dir,
+        |phase, path| {
+            if phase == BundlePhase::DirectorySync && path.ends_with(VERSIONS) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(receipt.state, BundleState::Absent);
+    assert_eq!(receipt.current, None);
+    assert!(receipt.bytes_equal);
+    assert!(!fixture.dir.join(CURRENT).exists());
+    assert!(!fixture.dir.join(VERSIONS).exists());
+}
+
+#[test]
+fn directory_sync_failure_after_switch_rolls_back_first_publish_and_upgrade() {
+    let first = fixture();
+    let first_receipt = run_for_test(
+        &first.store,
+        VersionBundleSpec {
+            package_version: 1,
+            package_revision: 1,
+            ..first.spec
+        },
+        &first.dir,
+        |phase, path| {
+            if phase == BundlePhase::DirectorySync
+                && path == first.dir.canonicalize().unwrap().as_path()
+            {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(first_receipt.state, BundleState::Absent);
+    assert_eq!(first_receipt.current, None);
+    assert!(first_receipt.bytes_equal);
+    assert!(!first.dir.join(CURRENT).exists());
+    assert!(!first.dir.join(VERSIONS).join("v1-1").exists());
+
+    let upgrade = fixture();
+    publish(&upgrade, 1, 1);
+    let before = snapshot(&upgrade.dir);
+    let receipt = run_for_test(
+        &upgrade.store,
+        VersionBundleSpec {
+            package_version: 2,
+            package_revision: 2,
+            ..upgrade.spec
+        },
+        &upgrade.dir,
+        |phase, path| {
+            if phase == BundlePhase::DirectorySync
+                && path == upgrade.dir.canonicalize().unwrap().as_path()
+            {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(receipt.state, BundleState::Published);
+    assert_eq!(receipt.current, Some(PathBuf::from("versions/v1-1")));
+    assert!(receipt.bytes_equal);
+    assert_eq!(before, snapshot(&upgrade.dir));
+    assert!(!upgrade.dir.join(VERSIONS).join("v2-2").exists());
+}
+
+#[test]
+fn rollback_failure_reports_actual_v2_and_idempotent_retry_reuses_it() {
+    let fixture = fixture();
+    publish(&fixture, 1, 1);
+    let mut parent_failed = false;
+    let failed = run_for_test(
+        &fixture.store,
+        VersionBundleSpec {
+            package_version: 2,
+            package_revision: 2,
+            ..fixture.spec
+        },
+        &fixture.dir,
+        |phase, path| {
+            if phase == BundlePhase::DirectorySync
+                && path == fixture.dir.canonicalize().unwrap().as_path()
+            {
+                parent_failed = true;
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            if parent_failed
+                && phase == BundlePhase::Switch
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(".energon-current-"))
+            {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(failed.state, BundleState::Published);
+    assert_eq!(
+        failed.current,
+        Some(PathBuf::from("versions/v2-2")),
+        "receipt={failed:?}"
+    );
+    assert!(!failed.bytes_equal);
+    assert!(fixture.dir.join(VERSIONS).join("v2-2").is_dir());
+    let retry = publish(&fixture, 2, 2);
+    assert_eq!(retry.state, BundleState::Published, "receipt={retry:?}");
+    assert_eq!(retry.current, Some(PathBuf::from("versions/v2-2")));
+    assert!(retry.bytes_equal);
+    assert_eq!(retry.error, None);
 }
 
 #[derive(Debug, PartialEq, Eq)]

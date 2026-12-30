@@ -2205,9 +2205,20 @@ impl Dispatcher {
         let staged = bundle_readback_name(receipt.staged_readback);
         let readback = bundle_readback_name(receipt.readback);
         let history_rev = store.snapshot().state().rev();
+        let current = receipt
+            .current
+            .as_ref()
+            .map(|path| quote(&path.to_string_lossy()))
+            .unwrap_or_else(|| "null".into());
         let compute_stats = format!(
-            r#""dual_bind_calls":{},"dual_follow_calls":{},"history_rev":{},"mesh_revision":{},"gaussians_revision":{}"#,
-            self.dual_bind_calls, self.dual_follow_calls, history_rev, mesh_rev, gs_rev
+            r#""dual_bind_calls":{},"dual_follow_calls":{},"history_rev":{},"mesh_revision":{},"gaussians_revision":{},"bytes_equal":{},"current":{}"#,
+            self.dual_bind_calls,
+            self.dual_follow_calls,
+            history_rev,
+            mesh_rev,
+            gs_rev,
+            receipt.bytes_equal,
+            current,
         );
         let accepted = receipt.state == BundleState::Published
             && receipt.staged_readback == BundleReadback::Passed

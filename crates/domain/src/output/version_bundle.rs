@@ -122,6 +122,7 @@ pub struct VersionBundleReceipt {
     pub error: Option<(BundlePhase, BundleError)>,
     pub staging_clean: bool,
     pub current: Option<PathBuf>,
+    pub bytes_equal: bool,
 }
 
 impl VersionBundleReceipt {
@@ -155,6 +156,12 @@ struct Stage {
     root: PathBuf,
     package: PathBuf,
     owns_root: bool,
+}
+
+#[derive(Debug)]
+struct CurrentSnapshot {
+    pointer: Vec<u8>,
+    files: Vec<Vec<u8>>,
 }
 
 impl Stage {
@@ -242,9 +249,19 @@ fn run(
         error: None,
         staging_clean: true,
         current: None,
+        bytes_equal: false,
     };
     let mut phase = BundlePhase::Pin;
     let mut stage = None;
+    let mut publication_dir = None;
+    let mut old_current = None;
+    let mut old_snapshot = None;
+    let mut target_package_for_recovery = None;
+    let mut target_preexisting = false;
+    let mut target_installed = false;
+    let mut target_verified = false;
+    let mut current_switched = false;
+    let mut versions_created = false;
     let result = (|| {
         let root = store.snapshot();
         let state = root.state();
@@ -318,6 +335,20 @@ fn run(
 
         phase = BundlePhase::Create;
         let dir = canonical_directory(directory)?;
+        publication_dir = Some(dir.clone());
+        old_current = read_current(&dir)?;
+        receipt.current = old_current.as_ref().map(PathBuf::from);
+        receipt.state = if old_current.is_some() {
+            BundleState::Published
+        } else {
+            BundleState::Absent
+        };
+        if let Some(path) = old_current.as_ref() {
+            old_snapshot = Some(snapshot_current(&dir, path)?);
+            receipt.bytes_equal = true;
+        } else {
+            receipt.bytes_equal = true;
+        }
         let versions = dir.join(VERSIONS);
         let versions_meta = match versions.symlink_metadata() {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
@@ -326,6 +357,7 @@ fn run(
             Ok(meta) => meta,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 fs::create_dir(&versions)?;
+                versions_created = true;
                 versions.symlink_metadata()?
             }
             Err(error) => return Err(error.into()),
@@ -334,10 +366,12 @@ fn run(
         if parent_meta.dev() != versions_meta.dev() {
             return Err(BundleError::Unsupported("cross-volume versions directory"));
         }
+        phase = BundlePhase::DirectorySync;
+        sync_directory(&mut before, &versions)?;
         let package_name = format!("v{}-{}", spec.package_version, spec.package_revision);
         let target_package = versions.join(&package_name);
+        target_package_for_recovery = Some(target_package.clone());
         cleanup_stale_staging(&dir, &package_name)?;
-        let old_current = read_current(&dir)?;
         if let Some(path) = old_current.as_ref() {
             let (old_version, old_revision) = read_manifest_revision(&dir.join(path))?;
             let requested = format!(
@@ -354,10 +388,9 @@ fn run(
                     mesh,
                     gaussians,
                 )?;
-                receipt.staged_readback = BundleReadback::Passed;
-                receipt.state = BundleState::Published;
                 receipt.readback = BundleReadback::Passed;
-                receipt.current = Some(dir.join(CURRENT));
+                receipt.state = BundleState::Published;
+                receipt.current = Some(PathBuf::from(path));
                 return Ok(());
             }
             if spec.package_revision <= old_revision
@@ -367,6 +400,7 @@ fn run(
             }
         }
         if existing_package(&target_package)? {
+            target_preexisting = true;
             match verify_package_from_disk(
                 &target_package,
                 spec,
@@ -376,14 +410,24 @@ fn run(
                 gaussians,
             ) {
                 Ok(()) => {
+                    phase = BundlePhase::DirectorySync;
+                    sync_directory(&mut before, &target_package)?;
+                    sync_directory(&mut before, &versions)?;
+                    phase = BundlePhase::Switch;
                     switch_current(&dir, &target_package, &mut before)?;
+                    current_switched = true;
                     receipt.state = BundleState::Published;
-                    receipt.current = Some(dir.join(CURRENT));
+                    receipt.current = Some(relative_package(&dir, &target_package)?.into());
                     receipt.staged_readback = BundleReadback::Passed;
                     receipt.readback = BundleReadback::Passed;
+                    phase = BundlePhase::DirectorySync;
+                    sync_directory(&mut before, &dir)?;
                     return Ok(());
                 }
-                Err(_) => fs::remove_dir_all(&target_package)?,
+                Err(_) => {
+                    target_preexisting = false;
+                    fs::remove_dir_all(&target_package)?;
+                }
             }
         }
         stage = Some(Stage::create(&dir, &package_name)?);
@@ -423,9 +467,13 @@ fn run(
         verify_package(&staged.package, &encoded)?;
         receipt.staged_readback = BundleReadback::Passed;
 
+        phase = BundlePhase::DirectorySync;
+        sync_directory(&mut before, &staged.package)?;
+        sync_directory(&mut before, &staged.root)?;
         phase = BundlePhase::Switch;
         before(BundlePhase::Switch, &target_package)?;
         fs::rename(&staged.package, &target_package)?;
+        target_installed = true;
         phase = BundlePhase::IndependentReadback;
         receipt.readback = BundleReadback::Failed;
         before(BundlePhase::IndependentReadback, &target_package)?;
@@ -437,31 +485,165 @@ fn run(
             mesh,
             gaussians,
         )?;
+        target_verified = true;
         receipt.readback = BundleReadback::Passed;
         let root = stage.take().ok_or(BundleError::BadArgs)?;
         let mut root = root;
         root.owns_root = false;
         fs::remove_dir(&root.root)?;
-        switch_current(&dir, &target_package, &mut before)?;
-        receipt.state = BundleState::Published;
-        receipt.current = Some(dir.join(CURRENT));
         phase = BundlePhase::DirectorySync;
-        before(BundlePhase::DirectorySync, &dir)?;
-        File::open(&dir)?.sync_all()?;
+        sync_directory(&mut before, &target_package)?;
+        sync_directory(&mut before, &versions)?;
+        phase = BundlePhase::Switch;
+        switch_current(&dir, &target_package, &mut before)?;
+        current_switched = true;
+        receipt.state = BundleState::Published;
+        receipt.current = Some(relative_package(&dir, &target_package)?.into());
+        phase = BundlePhase::DirectorySync;
+        sync_directory(&mut before, &dir)?;
         Ok::<(), BundleError>(())
     })();
     receipt.error = result.err().map(|error| (phase, error));
-    if receipt.error.is_some() && receipt.state == BundleState::Published {
-        receipt.state = BundleState::Absent;
-        receipt.current = None;
+    if receipt.error.is_some()
+        && let (Some(dir), Some(target)) = (
+            publication_dir.as_ref(),
+            target_package_for_recovery.as_ref(),
+        )
+    {
+        let target_relative = relative_package(dir, target).ok();
+        if !current_switched
+            && target_relative.as_deref() == read_current(dir).ok().flatten().as_deref()
+        {
+            current_switched = true;
+        }
+        if current_switched {
+            let rollback = restore_current(dir, old_current.as_deref(), &mut before);
+            if rollback.is_ok() {
+                receipt.bytes_equal = old_snapshot
+                    .as_ref()
+                    .is_none_or(|snapshot| snapshot_matches(dir, snapshot));
+                if receipt.bytes_equal
+                    && target_installed
+                    && !target_preexisting
+                    && fs::remove_dir_all(target).is_err()
+                {
+                    receipt.staging_clean = false;
+                }
+            } else {
+                receipt.bytes_equal = false;
+            }
+        } else if target_installed
+            && !target_preexisting
+            && !target_verified
+            && fs::remove_dir_all(target).is_err()
+        {
+            receipt.staging_clean = false;
+        }
     }
-    let _ = fs::remove_file(directory.join(format!(".energon-current-{}", std::process::id())));
+    let pointer_temp = format!(".energon-current-{}", std::process::id());
+    let _ = fs::remove_file(directory.join(&pointer_temp));
+    if let Some(dir) = publication_dir.as_ref() {
+        let _ = fs::remove_file(dir.join(&pointer_temp));
+    }
     if let Some(mut temp) = stage
         && temp.cleanup().is_err()
     {
         receipt.staging_clean = false;
     }
+    if let Some(dir) = publication_dir.as_ref()
+        && versions_created
+        && old_current.is_none()
+        && read_current(dir).ok().flatten().is_none()
+        && fs::read_dir(dir.join(VERSIONS))
+            .ok()
+            .is_some_and(|mut entries| entries.next().is_none())
+        && fs::remove_dir(dir.join(VERSIONS)).is_err()
+    {
+        receipt.staging_clean = false;
+    }
+    if let Some(dir) = publication_dir {
+        match read_current(&dir) {
+            Ok(Some(path)) => {
+                receipt.state = BundleState::Published;
+                receipt.current = Some(PathBuf::from(path));
+            }
+            Ok(None) => {
+                receipt.state = BundleState::Absent;
+                receipt.current = None;
+            }
+            Err(_) => {
+                receipt.state = if receipt.current.is_some() {
+                    BundleState::Published
+                } else {
+                    BundleState::Absent
+                };
+            }
+        }
+    }
     receipt
+}
+
+fn sync_directory(
+    before: &mut impl FnMut(BundlePhase, &Path) -> io::Result<()>,
+    path: &Path,
+) -> Result<(), BundleError> {
+    before(BundlePhase::DirectorySync, path)?;
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+fn snapshot_current(dir: &Path, current: &str) -> Result<CurrentSnapshot, BundleError> {
+    let pointer = fs::read(dir.join(CURRENT))?;
+    let package = dir.join(current);
+    let files = [MESH, GAUSSIANS, BINDING, MANIFEST]
+        .into_iter()
+        .map(|name| fs::read(package.join(name)))
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok(CurrentSnapshot { pointer, files })
+}
+
+fn snapshot_matches(dir: &Path, snapshot: &CurrentSnapshot) -> bool {
+    let Ok(pointer) = fs::read(dir.join(CURRENT)) else {
+        return false;
+    };
+    if pointer != snapshot.pointer {
+        return false;
+    }
+    let Ok(current) = read_current(dir) else {
+        return false;
+    };
+    let Some(current) = current else {
+        return false;
+    };
+    let package = dir.join(current);
+    [MESH, GAUSSIANS, BINDING, MANIFEST]
+        .into_iter()
+        .zip(snapshot.files.iter())
+        .all(|(name, wanted)| fs::read(package.join(name)).ok().as_ref() == Some(wanted))
+}
+
+fn restore_current(
+    dir: &Path,
+    old_current: Option<&str>,
+    before: &mut impl FnMut(BundlePhase, &Path) -> io::Result<()>,
+) -> Result<(), BundleError> {
+    match old_current {
+        Some(path) => switch_current(dir, &dir.join(path), before),
+        None => {
+            let current = dir.join(CURRENT);
+            match current.symlink_metadata() {
+                Ok(meta) if !meta.is_file() => Err(BundleError::BadArgs),
+                Ok(_) => {
+                    before(BundlePhase::Switch, &current)?;
+                    fs::remove_file(current)?;
+                    File::open(dir)?.sync_all()?;
+                    Ok(())
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            }
+        }
+    }
 }
 
 fn report_passed(report: &Report) -> bool {
