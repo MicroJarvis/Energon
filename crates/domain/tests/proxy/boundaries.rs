@@ -194,8 +194,28 @@ fn b3_sub_ulp_translation_rejects_without_touching_cold_pages_and_recovers() {
 }
 
 #[test]
-fn accepted_sub_ulp_residual_is_reported_in_metres() {
+fn obj_precision_loss_blocks_an_otherwise_acceptable_residual() {
     let (m, p) = shell(2f32.powi(51), 1.);
+    let (store, reg) = scene(m, cloud(&[p]));
+    let root = store.snapshot();
+    let b = bind(&root, reg).unwrap();
+    let failure = follow_checked(
+        &store,
+        Some(&b),
+        b.version(),
+        rigid(Mat3::IDENTITY, [2f64.powi(-14), 0., 0.]),
+        Fixed::default(),
+        OPTIONS,
+    )
+    .unwrap_err();
+    assert!(matches!(failure.cause, Error::Codec(Codec::MeshObj, _)));
+    assert!(Arc::ptr_eq(&root, &store.snapshot()));
+}
+
+#[test]
+fn accepted_sub_ulp_residual_is_reported_in_metres() {
+    // Smaller than an f32 Gaussian ULP, still representable by OBJ.
+    let (m, p) = shell(2f32.powi(20), 1.);
     let (store, reg) = scene(m, cloud(&[p]));
     let b = bind(&store.snapshot(), reg).unwrap();
     let dx = 2f64.powi(-14);

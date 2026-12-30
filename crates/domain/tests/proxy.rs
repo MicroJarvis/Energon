@@ -326,7 +326,14 @@ fn ffd_rbf_arap_match_independent_shear_geometry_and_radiance() {
         let root = store.snapshot();
         let (_, old) = assets(&root, reg);
         let b = bind(&root, reg).unwrap();
-        follow(&store, Some(&b), b.version(), driver, OPTIONS).unwrap();
+        let start = std::time::Instant::now();
+        let result = follow(&store, Some(&b), b.version(), driver, OPTIONS).unwrap();
+        println!(
+            "{name} gate={:?} report={:?}",
+            start.elapsed(),
+            result.report
+        );
+        assert_eq!(result.report.fixed_vertices, 2);
         let after = store.snapshot();
         let (mesh, g) = assets(&after, reg);
         assert_eq!(mesh.position(2).unwrap(), [0.25, 1.125, 0.]);

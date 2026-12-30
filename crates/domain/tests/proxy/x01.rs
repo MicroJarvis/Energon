@@ -102,14 +102,38 @@ fn million_sh3() {
         .enumerate()
         .map(|(i, p)| (i as u32, bend(p.map(f64::from)).map(|x| x as f32)))
         .collect();
-    let result = follow(
+    use energon_domain::selection::{Domain, SelectionIndex};
+    let vertices = SelectionIndex::at(&root, reg.mesh, Domain::Vertex)
+        .unwrap()
+        .explicit(0..(101 * (W + 1)) as u32)
+        .unwrap();
+    let gaussians = SelectionIndex::at(&root, reg.gs, Domain::Gaussian)
+        .unwrap()
+        .explicit(0..250_000)
+        .unwrap();
+    let gate = Instant::now();
+    let result = follow_checked(
         &store,
         Some(&binding),
         version,
         Driver::Positions(&edits),
+        Fixed {
+            vertices: Some(&vertices),
+            gaussians: Some(&gaussians),
+        },
         OPTIONS,
     )
     .unwrap();
+    println!("X01 gate={:?} report={:?}", gate.elapsed(), result.report);
+    assert_eq!(result.report.fixed_vertices, 25351);
+    assert_eq!(result.report.fixed_gaussians, 250_000);
+    assert!(
+        result
+            .report
+            .coverage
+            .iter()
+            .all(|c| c.status == Status::Checked && c.checked == c.required)
+    );
     assert_eq!(result.active, N);
     let after = store.snapshot();
     let Object::Gaussians(g) = after.state().objects().get(reg.gs).unwrap() else {

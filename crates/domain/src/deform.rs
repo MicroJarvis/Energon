@@ -40,6 +40,16 @@ pub enum Orientation {
     Folded,
 }
 
+impl Orientation {
+    pub(crate) fn from_sign(sign: Ordering) -> Self {
+        match sign {
+            Ordering::Greater => Self::Positive,
+            Ordering::Equal => Self::Singular,
+            Ordering::Less => Self::Folded,
+        }
+    }
+}
+
 /// v = w u, F = I + w Ju + u (grad w)^T. Column j contains derivatives along axis j.
 /// Use orientation for the sign, never a determinant recomputed from rounded F.
 /// A positive sign alone does not guarantee that rounded F is well-conditioned.
@@ -149,7 +159,7 @@ impl Field<'_> {
         self.weighted_position(&Position::Local(x), w)
     }
 
-    fn deformation(&self, x: &Position, w: Sample) -> Result<ffd::Deformation, Error> {
+    pub(crate) fn deformation(&self, x: &Position, w: Sample) -> Result<ffd::Deformation, Error> {
         if !w.weight.is_finite() || !finite(w.gradient) {
             return Err(Error::NonFinite);
         }
@@ -180,11 +190,7 @@ impl Field<'_> {
             v: d.u,
             f,
             determinant: det.is_finite().then_some(det),
-            orientation: match sign {
-                Ordering::Greater => Orientation::Positive,
-                Ordering::Equal => Orientation::Singular,
-                Ordering::Less => Orientation::Folded,
-            },
+            orientation: Orientation::from_sign(sign),
         })
     }
 }
