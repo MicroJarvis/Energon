@@ -48,6 +48,7 @@ fn m3_hot_undo_probe() {
     let commit = batch.commit_with_id().unwrap().1.unwrap();
     let warm = 10usize;
     let samples = 100usize;
+    let baseline_usage = store.usage();
     let mut times = Vec::with_capacity(samples);
     let mut head = commit;
     for i in 0..(warm + samples) {
@@ -60,13 +61,18 @@ fn m3_hot_undo_probe() {
         let elapsed2 = start.elapsed().as_nanos();
         head = redo.tx_id;
         if i >= warm {
+            assert_eq!(
+                store.usage(),
+                baseline_usage,
+                "hot history must not grow storage"
+            );
             times.push((elapsed, elapsed2));
         }
     }
     times.sort_unstable();
     let p = |q: usize| times[(times.len() * q / 100).min(times.len() - 1)];
     println!(
-        "faces={faces} undo_us_p50={} undo_us_p95={} undo_us_max={} redo_us_p95={} usage={:?}",
+        "faces={faces} undo_us_p50={} undo_us_p95={} undo_us_max={} redo_us_p95={} usage={:?} usage_stable=true path=root_switch_incremental_cow",
         times[times.len() / 2].0 as f64 / 1000.,
         p(95).0 as f64 / 1000.,
         times.iter().map(|x| x.0).max().unwrap() as f64 / 1000.,
