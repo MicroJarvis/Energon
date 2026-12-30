@@ -1,0 +1,12 @@
+Wed Dec 30 03:48:01 UTC 2026
+   Compiling energon-core v0.1.0 (/Users/tfjiang/orca/workspaces/Energon/m2-u2-dual-asset-version-bundle/crates/core)
+   Compiling energon-domain v0.1.0 (/Users/tfjiang/orca/workspaces/Energon/m2-u2-dual-asset-version-bundle/crates/domain)
+    Finished `release` profile [optimized] target(s) in 6.05s
+     Running unittests src/lib.rs (target/release/deps/energon_domain-aad8b393b91b35c5)
+
+running 3 tests
+test output::version_bundle::tests::each_of_four_writes_fails_without_a_staging_residue_or_pointer ... ok
+test output::version_bundle::tests::first_publish_and_upgrade_keep_four_files_and_manifest_hashes ... ok
+test output::version_bundle::tests::staged_hash_failure_and_switch_failure_leave_v1_byte_for_byte_intact ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 73 filtered out; finished in 0.45s

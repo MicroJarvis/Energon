@@ -1,0 +1,3699 @@
+{
+  "edges": [
+    {
+      "dependency": "libc@0.2.192#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "android_system_properties@0.1.6#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "libloading@0.8.9#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "ash@0.38.0+1.3.281#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bit-vec@0.9.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "bit-set@0.10.0#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2@0.6.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "block2@0.6.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bytemuck_derive@1.12.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "bytemuck@1.25.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "proc-macro2@1.0.108#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "bytemuck_derive@1.12.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "quote@1.0.47#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "bytemuck_derive@1.12.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "syn@3.0.10#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "bytemuck_derive@1.12.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "unicode-width@0.2.3#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "codespan-reporting@0.13.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bitflags@2.13.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "dispatch2@0.3.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2@0.6.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "dispatch2@0.3.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "litrs@1.0.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "document-features@0.2.12#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "energon-core@0.1.0#crates/core/Cargo.toml",
+      "kind": "normal",
+      "parent": "energon-domain@0.1.0#crates/domain/Cargo.toml",
+      "platform": null
+    },
+    {
+      "dependency": "bytemuck@1.25.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "energon-gpu@0.1.0#crates/gpu/Cargo.toml",
+      "platform": null
+    },
+    {
+      "dependency": "energon-core@0.1.0#crates/core/Cargo.toml",
+      "kind": "normal",
+      "parent": "energon-gpu@0.1.0#crates/gpu/Cargo.toml",
+      "platform": null
+    },
+    {
+      "dependency": "energon-domain@0.1.0#crates/domain/Cargo.toml",
+      "kind": "normal",
+      "parent": "energon-gpu@0.1.0#crates/gpu/Cargo.toml",
+      "platform": null
+    },
+    {
+      "dependency": "pollster@0.4.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "energon-gpu@0.1.0#crates/gpu/Cargo.toml",
+      "platform": null
+    },
+    {
+      "dependency": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "energon-gpu@0.1.0#crates/gpu/Cargo.toml",
+      "platform": null
+    },
+    {
+      "dependency": "futures-core@0.3.34#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "futures-util@0.3.34#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "futures-task@0.3.34#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "futures-util@0.3.34#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "pin-project-lite@0.2.19#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "futures-util@0.3.34#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "slab@0.4.12#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "futures-util@0.3.34#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "ash@0.38.0+1.3.281#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "gpu-allocator@0.28.0#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "hashbrown@0.16.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "gpu-allocator@0.28.0#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "log@0.4.35#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "gpu-allocator@0.28.0#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "presser@0.3.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "gpu-allocator@0.28.0#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "thiserror@2.0.24#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "gpu-allocator@0.28.0#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "cfg-if@1.0.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "half@2.7.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "crunchy@0.2.4#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "half@2.7.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_arch = \"spirv\")"
+    },
+    {
+      "dependency": "num-traits@0.2.19#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "half@2.7.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "zerocopy@0.8.66#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "half@2.7.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "allocator-api2@0.2.21#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "hashbrown@0.16.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "equivalent@1.0.3#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "hashbrown@0.16.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "foldhash@0.2.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "hashbrown@0.16.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "foldhash@0.2.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "hashbrown@0.17.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "equivalent@1.0.3#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "indexmap@2.15.0#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "hashbrown@0.17.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "indexmap@2.15.0#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "cfg-if@1.0.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "js-sys@0.3.107#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "futures-util@0.3.34#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "js-sys@0.3.107#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wasm-bindgen@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "js-sys@0.3.107#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "cfg-if@1.0.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "libloading@0.8.9#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(unix)"
+    },
+    {
+      "dependency": "windows-link@0.2.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "libloading@0.8.9#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(windows)"
+    },
+    {
+      "dependency": "scopeguard@1.2.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "lock_api@0.4.14#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "hashbrown@0.17.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "indexmap@2.15.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "rustc-hash@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "thiserror@2.0.24#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "arrayvec@0.7.8#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bit-set@0.10.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bitflags@2.13.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "cfg-if@1.0.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "cfg_aliases@0.2.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "build",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "codespan-reporting@0.13.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "half@2.7.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "hashbrown@0.17.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "indexmap@2.15.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "libm@0.2.16#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "log@0.4.35#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "naga-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "num-traits@0.2.19#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "once_cell@1.21.4#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "rustc-hash@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "spirv@0.4.0+sdk-1.4.341.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "thiserror@2.0.24#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "unicode-ident@1.0.27#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "autocfg@1.5.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "build",
+      "parent": "num-traits@0.2.19#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "libm@0.2.16#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "num-traits@0.2.19#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bitflags@2.13.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-core-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "dispatch2@0.3.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-core-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2@0.6.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-core-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "dispatch2@0.3.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-core-graphics@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2-core-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-core-graphics@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2-io-surface@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-core-graphics@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(not(target_os = \"watchos\"))"
+    },
+    {
+      "dependency": "objc2@0.6.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-core-graphics@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bitflags@2.13.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2-core-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2@0.6.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bitflags@2.13.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-io-surface@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2-core-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-io-surface@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2@0.6.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-io-surface@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bitflags@2.13.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-metal@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "block2@0.6.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-metal@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-metal@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2@0.6.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-metal@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bitflags@2.13.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-quartz-core@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2-core-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-quartz-core@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2-core-graphics@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-quartz-core@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-quartz-core@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2-metal@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-quartz-core@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2@0.6.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2-quartz-core@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2-encode@4.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "objc2@0.6.5#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "num-traits@0.2.19#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "ordered-float@5.5.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "lock_api@0.4.14#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "parking_lot@0.12.5#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "parking_lot_core@0.9.12#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "parking_lot@0.12.5#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "cfg-if@1.0.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "parking_lot_core@0.9.12#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "libc@0.2.192#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "parking_lot_core@0.9.12#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(unix)"
+    },
+    {
+      "dependency": "redox_syscall@0.5.18#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "parking_lot_core@0.9.12#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_os = \"redox\")"
+    },
+    {
+      "dependency": "smallvec@1.16.7#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "parking_lot_core@0.9.12#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-link@0.2.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "parking_lot_core@0.9.12#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(windows)"
+    },
+    {
+      "dependency": "portable-atomic@1.15.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "portable-atomic-util@0.2.8#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "unicode-ident@1.0.27#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "proc-macro2@1.0.108#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "proc-macro2@1.0.108#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "quote@1.0.47#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2-core-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "raw-window-metal@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "objc2-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "raw-window-metal@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "objc2-quartz-core@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "raw-window-metal@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "objc2@0.6.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "raw-window-metal@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "bitflags@2.13.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "redox_syscall@0.5.18#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bitflags@2.13.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "spirv@0.4.0+sdk-1.4.341.0#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "proc-macro2@1.0.108#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "syn@2.0.119#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "quote@1.0.47#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "syn@2.0.119#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "unicode-ident@1.0.27#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "syn@2.0.119#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "proc-macro2@1.0.108#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "syn@3.0.10#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "quote@1.0.47#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "syn@3.0.10#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "unicode-ident@1.0.27#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "syn@3.0.10#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "proc-macro2@1.0.108#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "thiserror-impl@2.0.24#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "quote@1.0.47#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "thiserror-impl@2.0.24#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "syn@3.0.10#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "thiserror-impl@2.0.24#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "thiserror-impl@2.0.24#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "thiserror@2.0.24#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "pin-project-lite@0.2.19#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "tokio@1.55.0#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "js-sys@0.3.107#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wasm-bindgen-futures@0.4.80#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "tokio@1.55.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wasm-bindgen-futures@0.4.80#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(all(target_os = \"emscripten\", wasm_bindgen_unstable_tokio))"
+    },
+    {
+      "dependency": "wasm-bindgen@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wasm-bindgen-futures@0.4.80#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bumpalo@3.20.3#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wasm-bindgen-macro-support@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "proc-macro2@1.0.108#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wasm-bindgen-macro-support@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "quote@1.0.47#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wasm-bindgen-macro-support@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "syn@3.0.10#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wasm-bindgen-macro-support@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wasm-bindgen-shared@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wasm-bindgen-macro-support@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "quote@1.0.47#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wasm-bindgen-macro@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wasm-bindgen-macro-support@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wasm-bindgen-macro@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "unicode-ident@1.0.27#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wasm-bindgen-shared@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "cfg-if@1.0.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wasm-bindgen@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "rustversion@1.0.23#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "build",
+      "parent": "wasm-bindgen@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wasm-bindgen-macro@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wasm-bindgen@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wasm-bindgen-shared@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wasm-bindgen@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "js-sys@0.3.107#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "web-sys@0.3.107#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wasm-bindgen@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "web-sys@0.3.107#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core-deps-apple@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core-deps-windows-linux-android@30.0.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(any(windows, target_os = \"linux\", target_os = \"android\", target_os = \"freebsd\", target_os = \"netbsd\"))"
+    },
+    {
+      "dependency": "arrayvec@0.7.8#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bit-set@0.10.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bit-vec@0.9.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bitflags@2.13.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bytemuck@1.25.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "cfg_aliases@0.2.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "build",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "document-features@0.2.12#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "hashbrown@0.17.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "indexmap@2.15.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "log@0.4.35#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "naga-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "once_cell@1.21.4#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "parking_lot@0.12.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "portable-atomic@1.15.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(not(target_has_atomic = \"64\"))"
+    },
+    {
+      "dependency": "profiling@1.0.18#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "raw-window-handle@0.6.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "rustc-hash@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "smallvec@1.16.7#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "thiserror@2.0.24#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wgpu-core-deps-apple@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "wgpu-core-deps-windows-linux-android@30.0.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(any(windows, target_os = \"linux\", target_os = \"android\", target_os = \"freebsd\"))"
+    },
+    {
+      "dependency": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wgpu-naga-bridge@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wgpu-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "android_system_properties@0.1.6#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_os = \"android\")"
+    },
+    {
+      "dependency": "arrayvec@0.7.8#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "ash@0.38.0+1.3.281#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(not(target_arch = \"wasm32\"))"
+    },
+    {
+      "dependency": "bitflags@2.13.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "block2@0.6.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "bytemuck@1.25.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bytemuck@1.25.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "cfg-if@1.0.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "cfg_aliases@0.2.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "build",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "gpu-allocator@0.28.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(not(target_arch = \"wasm32\"))"
+    },
+    {
+      "dependency": "hashbrown@0.17.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "libc@0.2.192#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(unix)"
+    },
+    {
+      "dependency": "libloading@0.8.9#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(not(target_arch = \"wasm32\"))"
+    },
+    {
+      "dependency": "libloading@0.8.9#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_os = \"emscripten\")"
+    },
+    {
+      "dependency": "log@0.4.35#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "naga-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "objc2-core-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "objc2-core-graphics@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "objc2-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "objc2-metal@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "objc2-quartz-core@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "objc2@0.6.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "ordered-float@5.5.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "parking_lot@0.12.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "portable-atomic-util@0.2.8#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(not(target_has_atomic = \"ptr\"))"
+    },
+    {
+      "dependency": "portable-atomic@1.15.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(any(not(target_has_atomic = \"64\"), not(target_has_atomic = \"ptr\")))"
+    },
+    {
+      "dependency": "profiling@1.0.18#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "raw-window-handle@0.6.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "raw-window-metal@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_vendor = \"apple\")"
+    },
+    {
+      "dependency": "renderdoc-sys@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(not(target_arch = \"wasm32\"))"
+    },
+    {
+      "dependency": "smallvec@1.16.7#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(not(target_arch = \"wasm32\"))"
+    },
+    {
+      "dependency": "static_assertions@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "thiserror@2.0.24#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wgpu-naga-bridge@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wgpu-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(windows)"
+    },
+    {
+      "dependency": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-naga-bridge@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wgpu-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-naga-bridge@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bitflags@2.13.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bytemuck@1.25.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "js-sys@0.3.107#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_arch = \"wasm32\")"
+    },
+    {
+      "dependency": "log@0.4.35#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "naga-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "raw-window-handle@0.6.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "static_assertions@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "web-sys@0.3.107#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_arch = \"wasm32\")"
+    },
+    {
+      "dependency": "arrayvec@0.7.8#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bitflags@2.13.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "bytemuck@1.25.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "cfg-if@1.0.5#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "cfg_aliases@0.2.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "build",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "document-features@0.2.12#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "hashbrown@0.17.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "js-sys@0.3.107#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(all(target_arch = \"wasm32\", not(target_os = \"emscripten\")))"
+    },
+    {
+      "dependency": "log@0.4.35#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "portable-atomic@1.15.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(not(target_has_atomic = \"64\"))"
+    },
+    {
+      "dependency": "profiling@1.0.18#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "raw-window-handle@0.6.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "smallvec@1.16.7#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(not(target_arch = \"wasm32\"))"
+    },
+    {
+      "dependency": "smallvec@1.16.7#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_os = \"emscripten\")"
+    },
+    {
+      "dependency": "static_assertions@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wasm-bindgen-futures@0.4.80#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(all(target_arch = \"wasm32\", not(target_os = \"emscripten\")))"
+    },
+    {
+      "dependency": "wasm-bindgen@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(all(target_arch = \"wasm32\", not(target_os = \"emscripten\")))"
+    },
+    {
+      "dependency": "web-sys@0.3.107#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(all(target_arch = \"wasm32\", not(target_os = \"emscripten\")))"
+    },
+    {
+      "dependency": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(all(target_arch = \"wasm32\", not(target_os = \"emscripten\")))"
+    },
+    {
+      "dependency": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(not(target_arch = \"wasm32\"))"
+    },
+    {
+      "dependency": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_os = \"emscripten\")"
+    },
+    {
+      "dependency": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(not(target_arch = \"wasm32\"))"
+    },
+    {
+      "dependency": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(target_os = \"emscripten\")"
+    },
+    {
+      "dependency": "wgpu-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-core@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-collections@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-implement@0.60.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-core@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-interface@0.59.3#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-core@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-link@0.2.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-core@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-result@0.4.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-core@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-strings@0.5.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-core@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-core@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-future@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-link@0.2.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-future@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-threading@0.2.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-future@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "proc-macro2@1.0.108#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-implement@0.60.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "quote@1.0.47#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-implement@0.60.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "syn@2.0.119#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-implement@0.60.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "proc-macro2@1.0.108#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-interface@0.59.3#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "quote@1.0.47#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-interface@0.59.3#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "syn@2.0.119#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-interface@0.59.3#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-core@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-numerics@0.3.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-link@0.2.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-numerics@0.3.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-link@0.2.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-result@0.4.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-link@0.2.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-strings@0.5.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-link@0.2.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows-threading@0.2.1#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-collections@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-core@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-future@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "windows-numerics@0.3.1#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "windows@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "proc-macro2@1.0.108#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "zerocopy-derive@0.8.66#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "quote@1.0.47#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "zerocopy-derive@0.8.66#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "syn@2.0.119#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "zerocopy-derive@0.8.66#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "zerocopy-derive@0.8.66#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "zerocopy@0.8.66#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": null
+    },
+    {
+      "dependency": "zerocopy-derive@0.8.66#registry+https://github.com/rust-lang/crates.io-index",
+      "kind": "normal",
+      "parent": "zerocopy@0.8.66#registry+https://github.com/rust-lang/crates.io-index",
+      "platform": "cfg(any())"
+    }
+  ],
+  "packages": [
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "alloc"
+      ],
+      "id": "allocator-api2@0.2.21#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "allocator-api2",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.21",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "android_system_properties@0.1.6#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "android_system_properties",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.1.6",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "arrayvec@0.7.8#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "arrayvec",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.7.8",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "debug",
+        "default",
+        "libloading",
+        "loaded",
+        "std"
+      ],
+      "id": "ash@0.38.0+1.3.281#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "ash",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.38.0+1.3.281",
+      "workspace_member": false
+    },
+    {
+      "declared": "Apache-2.0 OR MIT",
+      "features": [],
+      "id": "autocfg@1.5.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "autocfg",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "build",
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.5.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "Apache-2.0 OR MIT",
+      "features": [],
+      "id": "bit-set@0.10.0#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "bit-set",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.10.0",
+      "workspace_member": false
+    },
+    {
+      "declared": "Apache-2.0 OR MIT",
+      "features": [],
+      "id": "bit-vec@0.9.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "bit-vec",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.9.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "std"
+      ],
+      "id": "bitflags@2.13.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "bitflags",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "2.13.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT",
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ],
+      "id": "block2@0.6.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "block2",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.6.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "default"
+      ],
+      "id": "bumpalo@3.20.3#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "bumpalo",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "3.20.3",
+      "workspace_member": false
+    },
+    {
+      "declared": "Zlib OR Apache-2.0 OR MIT",
+      "features": [
+        "bytemuck_derive",
+        "derive",
+        "extern_crate_alloc",
+        "min_const_generics"
+      ],
+      "id": "bytemuck@1.25.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "bytemuck",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "direct",
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.25.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "Zlib OR Apache-2.0 OR MIT",
+      "features": [],
+      "id": "bytemuck_derive@1.12.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "bytemuck_derive",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.12.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "cfg-if@1.0.5#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "cfg-if",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.5",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT",
+      "features": [],
+      "id": "cfg_aliases@0.2.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "cfg_aliases",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "build",
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "Apache-2.0",
+      "features": [],
+      "id": "codespan-reporting@0.13.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "codespan-reporting",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "Apache-2.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.13.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT",
+      "features": [
+        "default",
+        "limit_128"
+      ],
+      "id": "crunchy@0.2.4#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "crunchy",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.4",
+      "workspace_member": false
+    },
+    {
+      "declared": "Zlib OR Apache-2.0 OR MIT",
+      "features": [
+        "alloc",
+        "objc2"
+      ],
+      "id": "dispatch2@0.3.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "dispatch2",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "default"
+      ],
+      "id": "document-features@0.2.12#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "document-features",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.12",
+      "workspace_member": false
+    },
+    {
+      "declared": null,
+      "features": [],
+      "id": "energon-core@0.1.0#crates/core/Cargo.toml",
+      "links": null,
+      "name": "energon-core",
+      "reason": "private Energon source (A1)",
+      "roles": [
+        "direct",
+        "transitive"
+      ],
+      "selected": null,
+      "source": "crates/core/Cargo.toml",
+      "version": "0.1.0",
+      "workspace_member": true
+    },
+    {
+      "declared": null,
+      "features": [],
+      "id": "energon-domain@0.1.0#crates/domain/Cargo.toml",
+      "links": null,
+      "name": "energon-domain",
+      "reason": "private Energon source (A1)",
+      "roles": [
+        "direct"
+      ],
+      "selected": null,
+      "source": "crates/domain/Cargo.toml",
+      "version": "0.1.0",
+      "workspace_member": true
+    },
+    {
+      "declared": null,
+      "features": [],
+      "id": "energon-gpu@0.1.0#crates/gpu/Cargo.toml",
+      "links": null,
+      "name": "energon-gpu",
+      "reason": "private Energon source (A1)",
+      "roles": [
+        "root"
+      ],
+      "selected": null,
+      "source": "crates/gpu/Cargo.toml",
+      "version": "0.1.0",
+      "workspace_member": true
+    },
+    {
+      "declared": "Apache-2.0 OR MIT",
+      "features": [],
+      "id": "equivalent@1.0.3#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "equivalent",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.3",
+      "workspace_member": false
+    },
+    {
+      "declared": "Zlib",
+      "features": [],
+      "id": "foldhash@0.2.0#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "foldhash",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "Zlib",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.0",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "alloc",
+        "std"
+      ],
+      "id": "futures-core@0.3.34#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "futures-core",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.34",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "alloc",
+        "std"
+      ],
+      "id": "futures-task@0.3.34#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "futures-task",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.34",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "alloc",
+        "slab",
+        "std"
+      ],
+      "id": "futures-util@0.3.34#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "futures-util",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.34",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "hashbrown",
+        "vulkan"
+      ],
+      "id": "gpu-allocator@0.28.0#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "gpu-allocator",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.28.0",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "num-traits"
+      ],
+      "id": "half@2.7.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "half",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "2.7.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "allocator-api2",
+        "default",
+        "default-hasher",
+        "equivalent",
+        "inline-more",
+        "raw-entry"
+      ],
+      "id": "hashbrown@0.16.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "hashbrown",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.16.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "default-hasher",
+        "inline-more"
+      ],
+      "id": "hashbrown@0.17.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "hashbrown",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.17.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "Apache-2.0 OR MIT",
+      "features": [],
+      "id": "indexmap@2.15.0#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "indexmap",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "2.15.0",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "std"
+      ],
+      "id": "js-sys@0.3.107#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "js-sys",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.107",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "default",
+        "std"
+      ],
+      "id": "libc@0.2.192#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "libc",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.192",
+      "workspace_member": false
+    },
+    {
+      "declared": "ISC",
+      "features": [],
+      "id": "libloading@0.8.9#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "libloading",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "ISC",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.8.9",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT",
+      "features": [
+        "arch",
+        "default"
+      ],
+      "id": "libm@0.2.16#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "libm",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.16",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "litrs@1.0.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "litrs",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "atomic_usize",
+        "default"
+      ],
+      "id": "lock_api@0.4.14#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "lock_api",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.4.14",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "log@0.4.35#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "log",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.4.35",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "std"
+      ],
+      "id": "naga-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "naga-types",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "30.0.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "default",
+        "msl-out",
+        "spv-out",
+        "wgsl-in"
+      ],
+      "id": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "naga",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "30.0.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "libm"
+      ],
+      "id": "num-traits@0.2.19#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "num-traits",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.19",
+      "workspace_member": false
+    },
+    {
+      "declared": "Zlib OR Apache-2.0 OR MIT",
+      "features": [
+        "CFArray",
+        "CFAttributedString",
+        "CFCGTypes",
+        "CFCalendar",
+        "CFCharacterSet",
+        "CFData",
+        "CFDate",
+        "CFDictionary",
+        "CFError",
+        "CFFileSecurity",
+        "CFLocale",
+        "CFMachPort",
+        "CFMessagePort",
+        "CFRunLoop",
+        "CFSet",
+        "CFStream",
+        "CFURL",
+        "alloc",
+        "bitflags",
+        "objc2",
+        "std"
+      ],
+      "id": "objc2-core-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "objc2-core-foundation",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "Zlib OR Apache-2.0 OR MIT",
+      "features": [
+        "CGColor",
+        "CGColorSpace",
+        "CGContext",
+        "CGPath",
+        "alloc",
+        "objc2",
+        "std"
+      ],
+      "id": "objc2-core-graphics@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "objc2-core-graphics",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT",
+      "features": [
+        "alloc",
+        "std"
+      ],
+      "id": "objc2-encode@4.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "objc2-encode",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "4.1.0",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT",
+      "features": [
+        "NSArray",
+        "NSBundle",
+        "NSData",
+        "NSDictionary",
+        "NSEnumerator",
+        "NSError",
+        "NSGeometry",
+        "NSKeyValueObserving",
+        "NSNull",
+        "NSObjCRuntime",
+        "NSObject",
+        "NSProcessInfo",
+        "NSRange",
+        "NSString",
+        "NSThread",
+        "NSURL",
+        "NSValue",
+        "alloc",
+        "bitflags",
+        "objc2-core-foundation",
+        "std"
+      ],
+      "id": "objc2-foundation@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "objc2-foundation",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "Zlib OR Apache-2.0 OR MIT",
+      "features": [
+        "IOSurfaceRef",
+        "bitflags",
+        "objc2"
+      ],
+      "id": "objc2-io-surface@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "objc2-io-surface",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "Zlib OR Apache-2.0 OR MIT",
+      "features": [
+        "MTLAccelerationStructure",
+        "MTLAccelerationStructureCommandEncoder",
+        "MTLAccelerationStructureTypes",
+        "MTLAllocation",
+        "MTLArgument",
+        "MTLBlitCommandEncoder",
+        "MTLBlitPass",
+        "MTLBuffer",
+        "MTLCaptureManager",
+        "MTLCaptureScope",
+        "MTLCommandBuffer",
+        "MTLCommandEncoder",
+        "MTLCommandQueue",
+        "MTLComputeCommandEncoder",
+        "MTLComputePass",
+        "MTLComputePipeline",
+        "MTLCounters",
+        "MTLDataType",
+        "MTLDepthStencil",
+        "MTLDevice",
+        "MTLDrawable",
+        "MTLEvent",
+        "MTLGPUAddress",
+        "MTLLibrary",
+        "MTLPipeline",
+        "MTLPixelFormat",
+        "MTLRenderCommandEncoder",
+        "MTLRenderPass",
+        "MTLRenderPipeline",
+        "MTLResidencySet",
+        "MTLResource",
+        "MTLSampler",
+        "MTLStageInputOutputDescriptor",
+        "MTLTexture",
+        "MTLTypes",
+        "MTLVertexDescriptor",
+        "alloc",
+        "bitflags",
+        "block2",
+        "std"
+      ],
+      "id": "objc2-metal@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "objc2-metal",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "Zlib OR Apache-2.0 OR MIT",
+      "features": [
+        "CALayer",
+        "CAMetalLayer",
+        "alloc",
+        "bitflags",
+        "objc2-core-foundation",
+        "objc2-core-graphics",
+        "objc2-metal",
+        "std"
+      ],
+      "id": "objc2-quartz-core@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "objc2-quartz-core",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT",
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ],
+      "id": "objc2@0.6.5#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "objc2",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.6.5",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "alloc",
+        "race",
+        "std"
+      ],
+      "id": "once_cell@1.21.4#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "once_cell",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.21.4",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT",
+      "features": [],
+      "id": "ordered-float@5.5.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "ordered-float",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "5.5.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "default"
+      ],
+      "id": "parking_lot@0.12.5#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "parking_lot",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.12.5",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "parking_lot_core@0.9.12#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "parking_lot_core",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.9.12",
+      "workspace_member": false
+    },
+    {
+      "declared": "Apache-2.0 OR MIT",
+      "features": [],
+      "id": "pin-project-lite@0.2.19#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "pin-project-lite",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.19",
+      "workspace_member": false
+    },
+    {
+      "declared": "Apache-2.0/MIT",
+      "features": [],
+      "id": "pollster@0.4.0#registry+https://github.com/rust-lang/crates.io-index",
+      "license_sha256": "cc02a53316678ca2575cc69d12daa7b1833935d4b7742c31fbab7bd74a481077",
+      "links": null,
+      "name": "pollster",
+      "reason": "reviewed legacy Cargo dual license, verified LICENSE-MIT",
+      "roles": [
+        "direct"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.4.0",
+      "workspace_member": false
+    },
+    {
+      "declared": "Apache-2.0 OR MIT",
+      "features": [
+        "alloc",
+        "default"
+      ],
+      "id": "portable-atomic-util@0.2.8#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "portable-atomic-util",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.8",
+      "workspace_member": false
+    },
+    {
+      "declared": "Apache-2.0 OR MIT",
+      "features": [
+        "default",
+        "fallback",
+        "require-cas"
+      ],
+      "id": "portable-atomic@1.15.0#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "portable-atomic",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.15.0",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "presser@0.3.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "presser",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "default",
+        "proc-macro"
+      ],
+      "id": "proc-macro2@1.0.108#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "proc-macro2",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.108",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "profiling@1.0.18#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "profiling",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.18",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "default",
+        "proc-macro"
+      ],
+      "id": "quote@1.0.47#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "quote",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.47",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0 OR Zlib",
+      "features": [
+        "alloc",
+        "std"
+      ],
+      "id": "raw-window-handle@0.6.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "raw-window-handle",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.6.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ],
+      "id": "raw-window-metal@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "raw-window-metal",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.1.0",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT",
+      "features": [
+        "default",
+        "userspace"
+      ],
+      "id": "redox_syscall@0.5.18#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "redox_syscall",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.5.18",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "renderdoc-sys@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "renderdoc-sys",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.1.0",
+      "workspace_member": false
+    },
+    {
+      "declared": "Apache-2.0/MIT",
+      "features": [],
+      "id": "rustc-hash@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "license_sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+      "links": null,
+      "name": "rustc-hash",
+      "reason": "reviewed legacy Cargo dual license, verified LICENSE-MIT",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.1.0",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "rustversion@1.0.23#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "rustversion",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "build",
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.23",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "scopeguard@1.2.0#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "scopeguard",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.2.0",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT",
+      "features": [
+        "std"
+      ],
+      "id": "slab@0.4.12#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "slab",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.4.12",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "union"
+      ],
+      "id": "smallvec@1.16.7#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "smallvec",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.16.7",
+      "workspace_member": false
+    },
+    {
+      "declared": "Apache-2.0",
+      "features": [],
+      "id": "spirv@0.4.0+sdk-1.4.341.0#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "spirv",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "Apache-2.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.4.0+sdk-1.4.341.0",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "static_assertions@1.1.0#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "static_assertions",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.1.0",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "clone-impls",
+        "default",
+        "derive",
+        "full",
+        "parsing",
+        "printing",
+        "proc-macro"
+      ],
+      "id": "syn@2.0.119#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "syn",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "2.0.119",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "clone-impls",
+        "default",
+        "derive",
+        "extra-traits",
+        "full",
+        "parsing",
+        "printing",
+        "proc-macro",
+        "visit",
+        "visit-mut"
+      ],
+      "id": "syn@3.0.10#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "syn",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "3.0.10",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "thiserror-impl@2.0.24#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "thiserror-impl",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "2.0.24",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "thiserror@2.0.24#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "thiserror",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "2.0.24",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT",
+      "features": [
+        "rt",
+        "time"
+      ],
+      "id": "tokio@1.55.0#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "tokio",
+      "reason": "all terms allowlisted",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.55.0",
+      "workspace_member": false
+    },
+    {
+      "declared": "(MIT OR Apache-2.0) AND Unicode-3.0",
+      "features": [],
+      "id": "unicode-ident@1.0.27#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "unicode-ident",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT AND Unicode-3.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "1.0.27",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "cjk",
+        "default"
+      ],
+      "id": "unicode-width@0.2.3#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "unicode-width",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.3",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "std"
+      ],
+      "id": "wasm-bindgen-futures@0.4.80#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "wasm-bindgen-futures",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.4.80",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "wasm-bindgen-macro-support@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "wasm-bindgen-macro-support",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.130",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "wasm-bindgen-macro@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "wasm-bindgen-macro",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.130",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "wasm-bindgen-shared@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "links": "wasm_bindgen",
+      "name": "wasm-bindgen-shared",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.130",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "std"
+      ],
+      "id": "wasm-bindgen@0.2.130#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "wasm-bindgen",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.130",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "Element",
+        "EventTarget",
+        "HtmlCanvasElement",
+        "HtmlElement",
+        "HtmlImageElement",
+        "HtmlMediaElement",
+        "HtmlVideoElement",
+        "ImageBitmap",
+        "ImageData",
+        "Node",
+        "OffscreenCanvas",
+        "VideoFrame",
+        "std"
+      ],
+      "id": "web-sys@0.3.107#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "web-sys",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.107",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "metal"
+      ],
+      "id": "wgpu-core-deps-apple@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "wgpu-core-deps-apple",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "30.0.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "renderdoc",
+        "vulkan"
+      ],
+      "id": "wgpu-core-deps-windows-linux-android@30.0.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "wgpu-core-deps-windows-linux-android",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "30.0.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "default",
+        "metal",
+        "portable-atomic",
+        "renderdoc",
+        "std",
+        "vulkan",
+        "wgpu-core-deps-apple",
+        "wgpu-core-deps-windows-linux-android",
+        "wgsl"
+      ],
+      "id": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "wgpu-core",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "30.0.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "metal",
+        "portable-atomic",
+        "renderdoc",
+        "vulkan"
+      ],
+      "id": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "wgpu-hal",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "30.0.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "wgpu-naga-bridge@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "wgpu-naga-bridge",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "30.0.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "std"
+      ],
+      "id": "wgpu-types@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "wgpu-types",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "30.0.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "metal",
+        "std",
+        "vulkan",
+        "wgsl"
+      ],
+      "id": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "wgpu",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "direct"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "30.0.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "windows-collections@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "windows-collections",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "windows-core@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "windows-core",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.62.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "windows-future@0.3.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "windows-future",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "windows-implement@0.60.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "windows-implement",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.60.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "windows-interface@0.59.3#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "windows-interface",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.59.3",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "windows-link@0.2.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "windows-link",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "windows-numerics@0.3.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "windows-numerics",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.3.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "windows-result@0.4.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "windows-result",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.4.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "windows-strings@0.5.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "windows-strings",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.5.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [],
+      "id": "windows-threading@0.2.1#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "windows-threading",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.2.1",
+      "workspace_member": false
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "features": [
+        "Win32",
+        "Win32_Devices",
+        "Win32_Devices_Display",
+        "Win32_Foundation",
+        "Win32_Graphics",
+        "Win32_Graphics_Dxgi",
+        "Win32_Graphics_Dxgi_Common",
+        "Win32_Graphics_Gdi"
+      ],
+      "id": "windows@0.62.2#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "windows",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.62.2",
+      "workspace_member": false
+    },
+    {
+      "declared": "BSD-2-Clause OR Apache-2.0 OR MIT",
+      "features": [],
+      "id": "zerocopy-derive@0.8.66#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "zerocopy-derive",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.8.66",
+      "workspace_member": false
+    },
+    {
+      "declared": "BSD-2-Clause OR Apache-2.0 OR MIT",
+      "features": [
+        "derive",
+        "simd",
+        "zerocopy-derive"
+      ],
+      "id": "zerocopy@0.8.66#registry+https://github.com/rust-lang/crates.io-index",
+      "links": null,
+      "name": "zerocopy",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "roles": [
+        "transitive"
+      ],
+      "selected": "MIT",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "version": "0.8.66",
+      "workspace_member": false
+    }
+  ],
+  "passed": true,
+  "policy": {
+    "allow_in_preference_order": [
+      "MIT",
+      "Apache-2.0",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "Zlib",
+      "Unicode-3.0",
+      "Unlicense",
+      "CC0-1.0"
+    ],
+    "dual_license": {
+      "declared": "MIT OR Apache-2.0",
+      "selected": "MIT"
+    },
+    "legacy_cargo_mit_sha256": {
+      "pollster@0.4.0#registry+https://github.com/rust-lang/crates.io-index": "cc02a53316678ca2575cc69d12daa7b1833935d4b7742c31fbab7bd74a481077",
+      "rustc-hash@1.1.0#registry+https://github.com/rust-lang/crates.io-index": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+    },
+    "or_reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+    "private_packages": {
+      "crates/adapter/Cargo.toml": "energon-adapter",
+      "crates/cli/Cargo.toml": "energon-cli",
+      "crates/core/Cargo.toml": "energon-core",
+      "crates/domain/Cargo.toml": "energon-domain",
+      "crates/gpu/Cargo.toml": "energon-gpu",
+      "crates/mcp/Cargo.toml": "energon-mcp"
+    }
+  },
+  "schema": 1,
+  "shaders": [
+    {
+      "declared": "MIT",
+      "owner": "energon-gpu@0.1.0#crates/gpu/Cargo.toml",
+      "path": "crates/gpu/shaders/gaussian.wgsl",
+      "reason": "all terms allowlisted",
+      "selected": "MIT",
+      "sha256": "f43f3f3ab7ea79265e0f098561eb81e2a9db4d0fc58c05b52906e580b8175f73",
+      "source": "Energon M0-G3/G4 and M2-U1 Gaussian projection, layer masks and depth compositing"
+    },
+    {
+      "declared": "MIT",
+      "owner": "energon-gpu@0.1.0#crates/gpu/Cargo.toml",
+      "path": "crates/gpu/shaders/mesh.wgsl",
+      "reason": "all terms allowlisted",
+      "selected": "MIT",
+      "sha256": "ee7643977f1aaab2ff746c2752d57310aefc14c6d6c1597f88ea0f96df42fc6a",
+      "source": "Energon M0-G2 mesh diagnostics and M2-U1 pixel-center depth with integer plane accumulation, pre-depth hardware coverage queries and exact per-face corrections"
+    },
+    {
+      "declared": "MIT",
+      "owner": "energon-gpu@0.1.0#crates/gpu/Cargo.toml",
+      "path": "crates/gpu/shaders/probe.wgsl",
+      "reason": "all terms allowlisted",
+      "selected": "MIT",
+      "sha256": "56748784acaf9d4866cb3fe17f56f0e345652a8f7c2dbb699976e06a649f48a5",
+      "source": "Energon M0-G1 point probe"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/back/wgsl/polyfill/inverse/inverse_2x2_f16.wgsl",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "9e7635d04724822931c805a8b35e76d6d294d447e4ea8d57b308ce45609bf736",
+      "source": "naga@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/back/wgsl/polyfill/inverse/inverse_2x2_f32.wgsl",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "340d491abde07f93996391796db65a5f88402663eaf6b9d2d894d11cb8cf8b6d",
+      "source": "naga@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/back/wgsl/polyfill/inverse/inverse_3x3_f16.wgsl",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "4f13a1a4b3e1b51f0f992d13c55cf854a80917554a4d13c997819fa1fe776ba4",
+      "source": "naga@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/back/wgsl/polyfill/inverse/inverse_3x3_f32.wgsl",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "9b16d2f4b9e433c8e03a0cb46ab48508f3bf7e185ce1b4e26106c47e81a677cb",
+      "source": "naga@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/back/wgsl/polyfill/inverse/inverse_4x4_f16.wgsl",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "86d39d1db5d03995b404950279db7f1698ad9622982aa319fdedb7532673235b",
+      "source": "naga@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "naga@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/back/wgsl/polyfill/inverse/inverse_4x4_f32.wgsl",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "dc510525ac2dce66389a8c4bf8b2f31f0dedd9e6debdbe4ffd939a0a7fc533d3",
+      "source": "naga@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/indirect_validation/validate_draw.wgsl",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "75ed361eb7f3ca4d0c7841f1077ed2e1c5f97e0150734a2d1535874e55465a86",
+      "source": "wgpu-core@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/timestamp_normalization/common.wgsl",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "9f65aef0526ff9dde945fae70cef064ad961b0aee4291759ae82974cd2ead0a7",
+      "source": "wgpu-core@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "wgpu-core@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/timestamp_normalization/timestamp_normalization.wgsl",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "c0225bf02fdd741542bd20664a6d9195b91936e6f7758c9c4c0ac05b08122e79",
+      "source": "wgpu-core@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index/examples/halmark/shader.wgsl",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "26c256ec36d6f0e9a1647431ca772766bee4382d64eaa718ba7b488dcfb6bcca",
+      "source": "wgpu-hal@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index/examples/ray-traced-triangle/shader.wgsl",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "90a66ffa57a642fd806a5b3c96347448158cd562d8951b5afd067bfd0b3d1e98",
+      "source": "wgpu-hal@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/gles/shaders/clear.frag",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "9133ed8ed97d3641fbb6b5f5ea894a3554c629ccc1b80a5fc9221d7293aa1954",
+      "source": "wgpu-hal@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/gles/shaders/clear.vert",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "a543768725f4121ff2e9e1fb5b00644931e9d6f2f946c0ef01968afb5a135abd",
+      "source": "wgpu-hal@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/gles/shaders/srgb_present.frag",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "dd9a43c339a2fa4ccf7f6a1854c6f400cabf271a7d5e9230768e9f39d47f3ff5",
+      "source": "wgpu-hal@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "wgpu-hal@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/gles/shaders/srgb_present.vert",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "6e85d489403d80b81cc94790730bb53b309dfc5eeede8f1ea3412a660f31d357",
+      "source": "wgpu-hal@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/macros/be-aligned.spv",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "ea0ea0d0a336e0e0413307829e67d884dd4cfa6f096b6dfaad86b95513ed5954",
+      "source": "wgpu@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/macros/le-aligned.spv",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "ec10c1a8478fe05590d920d4a8b143b50426471c6ae6b11a904b941bd1321442",
+      "source": "wgpu@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    },
+    {
+      "declared": "MIT OR Apache-2.0",
+      "owner": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index",
+      "path": "wgpu@30.0.2#registry+https://github.com/rust-lang/crates.io-index/src/util/blit.wgsl",
+      "reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+      "selected": "MIT",
+      "sha256": "8c91d8168c8f72ea4ad7e7facc21072d014a82b3d84de9b0504d0a0fcb3a146b",
+      "source": "wgpu@30.0.2 (crates.io, LICENSE.MIT and LICENSE.APACHE)"
+    }
+  ],
+  "target": "energon-gpu"
+}

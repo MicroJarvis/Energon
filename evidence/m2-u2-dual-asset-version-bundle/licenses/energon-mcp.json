@@ -1,0 +1,118 @@
+{
+  "edges": [
+    {
+      "dependency": "energon-domain@0.1.0#crates/domain/Cargo.toml",
+      "kind": "normal",
+      "parent": "energon-adapter@0.1.0#crates/adapter/Cargo.toml",
+      "platform": null
+    },
+    {
+      "dependency": "energon-core@0.1.0#crates/core/Cargo.toml",
+      "kind": "normal",
+      "parent": "energon-domain@0.1.0#crates/domain/Cargo.toml",
+      "platform": null
+    },
+    {
+      "dependency": "energon-adapter@0.1.0#crates/adapter/Cargo.toml",
+      "kind": "normal",
+      "parent": "energon-mcp@0.1.0#crates/mcp/Cargo.toml",
+      "platform": null
+    }
+  ],
+  "packages": [
+    {
+      "declared": null,
+      "features": [],
+      "id": "energon-adapter@0.1.0#crates/adapter/Cargo.toml",
+      "links": null,
+      "name": "energon-adapter",
+      "reason": "private Energon source (A1)",
+      "roles": [
+        "direct"
+      ],
+      "selected": null,
+      "source": "crates/adapter/Cargo.toml",
+      "version": "0.1.0",
+      "workspace_member": true
+    },
+    {
+      "declared": null,
+      "features": [],
+      "id": "energon-core@0.1.0#crates/core/Cargo.toml",
+      "links": null,
+      "name": "energon-core",
+      "reason": "private Energon source (A1)",
+      "roles": [
+        "transitive"
+      ],
+      "selected": null,
+      "source": "crates/core/Cargo.toml",
+      "version": "0.1.0",
+      "workspace_member": true
+    },
+    {
+      "declared": null,
+      "features": [],
+      "id": "energon-domain@0.1.0#crates/domain/Cargo.toml",
+      "links": null,
+      "name": "energon-domain",
+      "reason": "private Energon source (A1)",
+      "roles": [
+        "transitive"
+      ],
+      "selected": null,
+      "source": "crates/domain/Cargo.toml",
+      "version": "0.1.0",
+      "workspace_member": true
+    },
+    {
+      "declared": null,
+      "features": [],
+      "id": "energon-mcp@0.1.0#crates/mcp/Cargo.toml",
+      "links": null,
+      "name": "energon-mcp",
+      "reason": "private Energon source (A1)",
+      "roles": [
+        "root"
+      ],
+      "selected": null,
+      "source": "crates/mcp/Cargo.toml",
+      "version": "0.1.0",
+      "workspace_member": true
+    }
+  ],
+  "passed": true,
+  "policy": {
+    "allow_in_preference_order": [
+      "MIT",
+      "Apache-2.0",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "ISC",
+      "Zlib",
+      "Unicode-3.0",
+      "Unlicense",
+      "CC0-1.0"
+    ],
+    "dual_license": {
+      "declared": "MIT OR Apache-2.0",
+      "selected": "MIT"
+    },
+    "legacy_cargo_mit_sha256": {
+      "pollster@0.4.0#registry+https://github.com/rust-lang/crates.io-index": "cc02a53316678ca2575cc69d12daa7b1833935d4b7742c31fbab7bd74a481077",
+      "rustc-hash@1.1.0#registry+https://github.com/rust-lang/crates.io-index": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+    },
+    "or_reason": "M0-A2: prefer the first fully allowed alternative in policy order to keep release notices consistent.",
+    "private_packages": {
+      "crates/adapter/Cargo.toml": "energon-adapter",
+      "crates/cli/Cargo.toml": "energon-cli",
+      "crates/core/Cargo.toml": "energon-core",
+      "crates/domain/Cargo.toml": "energon-domain",
+      "crates/gpu/Cargo.toml": "energon-gpu",
+      "crates/mcp/Cargo.toml": "energon-mcp"
+    }
+  },
+  "schema": 1,
+  "shaders": [],
+  "target": "energon-mcp"
+}

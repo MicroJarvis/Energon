@@ -1,0 +1,7 @@
+Wed Dec 30 03:47:51 UTC 2026
+    Checking energon-adapter v0.1.0 (/Users/tfjiang/orca/workspaces/Energon/m2-u2-dual-asset-version-bundle/crates/adapter)
+    Checking energon-domain v0.1.0 (/Users/tfjiang/orca/workspaces/Energon/m2-u2-dual-asset-version-bundle/crates/domain)
+    Checking energon-gpu v0.1.0 (/Users/tfjiang/orca/workspaces/Energon/m2-u2-dual-asset-version-bundle/crates/gpu)
+    Checking energon-cli v0.1.0 (/Users/tfjiang/orca/workspaces/Energon/m2-u2-dual-asset-version-bundle/crates/cli)
+    Checking energon-mcp v0.1.0 (/Users/tfjiang/orca/workspaces/Energon/m2-u2-dual-asset-version-bundle/crates/mcp)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.34s

@@ -1,0 +1,10 @@
+Wed Dec 30 03:47:52 UTC 2026
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.08s
+     Running unittests src/lib.rs (target/debug/deps/energon_domain-f4884a2dfcf68fcb)
+
+running 3 tests
+test output::version_bundle::tests::each_of_four_writes_fails_without_a_staging_residue_or_pointer ... ok
+test output::version_bundle::tests::first_publish_and_upgrade_keep_four_files_and_manifest_hashes ... ok
+test output::version_bundle::tests::staged_hash_failure_and_switch_failure_leave_v1_byte_for_byte_intact ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 73 filtered out; finished in 0.25s
