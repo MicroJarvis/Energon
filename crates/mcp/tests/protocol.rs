@@ -256,3 +256,8 @@ fn mcp_cancelled_in_flight_request_rolls_back_and_session_continues() {
 fn mcp_cancelled_after_commit_preserves_receipt() {
     cancel::check(env!("CARGO_BIN_EXE_energon-mcp"), cancel::Phase::Committed);
 }
+
+#[test]
+fn mcp_cancelled_request_id_isolates_unknown_completed_and_reused_ids() {
+    cancel::check_mcp_request_id_isolation(env!("CARGO_BIN_EXE_energon-mcp"));
+}

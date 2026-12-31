@@ -1,14 +1,17 @@
-//! Shared CLI JSONL and MCP JSON-RPC cancellation dialogue.
+//! Shared CLI JSONL and MCP JSON-RPC real-process cancellation dialogue.
+//! Every test directly launches the delivered binary (`energon` or `energon-mcp`).
 #[allow(dead_code)]
 #[path = "../../src/json.rs"]
 mod json;
 use json::{Reader, Value};
 use std::{
-    fs,
+    fs::{self, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
-    sync::OnceLock,
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -18,52 +21,111 @@ pub enum Phase {
     Committed,
 }
 
-// Cargo compiles dependencies without cfg(test), even for integration tests.
-// Ask Cargo for the matching test executable instead of scanning stale hashes.
-fn server(bin: &str) -> &'static Path {
-    static SERVER: OnceLock<PathBuf> = OnceLock::new();
-    SERVER.get_or_init(|| {
-        let profile = Path::new(bin).parent().unwrap();
-        let mut cargo = Command::new(env!("CARGO"));
-        cargo
-            .args([
-                "test",
-                "--locked",
-                "--offline",
-                "-p",
-                "energon-adapter",
-                "--lib",
-                "--no-run",
-                "--message-format=json",
-                "--target-dir",
-            ])
-            .arg(profile.parent().unwrap());
-        if profile.ends_with("release") {
-            cargo.arg("--release");
+const QUEUED_MESH_VERTICES: usize = 100_000;
+const STAGED_WORK_VERTICES: usize = 250_000;
+const STAGED_CPU_DELTA_MS: u64 = 30;
+const STAGED_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+static UNIQUE: AtomicU64 = AtomicU64::new(0);
+
+fn unique_path(label: &str, ext: &str) -> PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let seq = UNIQUE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "energon-cancel-{label}-{}-{nonce}-{seq}.{ext}",
+        std::process::id()
+    ))
+}
+
+fn mesh_ply_vertices(count: usize) -> Vec<u8> {
+    assert!(count >= 3);
+    let header = format!(
+        "ply\nformat binary_little_endian 1.0\nelement vertex {count}\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n"
+    );
+    let mut bytes = Vec::with_capacity(header.len() + count * 12 + 13);
+    bytes.extend_from_slice(header.as_bytes());
+    for value in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes.resize(bytes.len() + (count - 3) * 12, 0);
+    bytes.push(3);
+    for index in [0_i32, 1, 2] {
+        bytes.extend_from_slice(&index.to_le_bytes());
+    }
+    bytes
+}
+
+fn parse_ps_time_ms(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (days, rest) = match trimmed.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, trimmed),
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    let (hours, minutes, sec_str) = match parts.as_slice() {
+        [m, s] => (0, m.parse::<u64>().ok()?, *s),
+        [h, m, s] => (h.parse::<u64>().ok()?, m.parse::<u64>().ok()?, *s),
+        _ => return None,
+    };
+    let (secs, millis) = match sec_str.split_once('.') {
+        Some((s, frac)) => {
+            let s = s.parse::<u64>().ok()?;
+            let mut ms_str: String = frac.chars().take(3).collect();
+            while ms_str.len() < 3 {
+                ms_str.push('0');
+            }
+            (s, ms_str.parse::<u64>().ok()?)
         }
-        let output = cargo.output().unwrap();
+        None => (sec_str.parse::<u64>().ok()?, 0),
+    };
+    Some((((days * 24 + hours) * 60 + minutes) * 60 + secs) * 1000 + millis)
+}
+
+fn child_cpu_ms(pid: u32) -> Option<u64> {
+    let output = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "time="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    parse_ps_time_ms(&text)
+}
+
+fn wait_for_cpu_progress(pid: u32, baseline_ms: u64, delta_ms: u64) {
+    let start = Instant::now();
+    loop {
+        if let Some(now) = child_cpu_ms(pid)
+            && now >= baseline_ms.saturating_add(delta_ms)
+        {
+            return;
+        }
         assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+            start.elapsed() < STAGED_WAIT_TIMEOUT,
+            "timed out waiting for child {pid} to execute >= {delta_ms}ms CPU"
         );
-        let messages = String::from_utf8(output.stdout).unwrap();
-        messages
-            .lines()
-            .find_map(|line| {
-                let message = Reader(line).value(0).ok()?;
-                let object = message.object().ok()?;
-                Some(PathBuf::from(object.get("executable")?.text().ok()?))
-            })
-            .unwrap()
-    })
+        thread::yield_now();
+    }
+}
+
+#[cfg(unix)]
+fn create_fifo(path: &Path) {
+    let status = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(status.success(), "mkfifo failed for {}", path.display());
 }
 
 struct Client {
     child: Child,
     out: BufReader<ChildStdout>,
     mcp: bool,
-    input: PathBuf,
+    cleanup: Vec<PathBuf>,
     id: usize,
 }
 
@@ -71,48 +133,33 @@ impl Drop for Client {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = fs::remove_file(&self.input);
+        for path in &self.cleanup {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
 impl Client {
-    fn new(bin: &str, phase: Phase) -> Self {
+    fn new(bin: &str) -> Self {
         let mcp = bin.ends_with("-mcp");
-        let mut command = if phase == Phase::Committed {
-            Command::new(bin)
-        } else {
-            let mut cmd = Command::new(server(bin));
-            cmd.args([
-                "--exact",
-                "engine::cancel_test::transport",
-                "--nocapture",
-                "--quiet",
-            ])
-            .env("ENERGON_TEST_TRANSPORT", if mcp { "mcp" } else { "cli" })
-            .env(
-                "ENERGON_TEST_STEP",
-                if phase == Phase::Staged { "3" } else { "1" },
-            );
-            cmd
-        };
-        let mut child = command
+        let mut child = Command::new(bin)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
-        let mut client = Self {
+        Self {
             child,
             out,
             mcp,
-            input: super::fixture_path("cancel"),
+            cleanup: Vec::new(),
             id: 0,
-        };
-        if phase != Phase::Committed {
-            // Skip libtest's banner, which is not part of either protocol.
-            while client.line() != "transport ready" {}
         }
-        client
+    }
+
+    fn track(&mut self, path: PathBuf) -> PathBuf {
+        self.cleanup.push(path.clone());
+        path
     }
 
     fn line(&mut self) -> String {
@@ -121,34 +168,46 @@ impl Client {
         line.trim_end().to_owned()
     }
 
-    fn send(&mut self, tool: &str, args: &str) {
+    fn format_call(&self, id: usize, tool: &str, args: &str) -> String {
+        if self.mcp {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"session":"cancel","name":"{tool}","arguments":{args}}}}}"#
+            )
+        } else {
+            format!(r#"{{"session":"cancel","tool":"{tool}","args":{args}}}"#)
+        }
+    }
+
+    fn format_cancel(&self, request_id: usize, key: &str) -> String {
+        if self.mcp {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"session":"cancel","requestId":{request_id},"reason":{{"code":"cancelled"}}}}}}"#
+            )
+        } else {
+            format!(r#"{{"session":"cancel","control":{{"key":"{key}","action":"cancel"}}}}"#)
+        }
+    }
+
+    fn write_raw(&mut self, payload: &str) {
+        let stdin = self.child.stdin.as_mut().unwrap();
+        stdin.write_all(payload.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn send(&mut self, tool: &str, args: &str) -> usize {
         self.id += 1;
-        let stdin = self.child.stdin.as_mut().unwrap();
-        if self.mcp {
-            writeln!(stdin, r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"session":"cancel","name":"{tool}","arguments":{args}}}}}"#, self.id).unwrap();
-        } else {
-            writeln!(
-                stdin,
-                r#"{{"session":"cancel","tool":"{tool}","args":{args}}}"#
-            )
-            .unwrap();
-        }
+        let id = self.id;
+        let row = self.format_call(id, tool, args);
+        self.write_raw(&format!("{row}\n"));
+        id
     }
 
-    fn cancel(&mut self) {
-        let stdin = self.child.stdin.as_mut().unwrap();
-        if self.mcp {
-            writeln!(stdin, r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"session":"cancel","requestId":{},"reason":{{"code":"cancelled"}}}}}}"#, self.id).unwrap();
-        } else {
-            writeln!(
-                stdin,
-                r#"{{"session":"cancel","control":{{"key":"cancel-key","action":"cancel"}}}}"#
-            )
-            .unwrap();
-        }
+    fn cancel(&mut self, request_id: usize, key: &str) {
+        let row = self.format_cancel(request_id, key);
+        self.write_raw(&format!("{row}\n"));
     }
 
-    fn read(&mut self) -> Value {
+    fn read_id(&mut self, expected_id: usize) -> Value {
         let line = self.line();
         let value = Reader(&line)
             .envelope()
@@ -157,13 +216,17 @@ impl Client {
             return value;
         }
         let rpc = value.object().unwrap();
-        assert_eq!(rpc["id"], Value::Number(self.id.to_string()));
+        assert_eq!(rpc["id"], Value::Number(expected_id.to_string()));
         let result = rpc["result"].object().unwrap();
         let body = &result["structuredContent"];
         if body.object().unwrap()["ok"] == Value::Bool(false) {
             assert_eq!(result["isError"], Value::Bool(true));
         }
         body.clone()
+    }
+
+    fn read(&mut self) -> Value {
+        self.read_id(self.id)
     }
 
     fn inspect(&mut self, args: &str) -> Value {
@@ -189,56 +252,226 @@ impl Client {
     }
 }
 
-pub fn check(bin: &str, phase: Phase) {
+fn format_plan(pipe: bool, path: &Path) -> (String, String) {
+    let display = path.display();
+    if pipe {
+        (
+            format!("{:?}", format!(r#"load({display:?},"mesh")"#)),
+            format!("{:?}", r#"on("m1",1)|move_x("1mm")|move_x("1mm")"#),
+        )
+    } else {
+        let load = format!(r#"[{{"op":"load","args":[{display:?},"mesh"]}}]"#);
+        let edit = r#"[{"op":"on","args":["m1",1]},{"op":"move_x","args":["1mm"]},{"op":"move_x","args":["1mm"]}]"#;
+        (load, edit.to_owned())
+    }
+}
+
+fn check_before_write(bin: &str) {
+    let payload_bytes = mesh_ply_vertices(QUEUED_MESH_VERTICES);
     for pipe in [false, true] {
-        let mut c = Client::new(bin, phase);
-        let path = c.input.display();
-        let (load, edit) = if pipe {
-            (
-                format!("{:?}", format!(r#"load({path:?},"mesh")"#)),
-                format!("{:?}", r#"on("m1",1)|move_x("1mm")|move_x("1mm")"#),
-            )
-        } else {
-            let load = format!(r#"[{{"op":"load","args":[{path:?},"mesh"]}}]"#);
-            let edit = r#"[{"op":"on","args":["m1",1]},{"op":"move_x","args":["1mm"]},{"op":"move_x","args":["1mm"]}]"#;
-            (load, edit.to_owned())
+        let mut c = Client::new(bin);
+        let source = c.track(unique_path("before", "ply"));
+        #[cfg(unix)]
+        create_fifo(&source);
+        #[cfg(not(unix))]
+        fs::write(&source, &payload_bytes).unwrap();
+
+        let (load, edit) = format_plan(pipe, &source);
+        let load_id = c.send("eval", &format!(r#"{{"key":"load","p":{load}}}"#));
+
+        // Opening the FIFO write end blocks until the real child binary enters
+        // fs::read() inside load_assets, so the queued edit + cancel batch is
+        // guaranteed to arrive while the executor is still busy with load.
+        #[cfg(unix)]
+        let mut fifo_writer = OpenOptions::new().write(true).open(&source).unwrap();
+
+        let edit_id = {
+            c.id += 1;
+            c.id
         };
+        let history_id = {
+            c.id += 1;
+            c.id
+        };
+        let batch = format!(
+            "{}\n{}\n{}\n",
+            c.format_call(
+                edit_id,
+                "eval",
+                &format!(r#"{{"key":"cancel-key","p":{edit}}}"#)
+            ),
+            c.format_cancel(edit_id, "cancel-key"),
+            c.format_call(history_id, "inspect", r#"{"topic":"history"}"#),
+        );
+        c.write_raw(&batch);
+
+        #[cfg(unix)]
+        {
+            fifo_writer.write_all(&payload_bytes).unwrap();
+            drop(fifo_writer);
+        }
+
+        let load_reply = c.read_id(load_id);
+        assert_eq!(
+            load_reply.object().unwrap()["scene"].text(),
+            Ok("unchanged")
+        );
+
+        let rejected = c.read_id(edit_id);
+        let body = rejected.object().unwrap();
+        assert_eq!(body["ok"], Value::Bool(false), "{rejected:?}");
+        assert_eq!(body["scene"].text(), Ok("aborted"), "{rejected:?}");
+        assert_eq!(body["code"].text(), Ok("cancelled"), "{rejected:?}");
+        assert_eq!(body["changed"].number(), Ok("0"), "{rejected:?}");
+        assert_eq!(body["first_error_step"].number(), Ok("1"), "{rejected:?}");
+        assert_eq!(body["step"].number(), Ok("1"), "{rejected:?}");
+
+        let history = c.read_id(history_id);
+        assert_eq!(history.object().unwrap()["ok"], Value::Bool(true));
+        assert_eq!(history.object().unwrap()["undo"].number(), Ok("0"));
+        assert_eq!(history.object().unwrap()["redo"].number(), Ok("0"));
+
+        assert_eq!(
+            c.inspect(r#"{"topic":"receipt","id":"cancel-key"}"#),
+            rejected
+        );
+        let before = c.snapshot();
+        assert_eq!(before[0].object().unwrap()["rev"].number(), Ok("0"));
+        assert_eq!(before[1].object().unwrap()["undo"].number(), Ok("0"));
+        assert_eq!(before[1].object().unwrap()["redo"].number(), Ok("0"));
+
+        c.send("eval", &format!(r#"{{"key":"fresh","p":{edit}}}"#));
+        let commit = c.read();
+        let commit_body = commit.object().unwrap();
+        assert_eq!(commit_body["scene"].text(), Ok("committed"));
+        assert_eq!(commit_body["rev"].number(), Ok("1"));
+        assert_eq!(commit_body["tx"].text(), Ok("t1"));
+        assert_eq!(
+            commit_body["revisions"].object().unwrap()["m1"].number(),
+            Ok("2")
+        );
+        let after = c.snapshot();
+        assert_eq!(after[1].object().unwrap()["undo"].number(), Ok("1"));
+        assert_eq!(after[1].object().unwrap()["redo"].number(), Ok("0"));
+        assert_ne!(after[2], before[2]);
+        drop(c.child.stdin.take());
+        assert!(c.child.wait().unwrap().success());
+    }
+}
+
+fn check_staged(bin: &str) {
+    let small_bytes = mesh_ply_vertices(3);
+    let large_bytes = mesh_ply_vertices(STAGED_WORK_VERTICES);
+    for pipe in [false, true] {
+        let mut c = Client::new(bin);
+        let small = c.track(unique_path("staged-small", "ply"));
+        let large = c.track(unique_path("staged-large", "ply"));
+        fs::write(&small, &small_bytes).unwrap();
+        fs::write(&large, &large_bytes).unwrap();
+
+        let (load_plan, heavy_edit, fresh_edit) = if pipe {
+            let load = format!(
+                "{:?}",
+                format!(
+                    r#"load({:?},"mesh")|load({:?},"mesh")"#,
+                    small.display(),
+                    large.display()
+                )
+            );
+            let moves = ["move_x(\"1um\")"; 61].join("|");
+            let heavy = format!(
+                "{:?}",
+                format!(r#"on("m1",1)|move_x("1mm")|on("m2",1)|{moves}"#)
+            );
+            let fresh = format!("{:?}", r#"on("m1",1)|move_x("1mm")|move_x("1mm")"#);
+            (load, heavy, fresh)
+        } else {
+            let load = format!(
+                r#"[{{"op":"load","args":[{:?},"mesh"]}},{{"op":"load","args":[{:?},"mesh"]}}]"#,
+                small.display(),
+                large.display()
+            );
+            let mut ops = String::from(
+                r#"{"op":"on","args":["m1",1]},{"op":"move_x","args":["1mm"]},{"op":"on","args":["m2",1]}"#,
+            );
+            for _ in 0..61 {
+                ops.push_str(r#",{"op":"move_x","args":["1um"]}"#);
+            }
+            let heavy = format!("[{ops}]");
+            let fresh = r#"[{"op":"on","args":["m1",1]},{"op":"move_x","args":["1mm"]},{"op":"move_x","args":["1mm"]}]"#.to_owned();
+            (load, heavy, fresh)
+        };
+
+        c.send("eval", &format!(r#"{{"key":"load","p":{load_plan}}}"#));
+        assert_eq!(c.read().object().unwrap()["scene"].text(), Ok("unchanged"));
+        let before = c.snapshot();
+        let cpu_before = child_cpu_ms(c.child.id()).unwrap();
+
+        let edit_id = c.send(
+            "eval",
+            &format!(r#"{{"key":"cancel-key","p":{heavy_edit}}}"#),
+        );
+        // Step 1+2 mutate the 3-vertex mesh m1 in microseconds; waiting for
+        // real child CPU execution guarantees m1's write is staged and the
+        // executor is inside m2's multi-second loop before cancelling.
+        wait_for_cpu_progress(c.child.id(), cpu_before, STAGED_CPU_DELTA_MS);
+        c.cancel(edit_id, "cancel-key");
+
+        let rejected = c.read_id(edit_id);
+        let body = rejected.object().unwrap();
+        assert_eq!(body["ok"], Value::Bool(false), "{rejected:?}");
+        assert_eq!(body["scene"].text(), Ok("rolled_back"), "{rejected:?}");
+        assert_eq!(body["code"].text(), Ok("cancelled"), "{rejected:?}");
+        assert_eq!(body["changed"].number(), Ok("0"), "{rejected:?}");
+        let step: usize = body["first_error_step"].number().unwrap().parse().unwrap();
+        assert!(
+            step >= 3,
+            "expected cancel after staged write, got {rejected:?}"
+        );
+        assert_eq!(body["step"].number(), Ok(step.to_string().as_str()));
+
+        assert_eq!(
+            c.inspect(r#"{"topic":"receipt","id":"cancel-key"}"#),
+            rejected
+        );
+        assert_eq!(c.snapshot(), before);
+
+        c.send("eval", &format!(r#"{{"key":"fresh","p":{fresh_edit}}}"#));
+        let commit = c.read();
+        let commit_body = commit.object().unwrap();
+        assert_eq!(commit_body["scene"].text(), Ok("committed"));
+        assert_eq!(commit_body["rev"].number(), Ok("1"));
+        assert_eq!(commit_body["tx"].text(), Ok("t1"));
+        assert_eq!(
+            commit_body["revisions"].object().unwrap()["m1"].number(),
+            Ok("2")
+        );
+        let after = c.snapshot();
+        assert_eq!(after[1].object().unwrap()["undo"].number(), Ok("1"));
+        assert_eq!(after[1].object().unwrap()["redo"].number(), Ok("0"));
+        assert_ne!(after[2], before[2]);
+        drop(c.child.stdin.take());
+        assert!(c.child.wait().unwrap().success());
+    }
+}
+
+fn check_committed(bin: &str) {
+    for pipe in [false, true] {
+        let mut c = Client::new(bin);
+        let input = c.track(super::fixture_path("cancel"));
+        let (load, edit) = format_plan(pipe, &input);
         c.send("eval", &format!(r#"{{"key":"load","p":{load}}}"#));
         assert_eq!(c.read().object().unwrap()["scene"].text(), Ok("unchanged"));
         let before = c.snapshot();
-        c.send("eval", &format!(r#"{{"key":"cancel-key","p":{edit}}}"#));
-        let commit = if phase == Phase::Committed {
-            let committed = c.read();
-            c.cancel();
-            assert_eq!(
-                c.inspect(r#"{"topic":"receipt","id":"cancel-key"}"#),
-                committed
-            );
-            committed
-        } else {
-            let (ready, scene, step) = if phase == Phase::Staged {
-                ("ready 3 3", "rolled_back", "3")
-            } else {
-                ("ready 1 0", "aborted", "1")
-            };
-            assert_eq!(c.line(), ready);
-            c.cancel();
-            let rejected = c.read();
-            let body = rejected.object().unwrap();
-            assert_eq!(body["ok"], Value::Bool(false));
-            assert_eq!(body["scene"].text(), Ok(scene));
-            assert_eq!(body["code"].text(), Ok("cancelled"));
-            assert_eq!(body["changed"].number(), Ok("0"));
-            assert_eq!(body["first_error_step"].number(), Ok(step));
-            assert_eq!(body["step"].number(), Ok(step));
-            assert_eq!(
-                c.inspect(r#"{"topic":"receipt","id":"cancel-key"}"#),
-                rejected
-            );
-            assert_eq!(c.snapshot(), before);
-            c.send("eval", &format!(r#"{{"key":"fresh","p":{edit}}}"#));
-            c.read()
-        };
+
+        let edit_id = c.send("eval", &format!(r#"{{"key":"cancel-key","p":{edit}}}"#));
+        let commit = c.read_id(edit_id);
+        c.cancel(edit_id, "cancel-key");
+        assert_eq!(
+            c.inspect(r#"{"topic":"receipt","id":"cancel-key"}"#),
+            commit
+        );
+
         let body = commit.object().unwrap();
         assert_eq!(body["scene"].text(), Ok("committed"));
         assert_eq!(body["rev"].number(), Ok("1"));
@@ -251,5 +484,177 @@ pub fn check(bin: &str, phase: Phase) {
         assert_ne!(after[2], before[2]);
         drop(c.child.stdin.take());
         assert!(c.child.wait().unwrap().success());
+    }
+}
+
+pub fn check(bin: &str, phase: Phase) {
+    match phase {
+        Phase::BeforeWrite => check_before_write(bin),
+        Phase::Staged => check_staged(bin),
+        Phase::Committed => check_committed(bin),
+    }
+}
+
+#[allow(dead_code)]
+pub fn check_mcp_request_id_isolation(bin: &str) {
+    let payload_bytes = mesh_ply_vertices(QUEUED_MESH_VERTICES);
+    for pipe in [false, true] {
+        // 1. Unknown requestId before request + late cancel after completion + reused requestId.
+        {
+            let mut c = Client::new(bin);
+            assert!(c.mcp);
+            let input = c.track(super::fixture_path("cancel-iso"));
+            let (load, _) = format_plan(pipe, &input);
+            let step1 = if pipe {
+                format!("{:?}", r#"on("m1",1)|move_x("1mm")"#)
+            } else {
+                r#"[{"op":"on","args":["m1",1]},{"op":"move_x","args":["1mm"]}]"#.to_owned()
+            };
+            let step2 = if pipe {
+                format!("{:?}", r#"on("m1",2)|move_x("1mm")"#)
+            } else {
+                r#"[{"op":"on","args":["m1",2]},{"op":"move_x","args":["1mm"]}]"#.to_owned()
+            };
+
+            // Cancel unknown requestId 99 before any request with id 99 exists.
+            c.cancel(99, "unused");
+            let load_id = c.send("eval", &format!(r#"{{"key":"load","p":{load}}}"#));
+            assert_eq!(
+                c.read_id(load_id).object().unwrap()["scene"].text(),
+                Ok("unchanged")
+            );
+
+            // Now send a request with id 99; it must not be cancelled.
+            let first_99 = format!(
+                "{}\n",
+                c.format_call(
+                    99,
+                    "eval",
+                    &format!(r#"{{"key":"after-unknown","p":{step1}}}"#)
+                )
+            );
+            c.write_raw(&first_99);
+            let reply1 = c.read_id(99);
+            assert_eq!(
+                reply1.object().unwrap()["scene"].text(),
+                Ok("committed"),
+                "{reply1:?}"
+            );
+            assert_eq!(reply1.object().unwrap()["rev"].number(), Ok("1"));
+
+            // Send late cancel for completed id 99, then reuse id 99 with a fresh key.
+            c.cancel(99, "unused");
+            let second_99 = format!(
+                "{}\n",
+                c.format_call(99, "eval", &format!(r#"{{"key":"reused-id","p":{step2}}}"#))
+            );
+            c.write_raw(&second_99);
+            let reply2 = c.read_id(99);
+            assert_eq!(
+                reply2.object().unwrap()["scene"].text(),
+                Ok("committed"),
+                "{reply2:?}"
+            );
+            assert_eq!(reply2.object().unwrap()["rev"].number(), Ok("2"));
+
+            let history = c.inspect(r#"{"topic":"history"}"#);
+            assert_eq!(history.object().unwrap()["undo"].number(), Ok("2"));
+            drop(c.child.stdin.take());
+            assert!(c.child.wait().unwrap().success());
+        }
+
+        // 2. Queued pipelined same-ID reuse: first instance cancelled, second instance commits.
+        {
+            let mut c = Client::new(bin);
+            assert!(c.mcp);
+            let source = c.track(unique_path("iso-queued", "ply"));
+            #[cfg(unix)]
+            create_fifo(&source);
+            #[cfg(not(unix))]
+            fs::write(&source, &payload_bytes).unwrap();
+
+            let (load, _) = format_plan(pipe, &source);
+            let edit = if pipe {
+                format!("{:?}", r#"on("m1",1)|move_x("1mm")"#)
+            } else {
+                r#"[{"op":"on","args":["m1",1]},{"op":"move_x","args":["1mm"]}]"#.to_owned()
+            };
+
+            let load_id = c.send("eval", &format!(r#"{{"key":"load","p":{load}}}"#));
+            #[cfg(unix)]
+            let mut fifo_writer = OpenOptions::new().write(true).open(&source).unwrap();
+
+            let batch = format!(
+                "{}\n{}\n{}\n{}\n",
+                c.format_call(
+                    2,
+                    "eval",
+                    &format!(r#"{{"key":"queued-first","p":{edit}}}"#)
+                ),
+                c.format_cancel(2, "queued-first"),
+                c.format_call(
+                    2,
+                    "eval",
+                    &format!(r#"{{"key":"queued-second","p":{edit}}}"#)
+                ),
+                c.format_call(3, "inspect", r#"{"topic":"history"}"#),
+            );
+            c.write_raw(&batch);
+
+            #[cfg(unix)]
+            {
+                fifo_writer.write_all(&payload_bytes).unwrap();
+                drop(fifo_writer);
+            }
+
+            assert_eq!(
+                c.read_id(load_id).object().unwrap()["scene"].text(),
+                Ok("unchanged")
+            );
+            let first = c.read_id(2);
+            assert_eq!(
+                first.object().unwrap()["ok"],
+                Value::Bool(false),
+                "{first:?}"
+            );
+            assert_eq!(
+                first.object().unwrap()["scene"].text(),
+                Ok("aborted"),
+                "{first:?}"
+            );
+            assert_eq!(
+                first.object().unwrap()["code"].text(),
+                Ok("cancelled"),
+                "{first:?}"
+            );
+            assert_eq!(
+                first.object().unwrap()["changed"].number(),
+                Ok("0"),
+                "{first:?}"
+            );
+
+            let second = c.read_id(2);
+            assert_eq!(
+                second.object().unwrap()["ok"],
+                Value::Bool(true),
+                "{second:?}"
+            );
+            assert_eq!(
+                second.object().unwrap()["scene"].text(),
+                Ok("committed"),
+                "{second:?}"
+            );
+            assert_eq!(
+                second.object().unwrap()["rev"].number(),
+                Ok("1"),
+                "{second:?}"
+            );
+
+            let history = c.read_id(3);
+            assert_eq!(history.object().unwrap()["undo"].number(), Ok("1"));
+            assert_eq!(history.object().unwrap()["redo"].number(), Ok("0"));
+            drop(c.child.stdin.take());
+            assert!(c.child.wait().unwrap().success());
+        }
     }
 }
