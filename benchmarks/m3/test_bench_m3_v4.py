@@ -29,13 +29,19 @@ def valid_report() -> dict:
             for repeat in range(2):
                 for mode in MODES:
                     for route in ROUTES:
+                        if route == "mcp":
+                            request_wire = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect","arguments":{}}}'
+                            response_wire = '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}],"structuredContent":{"ok":true}}}'
+                        else:
+                            request_wire = '{"session":"m3-v4","tool":"inspect","args":{}}'
+                            response_wire = '{"ok":true}'
                         rows.append({"task": task, "sample": sample, "repeat": repeat, "asset": f"{task}-{sample}.ply",
                                      "mode": mode, "route": route, "attempts": [{
                                          "attempt": 1, "ok": True, "elapsed_ms": 1.0,
-                                         "requests": ["{}"], "responses": ["{}"], "receipts": [{"ok": True}],
+                                         "requests": [request_wire], "responses": [response_wire], "receipts": [{"ok": True}],
                                          "tokens": {"o200k_base": 100, "cl100k_base": 110},
                                          "tokens_with_initialization": {"o200k_base": 130, "cl100k_base": 140},
-                                         "line_tokens": {"o200k_base": [100], "cl100k_base": [110]},
+                                         "line_tokens": {"o200k_base": [50, 50], "cl100k_base": [55, 55]},
                                          "failure_reason": None}], "retry_count": 0, "first_success": True,
                                      "success": True, "elapsed_ms": 1.0,
                                      "tokens": {"o200k_base": 100, "cl100k_base": 110},
@@ -51,7 +57,14 @@ def valid_report() -> dict:
         report["metrics"][encoding].update({"equal_weighted_first_success_rate": 1.0,
                                              "ordinary_p95_tokens": base,
                                              "ordinary_p95_tokens_with_initialization": initialized,
-                                             "ordinary_mode_p95_tokens": {mode: base for mode in MODES}})
+                                             "ordinary_mode_p95_tokens": {mode: base for mode in MODES},
+                                             "ordinary_mode_p95_tokens_with_initialization": {mode: initialized for mode in MODES},
+                                             "ordinary_mode_savings_vs_per_tool": {mode: 0.0 for mode in MODES},
+                                             "diagnostic_p95_tokens": base,
+                                             "diagnostic_p95_tokens_with_initialization": initialized,
+                                             "diagnostic_mode_p95_tokens": {mode: base for mode in MODES},
+                                             "diagnostic_mode_p95_tokens_with_initialization": {mode: initialized for mode in MODES},
+                                             "diagnostic_mode_savings_vs_per_tool": {mode: 0.0 for mode in MODES}})
     return report
 
 
@@ -87,6 +100,12 @@ class BenchM3V4NegativeControls(unittest.TestCase):
             report["metrics"][encoding]["ordinary_p95_tokens"] = 3501
         self.assert_rejected(report)
 
+    def test_initialized_ordinary_p95_over_threshold(self) -> None:
+        report = valid_report()
+        for encoding in ENCODINGS:
+            report["metrics"][encoding]["ordinary_p95_tokens_with_initialization"] = 3501
+        self.assert_rejected(report)
+
     def test_missing_mode_is_rejected(self) -> None:
         report = valid_report()
         report["tasks"]["M01"]["records"] = [row for row in report["tasks"]["M01"]["records"] if row["mode"] != "pipe"]
@@ -106,6 +125,24 @@ class BenchM3V4NegativeControls(unittest.TestCase):
         report = valid_report()
         row = report["tasks"]["M03"]["records"][0]
         row["retry_count"] = 1
+        self.assert_rejected(report)
+
+    def test_attempt_token_tampering_is_rejected(self) -> None:
+        report = valid_report()
+        row = report["tasks"]["M03"]["records"][0]
+        row["attempts"][0]["tokens"]["o200k_base"] = 999
+        self.assert_rejected(report)
+
+    def test_diagnostic_p95_over_threshold(self) -> None:
+        report = valid_report()
+        for encoding in ENCODINGS:
+            report["metrics"][encoding]["diagnostic_p95_tokens_with_initialization"] = 6001
+        self.assert_rejected(report)
+
+    def test_mcp_wire_format_is_rejected(self) -> None:
+        report = valid_report()
+        row = next(row for row in report["tasks"]["X02"]["records"] if row["route"] == "mcp")
+        row["attempts"][0]["responses"] = ['{"ok":true}']
         self.assert_rejected(report)
 
     def test_repository_output_directory_is_rejected(self) -> None:
