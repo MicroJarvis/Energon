@@ -15,6 +15,8 @@ import math
 import os
 import platform
 import re
+import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -93,21 +95,30 @@ def check_no_gpu_or_metal(
 ) -> None:
     if marker.exists():
         raise RuntimeError(f"{label} launched energon-gpu, probe marker={marker}")
-    if allow_rendering_libraries:
-        return
-    text = stderr.decode(errors="replace")
-    match = METAL_RE.search(text)
-    if match:
-        raise RuntimeError(f"{label} loaded a GPU or Metal library: {match.group(0)!r}")
+    for line in stderr.decode(errors="replace").splitlines():
+        # A temporary directory's name is not a library (e.g. "metal-tests").
+        if re.fullmatch(r"dyld\[\d+\]: <[-\da-fA-F]+> .*/energon(?:-mcp|-gpu)?", line):
+            continue
+        # The renderer itself links Metal. Only its system loader records are
+        # expected, never Metal diagnostics from the application or CPU routes.
+        if allow_rendering_libraries and re.match(
+            r"^dyld\[\d+\]: (?:<[-\da-fA-F]+> /(?:System/Library|usr/lib)/|move loaded to delayed: )", line
+        ):
+            continue
+        match = METAL_RE.search(line)
+        if match:
+            raise RuntimeError(f"{label} loaded a GPU or Metal library: {match.group(0)!r}")
 
 
 def probe_environment(directory: Path) -> tuple[dict[str, str], Path]:
+    directory = directory.resolve()
     probe = directory / "energon-gpu"
     marker = directory / "gpu-probe-marker"
+    # Keep the child silent even with DYLD_PRINT_LIBRARIES. Its parent
+    # waits for exit before reading the child's pipes.
     probe.write_text(
-        "#!/usr/bin/env python3\n"
-        "import pathlib\n"
-        f"pathlib.Path({str(marker)!r}).write_text('spawned')\n",
+        "#!/bin/sh\n"
+        f"printf '%s' \"$1\" > {shlex.quote(str(marker))}\n",
         encoding="utf-8",
     )
     probe.chmod(0o755)
@@ -118,11 +129,12 @@ def probe_environment(directory: Path) -> tuple[dict[str, str], Path]:
     return environment, marker
 
 
-def reset_marker(marker: Path) -> None:
-    marker.unlink(missing_ok=True)
+def stage_client(source: Path, directory: Path) -> Path:
+    # current_exe() resolves symlinks. The probe must be the actual sibling.
+    return Path(shutil.copy2(source, directory / source.name))
 
 
-def run_self_check(binary: Path, *, environment: dict[str, str] | None = None) -> bytes:
+def run_self_check(binary: Path, *, environment: dict[str, str]) -> bytes:
     result = subprocess.run(
         [str(binary), "--self-check"],
         stdin=subprocess.DEVNULL,
@@ -135,11 +147,13 @@ def run_self_check(binary: Path, *, environment: dict[str, str] | None = None) -
     if result.returncode != 0:
         detail = result.stderr.decode(errors="replace")
         raise RuntimeError(f"{binary.name} --self-check failed: {detail}")
+    if (binary.name == "energon-gpu" and b"device=" in result.stdout
+            and b"device=uninitialized" not in result.stdout.split()):
+        raise RuntimeError("GPU self-check reported an initialized device")
     return result.stderr
 
 
 def run_first_packet(binary: Path, environment: dict[str, str], marker: Path) -> None:
-    reset_marker(marker)
     process = subprocess.Popen(
         [str(binary)],
         stdin=subprocess.PIPE,
@@ -161,7 +175,7 @@ def run_first_packet(binary: Path, environment: dict[str, str], marker: Path) ->
             response = json.loads(line)
         except json.JSONDecodeError as error:
             raise RuntimeError(f"{binary.name} first packet is not JSON: {line!r}") from error
-        if response.get("topic") != "core" and response.get("ok") is not True:
+        if response.get("topic") != "core" or response.get("ok") is not True:
             raise RuntimeError(f"{binary.name} first packet is not a core receipt")
     finally:
         if process.poll() is None:
@@ -190,18 +204,48 @@ def mesh_ply() -> bytes:
     return bytes(payload)
 
 
+def load_request(asset: Path) -> dict:
+    return {
+        "session": "m3-v2", "tool": "eval",
+        "args": {"key": "load", "p": [{"op": "load", "args": [str(asset), "mesh"]}]},
+    }
+
+
+def check_render_probe(cli: Path) -> None:
+    """Exercise trusted_gpu_sibling with an independent marker outside all timings."""
+    with tempfile.TemporaryDirectory(prefix="energon-m3-render-") as name:
+        directory = Path(name)
+        environment, marker = probe_environment(directory)
+        # The probe uses an absolute interpreter. PATH cannot resolve the sibling.
+        environment["PATH"] = str(directory / "no-search-path")
+        binary = stage_client(cli, directory)
+        asset = directory / "triangle.ply"
+        asset.write_bytes(mesh_ply())
+        render = {
+            "session": "m3-v2", "tool": "output",
+            "args": {"key": "probe", "kind": "render", "at": {"m1": 1},
+                     "q": {"mode": "flat", "views": ["front"]}},
+        }
+        wire = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in (load_request(asset), render))
+        result = subprocess.run(
+            [str(binary)], input=wire.encode(), env=environment, capture_output=True, timeout=10, check=True
+        )
+        if not marker.is_file() or marker.read_text() != "--render-mesh":
+            raise RuntimeError("render control missed sibling energon-gpu --render-mesh with PATH disabled")
+        receipts = [json.loads(line) for line in result.stdout.splitlines()]
+        # The stub records the launch and deliberately returns no image.
+        if (
+            len(receipts) != 2 or not all(isinstance(row, dict) for row in receipts)
+            or receipts[0].get("ok") is not True or receipts[1].get("ok") is not False
+            or receipts[1].get("code") != "render_failed"
+        ):
+            raise RuntimeError(f"unexpected render control receipts: {receipts!r}")
+
+
 def run_cli_business(binary: Path, asset: Path, environment: dict[str, str], marker: Path) -> None:
-    reset_marker(marker)
     requests = [
-        {"session": "m3-v2", "tool": "inspect", "args": {"topic": "core"}},
-        {
-            "session": "m3-v2",
-            "tool": "eval",
-            "args": {
-                "key": "load",
-                "p": [{"op": "load", "args": [str(asset), "mesh"]}],
-            },
-        },
+        FIRST_PACKET,
+        load_request(asset),
         {
             "session": "m3-v2",
             "tool": "eval",
@@ -230,13 +274,28 @@ def run_cli_business(binary: Path, asset: Path, environment: dict[str, str], mar
     if len(lines) != 3:
         raise RuntimeError(f"CLI business expected 3 receipts, got {len(lines)}")
     receipts = [json.loads(line) for line in lines]
-    if receipts[0].get("topic") != "core" or any(receipt.get("ok") is not True for receipt in receipts[1:]):
+    if receipts[0].get("topic") != "core" or any(receipt.get("ok") is not True for receipt in receipts):
         raise RuntimeError(f"CLI business receipt validation failed: {receipts!r}")
     check_no_gpu_or_metal(result.stderr, marker, "CLI business")
 
 
+def check_mcp_inspect(result: dict) -> None:
+    if not result:
+        raise RuntimeError("MCP inspect result is empty")
+    if "isError" in result:
+        raise RuntimeError("MCP inspect success must omit isError")
+    body = result.get("structuredContent")
+    if not isinstance(body, dict) or body.get("ok") is not True or body.get("topic") != "core":
+        raise RuntimeError("MCP inspect structuredContent must have ok=true and topic=core")
+    content = result.get("content")
+    if not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict):
+        raise RuntimeError("MCP inspect content must contain one text block")
+    text = content[0].get("text")
+    if content[0].get("type") != "text" or not isinstance(text, str) or not text.startswith("ok"):
+        raise RuntimeError("MCP inspect content text must start with ok")
+
+
 def run_mcp_roundtrip(binary: Path, environment: dict[str, str], marker: Path) -> None:
-    reset_marker(marker)
     requests = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
         {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
@@ -263,15 +322,25 @@ def run_mcp_roundtrip(binary: Path, environment: dict[str, str], marker: Path) -
     lines = result.stdout.splitlines()
     if len(lines) != 3:
         raise RuntimeError(f"MCP roundtrip expected 3 responses, got {len(lines)}")
-    replies = [json.loads(line) for line in lines]
-    if replies[0].get("id") != 1 or replies[1].get("id") != 2 or replies[2].get("id") != 3:
-        raise RuntimeError(f"MCP response IDs are invalid: {replies!r}")
-    if replies[0].get("result", {}).get("protocolVersion") is None:
+    replies = []
+    for expected_id, line in enumerate(lines, start=1):
+        try:
+            reply = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(f"MCP response {expected_id} is not JSON") from error
+        if (
+            not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or "error" in reply
+            or type(reply.get("id")) is not int or reply["id"] != expected_id
+            or not isinstance(reply.get("result"), dict)
+        ):
+            raise RuntimeError(f"MCP response {expected_id} has an invalid JSON-RPC envelope")
+        replies.append(reply["result"])
+    version = replies[0].get("protocolVersion")
+    if not isinstance(version, str) or not version:
         raise RuntimeError("MCP initialize response is invalid")
-    if replies[1].get("result", {}).get("tools") is None:
+    if not isinstance(replies[1].get("tools"), list):
         raise RuntimeError("MCP tools/list response is invalid")
-    if replies[2].get("result", {}).get("isError") is not False:
-        raise RuntimeError(f"MCP inspect response is invalid: {replies[2]!r}")
+    check_mcp_inspect(replies[2])
     check_no_gpu_or_metal(result.stderr, marker, "MCP roundtrip")
 
 
@@ -279,10 +348,15 @@ def samples(function: Callable[[], object], count: int) -> list[float]:
     return [elapsed_ms(function) for _ in range(count)]
 
 
-def require_limit(name: str, samples_ms: list[float], limit: float) -> None:
-    p95 = percentile(samples_ms, 0.95)
-    if p95 > limit:
-        raise RuntimeError(f"{name} P95 {p95:.3f} ms exceeds {limit:.3f} ms")
+def require_limits(*routes: tuple[str, list[float], float]) -> None:
+    # Report every missed budget so a slow launch cannot mask another route.
+    violations = []
+    for name, samples_ms, limit in routes:
+        p95 = percentile(samples_ms, 0.95)
+        if p95 > limit:
+            violations.append(f"{name} P95 {p95:.3f} ms exceeds {limit:.3f} ms")
+    if violations:
+        raise RuntimeError("\n".join(violations))
 
 
 def main() -> int:
@@ -306,52 +380,45 @@ def main() -> int:
     if missing:
         raise SystemExit(f"missing release binaries: {', '.join(missing)}")
 
-    with tempfile.TemporaryDirectory(prefix="energon-m3-probe-") as probe_name:
-        probe_dir = Path(probe_name)
-        environment, marker = probe_environment(probe_dir)
-        cli_self_check_stderr = run_self_check(binaries["cli"], environment=environment)
-        check_no_gpu_or_metal(cli_self_check_stderr, marker, "CLI self-check")
-        mcp_self_check_stderr = run_self_check(binaries["mcp"], environment=environment)
-        check_no_gpu_or_metal(mcp_self_check_stderr, marker, "MCP self-check")
-        gpu_self_check_stderr = run_self_check(binaries["gpu"], environment=environment)
-        check_no_gpu_or_metal(
-            gpu_self_check_stderr,
-            marker,
-            "GPU self-check",
-            allow_rendering_libraries=True,
-        )
-
-        with tempfile.TemporaryDirectory(prefix="energon-m3-asset-") as asset_name:
-            asset = Path(asset_name) / "triangle.ply"
-            asset.write_bytes(mesh_ply())
-            cold_cli_business = samples(
-                lambda: run_cli_business(binaries["cli"], asset, environment, marker), args.runs
-            )
-            cold_mcp_roundtrip = samples(
-                lambda: run_mcp_roundtrip(binaries["mcp"], environment, marker), args.runs
-            )
-            cold_first_packet = samples(
-                lambda: run_first_packet(binaries["cli"], environment, marker), args.runs
-            )
-            cold_cli = samples(lambda: run_self_check(binaries["cli"], environment=environment), args.runs)
-            cold_gpu = samples(lambda: run_self_check(binaries["gpu"], environment=environment), args.runs)
-            for _ in range(args.warmup):
-                run_first_packet(binaries["cli"], environment, marker)
-            hot_first_packet = samples(
-                lambda: run_first_packet(binaries["cli"], environment, marker), args.hot_runs
-            )
-
     sizes = {name: binary_size(path) for name, path in binaries.items()}
     core = sizes["cli"] + sizes["mcp"]
     complete = core + sizes["gpu"]
     if core > CORE_LIMIT_BYTES:
         raise RuntimeError(f"core package {core} bytes exceeds {CORE_LIMIT_BYTES} bytes")
-    first_summary = summary(cold_first_packet)
-    business_summary = summary(cold_cli_business)
-    mcp_summary = summary(cold_mcp_roundtrip)
-    require_limit("CLI first packet", cold_first_packet, FIRST_PACKET_LIMIT_MS)
-    require_limit("CLI business", cold_cli_business, BUSINESS_LIMIT_MS)
-    require_limit("MCP roundtrip", cold_mcp_roundtrip, BUSINESS_LIMIT_MS)
+
+    with tempfile.TemporaryDirectory(prefix="energon-m3-probe-") as probe_name:
+        probe_dir = Path(probe_name)
+        environment, marker = probe_environment(probe_dir)
+        cli = stage_client(binaries["cli"], probe_dir)
+        mcp = stage_client(binaries["mcp"], probe_dir)
+
+        def checked_self_check(binary: Path, label: str) -> None:
+            stderr = run_self_check(binary, environment=environment)
+            check_no_gpu_or_metal(
+                stderr, marker, f"{label} self-check", allow_rendering_libraries=binary == binaries["gpu"]
+            )
+
+        checked_self_check(cli, "CLI")
+        checked_self_check(mcp, "MCP")
+        checked_self_check(binaries["gpu"], "GPU")
+
+        asset = probe_dir / "triangle.ply"
+        asset.write_bytes(mesh_ply())
+        cold_cli_business = samples(lambda: run_cli_business(cli, asset, environment, marker), args.runs)
+        cold_mcp_roundtrip = samples(lambda: run_mcp_roundtrip(mcp, environment, marker), args.runs)
+        cold_first_packet = samples(lambda: run_first_packet(cli, environment, marker), args.runs)
+        cold_cli = samples(lambda: checked_self_check(cli, "CLI"), args.runs)
+        cold_gpu = samples(lambda: checked_self_check(binaries["gpu"], "GPU"), args.runs)
+        for _ in range(args.warmup):
+            run_first_packet(cli, environment, marker)
+        hot_first_packet = samples(lambda: run_first_packet(cli, environment, marker), args.hot_runs)
+
+    require_limits(
+        ("CLI first packet", cold_first_packet, FIRST_PACKET_LIMIT_MS),
+        ("CLI business", cold_cli_business, BUSINESS_LIMIT_MS),
+        ("MCP roundtrip", cold_mcp_roundtrip, BUSINESS_LIMIT_MS),
+    )
+    check_render_probe(binaries["cli"])
 
     report = {
         "format": "energon-m3-v2-bench-2",
@@ -374,16 +441,20 @@ def main() -> int:
         "benchmarks_ms": {
             "cold_cli_self_check": summary(cold_cli),
             "cold_gpu_self_check": summary(cold_gpu),
-            "cold_cli_first_packet": first_summary,
+            "cold_cli_first_packet": summary(cold_first_packet),
             "warmed_cli_first_packet": summary(hot_first_packet),
-            "cold_cli_business": business_summary,
-            "cold_mcp_roundtrip": mcp_summary,
+            "cold_cli_business": summary(cold_cli_business),
+            "cold_mcp_roundtrip": summary(cold_mcp_roundtrip),
         },
         "non_render_evidence": {
             "gpu_probe": "absent",
             "metal_library_probe": "absent",
-            "paths": ["CLI inspect + load/on/select", "MCP initialize + tools/list + inspect"],
+            "paths": [
+                "CLI/MCP self-check", "CLI first packet", "CLI inspect + load/on/select",
+                "MCP initialize + tools/list + inspect",
+            ],
         },
+        "render_control": {"sibling_probe": "--render-mesh", "path_lookup": "disabled", "timed": False},
     }
     print(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True))
     print("PASS")
