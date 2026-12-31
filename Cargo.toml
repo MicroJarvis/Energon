@@ -15,3 +15,11 @@ energon-adapter = { path = "crates/adapter", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Keep shipped executables small and make release startup independent of
+# debug/unwind metadata. The protocol is unchanged by these code-generation
+# settings.
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
