@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import importlib.util
+import contextlib
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -87,6 +90,13 @@ def inspect_reply(mode: str) -> str:
         block["text"] = ""
     elif mode == "bad-text":
         block["text"] = "failed"
+    elif mode == "bad-text-prefix":
+        block["text"] = "okay but failed"
+    elif mode == "bad-text-long":
+        block["text"] = "ok" + "x" * 10000
+    elif mode == "scene-success":
+        body["scene"] = "committed"
+        block["text"] = "ok:committed"
     return json.dumps(reply)
 
 
@@ -101,14 +111,44 @@ def run_fake(tmp_path: Path, mode: str) -> subprocess.CompletedProcess[str]:
                 stream.write("\n#" + "x" * (15 * 1024 * 1024) + "\n")
         path.chmod(0o755)
     environment = dict(os.environ, MODE=mode, INSPECT_REPLY=inspect_reply(mode), TMPDIR=str(tmp_path))
-    # Exercise the normal path with the benchmark's full cold sample count.
+    # Run the benchmark's real subprocess protocol checks while injecting only
+    # deterministic test timing. This keeps the threshold tests independent of
+    # host load without changing production timing or limits.
     command = [
-        sys.executable, "-B", str(SCRIPT), "--skip-build", "--bin-dir", str(bin_dir),
-        "--hot-runs", "2", "--warmup", "0",
+        str(SCRIPT), "--skip-build", "--bin-dir", str(bin_dir),
+        "--runs", "2", "--hot-runs", "2", "--warmup", "0",
     ]
-    if mode != "success":
-        command.extend(["--runs", "2"])
-    return subprocess.run(command, cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=30)
+    module = load_module()
+    forced_ms = {
+        "first-slow": 40.0,
+        "cli-slow": 100.0,
+        "mcp-slow": 100.0,
+    }.get(mode, 1.0)
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+
+    def deterministic_elapsed(function):
+        function()
+        return forced_ms
+
+    old_cwd = Path.cwd()
+    os.chdir(tmp_path)
+    try:
+        with (
+            mock.patch.object(module, "elapsed_ms", side_effect=deterministic_elapsed),
+            mock.patch.object(sys, "argv", command),
+            mock.patch.dict(os.environ, environment, clear=True),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            try:
+                returncode = module.main()
+            except (OSError, RuntimeError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                print(f"bench_m3_v2.py: {error}", file=stderr)
+                returncode = 1
+    finally:
+        os.chdir(old_cwd)
+    return subprocess.CompletedProcess(command, returncode, stdout.getvalue(), stderr.getvalue())
 
 
 class BenchM3V2NegativeControls(unittest.TestCase):
@@ -178,6 +218,17 @@ class BenchM3V2NegativeControls(unittest.TestCase):
     def test_mcp_empty_result_fails_without_pass(self) -> None:
         self.assert_rejected("empty-result", "MCP inspect result is empty")
 
+    def test_mcp_scene_content_matches_exactly(self) -> None:
+        result = self.run_mode("scene-success")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-1], "PASS")
+
+    def test_mcp_fake_success_prefix_is_rejected(self) -> None:
+        self.assert_rejected("bad-text-prefix", "must equal 'ok'")
+
+    def test_mcp_fake_success_long_text_is_rejected(self) -> None:
+        self.assert_rejected("bad-text-long", "must equal 'ok'")
+
     def test_mcp_malformed_receipts(self) -> None:
         for mode, reason in (
             ("rpc-error", "invalid JSON-RPC envelope"),
@@ -185,8 +236,8 @@ class BenchM3V2NegativeControls(unittest.TestCase):
             ("bad-ok", "MCP inspect structuredContent"),
             ("bad-topic", "MCP inspect structuredContent"),
             ("empty-content", "must contain one text block"),
-            ("empty-text", "text must start with ok"),
-            ("bad-text", "text must start with ok"),
+            ("empty-text", "must equal 'ok'"),
+            ("bad-text", "must equal 'ok'"),
         ):
             with self.subTest(mode=mode):
                 self.assert_rejected(mode, reason)

@@ -291,8 +291,17 @@ def check_mcp_inspect(result: dict) -> None:
     if not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict):
         raise RuntimeError("MCP inspect content must contain one text block")
     text = content[0].get("text")
-    if content[0].get("type") != "text" or not isinstance(text, str) or not text.startswith("ok"):
-        raise RuntimeError("MCP inspect content text must start with ok")
+    if content[0].get("type") != "text" or not isinstance(text, str):
+        raise RuntimeError("MCP inspect content must contain text")
+    if "scene" in body:
+        scene = body.get("scene")
+        if not isinstance(scene, str):
+            raise RuntimeError("MCP inspect scene must be a string")
+        expected = f"ok:{scene}"
+    else:
+        expected = "ok"
+    if text != expected:
+        raise RuntimeError(f"MCP inspect content text must equal {expected!r}")
 
 
 def run_mcp_roundtrip(binary: Path, environment: dict[str, str], marker: Path) -> None:
