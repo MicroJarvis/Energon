@@ -168,11 +168,11 @@ tasks. The M01 mesh export uses a `.ply` output name to match its PLY input.
 `audit_m3_w1.py` is an independent standard-library validator and runner for
 the M3-W1 evidence package. It never writes inside the checkout. The corpus,
 binary directory, Cargo target directory and output directory are required to
-be outside the checkout, and every command runs from the checkout with the
-external target directory exported. The runner compares the repository status
+be outside the checkout, and commands inherit an external target directory. The runner compares the repository status
 before and after every audit to catch CWD pollution or an unexpected write.
 
-The audit requires exactly five rounds. Its manifest has the stable top-level
+The audit runs the W1 negative controls for exactly five consecutive rounds.
+The full machine gates run once with their own required samples and repeats. Its manifest has the stable top-level
 fields `commit_sha`, `tree_sha`, `parent_sha`, `toolchain`, `device`,
 `sample_manifest_sha256`, `matrices`, `blocking_count` and `status`. Each
 matrix row repeats all binding fields. The validator recomputes the frozen
@@ -189,38 +189,32 @@ SIGKILL recovery, bad-file rejection, format and clippy checks, Debug and
 Release include-ignored at 974/974, the nine-case license audit, self-checks,
 GPU check and Mach-O dependency inspection.
 
-Prepare a JSON command map outside the checkout. Each value is an argv array
-and each key is one required row id. The map is intentionally explicit so a
-reviewer can see the exact command used for every gate.
+Use a clean checkout on a Metal Mac with the locked Rust toolchain, cached
+Cargo dependencies and offline tokenizer resources available. The coordinator
+is Python standard library only. It provides the command plan directly and
+rejects external command substitutions. The license test runs from a disposable
+tools copy because its test fixtures use a source-relative target directory.
 
-```json
-{
-  "protocol-judge": ["python3", "-B", "benchmarks/m0/protocol/judge.py"],
-  "test-judge": ["python3", "-B", "benchmarks/m0/protocol/test_judge.py"]
-}
-```
-
-Run the audit with external paths and the frozen corpus.
-
-```sh
+~~~sh
+EVIDENCE_DIR="$(mktemp -d)"
+python3 -B benchmarks/m3/audit_m3_w1.py --out "$EVIDENCE_DIR/audit"
 python3 -B benchmarks/m3/audit_m3_w1.py \
-  --commands-file "$EVIDENCE_DIR/commands.json" \
-  --bin-dir "$EVIDENCE_DIR/release" \
-  --corpus "$ENERGON_M0_CORPUS_DIR" \
-  --out "$EVIDENCE_DIR/m3-w1-audit"
-```
+  --manifest "$EVIDENCE_DIR/audit/m3-w1-audit-manifest.json"
+(cd "$EVIDENCE_DIR/audit" && shasum -a 256 -c SHA256SUMS)
+~~~
 
-The command writes the structured manifest and raw command logs under the
-external output directory. Validate the saved manifest independently with
+With no explicit corpus, the runner generates and verifies 42 frozen files
+under the output directory. It builds both profiles with all targets, sets
+ENERGON_D5_BIN_DIR per command, compares executable hashes, and removes its
+own build and large generated assets. A caller-supplied CARGO_TARGET_DIR is
+retained. Use --corpus or ENERGON_M0_CORPUS_DIR to reuse a verified corpus.
+Use --debug-bin-dir and --release-bin-dir (alias --bin-dir, or
+ENERGON_D5_BIN_DIR) for binaries that match the local builds byte for byte.
 
-```sh
-python3 -B benchmarks/m3/audit_m3_w1.py \
-  --manifest "$EVIDENCE_DIR/m3-w1-audit/m3-w1-audit-manifest.json"
-```
-
-The negative controls cover missing rows, unknown rows, commit and tree drift,
-toolchain and device drift, sample and evidence hash tampering, absolute sample
-paths, inconsistent blocker counts, unresolved blockers, output paths inside
-the checkout, non-empty output directories, missing command maps and any
-round count other than five. A real missing command or failing gate remains
-`FAIL` and cannot be converted to `PASS` by editing the summary.
+The report, complete manifest, per-command JSON logs, raw benchmark records,
+SHA256SUMS and rerun-m3-w1.sh stay outside the repository. The script can be
+run from the same checkout with no arguments or with a checkout and a new
+empty output directory as its two arguments. A failed command, skipped test,
+missing record, altered identity or unresolved blocker prevents a successful
+verdict. See [the audit report](../../docs/m3-w1-independent-audit-report.md)
+for the binding and gate definitions.
