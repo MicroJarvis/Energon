@@ -15,17 +15,17 @@ Energon 通过 CLI 和 MCP 处理已有的 Mesh 与 3DGS 资产。只需 CPU 即
 `initialize`、`tools/list` 和 `tools/call`。工具清单固定为四项，默认回执不含图像，
 显式 `output` 可请求渲染或导出，`eval.output` 还可请求提交后导出。
 
-下面仅演示发现工具。多步编辑请在同一进程内发送 JSONL。
+下面仅演示发现工具。先按[安装指南](docs/07-usage.md)将两个程序加入 `PATH`。多步编辑请在同一进程内发送 JSONL。
 
 ```sh
-printf '%s\n' \\
-  '{"tool":"inspect","args":{"topic":"core"}}' \\
-  | cargo run --locked --offline -p energon-cli
+printf '%s\n' \
+  '{"tool":"inspect","args":{"topic":"core"}}' \
+  | energon
 
-printf '%s\n' \\
-  '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \\
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect","arguments":{"topic":"core"}}}' \\
-  | cargo run --locked --offline -p energon-mcp
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect","arguments":{"topic":"core"}}}' \
+  | energon-mcp
 ```
 
 端到端覆盖位于 `crates/cli/tests/protocol.rs` 和 `crates/mcp/tests/protocol.rs`，

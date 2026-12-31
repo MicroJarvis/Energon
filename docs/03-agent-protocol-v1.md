@@ -462,7 +462,7 @@ m1@4 | mesh.simplify(50000)
 
 | 指标 | 确定含义与拒绝条件 |
 | --- | --- |
-| fraction / changed | fraction 以所选成员数和对应活动成员数作比，按整数交叉乘法比较。多次删除高斯用 deleted_fraction 检查本批已删数占入口活动总数的比例。changed 则按本批变化计数。 |
+| fraction / changed | fraction 以所选成员数和对应活动成员数作比，按整数交叉乘法比较。多次删除高斯用 deleted_fraction 检查本批已删数占入口活动总数的比例。比较 fraction 或 deleted_fraction 时，分母为零均须报 undefined_metric。changed 则按本批变化计数。 |
 | deviation_max | 原始与结果表面在同一世界坐标的双向 Hausdorff 距离。硬上限须可靠上界。仅采样的最大值标 sampled，不能作为全局上界。 |
 | self_intersections | 计唯一无序相交面片对，排除合法共享顶点或共享边处的接触，保留越界相交和共面重叠。退化情形无法判断时报 indeterminate。 |
 | wall_min | 按版本化厚度算法报告方向、覆盖域、单位和最薄位置。全局下限要求可靠下界。局部采样仅作诊断，能力缺失必须拒绝硬断言。 |
@@ -526,7 +526,7 @@ step 从 1 起算，包含 on。写入前拒绝标 aborted，已丢弃暂存变�
 | 独立状态 | 不允许推断的边界 |
 | --- | --- |
 | scene | unchanged / committed / aborted / rolled_back。只描述场景。output 不推进 rev，引用来源快照。 |
-| render | 未请求省略。成功出帧返回 ready，失败查 ok 和 code。 |
+| render | 未请求省略。只有完成编码且图像可解码时才能返回 ready。失败查 ok 和 code。 |
 | file | published / failed。先写受限目录同卷临时文件，再做验证和原子发布。默认拒绝覆盖。写入与同步确认失败时不能宣称已可靠落盘。 |
 | staged_readback / readback | not_requested / passed / failed。区分暂存与发布后两次回读。最终通过必须重开目标文件、核对内容与指定配置。已经发布却校验失败时，保留 published 和失败证据。 |
 
