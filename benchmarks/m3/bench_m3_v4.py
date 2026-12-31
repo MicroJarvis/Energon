@@ -329,6 +329,8 @@ def operation_args(asset: Path, task: str, mode: str, route: str) -> list[tuple[
             mode_name = "hard"
         source_route = ("mcp-" if route == "mcp" else "cli-") + ("pipe" if mode == "pipe" else "json")
         calls = M0_MODULE.requests(f"{task}-{asset.stem.rsplit('-', 1)[-1]}", asset, mode_name, source_route)
+        if calls and calls[0][0] == "inspect" and calls[0][1].get("topic") == "core":
+            calls = calls[1:]
         return [(tool, args) for tool, args in calls]
     if task == "M01":
         return [("eval", {"key": "load", "p": [{"op": "load", "args": [path, "mesh"]}]}),
@@ -342,7 +344,7 @@ def operation_args(asset: Path, task: str, mode: str, route: str) -> list[tuple[
                                                      {"op": "mesh.fill_holes", "args": []}]}),
                 ("inspect", {"topic": "mesh.health", "id": "m1"}),
                 ("output", {"key": "publish", "kind": "export", "at": {"m1": 2}, "scene_rev": 1,
-                             "q": {"path": "m01-output.glb", "verify": "mesh-v1"}})]
+                             "q": {"path": "m01-output.ply", "verify": "mesh-v1"}})]
     if task == "M02":
         target_faces = M02_TARGETS.get(asset.resolve(), 250000)
         return [("eval", {"key": "load", "p": [{"op": "load", "args": [path, "mesh"]}]}),
@@ -492,6 +494,23 @@ def decode(route: str, line: str) -> dict[str, Any]:
     body = result.get("structuredContent")
     if block.get("type") != "text" or not isinstance(block.get("text"), str) or not isinstance(body, dict):
         raise ValueError("MCP response lacks structuredContent and content[0].text")
+    if body.get("ok") is True:
+        if "isError" in result:
+            raise ValueError("successful MCP response must omit isError")
+        expected = "ok:" + body["scene"] if "scene" in body else "ok"
+        if block["text"] != expected:
+            raise ValueError("successful MCP content summary is not exact")
+    elif body.get("ok") is False:
+        if result.get("isError") is not True:
+            raise ValueError("failed MCP response must set isError=true")
+        try:
+            summary = json.loads(block["text"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("failed MCP content summary is not JSON") from exc
+        if not isinstance(summary, dict) or summary.get("summary") is not True or summary.get("ok") is not False:
+            raise ValueError("failed MCP content summary is not a valid summary object")
+    else:
+        raise ValueError("MCP structuredContent lacks boolean ok")
     return body
 
 
@@ -526,7 +545,81 @@ def update_receipt_state(receipt: dict[str, Any], state: dict[str, Any]) -> None
         state["scene_rev"] = scene_revision
 
 
-def run_attempt(binary: Path, route: str, calls: list[tuple[str, dict[str, Any]]], work: Path) -> dict[str, Any]:
+def validate_task_artifacts(task: str, calls: list[tuple[str, dict[str, Any]]],
+                            receipts: list[dict[str, Any]], work: Path) -> dict[str, Any]:
+    """Verify edits, exports, renders, and files independently of receipt status."""
+    errors: list[str] = []
+    requirements = {
+        "edit": task in {"M01", "M02", "M03", "M04", "G01", "G02", "G03", "X01"},
+        "export": task in {"M01", "M02", "M03", "M04", "G01", "G02", "G03", "G04", "X01"},
+        "render": task in {"M04", "X01", "X02"},
+    }
+    if requirements["edit"] and not any(isinstance(row.get("changed"), (int, float)) and row["changed"] > 0
+                                         for row in receipts):
+        errors.append("edited task has no non-zero changed receipt")
+    output_checks: list[dict[str, Any]] = []
+    render_checks: list[dict[str, Any]] = []
+    for (tool, args), receipt in zip(calls, receipts, strict=True):
+        if tool != "output" or not isinstance(args, dict):
+            continue
+        kind = args.get("kind")
+        query = args.get("q") if isinstance(args.get("q"), dict) else {}
+        if kind == "render":
+            passed = receipt.get("render") == "ready"
+            render_checks.append({"passed": passed, "render": receipt.get("render")})
+            if not passed:
+                errors.append("render receipt is not ready")
+            continue
+        if kind != "export":
+            continue
+        verify = query.get("verify")
+        path_value = query.get("path")
+        if not isinstance(path_value, str) or not path_value:
+            errors.append("export path is missing")
+            continue
+        readback_ok = receipt.get("readback") == "passed"
+        staged_ok = receipt.get("staged_readback") == "passed"
+        path = (work / path_value).resolve()
+        if verify == "dual-asset-v1":
+            current = path / "current"
+            manifest = path / "versions" / "v1-1" / "manifest.json"
+            current_ok = ((current.is_file() and current.stat().st_size > 0)
+                          or (current.is_dir() and any(current.iterdir())))
+            files_ok = current_ok and manifest.is_file() and manifest.stat().st_size > 0
+            if not readback_ok or not files_ok:
+                errors.append("dual-asset export lacks readback or non-empty bundle")
+            output_checks.append({"verify": verify, "readback": receipt.get("readback"),
+                                  "staged_readback": receipt.get("staged_readback"),
+                                  "bundle_current_nonempty": current_ok,
+                                  "manifest_nonempty": manifest.is_file() and manifest.stat().st_size > 0,
+                                  "passed": readback_ok and files_ok})
+        else:
+            files_ok = path.is_file() and path.stat().st_size > 0
+            passed = readback_ok and staged_ok and files_ok
+            if not passed:
+                errors.append("single-file export lacks readback or non-empty output")
+            output_checks.append({"verify": verify, "readback": receipt.get("readback"),
+                                  "staged_readback": receipt.get("staged_readback"),
+                                  "file_nonempty": files_ok, "passed": passed})
+    if requirements["export"] and not output_checks:
+        errors.append("exporting task has no export receipt")
+    if requirements["render"] and not render_checks:
+        errors.append("rendering task has no render receipt")
+    return {"passed": not errors, "edit_required": requirements["edit"],
+            "export_required": requirements["export"], "render_required": requirements["render"],
+            "output_checks": output_checks, "render_checks": render_checks, "errors": errors}
+
+
+def split_wire_tokens(values: list[int], request_count: int) -> tuple[list[int], int, int]:
+    """Drop exactly the first request and first response initialization lines."""
+    if request_count < 2 or len(values) != request_count * 2:
+        raise ValueError("invalid request/response token layout")
+    req_tokens = values[:request_count]
+    resp_tokens = values[request_count:]
+    return req_tokens[1:] + resp_tokens[1:], req_tokens[0], resp_tokens[0]
+
+
+def run_attempt(binary: Path, route: str, task: str, calls: list[tuple[str, dict[str, Any]]], work: Path) -> dict[str, Any]:
     started = time.perf_counter_ns()
     if any(args.get("q", {}).get("verify") == "dual-asset-v1" for _, args in calls):
         (work / "bundle").mkdir(parents=True, exist_ok=True)
@@ -579,15 +672,24 @@ def run_attempt(binary: Path, route: str, calls: list[tuple[str, dict[str, Any]]
     elapsed_ms = (time.perf_counter_ns() - started) / 1_000_000
     lines = requests + responses
     metrics = encode_lines(lines)
-    init_lines = 2
-    no_init_metrics = {encoding: values[init_lines:] for encoding, values in metrics.items()}
-    ok = bool(receipts) and all(row.get("ok") is True for row in receipts)
+    no_init_metrics: dict[str, list[int]] = {}
+    initialization_tokens: dict[str, dict[str, int]] = {}
+    for encoding, values in metrics.items():
+        without, init_request, init_response = split_wire_tokens(values, len(requests))
+        no_init_metrics[encoding] = without
+        initialization_tokens[encoding] = {"request": init_request, "response": init_response}
+    artifact_checks = validate_task_artifacts(task, calls, receipts, work)
+    wire_ok = bool(receipts) and all(row.get("ok") is True for row in receipts)
+    ok = wire_ok and artifact_checks["passed"]
     failure = None if ok else "; ".join(str(row.get("code", "receipt_failed")) for row in receipts if row.get("ok") is not True)
+    if not ok and not failure:
+        failure = "; ".join(artifact_checks["errors"]) or "artifact validation failed"
     return {"ok": ok, "elapsed_ms": round(elapsed_ms, 3), "requests": requests,
             "responses": responses, "receipts": receipts, "stderr": stderr,
             "tokens": {encoding: sum(values) for encoding, values in no_init_metrics.items()},
             "tokens_with_initialization": {encoding: sum(values) for encoding, values in metrics.items()},
             "line_tokens": metrics, "line_tokens_without_initialization": no_init_metrics,
+            "initialization_tokens": initialization_tokens, "artifact_checks": artifact_checks,
             "failure_reason": failure}
 
 
@@ -613,13 +715,16 @@ def run_real(args: argparse.Namespace) -> dict[str, Any]:
                         attempt_rows: list[dict[str, Any]] = []
                         for attempt_number in range(1, args.max_retries + 2):
                             try:
-                                row = run_attempt(required[route], route, calls, sample_work)
+                                row = run_attempt(required[route], route, task, calls, sample_work)
                             except Exception as exc:
                                 row = {"ok": False, "elapsed_ms": None, "requests": [], "responses": [],
                                        "receipts": [], "tokens": {encoding: 0 for encoding in ENCODINGS},
                                        "tokens_with_initialization": {encoding: 0 for encoding in ENCODINGS},
                                        "line_tokens": {encoding: [] for encoding in ENCODINGS},
                                        "line_tokens_without_initialization": {encoding: [] for encoding in ENCODINGS},
+                                       "initialization_tokens": {encoding: {"request": 0, "response": 0}
+                                                                  for encoding in ENCODINGS},
+                                       "artifact_checks": {"passed": False, "errors": [str(exc)]},
                                        "stderr": str(exc), "failure_reason": str(exc)}
                             row["attempt"] = attempt_number
                             attempt_rows.append(row)
@@ -788,13 +893,40 @@ def validate_report(report: dict[str, Any]) -> None:
                     raise ValueError(f"failure reason missing for {task} {key}")
                 if not isinstance(attempt.get("requests"), list) or not isinstance(attempt.get("responses"), list):
                     raise ValueError(f"wire transcript missing for {task} {key}")
+                artifact_checks = attempt.get("artifact_checks")
+                if not isinstance(artifact_checks, dict) or not isinstance(artifact_checks.get("passed"), bool):
+                    raise ValueError(f"artifact checks missing for {task} {key}")
+                if attempt.get("ok") is True and artifact_checks.get("passed") is not True:
+                    raise ValueError(f"successful attempt has failed artifact checks for {task} {key}")
                 if attempt.get("ok") is True and len(attempt["requests"]) != len(attempt["responses"]):
                     raise ValueError(f"wire transcript is incomplete for {task} {key}")
                 for encoding in ENCODINGS:
                     line_tokens = attempt.get("line_tokens", {}).get(encoding)
-                    if not isinstance(line_tokens, list):
+                    no_init_tokens = attempt.get("line_tokens_without_initialization", {}).get(encoding)
+                    init_tokens = attempt.get("initialization_tokens", {}).get(encoding)
+                    if not isinstance(line_tokens, list) or not isinstance(no_init_tokens, list):
                         raise ValueError(f"line token distribution missing for {task} {key}")
-                    if attempt.get("ok") is True and len(line_tokens) != len(attempt["requests"]) + len(attempt["responses"]):
+                    if not isinstance(init_tokens, dict):
+                        raise ValueError(f"initialization token distribution missing for {task} {key}")
+                    if len(attempt["requests"]) == len(attempt["responses"]) and len(attempt["requests"]) >= 2:
+                        request_count = len(attempt["requests"])
+                        if len(line_tokens) != request_count * 2:
+                            raise ValueError(f"line token distribution is incomplete for {task} {key}")
+                        req_tokens = line_tokens[:request_count]
+                        resp_tokens = line_tokens[request_count:]
+                        expected_no_init = req_tokens[1:] + resp_tokens[1:]
+                        if no_init_tokens != expected_no_init:
+                            raise ValueError(f"initialization slice mismatch for {task} {key}")
+                        if int(init_tokens.get("request", -1)) != req_tokens[0] or int(init_tokens.get("response", -1)) != resp_tokens[0]:
+                            raise ValueError(f"initialization token fields mismatch for {task} {key}")
+                        if int(attempt.get("tokens_with_initialization", {}).get(encoding, -1)) != sum(line_tokens):
+                            raise ValueError(f"initialized token sum mismatch for {task} {key}")
+                        if int(attempt.get("tokens", {}).get(encoding, -1)) != sum(no_init_tokens):
+                            raise ValueError(f"without-initialization token sum mismatch for {task} {key}")
+                        if (int(attempt["tokens_with_initialization"][encoding]) - int(attempt["tokens"][encoding])
+                                != req_tokens[0] + resp_tokens[0]):
+                            raise ValueError(f"initialization token identity mismatch for {task} {key}")
+                    elif attempt.get("ok") is True:
                         raise ValueError(f"line token distribution is incomplete for {task} {key}")
                 if attempt.get("ok") is True:
                     for request_line, response_line in zip(attempt["requests"], attempt["responses"], strict=True):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -11,6 +12,10 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).with_name("bench_m3_v4.py")
+SPEC = importlib.util.spec_from_file_location("bench_m3_v4_test_target", SCRIPT)
+assert SPEC is not None and SPEC.loader is not None
+BENCH = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(BENCH)
 TASKS = ("M01", "M02", "M03", "M04", "G01", "G02", "G03", "G04", "X01", "X02")
 MODES = ("per-tool", "json", "pipe")
 ROUTES = ("cli", "mcp")
@@ -30,22 +35,35 @@ def valid_report() -> dict:
                 for mode in MODES:
                     for route in ROUTES:
                         if route == "mcp":
-                            request_wire = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect","arguments":{}}}'
-                            response_wire = '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}],"structuredContent":{"ok":true}}}'
+                            requests = [
+                                '{"jsonrpc":"2.0","id":0,"method":"tools/list"}',
+                                '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inspect","arguments":{}}}',
+                            ]
+                            responses = [
+                                '{"jsonrpc":"2.0","id":0,"result":{"tools":[]}}',
+                                '{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"ok":true},"content":[{"type":"text","text":"ok"}]}}',
+                            ]
                         else:
-                            request_wire = '{"session":"m3-v4","tool":"inspect","args":{}}'
-                            response_wire = '{"ok":true}'
+                            requests = [
+                                '{"session":"m3-v4","tool":"inspect","args":{"topic":"core"}}',
+                                '{"session":"m3-v4","tool":"inspect","args":{}}',
+                            ]
+                            responses = ['{"ok":true}', '{"ok":true}']
                         rows.append({"task": task, "sample": sample, "repeat": repeat, "asset": f"{task}-{sample}.ply",
                                      "mode": mode, "route": route, "attempts": [{
                                          "attempt": 1, "ok": True, "elapsed_ms": 1.0,
-                                         "requests": [request_wire], "responses": [response_wire], "receipts": [{"ok": True}],
+                                         "requests": requests, "responses": responses, "receipts": [{"ok": True}],
                                          "tokens": {"o200k_base": 100, "cl100k_base": 110},
-                                         "tokens_with_initialization": {"o200k_base": 130, "cl100k_base": 140},
-                                         "line_tokens": {"o200k_base": [50, 50], "cl100k_base": [55, 55]},
+                                         "tokens_with_initialization": {"o200k_base": 200, "cl100k_base": 220},
+                                         "line_tokens": {"o200k_base": [50, 50, 50, 50], "cl100k_base": [55, 55, 55, 55]},
+                                         "line_tokens_without_initialization": {"o200k_base": [50, 50], "cl100k_base": [55, 55]},
+                                         "initialization_tokens": {"o200k_base": {"request": 50, "response": 50},
+                                                                    "cl100k_base": {"request": 55, "response": 55}},
+                                         "artifact_checks": {"passed": True},
                                          "failure_reason": None}], "retry_count": 0, "first_success": True,
                                      "success": True, "elapsed_ms": 1.0,
                                      "tokens": {"o200k_base": 100, "cl100k_base": 110},
-                                     "tokens_with_initialization": {"o200k_base": 130, "cl100k_base": 140}})
+                                     "tokens_with_initialization": {"o200k_base": 200, "cl100k_base": 220}})
         report["tasks"][task] = {"samples": 5, "records": rows}
         records_total += len(rows)
     report["summary"]["records"] = records_total
@@ -53,7 +71,7 @@ def valid_report() -> dict:
     for encoding in ENCODINGS:
         report["metrics"][encoding] = {task: {"first_success_rate": 1.0, "observations": 60} for task in TASKS}
         base = 100 if encoding == "o200k_base" else 110
-        initialized = 130 if encoding == "o200k_base" else 140
+        initialized = 200 if encoding == "o200k_base" else 220
         report["metrics"][encoding].update({"equal_weighted_first_success_rate": 1.0,
                                              "ordinary_p95_tokens": base,
                                              "ordinary_p95_tokens_with_initialization": initialized,
@@ -157,6 +175,25 @@ class BenchM3V4NegativeControls(unittest.TestCase):
         result = check(valid_report())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("PASS", result.stdout)
+
+    def test_initialization_slice_keeps_business_request_and_drops_response(self) -> None:
+        without, init_request, init_response = BENCH.split_wire_tokens([11, 23, 101, 307], 2)
+        self.assertEqual(without, [23, 307])
+        self.assertEqual(init_request, 11)
+        self.assertEqual(init_response, 101)
+        self.assertEqual(sum([11, 23, 101, 307]) - sum(without), init_request + init_response)
+
+    def test_mcp_success_rejects_is_error_false(self) -> None:
+        line = ('{"jsonrpc":"2.0","id":1,"result":{"isError":false,'
+                '"structuredContent":{"ok":true},"content":[{"type":"text","text":"ok"}]}}')
+        with self.assertRaises(ValueError):
+            BENCH.decode("mcp", line)
+
+    def test_mcp_success_rejects_non_exact_text(self) -> None:
+        line = ('{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"ok":true},'
+                '"content":[{"type":"text","text":"okay but failed"}]}}')
+        with self.assertRaises(ValueError):
+            BENCH.decode("mcp", line)
 
 
 if __name__ == "__main__":

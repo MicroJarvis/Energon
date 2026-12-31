@@ -148,3 +148,17 @@ python3 -B benchmarks/m3/bench_m3_v4.py \
 Use an empty output directory outside the repository. The script also supports
 automatic M0 generation when the supplied corpus directory is empty and can
 validate a saved report with `--validate-report` without launching binaries.
+
+The V4 wire accounting keeps request and response lines in separate contiguous
+segments. The initialization-free distribution removes only the first request
+and first response, and the report validator checks that the difference between
+the initialized and uninitialized totals equals those two initialization lines
+for both tokenizers. M0 plans contribute their core inspection exactly once
+through the session prologue.
+
+MCP receipts are checked against the M3-V1 contract. Successful responses omit
+`isError` and use the exact `ok` or `ok:<scene>` text summary. Failed responses
+set `isError` to true and carry a JSON summary object. A successful task also
+needs the expected non-zero edit receipt, export readback and non-empty output,
+dual-asset bundle manifest when applicable, and `render=ready` for render
+tasks. The M01 mesh export uses a `.ply` output name to match its PLY input.
