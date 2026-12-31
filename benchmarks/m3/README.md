@@ -81,3 +81,40 @@ python3 -B benchmarks/m3/bench_m3_v3.py --release --faces 10000000 \
 The Rust fixture retains the four-vertex repeated-face fixture and adds the 2500 × 2000 shared regular grid with 5,004,501 vertices and 10,000,000 triangles. Each run uses 10 warm-up pairs and measures 100 pairs by default. Repeat with `--samples 200` for the 200-pair run. Every measured pair is printed as a raw `undo_ns` and `redo_ns` sample, then each column is sorted independently. P50, P95, and max use the order statistic at `floor(n * percentile / 100)`, clamped to the final sample. The test asserts stable storage usage after every measured pair.
 
 The complete gate command uses the same frozen corpus and also sets `ENERGON_D5_BIN_DIR` explicitly before running all ignored targets. Raw logs, PNGs, and generated assets stay outside the repository.
+
+# M3-V4 same-machine ten-task comparison
+
+`bench_m3_v4.py` is the M3-V4 runner and report gate. It keeps the three
+comparison modes as `per-tool`, `json`, and `pipe`, and records both CLI and MCP
+wire routes. Every sample stores complete request and response lines, decoded
+receipts, `structuredContent`, `content[0].text` validation for MCP, elapsed
+milliseconds, both offline tokenizer counts, retry attempts, and failure
+reasons. The validator includes the session-initialization cost in a separate
+field while the ordinary-task P95 gate uses the complete successful task wire.
+
+The runner requires the frozen ten-task corpus to contain at least five samples
+per task. It refuses to run when a task, asset companion, operation plan, route,
+mode, retry record, or tokenizer is missing. A missing frozen asset is reported
+as a failure and cannot be counted as a skipped or successful sample.
+
+Use an external empty output directory and the release binary directory.
+
+```sh
+python3 -B benchmarks/m3/bench_m3_v4.py \
+  --bin-dir "${CARGO_TARGET_DIR}/release" \
+  --corpus "${ENERGON_M0_CORPUS_DIR}" \
+  --output "$(mktemp -d)"
+```
+
+The command prints `PASS` only after all ten tasks, five samples, two repeats,
+three modes, two wire routes, dual tokenizers, and all three hard thresholds
+pass. To review a saved report without executing binaries, run
+
+```sh
+python3 -B benchmarks/m3/bench_m3_v4.py --validate-report /path/to/m3-v4-report.json
+```
+
+The current baseline M0 corpus contains the five M0 families G01, G02, G03,
+M03, and X02. It does not contain the complete M3 ten-task set. The runner
+therefore fails closed until the externally supplied frozen M3 corpus provides
+M01, M02, M04, G04, and X01 assets and their authoritative operation plans.
