@@ -4,11 +4,13 @@
 
 [技术架构与里程碑](00-architecture-and-roadmap.md) · [全部任务](tasks.csv)
 
+> 本文保留 v1 设计目标和验收向量。当前可执行范围见[使用指南](07-usage.md)、[格式与指标](08-limits-and-metrics.md)及[迁移手册](09-migration.md)。下方工具表按 M3-V1 实际返回值更新。
+
 本文规定协议行为与验收向量，示例数据不代表实机测量。按项目审定结果，规范空间统一为右手系、+Y 向上、米制，导出时默认还原源空间。GPU 无头诊断从 M0 验收。协议的 80 tokens 目标指引擎常规成功摘要，客户端包装另计。
 
 ### 与里程碑计划的接口边界
 
-- 下方四工具 Schema 对应可独立调用的基础接口。路线图 D5 的提交后输出参数属于待审扩展，启用前应发布新能力版本及对应 Schema，重新测量工具预算。现有封闭 Schema 不接受未声明参数。
+- 下方四工具 Schema 对应可独立调用的基础接口。D5 的提交后导出由 `eval.output` 能力声明。现有封闭 Schema 不接受未声明参数。
 - 空选区删除报 `empty_selection`，G03 这类显式允许空目标的调色操作返回 `unchanged`。两者都不得扩大选区。
 - M0 对尚未提供的薄壁或自交度量应明确拒绝硬断言。M1 在 PV6 补充算法金样。M2 的联动交付以单一版本包发布，多个任意路径仍不承诺联合原子性。
 
@@ -34,18 +36,18 @@
 
 | 工具 | 规范职责 | 示例参数 |
 | --- | --- | --- |
-| inspect | 只读场景、版本、直方图、规格、回执和输出清单。空参数返回分页对象摘要。 | `{"topic":"core"}` |
+| inspect | 只读场景、版本、主题说明和回执。空参数返回 core。 | `{"topic":"core"}` |
 | eval | 载入已有资产、选择、编辑、断言。p 是管道字符串或操作数组。strict 缺省为 true，v1 拒绝 false。 | `{"key":"a1","p":"load(\"chair.ply\",\"gs\")"}` |
 | tx | 按事务头执行 undo 或 redo。检查所属会话和当前头。 | `{"key":"a2","action":"undo","head":"t9"}` |
 | output | 固定版本渲染或导出。不能改变场景。 | `{"key":"a3","kind":"render","at":{"g1":7},"q":{"views":["front"],"mode":"color"}}` |
 
 ### 发现路径
 
-`energon help` 和 `energon spec --topic core` 对应 `inspect({"topic":"core"})`。返回协议主次版本、能力目录、注册表版本、单位、限制与最短示例。按需加载 `select / mesh.simplify / gs / deform / metrics / render / export / errors`。单主题列参数类型、默认值、作用域、度量精度、可回滚性、资源上限和示例。按协议版本、能力集和注册表版本缓存，变化即失效。主版本不匹配拒绝执行。
+`energon inspect` 对应 `inspect({"topic":"core"})`。返回协议主次版本、能力目录、注册表版本、会话、场景版本、对象和工具表。按需加载[静态主题](09-migration.md)。按协议版本、能力集和注册表版本缓存，变化即失效。主版本不匹配拒绝执行。
 
 外层 MCP 使用 tools/list 与 tools/call。工具名或封装错误走 RPC 错误，操作失败用 `isError:true` 与结构化回执。成功回执省略默认的 `isError:false`。`result.structuredContent` 是 CLI 回执的规范结构化载荷，成功和失败都完整保留原始回执字段，包括 `at`、`key`、`scene_rev` 及输出或错误证据。成功的 `content[0].text` 是 `ok` 或 `ok:<scene>` 纯文本，错误内容保留带 `summary:true` 的短 JSON 摘要，不能重复完整 JSON，错误摘要保留 code、首错步、状态、原因和恢复指导。客户端外层线缆按完整包装、结构化载荷和内容计量。客户端重复注入的内容计入任务总成本。嵌套 q、at 和每条 op 在执行前由注册表做封闭校验，未知字段、重复键、非有限数值、错误类型均拒绝。
 
-### 完整 tools/list 的 result · 1,499 ASCII 字节
+### 完整 tools/list 的 result · 1,514 ASCII 字节
 
 ```json
 {
@@ -78,28 +80,32 @@
             "minLength": 1
           },
           "p": {
-            "type": [
-              "string",
-              "array"
-            ],
-            "items": {
-              "type": "object",
-              "properties": {
-                "op": {
-                  "$ref": "#/properties/key"
-                },
-                "args": {
-                  "type": "array"
-                }
+            "oneOf": [
+              {
+                "type": "string"
               },
-              "required": [
-                "op",
-                "args"
-              ],
-              "additionalProperties": false
-            },
-            "minItems": 1,
-            "maxItems": 64,
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "op": {
+                      "$ref": "#/properties/key"
+                    },
+                    "args": {
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "op",
+                    "args"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 1,
+                "maxItems": 64
+              }
+            ],
             "examples": [
               [
                 {
@@ -178,8 +184,7 @@
             ]
           },
           "head": {
-            "type": "string",
-            "minLength": 1
+            "$ref": "#/properties/key"
           }
         },
         "required": [
@@ -229,7 +234,7 @@
 }
 ```
 
-紧凑序列化的工具定义共 1,499 ASCII 字节。客户端注入的包装和实测分词另计，合计上限仍为 1,500 tokens。
+M3-V1 以紧凑序列化计，裸表和包含 JSON-RPC 包装的工具列表分别核对 1,200 tokens 上限。详见[计量口径](08-limits-and-metrics.md)。
 
 eval 中的 `#/properties/key` 指向同一输入定义中的非空字符串约束，供步骤的 `op`、导出的 `key` 和 `path` 使用。`eval.output` 与其 `q` 的全部字段均必填，字段数上限分别为 3 和 2，因此不能添加其他字段。tx 必须恰有 key、action 和 head 三项，key 与 head 都是非空字符串。
 
@@ -277,7 +282,7 @@ EOF
 
 ```text
 g1@7 | select("splat","opacity<0.05")
-→ {"sel":"s1","src":"g1@7","n":28416,"fraction":0.028416}
+→ {"ok":true,"scene":"unchanged","changed":0,"sel":"s1","src":"g1@7","n":28416,"active":1000000,"protected":0,"fraction":0.028416}
 g1@7 | use("s1") | assert("fraction","<=",0.05) | delete()
 ```
 
@@ -288,7 +293,7 @@ g1@7 | use("s1") | assert("fraction","<=",0.05) | delete()
 | 同版本重复使用 | use 精确消费原成员。空选区写入报 empty_selection，禁止扩大作用域。 |
 | 仅属性更新、刚体或变形 | 旧句柄拒绝直接使用。显式 rebind 仅沿稳定 ID 或完整一对一映射签发新句柄，返回 retained、lost、added。原谓词不会自行重新执行。 |
 | 网格重排与有序边环 | 检查所选元素、关联多边形、方向及邻接顺序。不能证明一一对应，返回 ambiguous_mapping。禁止最近点猜测。 |
-| 删除、拆分、合并、重采样 | 若选中成员丢失、映射一对多或多对一，拒绝保留原选区。显式 reselect 产生新预览，调用方再次引用后才可写入。 |
+| 删除、拆分、合并、重采样 | 若选中成员丢失、映射一对多或多对一，拒绝保留原选区。重新执行 select 产生新预览，调用方再次引用后才可写入。 |
 | 相机或遮挡改变 | 依赖屏幕的选区返回 stale_view 或 stale_rev，必须重新预览。纯世界空间选区不受相机影响。 |
 | 批内多次修改 | 内部工作版本每次修改后推进。旧局部选区再次使用时同样检查映射。跨类型联动使用两个独立选区和有版本的绑定关系。 |
 
@@ -297,7 +302,7 @@ g1@7 | use("s1") | assert("fraction","<=",0.05) | delete()
 工具外层相同。下方两份参数应解析为相同操作序列，任选一种提交。相同 key 与相同规范计划重试只返回第一次结果。
 
 ```json
-{"key":"clean-7","p":"g1@7 | select(\"splat\",\"opacity<0.05\") | assert(\"fraction\",\"<=\",0.05) | delete() | assert(\"invalid\",\"==\",0)"}
+{"key":"clean-7","p":"g1@7 | select(\"splat\",\"opacity<0.05\") | assert(\"fraction\",\"<=\",0.05) | delete() | assert(\"deleted_fraction\",\"<=\",0.05)"}
 ```
 
 ```json
@@ -306,21 +311,21 @@ g1@7 | use("s1") | assert("fraction","<=",0.05) | delete()
   {"op":"select","args":["splat","opacity<0.05"]},
   {"op":"assert","args":["fraction","<=",0.05]},
   {"op":"delete","args":[]},
-  {"op":"assert","args":["invalid","==",0]}
+  {"op":"assert","args":["deleted_fraction","<=",0.05]}
 ]}
 ```
 
-`对象@版本` 展开为 on。其余 `名称(参数…)` 逐项映射为 op 和位置参数 args，缺省参数按同一注册表补齐。参数只能是 JSON 值，字符串内的竖线不分段。管道连接相同工作快照内的步骤。on 切换目标并清除当前选区，load 建立新目标，select 和 use 设置显式成员，delete 消费后清空。断言保持上下文不变。
+`对象@版本` 展开为 on。其余 `名称(参数…)` 逐项映射为 op 和位置参数 args，签名按注册表的操作名与参数个数匹配。参数只能是 JSON 值，字符串内的竖线不分段。管道连接相同工作快照内的步骤。on 切换目标并清除当前选区，load 建立新目标，select 和 use 设置显式成员，delete 消费后清空。断言保持上下文不变。
 
 每批 1–64 步，条件分支展开计入上限。`when(metric,cmp,value,[op…])` 只执行条件为真的局部操作，假值记 skipped，未知即失败。条件体不允许嵌套或切换对象。`assert` 为假必须中止。禁止宿主代码、循环、外部求值和动态命令名。没有命中时可用 when 明确跳过。
 
 | 原语组 | 约定与示例 |
 | --- | --- |
-| 输入及选择 | load(path,kind)、on、select(domain,predicate)、use、rebind、reselect。域有 vertex、edge、face、splat。谓词采用白名单字段、比较、布尔组合和 box、sphere、tag、component 等函数。语义标签须有来源，缺失报 unknown_tag。 |
-| 空间语义 | box 与 sphere 默认世界坐标、边界包含。高斯按中心，顶点按位置，面按重心。相交测试另选明确策略。opacity 为归一化后的 [0,1] 值。 |
-| 编辑及变形 | transform(scope,matrix)、delete()、mesh.simplify(target)、gs.opacity(scope,value)、deform(scope,params)。作用域 whole 或 selection，删除仅允许非空选区。联动变形声明额外对象版本、绑定版本、固定区、外观策略及误差容限。 |
-| 度量和回读 | measure、assert、when、roundtrip(format,profile)。roundtrip 在隔离区编解码后比对工作快照，无公开文件。外部写文件仅允许 output。 |
-| 可选受限解码 | spec --topic select --gbnf 或 inspect 的 q.format=gbnf 由注册表生成当前子集语法，限制命令、常量和参数形状。未支持的客户端用普通 JSON。版本、单位、成员关系仍由执行器验证。 |
+| 输入及选择 | load、on、select、use、rebind。四工具的 select 支持 vertex、face、splat，edge 执行返回 unsupported。重新选择用新的 select。 |
+| 比较谓词 | 顶点和面可比较 x、y、z，长度阈值带单位。面可比较 row，高斯可比较归一化 opacity。每个谓词使用单个比较。 |
+| 编辑及变形 | delete()、mesh.repair()、mesh.simplify(target)、gs.opacity(scope,value)、deform(scope,params) 等。选区和作用域依具体操作检查。 |
+| 度量和回读 | measure、assert、when。回读通过独立 output 或已提交编辑的子输出请求。 |
+| 可选受限解码 | 下方 GBNF 是客户端模板示例。当前 CLI 没有 spec 子命令，inspect 也不接受 q.format。 |
 
 ### 统一权重场（M2-N1）
 
@@ -440,6 +445,8 @@ pos ::= [1-9] [0-9]{0,8}
 
 ## 04　数值契约与证据等级
 
+> 以下闭合实体管道和指标表保留设计目标，不能直接执行。当前没有 roundtrip 操作。self_intersections、wall_min 和 roundtrip.ok 不支持硬断言，volume_loss 也未提供可通过的执行路径。实际可用的体检和发布回读见[格式与指标](08-limits-and-metrics.md)。
+
 ```text
 m1@4 | mesh.simplify(50000)
  | assert("faces","<=",50000)
@@ -455,7 +462,7 @@ m1@4 | mesh.simplify(50000)
 
 | 指标 | 确定含义与拒绝条件 |
 | --- | --- |
-| fraction / changed | 分母为该对象批次入口未删除成员总数，含隐藏成员。分子为将删除的唯一成员。以整数交叉乘法比较。多次删除约束用 deleted_fraction 检查累计去重值。分母为零报 undefined_metric。 |
+| fraction / changed | fraction 以所选成员数和对应活动成员数作比，按整数交叉乘法比较。多次删除高斯用 deleted_fraction 检查本批已删数占入口活动总数的比例。changed 则按本批变化计数。 |
 | deviation_max | 原始与结果表面在同一世界坐标的双向 Hausdorff 距离。硬上限须可靠上界。仅采样的最大值标 sampled，不能作为全局上界。 |
 | self_intersections | 计唯一无序相交面片对，排除合法共享顶点或共享边处的接触，保留越界相交和共面重叠。退化情形无法判断时报 indeterminate。 |
 | wall_min | 按版本化厚度算法报告方向、覆盖域、单位和最薄位置。全局下限要求可靠下界。局部采样仅作诊断，能力缺失必须拒绝硬断言。 |
@@ -497,36 +504,33 @@ m1@4 | mesh.simplify(50000)
 
 解析整批 → 核对能力和读集 → 在隔离快照执行 → 校验断言 → 再核对版本 → 一次发布全部变化。
 
-eval 严格模式在执行首步前拒绝不可回滚操作和预算不足的计划，包括分支内的操作。对象表、名称、拓扑、属性、绑定、选区可用性及历史同属原子范围。隔离实现可采用写时复制或等效方案。取消或失败丢弃暂存，验证本批无可见写入。不覆盖其他会话已提交的修改。回滚无法确认则隔离会话、停止写入，返回 rollback_unverified。
+eval 严格模式在执行首步前拒绝不可回滚操作和预算不足的计划，包括分支内的操作。对象表、名称、拓扑、属性、绑定、选区可用性及历史同属原子范围。隔离实现可采用写时复制或等效方案。取消或失败丢弃暂存，验证本批无可见写入。不覆盖其他会话已提交的修改。回滚无法确认则隔离会话、停止写入，设计预留 rollback_unverified（当前实现未列出此码）。
 
-每次实际提交仅增加一条历史。净结果无变化返回 `unchanged` 和原因，不增加 rev 或历史。可加 `assert("changed",">",0)` 强制变化。撤销和重做仅针对本会话、指定的当前历史头，另发新头和对象版本。后续他人修改导致 history_conflict。
+每次实际提交仅增加一条历史。净编辑无变化返回 `unchanged`，可能带原因，不增加编辑历史。可加 `assert("changed",">",0)` 强制变化。撤销和重做仅针对本会话、指定的当前历史头，另发新头和对象版本。后续他人修改导致 history_conflict。
 
-同一会话 key 绑定工具和规范化请求。重复请求先查回执，再校验版本。同键不同内容报 key_conflict。执行中返回 pending。超时以 `inspect({"topic":"receipt","id":"clean-7"})` 查询，不盲重放。默认临时会话终止后不承诺跨进程去重，先核实场景与目标文件。提交点后的取消不得改报回滚。
+同一会话 key 绑定工具和规范化请求。重复请求先查回执，再校验版本。同键不同内容报 key_conflict。当前 stdio 顺序处理工具调用。超时以 `inspect({"topic":"receipt","id":"clean-7"})` 查询，不盲重放。默认临时会话终止后不承诺跨进程去重，先核实场景与目标文件。提交点后的取消不得改报回滚。
 
 ### 回执只返回本次变化
 
-```text
-{"ok":true,"scene":"committed","tx":"t9","rev":{"g1":8},"changed":28416}
-{"ok":true,"scene":"unchanged","changed":0,"why":"no_overlap"}
-{"ok":false,"scene":"aborted","code":"assert_failed","step":3,"actual":0.083,"limit":0.05,"changed":0}
-{"ok":false,"scene":"rolled_back","code":"assert_failed","step":5,"verified":true,"changed":0}
+以下是[网格示例](07-usage.md)的首次载入、修复和错误撤销回执，最后一行展示修复后在同批第 3 步断言失败的回滚情形。
+
+```jsonl
+{"ok":true,"scene":"unchanged","changed":0}
+{"ok":true,"scene":"committed","tx":"t1","rev":1,"changed":1,"revisions":{"m1":2},"repairs":[{"step":2,"changed":1,"degenerate":0,"duplicates":1,"welds":0,"rejected_welds":0,"split_vertices":0}]}
+{"ok":false,"scene":"aborted","code":"history_conflict","first_error_step":1,"step":1,"changed":0,"recovery":"inspect the current history head and retry with a new key"}
+{"ok":false,"scene":"rolled_back","code":"assert_failed","first_error_step":3,"step":3,"changed":0,"reason":"an assertion over the requested result or selection failed","recovery":"inspect witness and revise the assertion"}
 ```
 
-step 从 1 起算，包含 on。写入前拒绝标 aborted，丢弃已产生的暂存变化并确认后标 rolled_back。MCP 的 `structuredContent` 直接承载完整 CLI 回执，成功 `content[0].text` 使用 `ok` 或 `ok:<scene>`，错误内容承载短摘要。常规成功摘要硬上限 80 tokens，错误摘要目标 ≤ 120。超限用计数和可追溯的 key 下钻，保留失败状态、首错及不可恢复警告。对象变更数过多时用 changed_objects 和 rev_ref 替代明细。安全信息优先，超预算记为评测失败。
+step 从 1 起算，包含 on。写入前拒绝标 aborted，已丢弃暂存变化标 rolled_back。MCP 的 `structuredContent` 直接承载完整 CLI 回执，成功 `content[0].text` 使用 `ok` 或 `ok:<scene>`，错误内容承载短摘要。[M3-V1](08-limits-and-metrics.md) 常规成功摘要上限 80 tokens，常规客户端完整线缆 P95 上限 100 tokens。
 
 | 独立状态 | 不允许推断的边界 |
 | --- | --- |
-| scene | unchanged / committed / aborted / rolled_back / unknown。只描述场景。output 不推进 rev，引用来源快照。 |
-| render | 未请求省略。pending / ready / failed。只有完成编码且可解码时为 ready。 |
-| file | staged / published / failed / unknown。先写受限目录同卷临时文件，再做验证和原子发布。默认拒绝覆盖。写入与同步确认失败时不能宣称已可靠落盘。 |
-| readback | not_requested / passed / failed / unknown。区分 staged 与 published 两次回读。最终通过必须重开目标文件、核对内容与指定配置。已经发布却校验失败时，保留 published 和失败证据。 |
+| scene | unchanged / committed / aborted / rolled_back。只描述场景。output 不推进 rev，引用来源快照。 |
+| render | 未请求省略。成功出帧返回 ready，失败查 ok 和 code。 |
+| file | published / failed。先写受限目录同卷临时文件，再做验证和原子发布。默认拒绝覆盖。写入与同步确认失败时不能宣称已可靠落盘。 |
+| staged_readback / readback | not_requested / passed / failed。区分暂存与发布后两次回读。最终通过必须重开目标文件、核对内容与指定配置。已经发布却校验失败时，保留 published 和失败证据。 |
 
-```text
-{"key":"ex8","kind":"export","at":{"g1":8},"q":{"path":"clean.ply","verify":"gs-v1"}}
-→ {"ok":false,"at":{"g1":8},"file":"published","readback":"failed","code":"roundtrip_mismatch"}
-```
-
-只重试必要的输出步骤，不能再执行一次删除。多文件 v1 逐件给出状态，不承诺跨文件和场景的联合原子性。需在提交前验证可导出时使用 roundtrip，仅证明当时暂存编码结果。
+只重试必要的输出步骤，不能再执行一次删除。U2 双资产使用同卷版本包，不承诺任意路径或文件和场景的联合原子性。完整错误清单和恢复步骤见[迁移手册](09-migration.md)。
 
 ### 错误恢复表
 
@@ -538,7 +542,7 @@ step 从 1 起算，包含 on。写入前拒绝标 aborted，丢弃已产生的�
 | assert_failed / indeterminate / undefined_metric | 读取见证数据，调整算法或补齐度量能力。不得自动放宽目标。 |
 | resource_limit / cancelled / key_conflict | 先按 key 核实是否已提交。调整预算或纠正请求。 |
 | render_failed / io_failed / roundtrip_mismatch | 检查输出清单和目标文件，仅重试失败阶段。 |
-| rollback_unverified / session_expired | 停止自动写入，从可信快照和已知回执恢复。 |
+| session_expired | 停止自动写入，从可信快照和已知回执恢复。 |
 
 ### 历史与临时盘（M1-L4）
 
@@ -628,7 +632,7 @@ CLI JSON、CLI Pipe、MCP JSON、MCP Pipe 共用 `output` 参数。Pipe 只改�
 | PV6 · 几何证据 | 无交集操作报告 unchanged。已知自交、薄壁、开放曲面体积、仅采样偏差均不得误判通过。 |
 | PV7 · 渲染 | 折角测试件 flat 与 shaded 各匹配参考图。保存的相机复拍投影一致，四格顺序正确，不改变用户视图。 |
 | PV8 · 持久化 | 模拟磁盘满、截断文件、属性丢失和回读失败。逐阶段状态准确，不存在虚假发布、虚假回读或重复编辑。 |
-| PV9 · 成本门槛 | 本版 4 个工具（上限 6）、基础定义 ≤ 1,500 tokens、常规成功回执 ≤ 80 tokens、默认零图。每项逐例判定，禁止用均值掩盖超限。 |
+| PV9 · 成本门槛 | M0 冻结向量采用 4 个工具（上限 6）、基础定义 ≤ 1,500 tokens、常规成功摘要 ≤ 80 tokens、默认零图。M3-V1 另见上文。每项逐例判定，禁止用均值掩盖超限。 |
 
 以上为待执行的验收矩阵。发布红线为错误对象写入、未报告的部分提交、假通过、重复生效、静默渲染降级均为零。
 

@@ -1,4 +1,11 @@
-# Energon 设计与研发规划文档索引
+# Energon
+
+Energon 通过 CLI 和 MCP 处理已有的 Mesh 与 3DGS 资产。只需 CPU 即可完成网格示例。需要无头渲染时再安装 GPU 程序。
+
+1. [安装和首次运行](docs/07-usage.md) 从空目录创建一个带重复面的三角网格，走通四种调用方式，验证清理、错误恢复、撤销、重做、体检和导出。
+2. [格式、配额与指标](docs/08-limits-and-metrics.md) 说明能读写哪些资产、怎样解读几何界与渲染结果，以及怎样安全发布。
+3. [客户端迁移与错误恢复](docs/09-migration.md) 列出 M3-V1 的发现主题、回执字段、版本兼容表和重试方法。
+4. [自动验收脚本](benchmarks/m3/verify_m3_w2_docs.py) 直接运行指南示例，核对协议和磁盘产物。用法见安装指南末尾。
 
 ## D4 四入口 CLI 与 MCP
 
@@ -6,14 +13,13 @@
 `args` 对象。`energon inspect|eval|tx|output JSON` 提供单次命令调用，四个工具
 共用 adapter 的 JSON/管道计划校验。`energon-mcp` 读取 JSON-RPC 2.0 stdio，支持
 `initialize`、`tools/list` 和 `tools/call`。工具清单固定为四项，默认回执不含图像，
-只有显式 `output` 请求才返回 render 或 export 状态。
+显式 `output` 可请求渲染或导出，`eval.output` 还可请求提交后导出。
 
-最小复现方法如下。
+下面仅演示发现工具。多步编辑请在同一进程内发送 JSONL。
 
 ```sh
 printf '%s\n' \\
   '{"tool":"inspect","args":{"topic":"core"}}' \\
-  '{"tool":"eval","args":{"key":"load-1","p":"load(\\"chair.ply\\",\\"mesh\\")"}}' \\
   | cargo run --locked --offline -p energon-cli
 
 printf '%s\n' \\
@@ -26,6 +32,8 @@ printf '%s\n' \\
 包括双表达式等价、key 重放与冲突、失败零写入、会话隔离、四工具发现和默认零图。
 
 `docs/` 目录存放 **Energon**（面向 Agent 的紧凑 3D 几何引擎，聚焦已有 Mesh 与 3DGS 资产的处理、编辑、变形与渲染）的立项评审文档与研发路线图。
+
+> 以下 M0 记录保留各阶段的实现范围与复跑方法。当前安装步骤和格式支持以页首指南为准。
 
 ## 构建与自检（M0-A1）
 
@@ -241,6 +249,4 @@ done
 | [04-geometry-and-3dgs-algorithms-v1.md](./docs/04-geometry-and-3dgs-algorithms-v1.md) | Mesh 与 3DGS 核心算法、统一选区、联动变形数学模型与许可审计 v1.0 | Kaiming | R1 评审稿 |
 | [05-rust-core-architecture-v1.md](./docs/05-rust-core-architecture-v1.md) | Rust 紧凑内核系统架构、页级 CoW 事务与性能/内存预算 v1.0 | Jeff | R1 评审稿 |
 
-> 注：以上文档均已统一落盘至 `docs/`，尚未执行 `git commit`；待群主审定 Milestone 规划与立项动作后统一提交并建看板开工。
->
 > 任务来源说明：本项目以 GitHub Project #4（https://github.com/users/MicroJarvis/projects/4）作为唯一任务登记与状态更新来源。
