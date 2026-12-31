@@ -40,10 +40,31 @@ pub struct SpillStats {
 #[cfg(test)]
 type Hook = Arc<dyn Fn(&std::path::Path, bool) -> std::io::Result<()> + Send + Sync>;
 
+#[derive(Clone)]
+struct PageRef {
+    key: usize,
+    page: WeakPage,
+}
+
+#[derive(Clone)]
+struct CachedObjectPages {
+    id: Handle,
+    pages: Vec<PageRef>,
+}
+
+#[derive(Clone)]
+struct CachedPages {
+    identity: Arc<()>,
+    active: Vec<PageRef>,
+    active_keys: Arc<HashSet<usize>>,
+    hidden: Vec<PageRef>,
+    objects: Vec<CachedObjectPages>,
+}
+
 #[derive(Default)]
 struct Book {
     pages: HashMap<usize, WeakPage>,
-    active: HashSet<usize>,
+    active: Arc<HashSet<usize>>,
     hidden: HashSet<usize>,
     pending: HashSet<usize>,
     jobs: VecDeque<(usize, Lease)>,
@@ -105,6 +126,7 @@ pub(super) struct Spill {
     worker: Option<JoinHandle<()>>,
     directory: PathBuf,
     limit: usize,
+    page_cache: VecDeque<(usize, Arc<CachedPages>)>,
 }
 
 impl Spill {
@@ -123,6 +145,7 @@ impl Spill {
             worker: None,
             directory: directory.unwrap_or_else(std::env::temp_dir),
             limit,
+            page_cache: VecDeque::new(),
         })
     }
     pub fn resident(&self) -> usize {
@@ -190,7 +213,7 @@ impl Spill {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             Visibility {
-                active: book.active.clone(),
+                active: (*book.active).clone(),
                 hidden: book.hidden.clone(),
             }
         };
@@ -204,7 +227,7 @@ impl Spill {
             .book
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        book.active = before.active;
+        book.active = Arc::new(before.active);
         book.hidden = before.hidden;
     }
 
@@ -220,6 +243,65 @@ impl Spill {
         self.switch_inner(state, reserved, history, false, prepare)
     }
 
+    fn cached_pages<M: Asset, G: Asset>(
+        &mut self,
+        state: &State<M, G>,
+    ) -> Result<Arc<CachedPages>, Fault> {
+        let key = state.page_cache_key();
+        if let Some(index) = self.page_cache.iter().position(|(cached, pages)| {
+            *cached == key && Arc::ptr_eq(&pages.identity, &state.page_identity)
+        }) && let Some(entry) = self.page_cache.remove(index)
+        {
+            self.page_cache.push_front(entry);
+            return self
+                .page_cache
+                .front()
+                .map(|(_, pages)| Arc::clone(pages))
+                .ok_or(Fault::ResourceLimit);
+        }
+
+        let mut objects = Vec::new();
+        let mut active = HashMap::new();
+        let mut hidden = HashMap::new();
+        for (name, object) in state.objects().iter() {
+            let id = state.objects().resolve(name)?;
+            let mut pages = HashSet::new();
+            match object {
+                Object::Mesh(mesh) => mesh.collect_pages(&mut pages),
+                Object::Gaussians(gaussians) => gaussians.collect_pages(&mut pages),
+            }
+            let pages = pages
+                .into_iter()
+                .map(|page| PageRef {
+                    key: page.key(),
+                    page: page.weak(),
+                })
+                .collect::<Vec<_>>();
+            let destination = if state.hidden.contains(&id) {
+                &mut hidden
+            } else {
+                &mut active
+            };
+            for page in &pages {
+                destination.entry(page.key).or_insert_with(|| page.clone());
+            }
+            objects.push(CachedObjectPages { id, pages });
+        }
+        let pages = CachedPages {
+            identity: state.page_identity.clone(),
+            active_keys: Arc::new(active.keys().copied().collect()),
+            active: active.into_values().collect(),
+            hidden: hidden.into_values().collect(),
+            objects,
+        };
+        let pages = Arc::new(pages);
+        self.page_cache.push_front((key, Arc::clone(&pages)));
+        while self.page_cache.len() > 4 {
+            self.page_cache.pop_back();
+        }
+        Ok(pages)
+    }
+
     fn switch_inner<M: Asset, G: Asset, T>(
         &mut self,
         state: &State<M, G>,
@@ -228,37 +310,37 @@ impl Spill {
         importing: bool,
         prepare: impl FnOnce(Recovery) -> Result<T, Fault>,
     ) -> Result<T, Fault> {
-        let mut active = HashSet::new();
-        let mut hidden = HashSet::new();
-        let mut verify = HashSet::new();
-        for (name, obj) in state.objects().iter() {
-            let id = state.objects().resolve(name)?;
-            let set = if state.hidden.contains(&id) {
-                if history.as_ref().is_some_and(|(ids, _)| ids.contains(&id)) {
-                    &mut verify
-                } else {
-                    &mut hidden
+        let cached = self.cached_pages(state)?;
+        let active = &cached.active;
+        let active_keys = Arc::clone(&cached.active_keys);
+        let mut hidden: HashMap<_, PageRef> = cached
+            .hidden
+            .iter()
+            .filter(|page| !active_keys.contains(&page.key))
+            .map(|page| (page.key, page.clone()))
+            .collect();
+        let mut verify: HashMap<_, PageRef> = HashMap::new();
+        if let Some((ids, _)) = history.as_ref() {
+            for object in &cached.objects {
+                if state.hidden.contains(&object.id) && ids.contains(&object.id) {
+                    for page in &object.pages {
+                        if !active_keys.contains(&page.key) {
+                            verify.entry(page.key).or_insert_with(|| page.clone());
+                        }
+                    }
                 }
-            } else {
-                &mut active
-            };
-            match obj {
-                Object::Mesh(m) => m.collect_pages(set),
-                Object::Gaussians(g) => g.collect_pages(set),
             }
+            hidden.extend(verify.iter().map(|(&key, page)| (key, page.clone())));
         }
-        verify.retain(|p| !active.contains(p));
-        hidden.extend(&verify);
-        hidden.retain(|p| !active.contains(p));
+        let hidden_keys: HashSet<_> = hidden.keys().copied().collect();
         let q = self.queue.clone();
         let mut b = q.book.lock().unwrap();
         let new: Vec<_> = active
             .iter()
-            .chain(&hidden)
-            .filter(|p| !b.pages.contains_key(&p.key()))
-            .map(|p| (p.key(), p.weak()))
+            .chain(hidden.values())
+            .filter(|page| !b.pages.contains_key(&page.key))
+            .map(|page| (page.key, page.page.clone()))
             .collect();
-        let active_keys: HashSet<_> = active.iter().map(|p| p.key()).collect();
         let publication;
         let mut planned = Vec::new();
         let mut leases = Vec::new();
@@ -267,7 +349,7 @@ impl Spill {
             // the incoming cold set and the pre-publication allocation peak.
             let cold: Vec<_> = active
                 .iter()
-                .filter_map(|p| b.pages.get(&p.key())?.upgrade().filter(|p| !p.hot()))
+                .filter_map(|page| b.pages.get(&page.key)?.upgrade().filter(|p| !p.hot()))
                 .collect();
             let total = self.resident();
             let growth = (new.len() + cold.len()) * PAGE_BYTES;
@@ -324,8 +406,8 @@ impl Spill {
             // recovery counts and corruption priority must be independent
             // of the hash iteration order, including hidden targets.
             let mut errors = Vec::new();
-            for id in verify {
-                let page = id.weak().upgrade().ok_or(StorageError::ColdIo)?;
+            for page_ref in verify.values() {
+                let page = page_ref.page.upgrade().ok_or(StorageError::ColdIo)?;
                 if !page.hot() {
                     report.attempted += 1;
                     match page.verify() {
@@ -439,7 +521,7 @@ impl Spill {
             }
             q.changed.notify_all();
         }
-        b.hidden = hidden.iter().map(|p| p.key()).collect();
+        b.hidden = hidden_keys;
         b.observe(self.resident(), reserved);
         Ok(publication)
     }

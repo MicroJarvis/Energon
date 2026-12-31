@@ -354,6 +354,11 @@ impl<M, G> Live<M, G> {
             objects,
             hidden,
             versions,
+            page_identity: if target.objects.entry_count() == root.state.objects.entry_count() {
+                target.page_identity.clone()
+            } else {
+                Arc::new(())
+            },
         });
         let session = root.session;
         let root_len = root.len;

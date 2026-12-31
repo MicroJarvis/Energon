@@ -4,7 +4,7 @@ mod compute;
 mod hybrid;
 #[cfg(all(test, target_vendor = "apple"))]
 mod sh_rotation;
-pub use hybrid::{HybridFrame, HybridRequest};
+pub use hybrid::{HybridFrame, HybridRequest, HybridUploadBreakdown};
 #[cfg(test)]
 mod tests;
 mod tiles;

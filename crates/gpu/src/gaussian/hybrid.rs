@@ -6,6 +6,34 @@ use crate::{
 };
 use energon_domain::{Gaussians, Mesh, Object, Root};
 
+/// Exact upload allocation accounting for one mixed frame.
+///
+/// The dynamic reference stream is required by the tile binning contract and
+/// therefore varies with the visible Gaussian footprint. The total is the
+/// sum of every field and is intentionally exposed for hardware evidence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HybridUploadBreakdown {
+    pub mesh_vertex_bytes: u64,
+    pub mesh_uniform_bytes: u64,
+    pub mesh_patch_bytes: u64,
+    pub gaussian_input_bytes: u64,
+    pub gaussian_parameters_bytes: u64,
+    pub gaussian_directory_bytes: u64,
+    pub gaussian_reference_bytes: u64,
+}
+
+impl HybridUploadBreakdown {
+    pub fn total(self) -> u64 {
+        self.mesh_vertex_bytes
+            + self.mesh_uniform_bytes
+            + self.mesh_patch_bytes
+            + self.gaussian_input_bytes
+            + self.gaussian_parameters_bytes
+            + self.gaussian_directory_bytes
+            + self.gaussian_reference_bytes
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct HybridRequest<'a> {
     pub revision: u64,
@@ -32,6 +60,7 @@ pub struct HybridFrame {
     pub projected_rows: u32,
     pub tile_references: u32,
     pub upload_bytes: u64,
+    pub upload_breakdown: HybridUploadBreakdown,
     pub depth_stats: crate::DepthStats,
 }
 
@@ -93,6 +122,10 @@ impl Headless {
         }
         let mut frame = plan.hybrid(self, gaussian, uniform, rows, &surface)?;
         frame.upload_bytes += mesh_bytes;
+        frame.upload_breakdown.mesh_vertex_bytes = depth_stats.vertex_bytes;
+        frame.upload_breakdown.mesh_uniform_bytes = depth_stats.uniform_bytes;
+        frame.upload_breakdown.mesh_patch_bytes = depth_stats.patch_bytes;
+        debug_assert_eq!(frame.upload_bytes, frame.upload_breakdown.total());
         frame.depth_stats = depth_stats;
         Ok(frame)
     }

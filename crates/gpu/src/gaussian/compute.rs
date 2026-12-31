@@ -46,6 +46,9 @@ impl Pipelines {
 pub(super) struct Plan {
     grid: [u32; 2],
     pixel_bytes: u64,
+    input_bytes: u64,
+    parameters_bytes: u64,
+    directory_bytes: u64,
     base_upload: u64,
     max_refs: u32,
 }
@@ -108,6 +111,9 @@ impl Plan {
         Ok(Self {
             grid,
             pixel_bytes,
+            input_bytes,
+            parameters_bytes: size_of::<Parameters>() as u64,
+            directory_bytes: directory,
             base_upload,
             max_refs,
         })
@@ -192,6 +198,17 @@ impl Plan {
             Some(surface),
             |bytes| {
                 let (pixels, depth_m, owner) = unpack(request.camera, Mask::Owner, cast(bytes)?)?;
+                let upload_breakdown = super::HybridUploadBreakdown {
+                    gaussian_input_bytes: self.input_bytes,
+                    gaussian_parameters_bytes: self.parameters_bytes,
+                    gaussian_directory_bytes: self.directory_bytes,
+                    gaussian_reference_bytes: 4 * u64::from(references),
+                    ..Default::default()
+                };
+                let upload_bytes = upload_breakdown.gaussian_input_bytes
+                    + upload_breakdown.gaussian_parameters_bytes
+                    + upload_breakdown.gaussian_directory_bytes
+                    + upload_breakdown.gaussian_reference_bytes;
                 Ok(super::HybridFrame {
                     depth_stats: Default::default(),
                     revision: request.revision,
@@ -203,7 +220,8 @@ impl Plan {
                     active_rows,
                     projected_rows: visible,
                     tile_references: references,
-                    upload_bytes: self.base_upload + 4 * u64::from(references),
+                    upload_bytes,
+                    upload_breakdown,
                 })
             },
         )

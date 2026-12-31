@@ -149,6 +149,7 @@ pub struct State<M, G> {
     objects: Arc<ObjectTable<M, G>>,
     versions: Versions,
     hidden: Arc<HashSet<Handle>>,
+    page_identity: Arc<()>,
 }
 
 impl<M, G> State<M, G> {
@@ -161,6 +162,10 @@ impl<M, G> State<M, G> {
     }
     pub fn objects(&self) -> &ObjectTable<M, G> {
         &self.objects
+    }
+
+    pub(super) fn page_cache_key(&self) -> usize {
+        Arc::as_ptr(&self.page_identity).addr()
     }
 }
 
@@ -227,6 +232,7 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
             objects: Arc::new(objects),
             versions,
             hidden: Arc::default(),
+            page_identity: Arc::new(()),
         });
         spill.switch(&state, 0, None, |_| Ok(()))?;
         let root = Arc::new(Root::new(state)?);
@@ -516,6 +522,7 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Batch<'_, M, G> {
         // and history entries from intervening commits must survive.
         let mut state = (*root.state).clone();
         state.rev = rev;
+        state.page_identity = Arc::new(());
         let rollback = |fault| Failure {
             fault,
             step: 1,
