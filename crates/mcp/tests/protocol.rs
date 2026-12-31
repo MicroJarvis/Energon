@@ -44,7 +44,8 @@ fn mcp_lists_exactly_four_tools_and_keeps_images_explicit() {
     let text = String::from_utf8(output.stdout).unwrap();
     let first = text.lines().next().unwrap();
     assert_eq!(first.matches("\"name\":").count(), 4);
-    assert!(text.contains("\"isError\":false"));
+    assert!(text.contains(r#""content":[{"type":"text","text":"ok"}]"#));
+    assert!(!text.contains("\"isError\":false"));
     assert!(!text.contains("\"images\""));
 }
 
@@ -156,29 +157,21 @@ fn mcp_json_and_pipe_export_failure_preserves_independent_states() {
             lines[1]
         );
         assert!(
-            lines[2].contains(&format!("\"structuredContent\":{expected_failure}")),
-            "line={}",
-            lines[2]
-        );
-        assert!(
-            lines[1].contains("\"structuredContent\":{\"ok\":true"),
-            "line={}",
-            lines[1]
-        );
-        assert!(
             lines[1].contains("\"file\":\"published\""),
             "line={}",
             lines[1]
         );
+        assert!(lines[1].contains("\"path\":"), "line={}", lines[1]);
         assert!(
-            lines[1].contains("\"staged_readback\":\"passed\""),
+            lines[1].contains(r#""content":[{"type":"text","text":"ok:unchanged"}]"#),
             "line={}",
             lines[1]
         );
+        assert!(!lines[1].contains("\"isError\":false"), "line={}", lines[1]);
         assert!(
-            lines[1].contains("\"readback\":\"passed\""),
+            lines[2].contains(&format!("\"structuredContent\":{expected_failure}")),
             "line={}",
-            lines[1]
+            lines[2]
         );
         assert!(
             lines[2].contains("\"structuredContent\":{\"ok\":false"),

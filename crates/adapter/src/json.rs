@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) type Result<T> = std::result::Result<T, Code>;
 pub(crate) type Object = BTreeMap<String, Value>;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Value {
     Object(Object),
     Array(Vec<Self>),
