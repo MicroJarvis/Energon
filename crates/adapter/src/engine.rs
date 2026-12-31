@@ -2,6 +2,8 @@
 //! The transport is deliberately small and dependency-free. Both the CLI JSONL
 //! loop and the MCP JSON-RPC loop call the same Dispatcher.
 mod arap;
+#[cfg(test)]
+mod cancel_test;
 mod deform_ffd;
 mod deform_rbf;
 mod diagnostic;
@@ -890,6 +892,8 @@ impl Dispatcher {
         let mut clamped = None;
         for (index, (step, target)) in plan.steps().iter().zip(effective).enumerate() {
             let step_number = index + 1;
+            #[cfg(test)]
+            cancel_test::checkpoint(key, step_number, progress.changed, &token);
             if token.load(Ordering::Acquire) {
                 let _ = store.interrupt(&self.session, key, energon_domain::Interrupt::Cancel);
                 return Self::status_body(

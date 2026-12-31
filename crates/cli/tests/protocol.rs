@@ -1,3 +1,4 @@
+use energon_adapter::plan;
 use std::{
     fs,
     path::Path,
@@ -313,102 +314,22 @@ fn cli_four_eval_forms_expose_version_bound_deviation_evidence() {
     let _ = fs::remove_file(input);
 }
 
-fn large_mesh_ply() -> Vec<u8> {
-    let count = 500_000usize;
-    let mut bytes = format!(
-        "ply\nformat binary_little_endian 1.0\nelement vertex {count}\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n"
-    )
-    .into_bytes();
-    for index in 0..count {
-        let point = match index {
-            1 => [1.0f32, 0.0, 0.0],
-            2 => [0.0, 1.0, 0.0],
-            _ => [0.0, 0.0, 0.0],
-        };
-        for value in point {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-    }
-    bytes.push(3);
-    for index in [0i32, 1, 2] {
-        bytes.extend_from_slice(&index.to_le_bytes());
-    }
-    bytes
+#[path = "../../adapter/tests/process/cancel.rs"]
+mod cancel;
+
+#[test]
+fn cli_cancelled_before_first_write_aborts_and_session_continues() {
+    cancel::check(env!("CARGO_BIN_EXE_energon"), cancel::Phase::BeforeWrite);
 }
 
 #[test]
 fn cli_cancelled_in_flight_request_rolls_back_and_session_continues() {
-    for pipe in [false, true] {
-        let input = fixture_path("cancel-in-flight");
-        fs::write(&input, large_mesh_ply()).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_energon"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
-        let stdin = child.stdin.as_mut().unwrap();
-        let load_plan = if pipe {
-            format!("load({:?},\"mesh\")", input.display())
-        } else {
-            format!(r#"[{{"op":"load","args":[{:?},"mesh"]}}]"#, input.display())
-        };
-        let load_wire = if pipe {
-            format!("{:?}", load_plan)
-        } else {
-            load_plan
-        };
-        let load_request =
-            "{\"session\":\"cancel\",\"tool\":\"eval\",\"args\":{\"key\":\"load\",\"p\":"
-                .to_owned()
-                + &load_wire
-                + "}}\n";
-        std::io::Write::write_all(stdin, load_request.as_bytes()).unwrap();
-        std::io::Write::flush(stdin).unwrap();
-        let mut line = String::new();
-        std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
-        assert!(line.contains("\"scene\":\"unchanged\""), "{line}");
-        let plan = if pipe {
-            format!("on(\"m1\",1) | {}", ["move_x(\"1um\")"; 63].join(" | "))
-        } else {
-            let mut ops = r#"{"op":"on","args":["m1",1]}"#.to_owned();
-            for _ in 0..63 {
-                ops.push_str(r#",{"op":"move_x","args":["1um"]}"#);
-            }
-            format!("[{ops}]")
-        };
-        let wire_plan = if pipe { format!("{:?}", plan) } else { plan };
-        let request =
-            "{\"session\":\"cancel\",\"tool\":\"eval\",\"args\":{\"key\":\"cancel-key\",\"p\":"
-                .to_owned()
-                + &wire_plan
-                + "}}\n";
-        std::io::Write::write_all(stdin, request.as_bytes()).unwrap();
-        std::io::Write::flush(stdin).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        std::io::Write::write_all(
-            stdin,
-            b"{\"session\":\"cancel\",\"control\":{\"key\":\"cancel-key\",\"action\":\"cancel\"}}\n",
-        )
-        .unwrap();
-        std::io::Write::flush(stdin).unwrap();
-        line.clear();
-        std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
-        assert!(line.contains("\"scene\":\"rolled_back\""), "{line}");
-        assert!(line.contains("\"code\":\"cancelled\""), "{line}");
-        std::io::Write::write_all(
-            stdin,
-            b"{\"session\":\"cancel\",\"tool\":\"inspect\",\"args\":{}}\n",
-        )
-        .unwrap();
-        std::io::Write::flush(stdin).unwrap();
-        line.clear();
-        std::io::BufRead::read_line(&mut stdout, &mut line).unwrap();
-        assert!(line.contains("\"topic\":\"core\""), "{line}");
-        drop(child.stdin.take());
-        assert!(child.wait().unwrap().success());
-        let _ = fs::remove_file(input);
-    }
+    cancel::check(env!("CARGO_BIN_EXE_energon"), cancel::Phase::Staged);
+}
+
+#[test]
+fn cli_cancelled_after_commit_preserves_receipt() {
+    cancel::check(env!("CARGO_BIN_EXE_energon"), cancel::Phase::Committed);
 }
 
 #[cfg(unix)]
