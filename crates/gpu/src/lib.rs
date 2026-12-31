@@ -8,7 +8,9 @@ mod mesh;
 pub mod pruning;
 mod target;
 pub use camera::{Camera, Projection};
-pub use gaussian::{GaussianFrame, GaussianMode, GaussianRequest, HybridFrame, HybridRequest};
+pub use gaussian::{
+    GaussianFrame, GaussianMode, GaussianRequest, HybridFrame, HybridRequest, HybridUploadBreakdown,
+};
 pub use importance::{
     GaussianImportance, IMPORTANCE_REDUCTION, ImportanceCameraSet, ImportanceError,
     ImportanceReport, ImportanceSet, ImportanceView, SpzPsnrReport, SpzPsnrView,

@@ -413,14 +413,20 @@ impl Headless {
             BufferUsages::VERTEX,
         )?;
         let count = (data.len() / if hybrid { FACE_FLOATS } else { CORNER_FLOATS }) as u32;
-        let upload_bytes = (size_of_val(data.as_slice()) + size_of::<CameraUniform>()) as u64;
+        let vertex_bytes = size_of_val(data.as_slice()) as u64;
+        let uniform_bytes = size_of::<CameraUniform>() as u64;
+        let upload_bytes = vertex_bytes + uniform_bytes;
+        let mut stats = DepthStats {
+            vertex_bytes,
+            uniform_bytes,
+            ..Default::default()
+        };
         drop(data);
         let uniform = self.upload_buffer(
             parameters.len(),
             std::iter::once(parameters.as_slice()),
             BufferUsages::UNIFORM,
         )?;
-        let mut stats = DepthStats::default();
         let patches = refine::Query {
             gpu: self,
             target: &target,

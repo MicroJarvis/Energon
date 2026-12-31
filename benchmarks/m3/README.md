@@ -23,6 +23,18 @@ The standard fixture records eight immediate frames across initial, two mixed ed
 
 RSS is sampled across the Cargo process and descendants. It is reported in `summary.json` as `peak_rss_bytes`. GPU bytes are the explicit upload budget accounting returned by the frame and are reported as `gpu_peak_upload_bytes`. They are separate measurements on Apple unified memory.
 
+The mixed-frame upload counter is an exact allocation sum. For the 1M-face,
+1M-row fixture, the fixed terms are 88,000,064 bytes for the expanded Mesh
+vertex stream and camera uniform, plus 64,002,388 bytes for Gaussian input,
+parameters, and the 384² tile directory, for a fixed subtotal of 152,002,452
+bytes. The visible Gaussian marker creates a required tile-reference stream.
+Each reference is four bytes, so frames with six and nine references are
+152,002,476 and 152,002,488 bytes respectively. The latter is the expected
+same-host peak for this fixture. `upload_breakdown` in each frame line records
+all components and the test asserts that their sum equals `upload_bytes`, so
+the dynamic 36-byte difference cannot be hidden as a lifecycle or accounting
+adjustment.
+
 The R6 values are conservative whole-render upper bounds for CPU-side preparation at 384². They include the synchronous render call and are reported separately for orthographic and perspective cameras. Run the command twice on the same host when a repeatability control is needed. This change does not alter the #58 production algorithm or its exact-zero occlusion contract, so there is no claimed algorithmic speedup. The repeat run is a same-host control and documents the safe decision to retain the existing path.
 
 ## Hot undo and redo

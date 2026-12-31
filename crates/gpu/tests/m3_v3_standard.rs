@@ -91,8 +91,14 @@ fn frame_evidence(
 }
 
 fn print_frame(label: &str, evidence: FrameEvidence, frame: &energon_gpu::HybridFrame) {
+    let breakdown = frame.upload_breakdown;
+    assert_eq!(
+        breakdown.total(),
+        frame.upload_bytes,
+        "upload accounting must equal the frame total"
+    );
     println!(
-        "frame label={label} scene_rev={} mesh_rev={} gaussian_rev={} mesh_marker={:?} gaussian_marker={:?} pixel_hash={:016x} owner_hash={:016x} depth_hash={:016x} upload_bytes={} stale=false",
+        "frame label={label} scene_rev={} mesh_rev={} gaussian_rev={} mesh_marker={:?} gaussian_marker={:?} pixel_hash={:016x} owner_hash={:016x} depth_hash={:016x} upload_bytes={} mesh_vertex_bytes={} mesh_uniform_bytes={} mesh_patch_bytes={} gaussian_input_bytes={} gaussian_parameters_bytes={} gaussian_directory_bytes={} gaussian_reference_bytes={} tile_references={} allocation_exact=true stale=false",
         evidence.revision,
         evidence.mesh_rev,
         evidence.gaussian_rev,
@@ -102,6 +108,14 @@ fn print_frame(label: &str, evidence: FrameEvidence, frame: &energon_gpu::Hybrid
         evidence.signature.owner,
         evidence.signature.depth,
         frame.upload_bytes,
+        breakdown.mesh_vertex_bytes,
+        breakdown.mesh_uniform_bytes,
+        breakdown.mesh_patch_bytes,
+        breakdown.gaussian_input_bytes,
+        breakdown.gaussian_parameters_bytes,
+        breakdown.gaussian_directory_bytes,
+        breakdown.gaussian_reference_bytes,
+        frame.tile_references,
     );
 }
 
@@ -393,21 +407,46 @@ fn standard_mixed_scene_memory_and_frame_consistency() -> Result<(), String> {
         Ok(_) => return Err("stale revision control was not rejected".into()),
     }
     println!("stale_revision_negative_control=detected");
-    let peak_upload = [
+    let all_frames = [
         before.upload_bytes,
         after.upload_bytes,
+        second.upload_bytes,
         undone.upload_bytes,
+        initial_again_frame.upload_bytes,
+        redone_first_frame.upload_bytes,
         redone.upload_bytes,
         repeat.upload_bytes,
+    ];
+    let peak_upload = all_frames.iter().copied().max().unwrap_or(0);
+    let fixed_upload =
+        before.upload_breakdown.total() - before.upload_breakdown.gaussian_reference_bytes;
+    assert!(
+        all_frames.iter().all(|&bytes| bytes >= fixed_upload),
+        "dynamic references cannot reduce the fixed upload"
+    );
+    let peak_reference_bytes = [
+        before.upload_breakdown.gaussian_reference_bytes,
+        after.upload_breakdown.gaussian_reference_bytes,
+        second.upload_breakdown.gaussian_reference_bytes,
+        undone.upload_breakdown.gaussian_reference_bytes,
+        initial_again_frame
+            .upload_breakdown
+            .gaussian_reference_bytes,
+        redone_first_frame.upload_breakdown.gaussian_reference_bytes,
+        redone.upload_breakdown.gaussian_reference_bytes,
+        repeat.upload_breakdown.gaussian_reference_bytes,
     ]
     .into_iter()
     .max()
     .unwrap_or(0);
+    assert_eq!(peak_upload, fixed_upload + peak_reference_bytes);
     println!(
-        "standard_faces={faces} gaussian_rows={rows} adapter={} before_upload={} after_upload={} gpu_peak_upload={} zero_stale_frames=8 repeat_equal=true sequence=initial,edited,edited-again,undo-second,undo-first,redo-first,redo-second,redo-repeat undo_tx={} redo_tx={} usage={:?}",
+        "standard_faces={faces} gaussian_rows={rows} adapter={} before_upload={} after_upload={} gpu_fixed_upload={} gpu_peak_reference_bytes={} gpu_peak_upload={} zero_stale_frames=8 repeat_equal=true allocation_exact=true sequence=initial,edited,edited-again,undo-second,undo-first,redo-first,redo-second,redo-repeat undo_tx={} redo_tx={} usage={:?}",
         gpu.adapter_name(),
         before.upload_bytes,
         after.upload_bytes,
+        fixed_upload,
+        peak_reference_bytes,
         peak_upload,
         undo_first.tx_id,
         redo_second.tx_id,

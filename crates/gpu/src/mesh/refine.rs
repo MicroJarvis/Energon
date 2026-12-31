@@ -11,9 +11,13 @@ pub(super) struct Pending {
 }
 
 /// Per-frame diagnostics. Counts are face/pixel pairs unless marked unique.
-/// All byte counts exclude the ordinary vertex and attachment storage.
+/// Mesh upload fields account for the ordinary vertex stream and uniform.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct DepthStats {
+    /// Bytes allocated for the expanded mesh vertex stream.
+    pub vertex_bytes: u64,
+    /// Bytes allocated for the mesh camera uniform.
+    pub uniform_bytes: u64,
     pub uncertain_faces: usize,
     pub covered: usize,
     pub exact: usize,
