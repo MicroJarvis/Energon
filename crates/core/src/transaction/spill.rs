@@ -56,6 +56,7 @@ struct CachedObjectPages {
 struct CachedPages {
     identity: Arc<()>,
     active: Vec<PageRef>,
+    active_keys: Arc<HashSet<usize>>,
     hidden: Vec<PageRef>,
     objects: Vec<CachedObjectPages>,
 }
@@ -63,7 +64,7 @@ struct CachedPages {
 #[derive(Default)]
 struct Book {
     pages: HashMap<usize, WeakPage>,
-    active: HashSet<usize>,
+    active: Arc<HashSet<usize>>,
     hidden: HashSet<usize>,
     pending: HashSet<usize>,
     jobs: VecDeque<(usize, Lease)>,
@@ -125,7 +126,7 @@ pub(super) struct Spill {
     worker: Option<JoinHandle<()>>,
     directory: PathBuf,
     limit: usize,
-    page_cache: VecDeque<(usize, CachedPages)>,
+    page_cache: VecDeque<(usize, Arc<CachedPages>)>,
 }
 
 impl Spill {
@@ -212,7 +213,7 @@ impl Spill {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             Visibility {
-                active: book.active.clone(),
+                active: (*book.active).clone(),
                 hidden: book.hidden.clone(),
             }
         };
@@ -226,7 +227,7 @@ impl Spill {
             .book
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        book.active = before.active;
+        book.active = Arc::new(before.active);
         book.hidden = before.hidden;
     }
 
@@ -245,14 +246,18 @@ impl Spill {
     fn cached_pages<M: Asset, G: Asset>(
         &mut self,
         state: &State<M, G>,
-    ) -> Result<CachedPages, Fault> {
+    ) -> Result<Arc<CachedPages>, Fault> {
         let key = state.page_cache_key();
         if let Some(index) = self.page_cache.iter().position(|(cached, pages)| {
             *cached == key && Arc::ptr_eq(&pages.identity, &state.page_identity)
         }) && let Some(entry) = self.page_cache.remove(index)
         {
-            self.page_cache.push_front(entry.clone());
-            return Ok(entry.1);
+            self.page_cache.push_front(entry);
+            return self
+                .page_cache
+                .front()
+                .map(|(_, pages)| Arc::clone(pages))
+                .ok_or(Fault::ResourceLimit);
         }
 
         let mut objects = Vec::new();
@@ -284,11 +289,13 @@ impl Spill {
         }
         let pages = CachedPages {
             identity: state.page_identity.clone(),
+            active_keys: Arc::new(active.keys().copied().collect()),
             active: active.into_values().collect(),
             hidden: hidden.into_values().collect(),
             objects,
         };
-        self.page_cache.push_front((key, pages.clone()));
+        let pages = Arc::new(pages);
+        self.page_cache.push_front((key, Arc::clone(&pages)));
         while self.page_cache.len() > 4 {
             self.page_cache.pop_back();
         }
@@ -304,8 +311,8 @@ impl Spill {
         prepare: impl FnOnce(Recovery) -> Result<T, Fault>,
     ) -> Result<T, Fault> {
         let cached = self.cached_pages(state)?;
-        let active = cached.active;
-        let active_keys: HashSet<_> = active.iter().map(|page| page.key).collect();
+        let active = &cached.active;
+        let active_keys = Arc::clone(&cached.active_keys);
         let mut hidden: HashMap<_, PageRef> = cached
             .hidden
             .iter()
