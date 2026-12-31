@@ -15,6 +15,18 @@ def digest(data):
     return sha256(data).hexdigest()
 
 
+def mcp_content_summary(receipt):
+    if receipt.get("ok") is False:
+        keys = (
+            "ok", "topic", "scene", "code", "first_error_step", "step", "changed",
+            "file", "staged_readback", "readback", "reason", "detail", "recovery",
+        )
+    else:
+        scene = receipt.get("scene")
+        return f"ok:{scene}" if isinstance(scene, str) else "ok"
+    return {"summary": True, **{key: receipt[key] for key in keys if key in receipt}}
+
+
 def decode(data):
     assert data[:8] == b"\x89PNG\r\n\x1a\n"
     chunks = {}
@@ -74,9 +86,16 @@ def dialogue(binary, pipe, directory, base, requests):
             for i, rpc in enumerate(replies):
                 assert rpc["id"] == i+1
                 r = rpc["result"]
-                assert json.loads(r["content"][0]["text"]) == r["structuredContent"]
-                assert r["isError"] != r["structuredContent"]["ok"]
-                replies[i] = r["structuredContent"]
+                content = r["content"][0]["text"]
+                receipt = r["structuredContent"]
+                summary = json.loads(content) if receipt.get("ok") is False else content
+                assert content != receipt
+                assert summary == mcp_content_summary(r["structuredContent"])
+                if receipt.get("ok") is False:
+                    assert r.get("isError") is True
+                else:
+                    assert "isError" not in r
+                replies[i] = receipt
         assert replies[0]["ok"] and replies[1] == replies[-1], replies
         assert replies[1]["rev"] == 0 and replies[1]["tx"] is None
         images = []

@@ -108,12 +108,24 @@ impl Client {
             assert_eq!(content.len(), 1);
             let msg = content[0].object().unwrap();
             assert_eq!(msg["type"].text().unwrap(), "text");
-            let receipt = parse(msg["text"].text().unwrap());
-            assert_eq!(result["structuredContent"], receipt);
-            assert_eq!(
-                result["isError"],
-                Value::Bool(receipt.object().unwrap()["ok"] == Value::Bool(false))
-            );
+            let receipt = result["structuredContent"].clone();
+            if receipt.object().unwrap()["ok"] == Value::Bool(true) {
+                let expected = receipt
+                    .object()
+                    .unwrap()
+                    .get("scene")
+                    .and_then(|scene| scene.text().ok())
+                    .map_or_else(|| "ok".to_owned(), |scene| format!("ok:{scene}"));
+                assert_eq!(msg["text"].text().unwrap(), expected);
+                assert!(result.get("isError").is_none());
+            } else {
+                let summary = parse(msg["text"].text().unwrap());
+                let summary_object = summary.object().unwrap();
+                assert_ne!(summary, receipt);
+                assert_eq!(summary_object["summary"], Value::Bool(true));
+                assert_eq!(summary_object["ok"], receipt.object().unwrap()["ok"]);
+                assert_eq!(result["isError"], Value::Bool(true));
+            }
             receipt
         } else {
             value
@@ -297,7 +309,7 @@ fn exercise(bin: &str, pipe: bool) -> (Vec<Value>, Vec<u8>, Vec<u8>) {
     c.files(&["input.ply"]);
     let publish = export("file", "clean.ply");
     let committed = parse(
-        r#"{"ok":true,"scene":"committed","rev":1,"revisions":{"g1":2},"tx":"t1","changed":2,"output":{"key":"file","file":"published","staged_readback":"passed","readback":"passed"}}"#,
+        r#"{"ok":true,"scene":"committed","rev":1,"revisions":{"g1":2},"tx":"t1","changed":2,"output":{"ok":true,"scene":"unchanged","changed":0,"at":{"g1":2},"file":"published","staged_readback":"passed","readback":"passed","path":"clean.ply","verify":"gs-v1","key":"file","scene_rev":1}}"#,
     );
     assert_eq!(c.eval("edit", &edit, &publish), &committed);
     assert_eq!(c.transcript.len(), 2);
@@ -429,17 +441,17 @@ fn exercise(bin: &str, pipe: bool) -> (Vec<Value>, Vec<u8>, Vec<u8>) {
     c.files(&["clean.ply", "input.ply"]);
     assert_eq!(fs::read(&clean).unwrap(), bytes);
     let attempt = output("retry", "retry.ply", scene, rev);
-    let success = parse(
+    let success_receipt = parse(
         r#"{"ok":true,"scene":"unchanged","changed":0,"scene_rev":2,"at":{"g1":3},"key":"retry","path":"retry.ply","verify":"gs-v1","file":"published","staged_readback":"passed","readback":"passed"}"#,
     );
-    assert_eq!(c.call("output", &attempt), &success);
+    assert_eq!(c.call("output", &attempt), &success_receipt);
     for row in retained.as_chunks_mut::<STRIDE>().0 {
         row[51 * 4..52 * 4].copy_from_slice(&0f32.to_le_bytes());
     }
     let delivered = readback(&retry, &retained);
     c.core(2, 38);
     assert_eq!(c.receipt("blocked"), &failed);
-    assert_eq!(c.receipt("retry"), &success);
+    assert_eq!(c.receipt("retry"), &success_receipt);
     assert_eq!(
         c.eval("update", &update, &blocked).object().unwrap()["output"],
         failed
@@ -463,7 +475,7 @@ fn exercise(bin: &str, pipe: bool) -> (Vec<Value>, Vec<u8>, Vec<u8>) {
     assert_eq!(c.call("tx", undo), &undone);
     assert_eq!(c.call("tx", undo), &undone);
     assert_eq!(c.eval("edit", &edit, &publish), &committed);
-    assert_eq!(c.call("output", &attempt), &success);
+    assert_eq!(c.call("output", &attempt), &success_receipt);
     assert_eq!(
         c.call("output", &output("blocked", "clean.ply", 2, 3)),
         &failed

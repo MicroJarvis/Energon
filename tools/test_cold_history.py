@@ -14,7 +14,7 @@ import time
 PAGE = 16384
 LIMIT = 2**31
 # Frozen protocol, capability list, registry, session and tool schemas.
-CORE_SHA = "c29810894da45ebdf11d327b41315261ba21180158d717f726399f7b02613d99"
+CORE_SHA = "07cc48b634f6efbad52c38bb748487195b1f128fdd2690f606a1ead0bef0ed9a"
 
 
 # Translate all three control rows in the same cage through all 9216 commits.
@@ -25,6 +25,17 @@ FFD = ("deform.ffd", "whole", "world",
 
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def mcp_content_summary(receipt):
+    if receipt.get("ok") is False:
+        keys = (
+            "ok", "topic", "scene", "code", "first_error_step", "step", "changed",
+            "file", "staged_readback", "readback", "reason", "detail", "recovery",
+        )
+    else:
+        keys = ("ok", "topic", "scene", "render")
+    return {"summary": True, **{key: receipt[key] for key in keys if key in receipt}}
 
 
 def same(actual, expected, field):
@@ -63,8 +74,11 @@ def refusal(key):
     missing = key == "missing"
     recovery = ("restore the missing block or free disk space and check access" if missing
                 else "restore the verified cold block from a trusted copy")
-    return dict(ok=False, scene="aborted", code="cold_io" if missing else "cold_corrupt",
-                first_error_step=1, step=1, changed=0, source="cold", cold_pages=1,
+    code = "cold_io" if missing else "cold_corrupt"
+    reason = ("the required cold page could not be read" if missing
+              else "the required cold page failed integrity validation")
+    return dict(ok=False, scene="aborted", code=code, first_error_step=1, step=1,
+                changed=0, reason=reason, source="cold", cold_pages=1,
                 verified_pages=0, recovery=recovery+" before retrying with a new key")
 
 
@@ -163,9 +177,20 @@ class History:
             result = reply["result"]
             row = result["structuredContent"]
             text = result["content"][0]["text"]
-            same(json.loads(text, object_pairs_hook=unique), row, "history MCP text")
-            same(reply, dict(jsonrpc="2.0", id=i, result=dict(isError=not row["ok"],
-                 content=[dict(type="text", text=text)], structuredContent=row)), "history MCP")
+            if row["ok"] is False:
+                summary = json.loads(text, object_pairs_hook=unique)
+                same(summary != row, True, "history MCP compact text")
+                same(summary, mcp_content_summary(row), "history MCP summary")
+                expected_result = dict(isError=True,
+                                       content=[dict(type="text", text=text)],
+                                       structuredContent=row)
+            else:
+                expected_text = (f"ok:{row['scene']}"
+                                 if "scene" in row else "ok")
+                same(text, expected_text, "history MCP success text")
+                expected_result = dict(content=[dict(type="text", text=text)],
+                                       structuredContent=row)
+            same(reply, dict(jsonrpc="2.0", id=i, result=expected_result), "history MCP")
         else:
             request = dict(session="s", tool=tool, args=args)
             row = reply
