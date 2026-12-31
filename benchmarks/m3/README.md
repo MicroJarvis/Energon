@@ -162,3 +162,65 @@ set `isError` to true and carry a JSON summary object. A successful task also
 needs the expected non-zero edit receipt, export readback and non-empty output,
 dual-asset bundle manifest when applicable, and `render=ready` for render
 tasks. The M01 mesh export uses a `.ply` output name to match its PLY input.
+
+# M3-W1 independent same-SHA audit
+
+`audit_m3_w1.py` is an independent standard-library validator and runner for
+the M3-W1 evidence package. It never writes inside the checkout. The corpus,
+binary directory, Cargo target directory and output directory are required to
+be outside the checkout, and every command runs from the checkout with the
+external target directory exported. The runner compares the repository status
+before and after every audit to catch CWD pollution or an unexpected write.
+
+The audit requires exactly five rounds. Its manifest has the stable top-level
+fields `commit_sha`, `tree_sha`, `parent_sha`, `toolchain`, `device`,
+`sample_manifest_sha256`, `matrices`, `blocking_count` and `status`. Each
+matrix row repeats all binding fields. The validator recomputes the frozen
+sample digest, evidence file hashes and blocking count, then rejects any
+cross-row binding drift. It prints `PASS` only when all rows are `PASS`, every
+row has evidence, and the blocker count is zero.
+
+The four matrices group the required gates into protocol, benchmarks, recovery
+and quality. The required rows cover protocol judge 57/57, `test_judge` 14/14,
+both post-commit profiles at 91/91, M3-V1 and its five-of-five replay, M3-W2
+docs at 8/8, M0 at 42/42, M2-U3 at 18/18, M3-V2 at 19/19, M3-V3, M3-V4 at
+16/16, cold history at 16/16, cold EOF, version bundle and DirectorySync,
+SIGKILL recovery, bad-file rejection, format and clippy checks, Debug and
+Release include-ignored at 974/974, the nine-case license audit, self-checks,
+GPU check and Mach-O dependency inspection.
+
+Prepare a JSON command map outside the checkout. Each value is an argv array
+and each key is one required row id. The map is intentionally explicit so a
+reviewer can see the exact command used for every gate.
+
+```json
+{
+  "protocol-judge": ["python3", "-B", "benchmarks/m0/protocol/judge.py"],
+  "test-judge": ["python3", "-B", "benchmarks/m0/protocol/test_judge.py"]
+}
+```
+
+Run the audit with external paths and the frozen corpus.
+
+```sh
+python3 -B benchmarks/m3/audit_m3_w1.py \
+  --commands-file "$EVIDENCE_DIR/commands.json" \
+  --bin-dir "$EVIDENCE_DIR/release" \
+  --corpus "$ENERGON_M0_CORPUS_DIR" \
+  --out "$EVIDENCE_DIR/m3-w1-audit"
+```
+
+The command writes the structured manifest and raw command logs under the
+external output directory. Validate the saved manifest independently with
+
+```sh
+python3 -B benchmarks/m3/audit_m3_w1.py \
+  --manifest "$EVIDENCE_DIR/m3-w1-audit/m3-w1-audit-manifest.json"
+```
+
+The negative controls cover missing rows, unknown rows, commit and tree drift,
+toolchain and device drift, sample and evidence hash tampering, absolute sample
+paths, inconsistent blocker counts, unresolved blockers, output paths inside
+the checkout, non-empty output directories, missing command maps and any
+round count other than five. A real missing command or failing gate remains
+`FAIL` and cannot be converted to `PASS` by editing the summary.
