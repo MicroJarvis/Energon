@@ -296,6 +296,24 @@ fn render_four_view_process(args: &[std::ffi::OsString]) -> Result<(), (&'static
     Ok(())
 }
 
+fn view_basis(name: &str) -> Result<[[f64; 3]; 3], (&'static str, String)> {
+    match name {
+        "front" => Ok([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]),
+        "right" => Ok([[0., 0., 1.], [0., 1., 0.], [-1., 0., 0.]]),
+        "back" => Ok([[-1., 0., 0.], [0., 1., 0.], [0., 0., -1.]]),
+        "left" => Ok([[0., 0., -1.], [0., 1., 0.], [1., 0., 0.]]),
+        "top" => Ok([[1., 0., 0.], [0., 0., 1.], [0., -1., 0.]]),
+        "bottom" => Ok([[1., 0., 0.], [0., 0., -1.], [0., 1., 0.]]),
+        "iso" => {
+            let a = 1. / 2_f64.sqrt();
+            let b = 1. / 6_f64.sqrt();
+            let c = 1. / 3_f64.sqrt();
+            Ok([[a, -b, c], [0., 2. * b, c], [-a, -b, c]])
+        }
+        _ => Err(("bad_args", "unknown view".into())),
+    }
+}
+
 fn single_camera(name: &str) -> Result<energon_gpu::Camera, (&'static str, String)> {
     let cameras = energon_gpu::four_view::x02_cameras();
     if let Some(index) = ["front", "right", "back", "left"]
@@ -305,23 +323,105 @@ fn single_camera(name: &str) -> Result<energon_gpu::Camera, (&'static str, Strin
         return Ok(cameras[index]);
     }
     let mut camera = cameras[0];
-    // Keep X02's scale and clipping planes. Columns contain the right,
-    // up and eye basis components for each world axis.
-    let basis = match name {
-        "top" | "bottom" => {
-            let y = if name == "top" { 1. } else { -1. };
-            [[1., 0., 0., 0.], [0., 0., y, 0.], [0., -y, 0., 0.]]
-        }
-        "iso" => {
-            let a = 1. / 2_f64.sqrt();
-            let b = 1. / 6_f64.sqrt();
-            let c = 1. / 3_f64.sqrt();
-            [[a, -b, c, 0.], [0., 2. * b, c, 0.], [-a, -b, c, 0.]]
-        }
-        _ => return Err(("bad_args", "unknown view".into())),
-    };
-    camera.world_to_view.cols[..3].copy_from_slice(&basis);
+    let basis = view_basis(name)?;
+    for (dst, src) in camera.world_to_view.cols.iter_mut().zip(basis) {
+        *dst = [src[0], src[1], src[2], 0.];
+    }
     Ok(camera)
+}
+
+type WorldBounds = ([f64; 3], [f64; 3]);
+type RenderError = (&'static str, String);
+
+fn mesh_world_bounds(mesh: &energon_domain::Mesh) -> Result<WorldBounds, RenderError> {
+    let shift = mesh.source_transform().origin_shift();
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for face in mesh
+        .faces()
+        .iter()
+        .map_err(|e| (e.code(), format!("{e:?}")))?
+    {
+        for id in mesh
+            .triangle(face)
+            .map_err(|e| (e.code(), format!("{e:?}")))?
+        {
+            let p = mesh
+                .position(id)
+                .map_err(|e| (e.code(), format!("{e:?}")))?;
+            if !p.iter().all(|v| v.is_finite()) {
+                return Err(("invalid_mesh", "non-finite vertex position".into()));
+            }
+            any = true;
+            for axis in 0..3 {
+                let w = f64::from(p[axis]) + shift[axis];
+                min[axis] = min[axis].min(w);
+                max[axis] = max[axis].max(w);
+            }
+        }
+    }
+    if !any {
+        return Err(("invalid_mesh", "no active triangles".into()));
+    }
+    Ok((min, max))
+}
+
+fn auto_fit_mesh_cameras(
+    mesh: &energon_domain::Mesh,
+    views: &[String],
+) -> Result<Vec<energon_gpu::Camera>, (&'static str, String)> {
+    let (min, max) = mesh_world_bounds(mesh)?;
+    let center = [
+        0.5 * (min[0] + max[0]),
+        0.5 * (min[1] + max[1]),
+        0.5 * (min[2] + max[2]),
+    ];
+    let half = [
+        0.5 * (max[0] - min[0]),
+        0.5 * (max[1] - min[1]),
+        0.5 * (max[2] - min[2]),
+    ];
+    let radius = (half[0] * half[0] + half[1] * half[1] + half[2] * half[2])
+        .sqrt()
+        .max(1e-3);
+    let mut bases = Vec::with_capacity(views.len());
+    let mut max_view_extent = 0.0_f64;
+    for name in views {
+        let cols = view_basis(name)?;
+        // Support extent of the axis-aligned box along view X (row 0) and view Y (row 1).
+        let span_x = 2.0
+            * (cols[0][0].abs() * half[0]
+                + cols[1][0].abs() * half[1]
+                + cols[2][0].abs() * half[2]);
+        let span_y = 2.0
+            * (cols[0][1].abs() * half[0]
+                + cols[1][1].abs() * half[1]
+                + cols[2][1].abs() * half[2]);
+        max_view_extent = max_view_extent.max(span_x).max(span_y);
+        bases.push(cols);
+    }
+    let height_m = (max_view_extent * 1.15).max(1e-3);
+    let dist = 3.0 * radius;
+    let near_m = (dist - 1.5 * radius).max(1e-4);
+    let far_m = dist + 1.5 * radius;
+    let tile = energon_gpu::four_view::TILE as u32;
+    Ok(bases
+        .into_iter()
+        .map(|cols| {
+            let rot = energon_domain::Mat3::from_cols(cols);
+            let rc = rot.mul_vec3(center);
+            let translation = [-rc[0], -rc[1], -rc[2] - dist];
+            energon_gpu::Camera {
+                width: tile,
+                height: tile,
+                near_m,
+                far_m,
+                projection: energon_gpu::Projection::Orthographic { height_m },
+                world_to_view: energon_domain::Mat4::from_linear_translation(rot, translation),
+            }
+        })
+        .collect())
 }
 
 fn render_single(
@@ -364,22 +464,23 @@ fn render_single(
     if views.is_empty() || views.len() > 4 {
         return Err(("bad_args", "expected one to four views".into()));
     }
-    let cameras = views
-        .iter()
-        .map(|name| single_camera(name))
-        .collect::<Result<Vec<_>, _>>()?;
     let bytes = fs::read(input).map_err(|e| ("io_failed", e.to_string()))?;
-    let object = if gaussian {
+    let (object, cameras) = if gaussian {
+        let cameras = views
+            .iter()
+            .map(|name| single_camera(name))
+            .collect::<Result<Vec<_>, _>>()?;
         let doc = energon_domain::read_gaussian_ply_bytes(&bytes, &Default::default())
             .map_err(|e| ("bad_args", format!("gaussian decode: {e:?}")))?;
-        energon_domain::Object::Gaussians(doc.gaussians)
+        (energon_domain::Object::Gaussians(doc.gaussians), cameras)
     } else {
         let mesh = energon_domain::read_mesh_ply_bytes(
             &bytes,
             &energon_domain::SourceTransform::identity(),
         )
         .map_err(|e| ("bad_args", format!("mesh decode: {e:?}")))?;
-        energon_domain::Object::Mesh(mesh)
+        let cameras = auto_fit_mesh_cameras(&mesh, &views)?;
+        (energon_domain::Object::Mesh(mesh), cameras)
     };
     let mut scene = energon_domain::Scene::default();
     scene
@@ -394,7 +495,7 @@ fn render_single(
     for (slot, camera) in cameras.into_iter().enumerate() {
         let (device, pixels) = if let Some(mode) = mode {
             let frame = gpu
-                .render_mesh(
+                .render_mesh_double_sided(
                     &snapshot,
                     energon_gpu::MeshRequest {
                         revision: scene_rev,
@@ -619,5 +720,41 @@ mod tests {
             gs_centers: &[[1.0; 3]],
         };
         assert_eq!(upload_size(&DisplaySnapshot::new(1, columns), 1), Some(48));
+    }
+
+    #[test]
+    fn auto_fit_cameras_keep_large_offset_mesh_in_metal_ndc_depth() {
+        use energon_core::Column;
+        use energon_domain::{Mesh, MeshColumns};
+        // Sheet-metal-like large off-origin bounding box matching real scan scale.
+        let mesh = Mesh::new(MeshColumns {
+            positions: [
+                Column::from_slice(&[-180.0, 640.0, 230.0]),
+                Column::from_slice(&[-440.0, 677.0, 118.0]),
+                Column::from_slice(&[340.0, 734.0, 537.0]),
+            ],
+            corner_vertices: Column::from_slice(&[0, 1, 2]),
+            ..Default::default()
+        })
+        .unwrap();
+        let views: Vec<String> = ["front", "right", "back", "left", "top", "bottom", "iso"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let cameras = auto_fit_mesh_cameras(&mesh, &views).unwrap();
+        assert_eq!(cameras.len(), views.len());
+        let center = [230.0, 118.5, 537.0];
+        for camera in cameras {
+            let proj = camera.view_to_clip().unwrap();
+            let view_p = camera.world_to_view.mul_point3(center);
+            let clip = proj.mul_point3(view_p);
+            assert!(clip[0].is_finite() && clip[1].is_finite() && clip[2].is_finite());
+            assert!(
+                (0.0..=1.0).contains(&clip[2]),
+                "Metal NDC depth must stay in [0, 1], got {}",
+                clip[2]
+            );
+            assert!(clip[0].abs() < 1.0 && clip[1].abs() < 1.0);
+        }
     }
 }

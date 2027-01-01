@@ -94,6 +94,7 @@ pub(crate) fn consumes_selection(step: &Step) -> bool {
                 | Op::Remesh
                 | Op::Repair
                 | Op::Orient
+                | Op::SplitNonManifold
                 | Op::FillHoles
                 | Op::FillById
                 | Op::CropWorldBox
@@ -258,6 +259,7 @@ impl State {
                         | Op::SoftClip
                         | Op::DeformRbf
                         | Op::Repair
+                        | Op::SplitNonManifold
                         | Op::FillById
                 ) && self.selection.is_some()
                 {

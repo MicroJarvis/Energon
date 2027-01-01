@@ -427,7 +427,7 @@ fn exercise(bin: &str, pipe: bool) -> (Vec<Value>, Vec<u8>, Vec<u8>) {
         "inspect target and receipt, retry only output with a fresh key and the same scene_rev and at"
     );
     let failed = parse(
-        r#"{"ok":false,"scene":"unchanged","changed":0,"scene_rev":2,"at":{"g1":3},"key":"blocked","path":"clean.ply","verify":"gs-v1","file":"failed","staged_readback":"passed","readback":"not_requested","code":"io_failed","first_error_step":1,"step":1,"recovery":"inspect target and receipt, retry only output with a fresh key and the same scene_rev and at"}"#,
+        r#"{"ok":false,"scene":"unchanged","changed":0,"scene_rev":2,"at":{"g1":3},"key":"blocked","path":"clean.ply","verify":"gs-v1","file":"failed","staged_readback":"passed","readback":"not_requested","code":"already_exists","first_error_step":1,"step":1,"recovery":"inspect target and receipt, retry only output with a fresh key and the same scene_rev and at"}"#,
     );
     assert_eq!(fields["output"], failed);
     assert_eq!(fields["ok"], Value::Bool(false));

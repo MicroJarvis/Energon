@@ -270,6 +270,35 @@ impl<M: Asset, G: SplatAsset<Field = M::Field>> Store<M, G> {
         Ok(true)
     }
 
+    /// Atomically publish or replace a regular file at `target` for a verified
+    /// staged file at the requested object revision. Refuses to overwrite
+    /// directories or symlinks.
+    pub fn replace_if_current(
+        &self,
+        id: Handle,
+        rev: u64,
+        staged: &std::path::Path,
+        target: &std::path::Path,
+    ) -> std::io::Result<bool> {
+        let live = self.lock();
+        if live.root.state.versions.get(id).map(|v| v.rev) != Some(rev) {
+            return Ok(false);
+        }
+        match target.symlink_metadata() {
+            Ok(meta) if !meta.is_file() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "target is not a regular file",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        std::fs::rename(staged, target)?;
+        Ok(true)
+    }
+
     /// Unique data page bytes in the current root, history and pinned reads, and bytes
     /// reserved for all open batches. Metadata/allocator overhead is separate.
     pub fn usage(&self) -> (usize, usize) {

@@ -59,9 +59,9 @@ def check_discovery(docs, bins, work, env):
     dynamic = inventory(manual, "动态主题")
     # Discovery accepts topic probes, but does not publish an exhaustive topic list.
     # Pin the complete list and the cache exceptions independently of the guide.
-    expected = set("select gs metrics deform deform.ffd deform.rbf weight.field mesh.arap "
+    expected = set("ops select gs metrics deform deform.ffd deform.rbf weight.field mesh.arap "
                    "mesh.clip_box mesh.fill_holes mesh.orient mesh.remesh mesh.repair "
-                   "mesh.simplify render export errors".split())
+                   "mesh.simplify mesh.split_nonmanifold render export errors".split())
     require(len(static) == len(expected) and set(static) == expected, "static topics")
     require(sorted(dynamic) == sorted("core history receipt mesh.health mesh.wall mesh.distance".split()),
             "dynamic topics")

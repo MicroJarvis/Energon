@@ -73,6 +73,7 @@ struct Receipt {
 struct ExportParams<'a> {
     path: &'a str,
     verify: &'a str,
+    overwrite: bool,
     package_version: Option<u32>,
     package_revision: Option<u64>,
     max_distance_m: Option<f64>,
@@ -95,6 +96,9 @@ impl LoadError {
         use energon_domain::{MeshObjError, ObjProblem};
         let (code, detail) = match self {
             Self::Code(code) => return error_receipt(code, step),
+            Self::Bundle(ref err) if obj_normal_error(err) => {
+                return error_receipt("normal_mismatch", step);
+            }
             Self::Bundle(MeshObjError::Io(_)) => ("io_failed", "cannot read OBJ, MTL or texture"),
             Self::Bundle(
                 MeshObjError::Input {
@@ -774,6 +778,7 @@ impl Dispatcher {
                     Output::Export {
                         path,
                         verify,
+                        overwrite,
                         package_version,
                         package_revision,
                         max_distance_m,
@@ -784,6 +789,7 @@ impl Dispatcher {
                         ExportParams {
                             path: &path,
                             verify: &verify,
+                            overwrite,
                             package_version,
                             package_revision,
                             max_distance_m,
@@ -840,11 +846,14 @@ impl Dispatcher {
         }
         if matches!(
             topic,
-            Some("mesh.repair" | "mesh.orient" | "mesh.fill_holes")
+            Some("mesh.repair" | "mesh.orient" | "mesh.split_nonmanifold" | "mesh.fill_holes")
         ) {
             return match id {
                 None if topic == Some("mesh.fill_holes") => mesh_repair::FILL_HELP.into(),
                 None if topic == Some("mesh.orient") => mesh_repair::ORIENT_HELP.into(),
+                None if topic == Some("mesh.split_nonmanifold") => {
+                    mesh_repair::SPLIT_NONMANIFOLD_HELP.into()
+                }
                 None => mesh_repair::HELP.into(),
                 Some(key) => self
                     .repair_maps
@@ -885,17 +894,18 @@ impl Dispatcher {
         let topic = topic.unwrap_or("core");
         match topic {
             "core" => self.core_json(),
+            "ops" => ops_json(),
             "history" => self.history_json(),
             "render" => diagnostic::HELP.into(),
             "select" => format!("{{\"ok\":true,\"topic\":\"select\",\"commands\":{}}}", command_names("select")),
-            "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1, gs-spz-v1 or obj-bundle-v1"}},"dual-asset-v1":{"at":["mesh@rev","gaussians@rev"],"path":"existing publication directory","q":{"package_version":"positive integer","package_revision":"positive integer","max_distance_m":"finite metres"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
+            "export" => r#"{"ok":true,"topic":"export","commands":["output"],"unsupported":["publish_file"],"overwrite":"optional bool on output(kind=export), default false; existing target fails with already_exists","eval.output":{"key":"unique child","kind":"export","q":{"path":"new file","verify":"mesh-v1, gs-v1, gs-spz-v1 or obj-bundle-v1"}},"dual-asset-v1":{"at":["mesh@rev","gaussians@rev"],"path":"existing publication directory","q":{"package_version":"positive integer","package_revision":"positive integer","max_distance_m":"finite metres"}},"obj-bundle-v1":{"load":["file.obj","mesh","obj-bundle-v1"],"path":"new directory containing model.obj, materials.mtl and textures/"},"pin":"single changed object on commit","retry":"output only with fresh key, scene_rev and at from child","lookup":"inspect topic=receipt id=key"}"#.into(),
             "gs" => format!(r#"{{"ok":true,"topic":"gs","commands":{},"preview":"load(path,\"gs\"[,\"world\"]) or g1@rev | gs.floaters(protect_start,protect_end,max_ratio)","protected":"active row IDs [start,end)","detector":"F4 defaults, actual alpha cutoff 0.005","max_ratio":[0,0.05],"soft_clip":"g1@rev | gs.soft_clip(min_xyz,max_xyz,sigma,tolerance)","edit":"on + use(sel) + assert fraction + delete","members":"inspect topic=select id=sel"}}"#,command_names("gs")),
             "mesh.arap" => arap::HELP.into(),
             "deform" => format!(r#"{{"ok":true,"topic":"deform","commands":{},"signature":"deform(scope,params)","params":["kind=ffd","space","cage","mode","radius","controls","fixed"],"details":"deform.ffd"}}"#,command_names("deform")),
             "deform.ffd" => deform_ffd::HELP.into(),
             "weight.field" => weight_field::HELP.into(),
             "deform.rbf" => deform_rbf::HELP.into(),
-            "errors" => r#"{"ok":true,"topic":"errors","codes":["underconstrained","ill_conditioned","fold","foldover","self_intersection","not_converged","precision_loss","constraint_conflict","invalid_radius","invalid_surface","non_finite","missing_binding","target_conflict","bad_args","unsupported","non_atomic","stale_rev","stale_selection","ambiguous_mapping","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","io_failed","cold_io","cold_corrupt","cold_quota","cancelled","roundtrip_mismatch","history_conflict"]}"#.into(),
+            "errors" => r#"{"ok":true,"topic":"errors","codes":["underconstrained","ill_conditioned","fold","foldover","self_intersection","not_converged","precision_loss","constraint_conflict","invalid_radius","invalid_surface","non_finite","missing_binding","target_conflict","bad_args","unsupported","non_atomic","stale_rev","stale_selection","ambiguous_mapping","stale_view","empty_selection","assert_failed","undefined_metric","indeterminate","unit_unknown","resource_limit","key_conflict","session_expired","already_exists","normal_mismatch","io_failed","cold_io","cold_corrupt","cold_quota","cancelled","roundtrip_mismatch","history_conflict"]}"#.into(),
             _ => format!("{{\"ok\":true,\"topic\":{:?},\"commands\":{}}}", topic, command_names(topic)),
         }
     }
@@ -1309,6 +1319,7 @@ impl Dispatcher {
                         | Op::ClipBox
                         | Op::Repair
                         | Op::Orient
+                        | Op::SplitNonManifold
                         | Op::Remesh
                         | Op::FillHoles
                         | Op::FillById
@@ -1499,6 +1510,7 @@ impl Dispatcher {
                         | Op::CropWorldBox
                         | Op::SoftClip
                         | Op::Repair
+                        | Op::SplitNonManifold
                         | Op::DeformRbf
                 ) || (step.command.op == Op::MoveSelectionX
                     && active.binding().domain != SelectionDomain::Vertex)
@@ -1801,6 +1813,14 @@ impl Dispatcher {
                         })?;
                         local.update_mesh(editor.mesh()?)?;
                         mesh_changes = Some(faces.members().len() as u64);
+                    } else if step.command.op == Op::SplitNonManifold {
+                        let report =
+                            editor.edit_mesh(energon_domain::mesh_repair::split_nonmanifold)?;
+                        if report.changed_count() != 0 {
+                            local.update_mesh(editor.mesh()?)?;
+                        }
+                        mesh_changes = Some(report.changed_count() as u64);
+                        repairs.push_split_nonmanifold(step_number, report);
                     } else if step.command.op == Op::Repair {
                         let report = editor.edit_mesh(|mesh| {
                             energon_domain::mesh_repair::repair_mesh(
@@ -2053,6 +2073,7 @@ impl Dispatcher {
             query: Output::Export {
                 path: child.path,
                 verify: child.verify,
+                overwrite: false,
                 package_version: child.package_version,
                 package_revision: child.package_revision,
                 max_distance_m: child.max_distance_m,
@@ -2091,8 +2112,13 @@ impl Dispatcher {
                 } else {
                     let bytes = fs::read(path).map_err(|_| "io_failed")?;
                     if path.extension().and_then(|ext| ext.to_str()) == Some("obj") {
-                        energon_domain::read_mesh_obj_bytes(&bytes, &frame)
-                            .map_err(|_| "bad_args")?
+                        energon_domain::read_mesh_obj_bytes(&bytes, &frame).map_err(|e| {
+                            if obj_normal_error(&e) {
+                                "normal_mismatch"
+                            } else {
+                                "bad_args"
+                            }
+                        })?
                     } else if path.extension().and_then(|ext| ext.to_str()) == Some("glb") {
                         energon_domain::read_mesh_glb_bytes(&bytes).map_err(LoadError::Glb)?
                     } else {
@@ -2100,11 +2126,19 @@ impl Dispatcher {
                             |e| match e {
                                 energon_domain::MeshPlyError::ResourceLimit => "resource_limit",
                                 energon_domain::MeshPlyError::Storage(e) => e.code(),
+                                energon_domain::MeshPlyError::Contract(
+                                    energon_domain::ContractError::ZeroDirectionVector { .. }
+                                    | energon_domain::ContractError::NonFiniteValue {
+                                        field: "nx" | "ny" | "nz",
+                                        ..
+                                    },
+                                ) => "normal_mismatch",
                                 _ => "bad_args",
                             },
                         )?
                     }
                 };
+                validate_mesh_normals(&mesh)?;
                 mesh_baseline = Some(mesh.clone());
                 Object::Mesh(mesh)
             }
@@ -2230,6 +2264,7 @@ impl Dispatcher {
         let ExportParams {
             path,
             verify,
+            overwrite,
             package_version,
             package_revision,
             max_distance_m,
@@ -2238,6 +2273,9 @@ impl Dispatcher {
             return error_receipt("stale_rev", 1);
         };
         if verify == "dual-asset-v1" {
+            if overwrite {
+                return error_receipt("unsupported", 1);
+            }
             return self.publish_dual(
                 key,
                 scene_rev,
@@ -2245,6 +2283,7 @@ impl Dispatcher {
                 ExportParams {
                     path,
                     verify,
+                    overwrite,
                     package_version,
                     package_revision,
                     max_distance_m,
@@ -2305,7 +2344,7 @@ impl Dispatcher {
             ("gs-spz-v1", Ok(Object::Gaussians(_))) => Format::GaussianSpz,
             _ => return error_receipt("bad_args", 1),
         };
-        let receipt = energon_domain::output::publish(
+        let receipt = energon_domain::output::publish_with_overwrite(
             store,
             At {
                 object: handle,
@@ -2314,6 +2353,7 @@ impl Dispatcher {
             format,
             directory,
             Path::new(name),
+            overwrite,
         );
         let code = receipt.code();
         let file = file_state_name(receipt.file);
@@ -2623,7 +2663,7 @@ impl Dispatcher {
             Ok(child) => child,
             Err(_) => return error_receipt_scene("unchanged", "render_failed", 1),
         };
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -3268,6 +3308,7 @@ fn execute_real_step(
         | Op::Remesh
         | Op::Repair
         | Op::Orient
+        | Op::SplitNonManifold
         | Op::FillHoles
         | Op::FillById
         | Op::CropWorldBox
@@ -4013,6 +4054,10 @@ fn receipt_reason(code: &str) -> Option<&'static str> {
         "commit_gate_failed" => Some("the dual-asset commit gate did not pass all checks"),
         "empty_selection" => Some("the selected target contains no members"),
         "stale_rev" => Some("the pinned scene revision no longer matches the current scene"),
+        "already_exists" => Some("the target output path already exists and overwrite is false"),
+        "normal_mismatch" => {
+            Some("mesh vertex or corner normals are invalid or inconsistent with face geometry")
+        }
         _ => None,
     }
 }
@@ -4061,6 +4106,10 @@ fn recovery(code: &str) -> &'static str {
         "cancelled" => "inspect the original receipt and head before retrying with a new key",
         "empty_selection" => "inspect the selection and choose a non-empty target",
         "history_conflict" => "inspect the current history head and retry with a new key",
+        "already_exists" => "choose a new output path or pass q.overwrite=true with a new key",
+        "normal_mismatch" => {
+            "recompute valid unit normals aligned with face winding or omit normals before loading"
+        }
         "io_failed" | "roundtrip_mismatch" => "inspect the output path and retry with a new key",
         _ => "inspect the topic and revise the request with a new key",
     }
@@ -4096,6 +4145,90 @@ fn command_names(topic: &str) -> String {
             .collect::<Vec<_>>()
             .join(",")
     )
+}
+
+fn ops_json() -> String {
+    let mut seen = Vec::new();
+    for command in registry::COMMANDS {
+        if !seen.contains(&command.name) {
+            seen.push(command.name);
+        }
+    }
+    let commands = seen
+        .iter()
+        .map(|name| format!("{name:?}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"{{"ok":true,"topic":"ops","commands":[{commands}],"repair":["mesh.repair","mesh.orient","mesh.split_nonmanifold","mesh.fill_holes","mesh.simplify","mesh.remesh"],"pipe_syntax":"m1@1 or on(\"m1\",1) | op(json_args...); arguments are strict JSON literals separated by |"}}"#
+    )
+}
+
+fn obj_normal_error(error: &energon_domain::MeshObjError) -> bool {
+    matches!(
+        error,
+        energon_domain::MeshObjError::Input {
+            problem: energon_domain::ObjProblem::Contract(
+                energon_domain::ContractError::ZeroDirectionVector { .. }
+                    | energon_domain::ContractError::NonFiniteValue {
+                        field: "nx" | "ny" | "nz",
+                        ..
+                    }
+            ),
+            ..
+        }
+    )
+}
+
+fn validate_mesh_normals(mesh: &energon_domain::Mesh) -> Result<(), &'static str> {
+    let columns = mesh.columns();
+    if columns.vertex_normals.is_none() && columns.corner_normals.is_none() {
+        return Ok(());
+    }
+    let mut checked: u64 = 0;
+    let mut inverted: u64 = 0;
+    let mut dot_sum: f64 = 0.0;
+    for face in mesh.faces().iter().map_err(|e| e.code())? {
+        let ids = mesh.triangle(face).map_err(|e| e.code())?;
+        let p0 = mesh.position(ids[0]).map_err(|e| e.code())?.map(f64::from);
+        let p1 = mesh.position(ids[1]).map_err(|e| e.code())?.map(f64::from);
+        let p2 = mesh.position(ids[2]).map_err(|e| e.code())?.map(f64::from);
+        let u = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let v = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let fn_vec = energon_domain::coord::cross3(u, v);
+        let fn_len = energon_domain::coord::norm3(fn_vec);
+        if !(fn_len > 1e-15 && fn_len.is_finite()) {
+            continue;
+        }
+        let fn_unit = fn_vec.map(|c| c / fn_len);
+        for (i, id) in ids.into_iter().enumerate() {
+            let n = match mesh
+                .corner_normal(face * 3 + i as u32)
+                .map_err(|e| e.code())?
+            {
+                Some(n) => Some(n),
+                None => mesh.vertex_normal(id).map_err(|e| e.code())?,
+            };
+            let Some(n) = n else {
+                continue;
+            };
+            let nv = n.map(f64::from);
+            let nlen = energon_domain::coord::norm3(nv);
+            if !(nlen > 1e-12 && nlen.is_finite()) {
+                return Err("normal_mismatch");
+            }
+            let dp = energon_domain::coord::dot3(nv.map(|c| c / nlen), fn_unit);
+            checked += 1;
+            dot_sum += dp;
+            if dp < -0.5 {
+                inverted += 1;
+            }
+        }
+    }
+    if checked > 0 && inverted * 2 > checked && dot_sum < 0.0 {
+        return Err("normal_mismatch");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -4347,11 +4480,13 @@ mod output_state_tests {
         );
         assert_eq!(q["maxProperties"], crate::json::Value::Number("2".into()));
         for topic in [
+            "ops",
             "gs",
             "export",
             "errors",
             "weight.field",
             "mesh.arap",
+            "mesh.split_nonmanifold",
             "deform.rbf",
             "deform",
             "deform.ffd",

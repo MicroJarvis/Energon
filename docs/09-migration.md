@@ -26,7 +26,7 @@ EOF
 
 工具清单（按线缆顺序）为 `inspect`、`eval`、`tx`、`output`。CLI `inspect` 空参数返回 `core`，其中 `tools` 与 MCP `tools/list` 的 `result.tools` 相同。`eval.p` 用 `oneOf` 区分字符串和数组，`tx` 必填 `key`、`action`、`head`。使用[实际工具表](03-agent-protocol-v1.md)，不要从示例推导完整 schema。
 
-静态主题（不传 `id`）为 `select`、`gs`、`metrics`、`deform`、`deform.ffd`、`deform.rbf`、`weight.field`、`mesh.arap`、`mesh.clip_box`、`mesh.fill_holes`、`mesh.orient`、`mesh.remesh`、`mesh.repair`、`mesh.simplify`、`render`、`export`、`errors`。
+静态主题（不传 `id`）为 `ops`、`select`、`gs`、`metrics`、`deform`、`deform.ffd`、`deform.rbf`、`weight.field`、`mesh.arap`、`mesh.clip_box`、`mesh.fill_holes`、`mesh.orient`、`mesh.remesh`、`mesh.repair`、`mesh.simplify`、`mesh.split_nonmanifold`、`render`、`export`、`errors`。
 
 动态主题为 `core`、`history`、`receipt`、`mesh.health`、`mesh.wall`、`mesh.distance`。即使省略 id 只取方法说明，也沿用服务端的动态分类。所有带 id 的查询都绕过静态缓存，例如 `{"topic":"mesh.repair","id":"fix"}` 取本次映射，`{"topic":"select","id":"s1"}` 取实际成员。按会话、协议版本、注册表、能力集和主题缓存静态说明，升级或重连时重取。详见[注册表](../crates/adapter/src/registry.rs)和[缓存实现](../crates/adapter/src/engine.rs)。
 
@@ -102,6 +102,8 @@ def read_call(reply):
 | `resource_limit` / `cancelled` | 预检、批内或输出，超预算或收到取消 | 先查原 key 和当前头，确认未提交后降低规模或恢复预算。提交后取消不撤销已提交结果。 |
 | `cold_quota` | 批内或历史，预留超过会话配额 | 查 `history.disk`，释放不再使用的快照。四工具没有清史命令，必要时保存可信资产后重建会话。 |
 | `cold_io` / `cold_corrupt` | 冷页丢失、读写或校验失败。历史失败不发布已验证的前缀 | 检查空间与权限，只从可信副本恢复原块。无可信副本则停止重试。检查 `history` 后用新 key 重试。 |
+| `already_exists` | 导出发布阶段，目标路径已存在且未开启覆盖 | 更换新路径，或在独立 `output(kind=export)` 传 `q.overwrite=true` 并换新 key 重试。 |
+| `normal_mismatch` | 网格载入阶段，法线为零、非有限或与非退化面几何法向整体反转 | 重算法线使其与面绕序一致或去除法线列后，换新 key 重新载入。 |
 | `io_failed` / `roundtrip_mismatch` | 载入、会话写入或输出失败，磁盘内容与清单不符 | 查权限、空间、目标是否存在、暂存及发布后校验。持久会话写入失败时先重开核对日志和磁盘。隔离异常文件，已提交的编辑只重试输出。 |
 
 ### 其他执行路径

@@ -8,7 +8,7 @@
 
 | 输入示例 | 导出 verify 与目标 | 可接受范围及拒绝边界 |
 | --- | --- | --- |
-| `load("a.ply","mesh")` | `mesh-v1`，新 `.ply` | [三角网格 PLY](../crates/domain/src/ply/mesh_io/input.rs) 支持 ASCII 1.0（记录行最多 4096 字节）和小端二进制，float/double 坐标与法线、uchar RGB，可读一套顶点 UV（u/v、s/t 或 texture_u/texture_v）。拒绝非三角面、坏索引和不可接受的精度损失。写出小端二进制，无法保留面角等属性会拒绝。 |
+| `load("a.ply","mesh")` | `mesh-v1`，新 `.ply`（或显式 `overwrite:true`） | [三角网格 PLY](../crates/domain/src/ply/mesh_io/input.rs) 支持 ASCII 1.0（记录行最多 4096 字节）和小端二进制，float/double 坐标与法线、uchar RGB，可读一套顶点 UV（u/v、s/t 或 texture_u/texture_v）。载入校验格式/字段、有限坐标与索引界、单位元数据以及法线有效性（零长度、非有限或与非退化面几何法向整体反转返回 `normal_mismatch`）。拒绝非三角面、坏索引和不可接受的精度损失。写出小端二进制，无法保留面角等属性会拒绝。 |
 | `load("a.obj","mesh")` | `mesh-v1`，新 `.obj` | [静态 OBJ](../crates/domain/src/obj/read.rs) 支持三角面、相对索引、单套 UV、面角法线、组等。普通模式拒绝材质库引用。OBJ 源不能由裸 PLY 写入器保存。 |
 | `load("a.obj","mesh","obj-bundle-v1")` | `obj-bundle-v1`，新目录 | 显式读取 OBJ、MTL 和纹理，要求保留导入时的资源表，拒绝绝对引用、路径穿越、符号链接、悬空材质和资源变更。输出 `model.obj`、`materials.mtl` 和 `textures/` 下的资源，见[材质包约定](../crates/adapter/README.md)。 |
 | `load("a.glb","mesh")` | `mesh-v1`，新 `.glb` | [静态 GLB](../crates/domain/src/glb.rs) 限 glTF 2.0 内嵌 BIN、单网格实例、TRIANGLES、可选 NORMAL 和 TEXCOORD_0、基础色贴图。拒绝外链、动画、蒙皮、形变目标、压缩扩展及多实例。 |
@@ -29,7 +29,7 @@
 
 ### 发布与回读
 
-使用可信、稳定、私有的本地 Unix 目录，避免组或其他用户可写、符号链接和并发替换。单文件要求支持硬链接和目录同步，目标不得已存在。暂存后独立解码，再发布并重开。既要核对版本，也要核对 `ok`、`file` 及两次回读。已发布后发生故障可能留下目标，详见[单文件发布](../crates/domain/src/output.rs)。
+使用可信、稳定、私有的本地 Unix 目录，避免组或其他用户可写、符号链接和并发替换。单文件默认要求目标不得已存在（否则返回 `already_exists` 并保留原文件），独立 `output(kind=export)` 可在 `q` 中传 `"overwrite":true` 原子替换已有常规文件（拒绝覆盖目录与符号链接；目录包与 `dual-asset-v1` 不支持 `overwrite:true`）。暂存后独立解码，再发布并重开。既要核对版本，也要核对 `ok`、`file` 及两次回读。已发布后发生故障可能留下目标，详见[单文件发布](../crates/domain/src/output.rs)。
 
 [U2](../crates/domain/src/output/version_bundle.rs) 要求发布根与 `versions` **同卷**，跨设备会返回 `unsupported`。先创建私有目录 `bundle`，例如 `mkdir -m 700 bundle`。以下是场景 0 中已加载 `m1@1`、`g1@1` 时的 `output` 参数，需使用已配准且可以通过绑定检查的资产。
 
@@ -59,7 +59,7 @@
 {"key":"view","kind":"render","at":{"m1":1,"g1":1},"scene_rev":0,"q":{"mode":"hybrid","views":["front","right","back","left"],"tile":384}}
 ```
 
-单 Mesh 支持 `flat`、`wire`、`shaded`（需法线），单 GS 支持 `color`。单对象预设另有 `top`、`bottom`、`iso`，高斯使用这些额外视角时要求保留源 PLY 文档。混合 `flat`、`shaded` 要求上述固定四视图顺序。`hybrid` 从上述四个预设中请求 1–4 格，每格 384²。保留原始 PNG，重编码可能丢弃 `enDZ` 块。每像素首字节表示归属（0 背景、1 网格、2 首个正贡献高斯），随后为小端 f32 视距米数。仅累加严格在网格前的高斯，等深归网格。
+单 Mesh 支持 `flat`、`wire`、`shaded`（优先使用顶点/角法线，无显式法线时自动派生平滑面加权法线并按网格包围盒自适应正交取景），单 GS 支持 `color`。单对象预设另有 `top`、`bottom`、`iso`，高斯使用这些额外视角时要求保留源 PLY 文档。混合 `flat`、`shaded` 要求上述固定四视图顺序。`hybrid` 从上述四个预设中请求 1–4 格，每格 384²。保留原始 PNG，重编码可能丢弃 `enDZ` 块。每像素首字节表示归属（0 背景、1 网格、2 首个正贡献高斯），随后为小端 f32 视距米数。仅累加严格在网格前的高斯，等深归网格。
 
 [X02](m2-u3-acceptance-report.md) 由单层参考深度预测归属，在预测和实际前景并集上计算正确率（≥ 0.99），前景掩码 IoU 为交集除并集（≥ 0.98）。同机位重开要核对尺寸和元数据，`replay_error_px` 门槛 ≤ 1 px。当前 U3 脚本逐字节比较 RGBA，相同记 0，不同记 2，未拟合亚像素偏移。这些评测分数须独立计算，不是每次 `output` 的返回字段。
 

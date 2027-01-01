@@ -117,7 +117,10 @@ pub struct Receipt {
 
 impl Receipt {
     pub fn code(&self) -> Option<&'static str> {
-        if let Some((_, cause)) = &self.error {
+        if let Some((phase, cause)) = &self.error {
+            if *phase == Phase::Publish && matches!(cause, Cause::Io(ErrorKind::AlreadyExists)) {
+                return Some("already_exists");
+            }
             Some(cause.code())
         } else {
             (self.cleanup_error.is_some() || self.directory_sync_error.is_some())
@@ -201,17 +204,63 @@ pub fn publish(
     directory: &Path,
     name: &Path,
 ) -> Receipt {
-    run(store, at, format, directory, name, |_, _| Ok(()), |_, _| {})
+    run_with_options(
+        store,
+        at,
+        format,
+        directory,
+        name,
+        false,
+        |_, _| Ok(()),
+        |_, _| {},
+    )
+}
+
+/// Publish a single-file asset, optionally atomically replacing an existing
+/// regular file at the destination when `overwrite` is true.
+pub fn publish_with_overwrite(
+    store: &SceneStore,
+    at: At,
+    format: Format<'_>,
+    directory: &Path,
+    name: &Path,
+    overwrite: bool,
+) -> Receipt {
+    run_with_options(
+        store,
+        at,
+        format,
+        directory,
+        name,
+        overwrite,
+        |_, _| Ok(()),
+        |_, _| {},
+    )
 }
 
 // Private fault injection and byte observation for the frozen PV8 vectors.
 // Both callbacks run outside the transaction lock.
+#[cfg(test)]
 fn run(
     store: &SceneStore,
     at: At,
     format: Format<'_>,
     directory: &Path,
     name: &Path,
+    before: impl FnMut(Phase, &Path) -> io::Result<()>,
+    observed: impl FnMut(Phase, &[u8]),
+) -> Receipt {
+    run_with_options(store, at, format, directory, name, false, before, observed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_options(
+    store: &SceneStore,
+    at: At,
+    format: Format<'_>,
+    directory: &Path,
+    name: &Path,
+    overwrite: bool,
     mut before: impl FnMut(Phase, &Path) -> io::Result<()>,
     mut observed: impl FnMut(Phase, &[u8]),
 ) -> Receipt {
@@ -256,6 +305,11 @@ fn run(
         parent = Some(handle);
         let temp = stage.insert(Stage::create(&dir, &target)?);
         if let Some(bundle) = manifest.bundle() {
+            if overwrite {
+                return Err(Cause::Unsupported(
+                    "overwrite is not supported for directory bundles".into(),
+                ));
+            }
             return bundle.publish(store, temp, &target, &mut phase, &mut receipt, &mut before);
         }
         let mut file = temp.open()?;
@@ -282,7 +336,16 @@ fn run(
 
         phase = Phase::Publish;
         before(phase, &target)?;
-        if !store.link_if_current(at.object, at.rev, &temp.path, &target)? {
+        let published = if overwrite {
+            let ok = store.replace_if_current(at.object, at.rev, &temp.path, &target)?;
+            if ok {
+                temp.owns_file = false;
+            }
+            ok
+        } else {
+            store.link_if_current(at.object, at.rev, &temp.path, &target)?
+        };
+        if !published {
             return Err(Cause::StaleRev);
         }
         receipt.file = FileState::Published;

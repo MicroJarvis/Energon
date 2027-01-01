@@ -8,7 +8,7 @@ pub const TOOLS: [&str; 4] = ["inspect", "eval", "tx", "output"];
 pub const MESH_HEALTH: &str = "mesh.health";
 pub const MESH_WALL: &str = "mesh.wall";
 pub const MESH_DISTANCE: &str = "mesh.distance";
-pub const CAPABILITIES: [&str; 19] = [
+pub const CAPABILITIES: [&str; 20] = [
     "eval.output",
     "gs.floaters",
     "gs.crop_world_box",
@@ -21,6 +21,7 @@ pub const CAPABILITIES: [&str; 19] = [
     "mesh.repair",
     "history",
     "mesh.orient",
+    "mesh.split_nonmanifold",
     "mesh.remesh",
     "mesh.simplify",
     "mesh.fill_holes",
@@ -34,7 +35,14 @@ pub const CAPABILITIES: [&str; 19] = [
 pub fn inspect_topic(name: &str) -> bool {
     matches!(
         name,
-        "render" | "errors" | "history" | "receipt" | MESH_HEALTH | MESH_WALL | MESH_DISTANCE
+        "ops"
+            | "render"
+            | "errors"
+            | "history"
+            | "receipt"
+            | MESH_HEALTH
+            | MESH_WALL
+            | MESH_DISTANCE
     ) || topic(name).next().is_some()
 }
 
@@ -193,6 +201,7 @@ commands! {
     FillHoles, "mesh.fill_holes", Selection, Mesh, "mesh.fill_holes", true, [];
     FillById, "mesh.fill_holes", Object, Mesh, "mesh.fill_holes", true, [NonemptyName];
     Orient, "mesh.orient", Object, Mesh, "mesh.orient", true, [];
+    SplitNonManifold, "mesh.split_nonmanifold", Object, Mesh, "mesh.split_nonmanifold", true, [];
     Remesh, "mesh.remesh", Selection, Mesh, "mesh.remesh", true, [Distance];
     Repair, "mesh.repair", Object, Mesh, "mesh.repair", true, [];
     CropWorldBox, "crop_world_box", Object, Gaussian, "gs", true, [Point, Point];

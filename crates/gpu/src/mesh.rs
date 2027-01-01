@@ -208,6 +208,9 @@ pub(crate) struct Pipelines {
     flat: OnceLock<Pipeline>,
     shaded: OnceLock<Pipeline>,
     wire: OnceLock<Pipeline>,
+    flat_double: OnceLock<Pipeline>,
+    shaded_double: OnceLock<Pipeline>,
+    wire_double: OnceLock<Pipeline>,
     hybrid: OnceLock<Pipeline>,
     collect: OnceLock<Pipeline>,
     corrected: OnceLock<Pipeline>,
@@ -219,13 +222,21 @@ struct Pipeline {
 }
 
 impl Pipelines {
-    fn get(&self, device: &Device, requested: MeshMode) -> Result<&Pipeline, Failure> {
-        let slot = match requested {
-            MeshMode::Wire => &self.wire,
-            MeshMode::Flat => &self.flat,
-            MeshMode::Shaded => &self.shaded,
+    fn get(
+        &self,
+        device: &Device,
+        requested: MeshMode,
+        double_sided: bool,
+    ) -> Result<&Pipeline, Failure> {
+        let slot = match (requested, double_sided) {
+            (MeshMode::Wire, false) => &self.wire,
+            (MeshMode::Flat, false) => &self.flat,
+            (MeshMode::Shaded, false) => &self.shaded,
+            (MeshMode::Wire, true) => &self.wire_double,
+            (MeshMode::Flat, true) => &self.flat_double,
+            (MeshMode::Shaded, true) => &self.shaded_double,
         };
-        let pipeline = slot.get_or_init(|| Pipeline::new(device, requested));
+        let pipeline = slot.get_or_init(|| Pipeline::build(device, requested, None, double_sided));
         if pipeline.mode != requested {
             return Err(Failure::ModeMismatch {
                 requested,
@@ -237,13 +248,14 @@ impl Pipelines {
 }
 
 impl Pipeline {
+    #[cfg(test)]
     fn new(device: &Device, mode: MeshMode) -> Self {
-        Self::build(device, mode, None)
+        Self::build(device, mode, None, false)
     }
     fn hybrid(device: &Device, entry: &str) -> Self {
-        Self::build(device, MeshMode::Flat, Some(entry))
+        Self::build(device, MeshMode::Flat, Some(entry), false)
     }
-    fn build(device: &Device, mode: MeshMode, mixed: Option<&str>) -> Self {
+    fn build(device: &Device, mode: MeshMode, mixed: Option<&str>, double_sided: bool) -> Self {
         let hybrid = mixed.is_some();
         let entry = match mixed {
             Some(entry) => entry,
@@ -282,7 +294,7 @@ impl Pipeline {
             },
             primitive: PrimitiveState {
                 front_face: FrontFace::Ccw,
-                cull_mode: Some(Face::Back),
+                cull_mode: (!double_sided).then_some(Face::Back),
                 ..Default::default()
             },
             depth_stencil: Some(DepthStencilState {
@@ -329,6 +341,29 @@ impl Headless {
         self.mesh_scene(scene, request, false)
     }
 
+    /// Render open or closed diagnostic meshes without back-face culling so
+    /// thin-walled shells remain visible from every orthographic view.
+    pub fn render_mesh_double_sided(
+        &mut self,
+        snapshot: &SceneSnapshot,
+        request: MeshRequest<'_>,
+    ) -> Result<MeshFrame, Failure> {
+        let scene = snapshot
+            .read_at(request.revision)
+            .ok_or(Failure::StaleRev)?;
+        let (target, encoder, upload_bytes, _) =
+            self.draw_mesh_with_cull(scene, request, false, false, true)?;
+        let pixels = target.read(self, encoder)?;
+        Ok(MeshFrame {
+            revision: request.revision,
+            camera: request.camera,
+            mode: request.mode,
+            backend: self.backend,
+            upload_bytes,
+            pixels,
+        })
+    }
+
     pub fn render_mesh_root(
         &mut self,
         root: &Root<Mesh, Gaussians>,
@@ -347,7 +382,7 @@ impl Headless {
         camera_relative: bool,
     ) -> Result<MeshFrame, Failure> {
         let (target, encoder, upload_bytes, _) =
-            self.draw_mesh(scene, request, camera_relative, false)?;
+            self.draw_mesh_with_cull(scene, request, camera_relative, false, false)?;
         let pixels = target.read(self, encoder)?;
         Ok(MeshFrame {
             revision: request.revision,
@@ -364,7 +399,8 @@ impl Headless {
         scene: &Scene,
         request: MeshRequest<'_>,
     ) -> Result<(TextureView, u64, DepthStats), Failure> {
-        let (target, encoder, upload_bytes, stats) = self.draw_mesh(scene, request, true, true)?;
+        let (target, encoder, upload_bytes, stats) =
+            self.draw_mesh_with_cull(scene, request, true, true, false)?;
         self.queue.submit([encoder.finish()]);
         self.check()?;
         Ok((
@@ -374,12 +410,13 @@ impl Headless {
         ))
     }
 
-    fn draw_mesh(
+    fn draw_mesh_with_cull(
         &self,
         scene: &Scene,
         request: MeshRequest<'_>,
         camera_relative: bool,
         hybrid: bool,
+        double_sided: bool,
     ) -> Result<(target::Target, CommandEncoder, u64, DepthStats), Failure> {
         self.check()?;
         let Ok(Object::Mesh(mesh)) = scene.get(request.object) else {
@@ -446,7 +483,8 @@ impl Headless {
                 .hybrid
                 .get_or_init(|| Pipeline::hybrid(&self.device, "opaque"))
         } else {
-            self.mesh_pipelines.get(&self.device, request.mode)?
+            self.mesh_pipelines
+                .get(&self.device, request.mode, double_sided)?
         };
         let mut entries = vec![BindGroupEntry {
             binding: 0,

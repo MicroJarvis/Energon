@@ -672,7 +672,7 @@ fn closed_tx_output_and_inspect_requests() {
         ),
         (
             "output",
-            r#"{"key":"k","kind":"export","at":{"m1":4},"q":{"path":"a","verify":"mesh-v1","overwrite":true}}"#,
+            r#"{"key":"k","kind":"export","at":{"m1":4},"q":{"path":"a","verify":"mesh-v1","overwrite":"yes"}}"#,
         ),
         (
             "output",
@@ -701,6 +701,18 @@ fn closed_tx_output_and_inspect_requests() {
     }
     let q = r#"{"key":"k","kind":"render","at":{"m1":4},"q":{"views":[{"id":"c1","view_rev":2}],"mode":"flat"}}"#;
     request::preflight("output", q, &ctx).unwrap();
+    request::preflight(
+        "output",
+        r#"{"key":"k","kind":"export","at":{"m1":4},"q":{"path":"a","verify":"mesh-v1","overwrite":true}}"#,
+        &ctx,
+    )
+    .unwrap();
+    request::preflight(
+        "output",
+        r#"{"key":"k","kind":"export","at":{"m1":4},"q":{"path":"a","verify":"mesh-v1","overwrite":false}}"#,
+        &ctx,
+    )
+    .unwrap();
     assert_eq!(
         request::preflight("output", &q.replace(":2", ":3"), &ctx)
             .unwrap_err()

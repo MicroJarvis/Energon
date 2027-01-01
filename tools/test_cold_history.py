@@ -14,7 +14,7 @@ import time
 PAGE = 16384
 LIMIT = 2**31
 # Frozen protocol, capability list, registry, session and tool schemas.
-CORE_SHA = "07cc48b634f6efbad52c38bb748487195b1f128fdd2690f606a1ead0bef0ed9a"
+CORE_SHA = "b5844874d6c400b312bdd9c57e8cf81c67400528fd1aff53354dfecab116d086"
 
 
 # Translate all three control rows in the same cage through all 9216 commits.

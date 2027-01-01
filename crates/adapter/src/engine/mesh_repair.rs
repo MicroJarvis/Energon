@@ -1,12 +1,15 @@
 //! Stable JSON receipts for mesh repair source maps.
 use energon_domain::mesh_repair::{
-    FaceDisposition, OrientationReport, RepairReport, Verdict, VertexDisposition,
+    FaceDisposition, OrientationReport, RepairReport, SplitNonManifoldReport, Verdict,
+    VertexDisposition,
 };
 use std::fmt::Write;
 
 pub(super) const HELP: &str = r#"{"ok":true,"topic":"mesh.repair","args":[],"scope":"whole mesh","operators":["exact_degenerate","duplicate_face","weld","split_non_manifold_fan"],"mapping":"inspect mesh.repair with eval key as id"}"#;
 
 pub(super) const ORIENT_HELP: &str = r#"{"ok":true,"topic":"mesh.orient","args":[],"scope":"whole mesh or selected faces or all three vertices selected","changed":"flipped faces","mapping":"inspect mesh.orient with eval key as id"}"#;
+
+pub(super) const SPLIT_NONMANIFOLD_HELP: &str = r#"{"ok":true,"topic":"mesh.split_nonmanifold","args":[],"scope":"whole mesh","changed":"added split vertices","mapping":"inspect mesh.split_nonmanifold with eval key as id"}"#;
 
 pub(super) const FILL_HELP: &str = r#"{"ok":true,"topic":"mesh.fill_holes","args":"list preserves selection. To fill, select all loop vertices or boundary faces, or pass one boundary id without a selection","changed":"appended faces","mapping":"inspect mesh.fill_holes with eval key as id"}"#;
 
@@ -138,6 +141,20 @@ impl Receipts {
         self.maps.push(format!(
             r#"{{"step":{step},"changed":{changed},"face_map":"identity","vertex_map":"identity","flipped_faces":{:?},"flipped_corner_sources":[0,2,1],"regions":[{}]}}"#,
             report.flipped_faces, regions.join(",")
+        ));
+    }
+
+    pub fn push_split_nonmanifold(&mut self, step: usize, report: SplitNonManifoldReport) {
+        let changed = report.changed_count();
+        self.summaries.push(format!(
+            r#"{{"step":{step},"changed":{changed},"split_edges":{},"split_vertices":{},"added_vertices":{}}}"#,
+            report.split_edges,
+            report.split_vertices.len(),
+            report.added_vertices
+        ));
+        self.maps.push(format!(
+            r#"{{"step":{step},"changed":{changed},"split_edges":{},"split_vertices":{:?},"added_vertices":{}}}"#,
+            report.split_edges, report.split_vertices, report.added_vertices
         ));
     }
 

@@ -533,3 +533,57 @@ fn signed_zero_is_an_exact_zero_candidate() -> Result<(), Fault> {
     assert!(report.split_vertices.is_empty());
     Ok(())
 }
+
+#[test]
+fn split_nonmanifold_handles_edges_bowtie_vertices_and_inconsistent_winding() -> Result<(), Fault> {
+    // 3 faces sharing edge (0,1) with inconsistent winding, PLUS a bowtie vertex 2
+    // touching an additional disconnected triangle (2, 5, 6).
+    let source = mesh(
+        &[
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [0., -1., 0.],
+            [0., 0., 1.],
+            [-1., 2., 0.],
+            [1., 2., 0.],
+        ],
+        &[
+            0, 1, 2, // base face
+            0, 1, 3, // inconsistent winding & shares edge (0,1)
+            0, 1, 4, // 3rd face on edge (0,1) -> non-manifold edge
+            2, 5, 6, // bowtie touching vertex 2 -> non-manifold vertex
+        ],
+    );
+    let before = diagnostics(&source)?;
+    assert_eq!(before.non_manifold_edges, 1);
+    assert!(!before.non_manifold_vertices.is_empty());
+
+    let (repaired, report) = energon_domain::mesh_repair::split_nonmanifold(&source)?;
+    let repaired = repaired.expect("non-manifold mesh must be split");
+    assert!(report.changed);
+    assert_eq!(report.split_edges, 1);
+    assert!(report.added_vertices >= 3);
+
+    let after = diagnostics(&repaired)?;
+    assert_eq!(after.non_manifold_edges, 0);
+    assert!(after.non_manifold_vertices.is_empty());
+    assert_eq!(repaired.faces().count(), Ok(4));
+    assert!((after.area_m2 - before.area_m2).abs() <= 1e-12);
+
+    // Idempotent second call must be a no-op.
+    let (second, second_report) = energon_domain::mesh_repair::split_nonmanifold(&repaired)?;
+    assert!(second.is_none());
+    assert!(!second_report.changed);
+
+    // PLY roundtrip preserves split topology cleanly.
+    let bytes = energon_domain::write_mesh_ply_bytes(&repaired).unwrap();
+    let rt =
+        energon_domain::read_mesh_ply_bytes(&bytes, &energon_domain::SourceTransform::identity())
+            .unwrap();
+    let rt_diag = diagnostics(&rt)?;
+    assert_eq!(rt_diag.non_manifold_edges, 0);
+    assert!(rt_diag.non_manifold_vertices.is_empty());
+    assert_eq!(rt.faces().count(), Ok(4));
+    Ok(())
+}

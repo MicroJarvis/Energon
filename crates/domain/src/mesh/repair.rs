@@ -153,6 +153,272 @@ fn diagnose(mesh: &Mesh) -> Result<mesh_diagnostics::MeshDiagnostics, Fault> {
     })
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SplitNonManifoldReport {
+    pub changed: bool,
+    pub split_edges: usize,
+    pub split_vertices: Vec<u32>,
+    pub added_vertices: usize,
+}
+
+impl SplitNonManifoldReport {
+    pub fn changed_count(&self) -> usize {
+        if !self.changed {
+            0
+        } else {
+            self.added_vertices
+        }
+    }
+}
+
+/// Split non-manifold edges (> 2 incident faces) and non-manifold pinch/bowtie
+/// vertices into distinct manifold vertex fans without deleting faces, welding
+/// vertices, modifying coordinates, or requiring globally consistent winding.
+pub fn split_nonmanifold(mesh: &Mesh) -> Result<(Option<Mesh>, SplitNonManifoldReport), Fault> {
+    mesh.verify_pages()?;
+    let initial_diag = diagnose(mesh)?;
+    if initial_diag.non_manifold_edges == 0 && initial_diag.non_manifold_vertices.is_empty() {
+        return Ok((None, SplitNonManifoldReport::default()));
+    }
+
+    let vertex_count = mesh.columns.positions[0].len();
+    let mut faces: Vec<Face> = Vec::new();
+    for id in mesh.faces().iter()? {
+        faces.push(Face {
+            id,
+            tri: mesh.triangle(id)?,
+        });
+    }
+    let mut appended: Vec<u32> = Vec::new();
+    let mut split_vertex_set: BTreeSet<u32> = BTreeSet::new();
+    let mut split_corners: Vec<u32> = Vec::new();
+    let mut split_edges: usize = 0;
+
+    let source_of = |v: u32, appended: &[u32]| -> u32 {
+        let idx = v as usize;
+        if idx < vertex_count {
+            v
+        } else {
+            appended[idx - vertex_count]
+        }
+    };
+
+    for _pass in 0..16 {
+        let mut edge_list: Vec<([u32; 2], usize, u8)> = Vec::with_capacity(faces.len() * 3);
+        for (fi, face) in faces.iter().enumerate() {
+            for local in 0..3 {
+                let a = face.tri[local];
+                let b = face.tri[(local + 1) % 3];
+                edge_list.push(([a.min(b), a.max(b)], fi, local as u8));
+            }
+        }
+        edge_list.sort_unstable_by_key(|&(key, fi, local)| (key, faces[fi].id, local));
+
+        let mut neighbors: Vec<[Option<usize>; 3]> = vec![[None; 3]; faces.len()];
+        let mut overfull: Vec<Vec<(usize, u8)>> = Vec::new();
+
+        for chunk in edge_list.chunk_by(|a, b| a.0 == b.0) {
+            match chunk {
+                [_] => {}
+                [(_, fa, la), (_, fb, lb)] if fa != fb => {
+                    neighbors[*fa][*la as usize] = Some(*fb);
+                    neighbors[*fb][*lb as usize] = Some(*fa);
+                }
+                _ => {
+                    overfull.push(chunk.iter().map(|&(_, fi, l)| (fi, l)).collect());
+                }
+            }
+        }
+
+        if !overfull.is_empty() {
+            // Connected components over manifold (degree-2) edges for sector preference.
+            let mut comp = vec![u32::MAX; faces.len()];
+            let mut next_comp = 0_u32;
+            let mut stack = Vec::new();
+            for start in 0..faces.len() {
+                if comp[start] != u32::MAX {
+                    continue;
+                }
+                comp[start] = next_comp;
+                stack.push(start);
+                while let Some(cur) = stack.pop() {
+                    for nb in neighbors[cur].into_iter().flatten() {
+                        if comp[nb] == u32::MAX {
+                            comp[nb] = next_comp;
+                            stack.push(nb);
+                        }
+                    }
+                }
+                next_comp += 1;
+            }
+
+            for inc in overfull {
+                // Choose the best pair of faces to keep on this edge.
+                let mut best: Option<(bool, f64, usize, usize)> = None;
+                for i in 0..inc.len() {
+                    for j in (i + 1)..inc.len() {
+                        let (fa, _) = inc[i];
+                        let (fb, _) = inc[j];
+                        if fa == fb {
+                            continue;
+                        }
+                        let ta = faces[fa].tri.map(|v| source_of(v, &appended));
+                        let tb = faces[fb].tri.map(|v| source_of(v, &appended));
+                        let na = face_normal(mesh, ta)?;
+                        let nb = face_normal(mesh, tb)?;
+                        let den = norm(na) * norm(nb);
+                        let score = if den == 0.0 {
+                            0.0
+                        } else {
+                            (na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2]).abs() / den
+                        };
+                        let same_sector = comp[fa] == comp[fb];
+                        let replace = match best {
+                            None => true,
+                            Some((best_same, best_score, _, _)) => {
+                                (same_sector && !best_same)
+                                    || (same_sector == best_same && score > best_score)
+                            }
+                        };
+                        if replace {
+                            best = Some((same_sector, score, i, j));
+                        }
+                    }
+                }
+                let (keep_a, keep_b) = match best {
+                    Some((_, _, i, j)) => (i, j),
+                    None => (0, 1.min(inc.len().saturating_sub(1))),
+                };
+                split_edges += 1;
+                for (idx, &(fi, local)) in inc.iter().enumerate() {
+                    if idx == keep_a || idx == keep_b {
+                        continue;
+                    }
+                    let l0 = local as usize;
+                    let l1 = (l0 + 1) % 3;
+                    for slot in [l0, l1] {
+                        let old_v = faces[fi].tri[slot];
+                        let src_v = source_of(old_v, &appended);
+                        let new_id = vertex_count
+                            .checked_add(appended.len())
+                            .ok_or(Fault::ResourceLimit)?;
+                        let new_v = u32::try_from(new_id).map_err(|_| Fault::ResourceLimit)?;
+                        appended.push(src_v);
+                        split_vertex_set.insert(src_v);
+                        faces[fi].tri[slot] = new_v;
+                        split_corners.push(faces[fi].id * 3 + slot as u32);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // All edges now have incidence <= 2. Split any vertex whose incident
+        // faces form more than one edge-connected umbrella fan.
+        let total_verts = vertex_count
+            .checked_add(appended.len())
+            .ok_or(Fault::ResourceLimit)?;
+        let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); total_verts];
+        for (fi, face) in faces.iter().enumerate() {
+            for &v in &face.tri {
+                vert_faces[v as usize].push(fi);
+            }
+        }
+
+        let mut any_vertex_split = false;
+        for (v_idx, inc) in vert_faces.iter().enumerate() {
+            if inc.len() <= 1 {
+                continue;
+            }
+            let v = v_idx as u32;
+            let mut visited = vec![false; inc.len()];
+            let mut fans: Vec<Vec<usize>> = Vec::new();
+            let mut stack = Vec::new();
+            for start in 0..inc.len() {
+                if visited[start] {
+                    continue;
+                }
+                visited[start] = true;
+                let mut fan = vec![inc[start]];
+                stack.push(inc[start]);
+                while let Some(cur) = stack.pop() {
+                    let tri = faces[cur].tri;
+                    for edge_slot in 0..3 {
+                        let a = tri[edge_slot];
+                        let b = tri[(edge_slot + 1) % 3];
+                        if a != v && b != v {
+                            continue;
+                        }
+                        if let Some(nb) = neighbors[cur][edge_slot]
+                            && let Some(pos) = inc.iter().position(|&f| f == nb)
+                            && !visited[pos]
+                        {
+                            visited[pos] = true;
+                            fan.push(nb);
+                            stack.push(nb);
+                        }
+                    }
+                }
+                fan.sort_unstable_by_key(|&fi| faces[fi].id);
+                fans.push(fan);
+            }
+            if fans.len() <= 1 {
+                continue;
+            }
+            any_vertex_split = true;
+            fans.sort_unstable_by_key(|fan| faces[fan[0]].id);
+            let src_v = source_of(v, &appended);
+            split_vertex_set.insert(src_v);
+            for fan in fans.into_iter().skip(1) {
+                let new_id = vertex_count
+                    .checked_add(appended.len())
+                    .ok_or(Fault::ResourceLimit)?;
+                let new_v = u32::try_from(new_id).map_err(|_| Fault::ResourceLimit)?;
+                appended.push(src_v);
+                for fi in fan {
+                    for slot in 0..3 {
+                        if faces[fi].tri[slot] == v {
+                            faces[fi].tri[slot] = new_v;
+                            split_corners.push(faces[fi].id * 3 + slot as u32);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !any_vertex_split {
+            break;
+        }
+    }
+
+    if appended.is_empty() {
+        return Ok((None, SplitNonManifoldReport::default()));
+    }
+
+    let mut used: HashSet<u32> = mesh.vertices().iter()?.collect();
+    for i in 0..appended.len() {
+        let id = u32::try_from(vertex_count + i).map_err(|_| Fault::ResourceLimit)?;
+        used.insert(id);
+    }
+    let mut final_mesh = build_mesh(mesh, &faces, &appended, &used)?;
+    for corner in split_corners {
+        final_mesh.mark_repair_seam(corner)?;
+    }
+    let final_diag = diagnose(&final_mesh)?;
+    if final_diag.non_manifold_edges != 0 || !final_diag.non_manifold_vertices.is_empty() {
+        return Err(Fault::AssertFailed);
+    }
+    let split_vertices: Vec<u32> = split_vertex_set.into_iter().collect();
+    final_mesh.record_edit(mesh, Vec::new(), split_vertices.iter().copied(), [], [])?;
+    let report = SplitNonManifoldReport {
+        changed: true,
+        split_edges,
+        split_vertices,
+        added_vertices: appended.len(),
+    };
+    Ok((Some(final_mesh), report))
+}
+
 pub fn repair_mesh(
     mesh: &Mesh,
     options: RepairOptions,

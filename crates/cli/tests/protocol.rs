@@ -103,7 +103,7 @@ fn cli_real_export_has_file_and_readback_receipt() {
     assert!(lines[0].contains("\"ok\":true"));
     assert!(lines[2].contains("\"staged_readback\":\"passed\""));
     assert!(lines[2].contains("\"readback\":\"passed\""));
-    assert!(lines[3].contains("\"code\":\"io_failed\""));
+    assert!(lines[3].contains("\"code\":\"already_exists\""));
     assert!(
         lines[4].contains("\"code\":\"render_failed\"")
             || lines[4].contains("\"render\":\"ready\"")
@@ -180,7 +180,7 @@ fn cli_json_and_pipe_export_failure_preserves_independent_states() {
         assert!(lines[1].contains("\"readback\":\"passed\""));
         assert_eq!(
             lines[2],
-            r#"{"ok":false,"scene":"unchanged","code":"io_failed","first_error_step":1,"step":1,"changed":0,"file":"failed","staged_readback":"passed","readback":"not_requested","recovery":"inspect the output path and retry with a new key"}"#
+            r#"{"ok":false,"scene":"unchanged","code":"already_exists","first_error_step":1,"step":1,"changed":0,"file":"failed","staged_readback":"passed","readback":"not_requested","recovery":"choose a new output path or pass q.overwrite=true with a new key"}"#
         );
         assert!(!lines[2].contains("\"file\":false"));
         assert!(!lines[2].contains("\"staged_readback\":false"));
