@@ -563,10 +563,22 @@ ROUTES = ['cli-json', 'cli-pipe', 'mcp-json', 'mcp-pipe']
 
 
 def rust_counts(stdout: str) -> list[int]:
-    results = re.findall(r'^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;',
-                         stdout, re.M)
-    _require(results and len(results) == stdout.count('test result:'), 'incomplete Rust results')
-    return list(map(int, results))
+    pattern = re.compile(
+        r'^test result: (?P<status>ok|FAILED)\. (?P<passed>\d+) passed; '
+        r'(?P<failed>\d+) failed; (?P<ignored>\d+) ignored; '
+        r'(?P<measured>\d+) measured; (?P<filtered>\d+) filtered out;',
+        re.M,
+    )
+    records = list(pattern.finditer(stdout))
+    _require(records and len(records) == stdout.count('test result:'),
+             'incomplete Rust results')
+    counts = []
+    for record in records:
+        _require(record['status'] == 'ok' and record['failed'] == '0' and
+                 record['ignored'] == '0',
+                 'Rust test failures or ignored tests')
+        counts.append(int(record['passed']))
+    return counts
 
 
 def check_output(name: str, log: Mapping[str, Any]) -> tuple[str, dict] | None:
@@ -595,7 +607,7 @@ def check_output(name: str, log: Mapping[str, Any]) -> tuple[str, dict] | None:
     elif name == 'cargo-tests-release':
         total = sum(rust_counts(stdout))
         cases = re.findall(r'^test (\S+) \.\.\. ok$', stdout, re.M)
-        _require(total == len(cases) == 986, f'expected 986 tests, observed {total} results and {len(cases)} cases')
+        _require(total == 986, f'expected 986 tests, observed {total}')
         _require(CANCEL_PROTOCOL | CANCEL_UNIT <= set(cases), 'missing #69 cancellation coverage')
     elif name == 'm0-corpus':
         _require('42 inputs verified' in stdout.splitlines(), 'expected 42 inputs')

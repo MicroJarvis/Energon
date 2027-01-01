@@ -238,6 +238,19 @@ class AuditTests(unittest.TestCase):
             with self.assertRaises(AUDIT.AuditError):
                 AUDIT.check_output(name, dict(log, stdout=output))
 
+    def test_duplicate_test_names_do_not_change_result_count(self):
+        name = 'cargo-tests-release'
+        log = dict(argv=self.plan[name][0], returncode=0, stderr='')
+        def result(n):
+            return f'test result: ok. {n} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n'
+        required = sorted(AUDIT.CANCEL_UNIT | AUDIT.CANCEL_PROTOCOL)
+        names = required + ['front_end::same_name'] * 3 + [f'other_{i}' for i in range(986 - len(required) - 3)]
+        output = ''.join(f'test {case} ... ok\n' for case in names) + result(986)
+        AUDIT.check_output(name, dict(log, stdout=output))
+        with self.assertRaises(AUDIT.AuditError):
+            AUDIT.check_output(name, dict(log, stdout=''.join(
+                f'test {case} ... ok\n' for case in names) + result(985)))
+
     def test_two_post_commit_targets_required(self):
         name = 'post-commit-release'
         with self.assertRaises(AUDIT.AuditError):
