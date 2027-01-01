@@ -261,3 +261,8 @@ fn mcp_cancelled_after_commit_preserves_receipt() {
 fn mcp_cancelled_request_id_isolates_unknown_completed_and_reused_ids() {
     cancel::check_mcp_request_id_isolation(env!("CARGO_BIN_EXE_energon-mcp"));
 }
+
+#[test]
+fn mcp_cancelled_rejects_malformed_controls_and_reclaims_timeout_threads() {
+    cancel::check_mcp_control_envelope_and_timeout_cleanup(env!("CARGO_BIN_EXE_energon-mcp"));
+}

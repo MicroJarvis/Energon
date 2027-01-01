@@ -658,3 +658,157 @@ pub fn check_mcp_request_id_isolation(bin: &str) {
         }
     }
 }
+
+#[allow(dead_code)]
+fn child_thread_count(pid: u32) -> usize {
+    let output = Command::new("ps")
+        .args(["-M", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    text.lines().count().saturating_sub(1)
+}
+
+#[allow(dead_code)]
+pub fn check_mcp_control_envelope_and_timeout_cleanup(bin: &str) {
+    let small_mesh = mesh_ply_vertices(3);
+    let edit = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eval","arguments":{"key":"edit","p":[{"op":"on","args":["m1",1]},{"op":"move_x","args":["1mm"]}]}}}"#;
+    let history = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inspect","arguments":{"topic":"history"}}}"#;
+    let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#;
+    let timeout_60s = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":{"code":"timeout","ms":60000}}}"#;
+    let bad_args =
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eval","arguments":[]}}"#;
+    let cancel_with_id =
+        r#"{"jsonrpc":"2.0","id":97,"method":"notifications/cancelled","params":{"requestId":2}}"#;
+    let cancel_with_null_id = r#"{"jsonrpc":"2.0","id":null,"method":"notifications/cancelled","params":{"requestId":2}}"#;
+    let cancel_wrong_ver =
+        r#"{"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":2}}"#;
+    let pad = " ".repeat(1024 * 1024);
+
+    let run_batch = |rows: &[&str]| -> (Vec<Value>, u64, usize) {
+        let mut c = Client::new(bin);
+        assert!(c.mcp);
+        let source = c.track(unique_path("r3-gate", "ply"));
+        #[cfg(unix)]
+        create_fifo(&source);
+        #[cfg(not(unix))]
+        fs::write(&source, &small_mesh).unwrap();
+
+        let load = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"eval","arguments":{{"key":"load","p":[{{"op":"load","args":[{:?},"mesh"]}}]}}}}}}"#,
+            source.display()
+        );
+        c.write_raw(&format!("{load}\n"));
+        #[cfg(unix)]
+        let mut fifo_writer = OpenOptions::new().write(true).open(&source).unwrap();
+
+        let mut payload = String::new();
+        for row in rows {
+            payload.push_str(row);
+            payload.push('\n');
+        }
+        payload.push_str(history);
+        payload.push('\n');
+        payload.push_str(&pad);
+        payload.push('\n');
+        c.write_raw(&payload);
+
+        #[cfg(unix)]
+        {
+            fifo_writer.write_all(&small_mesh).unwrap();
+            drop(fifo_writer);
+        }
+
+        let mut replies = Vec::new();
+        let undo;
+        loop {
+            let line = c.line();
+            let value = Reader(&line)
+                .envelope()
+                .unwrap_or_else(|e| panic!("{e:?} {line}"));
+            let rpc = value.object().unwrap();
+            if rpc["id"] == Value::Number("3".into()) {
+                let body = rpc["result"].object().unwrap()["structuredContent"]
+                    .object()
+                    .unwrap();
+                undo = body["undo"].number().unwrap().parse::<u64>().unwrap();
+                break;
+            }
+            replies.push(value);
+        }
+        let threads = child_thread_count(c.child.id());
+        drop(c.child.stdin.take());
+        assert!(c.child.wait().unwrap().success());
+        (replies, undo, threads)
+    };
+
+    // Baseline valid notification establishes baseline thread count.
+    let (valid_replies, valid_undo, base_threads) = run_batch(&[edit, cancel]);
+    assert_eq!(valid_undo, 0);
+    assert_eq!(
+        valid_replies[1].object().unwrap()["result"]
+            .object()
+            .unwrap()["structuredContent"]
+            .object()
+            .unwrap()["scene"]
+            .text(),
+        Ok("aborted")
+    );
+
+    // Top-level id (numeric or null) and wrong jsonrpc version must NOT cancel edit.
+    for malformed in [cancel_with_id, cancel_with_null_id, cancel_wrong_ver] {
+        let (replies, undo, _) = run_batch(&[edit, malformed]);
+        assert_eq!(undo, 1, "malformed control cancelled edit: {malformed}");
+        let edit_body =
+            replies[1].object().unwrap()["result"].object().unwrap()["structuredContent"]
+                .object()
+                .unwrap();
+        assert_eq!(edit_body["scene"].text(), Ok("committed"));
+        let err_rpc = replies[2].object().unwrap();
+        assert!(
+            err_rpc.contains_key("error"),
+            "expected JSON-RPC error for {malformed}, got {err_rpc:?}"
+        );
+    }
+
+    // Invalid arguments: [] before valid same-ID call must not steal cancellation.
+    let (bad_replies, bad_undo, _) = run_batch(&[bad_args, edit, cancel]);
+    assert_eq!(bad_undo, 0);
+    let first_body =
+        bad_replies[1].object().unwrap()["result"].object().unwrap()["structuredContent"]
+            .object()
+            .unwrap();
+    assert_eq!(first_body["code"].text(), Ok("bad_args"));
+    let second_body =
+        bad_replies[2].object().unwrap()["result"].object().unwrap()["structuredContent"]
+            .object()
+            .unwrap();
+    assert_eq!(second_body["scene"].text(), Ok("aborted"));
+    assert_eq!(second_body["code"].text(), Ok("cancelled"));
+
+    // 1 and 8 60s timeout notifications followed by cancel immediately reclaim timer threads.
+    for count in [1usize, 8] {
+        let mut batch = vec![edit];
+        batch.extend(std::iter::repeat_n(timeout_60s, count));
+        batch.push(cancel);
+        let (_, undo, threads) = run_batch(&batch);
+        assert_eq!(undo, 0);
+        assert!(
+            threads <= base_threads,
+            "timeout worker leaked after cancel (count={count}): threads={threads} base={base_threads}"
+        );
+    }
+
+    // 8 60s timeout notifications followed by normal completion also immediately reclaim timer threads.
+    {
+        let mut batch = vec![edit];
+        batch.extend(std::iter::repeat_n(timeout_60s, 8));
+        let (_, undo, threads) = run_batch(&batch);
+        assert_eq!(undo, 1);
+        assert!(
+            threads <= base_threads,
+            "timeout worker leaked after commit: threads={threads} base={base_threads}"
+        );
+    }
+}

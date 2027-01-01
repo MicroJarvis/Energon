@@ -149,6 +149,150 @@ fn queued_mcp_request_id_validates_envelope() {
         ),
         None
     );
+    assert_eq!(
+        queued_mcp_request_id(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect"}}"#
+        ),
+        Some("2".into())
+    );
+    for malformed in [
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eval","arguments":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eval","arguments":"bad"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eval","arguments":null}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"eval","arguments":42}}"#,
+    ] {
+        assert_eq!(queued_mcp_request_id(malformed), None, "{malformed}");
+    }
+}
+
+#[test]
+fn mcp_control_line_requires_jsonrpc_2_0_notification_without_id() {
+    let controls = Arc::new(ControlRegistry::default());
+    let ticket = controls.enqueue_request("2");
+
+    for invalid in [
+        r#"{"jsonrpc":"2.0","id":97,"method":"notifications/cancelled","params":{"requestId":2}}"#,
+        r#"{"jsonrpc":"2.0","id":null,"method":"notifications/cancelled","params":{"requestId":2}}"#,
+        r#"{"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":2}}"#,
+        r#"{"method":"notifications/cancelled","params":{"requestId":2}}"#,
+    ] {
+        assert!(
+            !handle_control_line(&controls, invalid, true),
+            "malformed control line must not be consumed: {invalid}"
+        );
+        assert!(
+            !ticket.token.load(Ordering::Acquire),
+            "malformed control line must not cancel queued request: {invalid}"
+        );
+    }
+
+    assert!(handle_control_line(
+        &controls,
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#,
+        true
+    ));
+    assert!(ticket.token.load(Ordering::Acquire));
+    drop(ticket);
+    assert!(lock_or_recover(&controls.requests).is_empty());
+}
+
+#[test]
+fn mcp_timeout_coalesces_deadlines_and_releases_worker_immediately() {
+    let controls = Arc::new(ControlRegistry::default());
+    let ticket = controls.enqueue_request("2");
+
+    // Repeated 60s timeout notifications coalesce onto one deadline and one worker.
+    for _ in 0..8 {
+        assert!(handle_control_line(
+            &controls,
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":{"code":"timeout","ms":60000}}}"#,
+            true
+        ));
+    }
+    let first_deadline = {
+        let state = lock_or_recover(&controls.timers.state);
+        assert_eq!(state.deadlines.len(), 1);
+        assert_ne!(state.active_gen, 0);
+        assert!(state.worker.is_some());
+        state.deadlines[&ticket.seq].deadline
+    };
+
+    // Earlier deadline replaces later deadline; later deadline does not push it out.
+    assert!(handle_control_line(
+        &controls,
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":{"code":"timeout","ms":30000}}}"#,
+        true
+    ));
+    let earlier_deadline = {
+        let state = lock_or_recover(&controls.timers.state);
+        assert_eq!(state.deadlines.len(), 1);
+        let d = state.deadlines[&ticket.seq].deadline;
+        assert!(d < first_deadline);
+        d
+    };
+    assert!(handle_control_line(
+        &controls,
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":{"code":"timeout","ms":90000}}}"#,
+        true
+    ));
+    {
+        let state = lock_or_recover(&controls.timers.state);
+        assert_eq!(state.deadlines.len(), 1);
+        assert_eq!(state.deadlines[&ticket.seq].deadline, earlier_deadline);
+    }
+
+    // Immediate cancellation wakes, exits, and joins the timer worker without waiting 30s.
+    assert!(handle_control_line(
+        &controls,
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#,
+        true
+    ));
+    assert!(ticket.token.load(Ordering::Acquire));
+    {
+        let state = lock_or_recover(&controls.timers.state);
+        assert!(state.deadlines.is_empty());
+        assert_eq!(state.active_gen, 0);
+        assert!(state.worker.is_none());
+    }
+    drop(ticket);
+
+    // Dropping a ticket with an active 60s timeout also releases the worker immediately.
+    let ticket2 = controls.enqueue_request("3");
+    assert!(handle_control_line(
+        &controls,
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3,"reason":{"code":"timeout","ms":60000}}}"#,
+        true
+    ));
+    drop(ticket2);
+    {
+        let state = lock_or_recover(&controls.timers.state);
+        assert!(state.deadlines.is_empty());
+        assert_eq!(state.active_gen, 0);
+        assert!(state.worker.is_none());
+    }
+
+    // A short positive timeout fires and sets the token cleanly.
+    let ticket3 = controls.enqueue_request("4");
+    assert!(handle_control_line(
+        &controls,
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4,"reason":{"code":"timeout","ms":15}}}"#,
+        true
+    ));
+    let start = Instant::now();
+    while !ticket3.token.load(Ordering::Acquire) {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timeout did not fire"
+        );
+        thread::yield_now();
+    }
+    drop(ticket3);
+    {
+        let state = lock_or_recover(&controls.timers.state);
+        assert!(state.deadlines.is_empty());
+        assert_eq!(state.active_gen, 0);
+        assert!(state.worker.is_none());
+    }
 }
 
 fn minimal_mesh_ply() -> Vec<u8> {
