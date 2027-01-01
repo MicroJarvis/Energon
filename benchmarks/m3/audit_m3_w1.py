@@ -896,7 +896,7 @@ def build_manifest(*, out: Path, corpus=None, release_bin_dir=None, rounds=5):
     return manifest
 
 
-CONTROL_COUNT = 38
+CONTROL_COUNT = 39
 
 
 def control_commands():
