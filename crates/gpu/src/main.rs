@@ -47,6 +47,10 @@ fn main() -> ExitCode {
             }
         };
     }
+    if env::args_os().skip(1).eq(["--version"]) {
+        println!("energon-gpu {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if env::args_os().skip(1).eq(["--gpu-check"]) {
         return match gpu_check() {
             Ok(()) => ExitCode::SUCCESS,
@@ -57,7 +61,7 @@ fn main() -> ExitCode {
         };
     }
     if !env::args_os().skip(1).eq(["--self-check"]) {
-        eprintln!("Usage: energon-gpu --self-check | --gpu-check");
+        eprintln!("Usage: energon-gpu --version | --self-check | --gpu-check");
         return ExitCode::FAILURE;
     }
 

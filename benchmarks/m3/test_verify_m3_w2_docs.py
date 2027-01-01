@@ -47,8 +47,18 @@ def peer():
     fault = os.environ["W2_FAULT"]
     if any(key.startswith("ENERGON_") for key in os.environ):
         raise SystemExit("leaked environment")
+    if sys.argv[1:] == ["--version"]:
+        version = "0.1.0" if fault == "cli-version" else "1.0.1"
+        print(f"{Path(__file__).name} {version}")
+        return
     table, codes = json.loads((HERE / "fixture.json").read_text())
     calls = [json.loads(line) for line in sys.stdin]
+    if calls[0].get("method") == "initialize":
+        version = "0.1.0" if fault == "mcp-version" else "1.0.1"
+        print(json.dumps(dict(jsonrpc="2.0", id=1, result=dict(
+            protocolVersion="2025-11-25", capabilities=dict(tools={}),
+            serverInfo=dict(name="energon-mcp", version=version)))))
+        return
     if calls[0].get("method") == "tools/list":
         print(json.dumps(dict(jsonrpc="2.0", id=1, result=table)))
         return
@@ -139,7 +149,9 @@ sys.exit(gate.main())
             self.reject("local path", extra=prefix + "example")
 
     def test_discovery(self):
-        for fault, reason in [("tools", "tools"), ("codes", "inventory"), ("topic", "mesh.repair")]:
+        for fault, reason in [("tools", "tools"), ("codes", "inventory"), ("topic", "mesh.repair"),
+                              ("cli-version", "version mismatch"),
+                              ("mcp-version", "serverInfo mismatch")]:
             with self.subTest(fault=fault):
                 self.reject(reason, fault=fault)
 

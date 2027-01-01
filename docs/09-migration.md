@@ -11,7 +11,7 @@
 | M2 | 仍由 `output` 固定版本 | 增加权重、局部变形、混合诊断和 U2。检查主题、参数与包发布证据，不把 Rust 代理 API 当作独立工具。 |
 | M3-V1 | 完整 CLI 回执继续放在 MCP `result.structuredContent` | 紧凑工具表，按主题缓存，成功省略 `isError`，文本只给状态或错误摘要。 |
 
-里程碑名称不是协议版本号。实测 `energon --version` 的包版本为 `0.1.0`，MCP `initialize` 返回 `protocolVersion="2025-11-25"`，`inspect` 返回 `protocol={"major":1,"minor":1}`、`registry="1.4"` 和 `capabilities`。协议主版本不符时停止写入。次版本或能力变化时重新发现，忽略陌生的响应扩展，缺少任务必要能力时停止。请求字段仍封闭，不能任意添加参数。不要假定旧版持久会话能跨版本恢复。
+里程碑名称不是协议版本号。实测 `energon --version` 的包版本为 `1.0.1`，MCP `initialize` 返回 `protocolVersion="2025-11-25"`、`serverInfo.version="1.0.1"`，`inspect` 返回 `protocol={"major":1,"minor":1}`、`registry="1.4"` 和 `capabilities`。协议主版本不符时停止写入。次版本或能力变化时重新发现，忽略陌生的响应扩展，缺少任务必要能力时停止。请求字段仍封闭，不能任意添加参数。不要假定旧版持久会话能跨版本恢复。
 
 ```sh
 energon inspect

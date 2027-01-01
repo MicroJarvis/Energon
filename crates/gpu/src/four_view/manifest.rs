@@ -417,7 +417,9 @@ mod tests {
     #[test]
     fn preserves_nontrivial_camera_and_integer_precision() {
         let m = sample();
-        let read = Manifest::from_json(&m.to_json()).unwrap();
+        let json = m.to_json();
+        assert!(json.contains("\"engine\":\"1.0.1\""), "{json}");
+        let read = Manifest::from_json(&json).unwrap();
         assert_eq!(read, m);
         assert_eq!(
             read.reference(3),
