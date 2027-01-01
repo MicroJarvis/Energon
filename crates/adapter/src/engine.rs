@@ -2,6 +2,8 @@
 //! The transport is deliberately small and dependency-free. Both the CLI JSONL
 //! loop and the MCP JSON-RPC loop call the same Dispatcher.
 mod arap;
+#[cfg(test)]
+mod cancel_test;
 mod deform_ffd;
 mod deform_rbf;
 mod diagnostic;
@@ -22,13 +24,13 @@ use crate::{
     snapshot::{Context, Object as SnapshotObject},
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry},
     fs,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -184,26 +186,225 @@ pub struct Hub {
     session_ttl: Option<Duration>,
 }
 
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+const TIMER_MAX_WAIT_SLICE: Duration = Duration::from_secs(3600);
+
+struct DeadlineEntry {
+    deadline: Instant,
+    token: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct TimerState {
+    deadlines: HashMap<u64, DeadlineEntry>,
+    worker: Option<thread::JoinHandle<()>>,
+    worker_gen: u64,
+    active_gen: u64,
+}
+
+#[derive(Default)]
+struct TimerScheduler {
+    state: Mutex<TimerState>,
+    wake: Condvar,
+}
+
+impl TimerScheduler {
+    fn schedule(
+        self: &Arc<Self>,
+        seq: u64,
+        deadline: Instant,
+        token: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+    ) {
+        let mut stale_worker = None;
+        {
+            let mut state = lock_or_recover(&self.state);
+            if token.load(Ordering::Acquire) || done.load(Ordering::Acquire) {
+                return;
+            }
+            match state.deadlines.entry(seq) {
+                Entry::Occupied(mut existing) => {
+                    if deadline < existing.get().deadline {
+                        existing.get_mut().deadline = deadline;
+                    }
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(DeadlineEntry {
+                        deadline,
+                        token,
+                        done,
+                    });
+                }
+            }
+            if state.active_gen == 0 {
+                stale_worker = state.worker.take();
+                state.worker_gen = state.worker_gen.wrapping_add(1);
+                if state.worker_gen == 0 {
+                    state.worker_gen = 1;
+                }
+                let generation = state.worker_gen;
+                state.active_gen = generation;
+                let scheduler = Arc::clone(self);
+                match thread::Builder::new().spawn(move || {
+                    scheduler.run_loop(generation);
+                }) {
+                    Ok(handle) => state.worker = Some(handle),
+                    Err(_) => state.active_gen = 0,
+                }
+            }
+            self.wake.notify_all();
+        }
+        if let Some(worker) = stale_worker {
+            let _ = worker.join();
+        }
+    }
+
+    fn cancel_seq(&self, seq: u64) {
+        let finished_worker = {
+            let mut state = lock_or_recover(&self.state);
+            let removed = state.deadlines.remove(&seq).is_some();
+            if state.deadlines.is_empty() {
+                state.active_gen = 0;
+                self.wake.notify_all();
+                state.worker.take()
+            } else {
+                if removed {
+                    self.wake.notify_all();
+                }
+                None
+            }
+        };
+        if let Some(worker) = finished_worker {
+            let _ = worker.join();
+        }
+    }
+
+    fn shutdown(&self) {
+        let finished_worker = {
+            let mut state = lock_or_recover(&self.state);
+            state.deadlines.clear();
+            state.active_gen = 0;
+            self.wake.notify_all();
+            state.worker.take()
+        };
+        if let Some(worker) = finished_worker {
+            let _ = worker.join();
+        }
+    }
+
+    fn run_loop(&self, generation: u64) {
+        let mut state = lock_or_recover(&self.state);
+        loop {
+            if state.active_gen != generation {
+                return;
+            }
+            let now = Instant::now();
+            let mut expired = Vec::new();
+            let mut next_deadline: Option<Instant> = None;
+            state.deadlines.retain(|_, entry| {
+                if entry.token.load(Ordering::Acquire) || entry.done.load(Ordering::Acquire) {
+                    return false;
+                }
+                if entry.deadline <= now {
+                    expired.push(Arc::clone(&entry.token));
+                    return false;
+                }
+                next_deadline = Some(match next_deadline {
+                    Some(current) => current.min(entry.deadline),
+                    None => entry.deadline,
+                });
+                true
+            });
+            for token in expired {
+                token.store(true, Ordering::Release);
+            }
+            let Some(deadline) = next_deadline else {
+                if state.active_gen == generation {
+                    state.active_gen = 0;
+                }
+                return;
+            };
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(TIMER_MAX_WAIT_SLICE);
+            if wait.is_zero() {
+                continue;
+            }
+            let (next_state, _) = self
+                .wake
+                .wait_timeout(state, wait)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next_state;
+        }
+    }
+}
+
+struct McpRequest {
+    seq: u64,
+    token: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+}
+
+struct RequestTicket {
+    controls: Arc<ControlRegistry>,
+    request_id: String,
+    seq: u64,
+    token: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for RequestTicket {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        self.controls.finish_request(&self.request_id, self.seq);
+    }
+}
+
+struct ActiveMcpRequest {
+    controls: Arc<ControlRegistry>,
+}
+
+impl Drop for ActiveMcpRequest {
+    fn drop(&mut self) {
+        *lock_or_recover(&self.controls.current_request) = None;
+    }
+}
+
+struct QueuedLine {
+    line: String,
+    ticket: Option<RequestTicket>,
+}
+
 #[derive(Default)]
 struct ControlRegistry {
     active: Mutex<HashMap<(String, String), Arc<AtomicBool>>>,
-    pending: Mutex<std::collections::HashSet<(String, String)>>,
-    requests: Mutex<HashMap<String, (String, String)>>,
+    pending: Mutex<HashSet<(String, String)>>,
+    requests: Mutex<HashMap<String, VecDeque<McpRequest>>>,
+    current_request: Mutex<Option<Arc<AtomicBool>>>,
+    timers: Arc<TimerScheduler>,
+    next_seq: AtomicU64,
+}
+
+impl Drop for ControlRegistry {
+    fn drop(&mut self) {
+        self.timers.shutdown();
+    }
 }
 
 impl ControlRegistry {
     fn register(&self, session: &str, key: &str) -> Arc<AtomicBool> {
+        if let Some(token) = lock_or_recover(&self.current_request).as_ref() {
+            return Arc::clone(token);
+        }
         let token = Arc::new(AtomicBool::new(false));
-        let mut active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self
-            .pending
-            .lock()
-            .unwrap()
-            .remove(&(session.to_owned(), key.to_owned()))
-        {
+        let mut active = lock_or_recover(&self.active);
+        if lock_or_recover(&self.pending).remove(&(session.to_owned(), key.to_owned())) {
             token.store(true, Ordering::Release);
         }
         active.insert((session.to_owned(), key.to_owned()), token.clone());
@@ -211,36 +412,93 @@ impl ControlRegistry {
     }
 
     fn unregister(&self, session: &str, key: &str) {
-        self.active
-            .lock()
-            .unwrap()
-            .remove(&(session.to_owned(), key.to_owned()));
+        lock_or_recover(&self.active).remove(&(session.to_owned(), key.to_owned()));
     }
 
     fn cancel(&self, session: &str, key: &str) {
         let id = (session.to_owned(), key.to_owned());
-        if let Some(token) = self.active.lock().unwrap().get(&id) {
+        if let Some(token) = lock_or_recover(&self.active).get(&id) {
             token.store(true, Ordering::Release);
         } else {
-            self.pending.lock().unwrap().insert(id);
+            lock_or_recover(&self.pending).insert(id);
         }
     }
 
-    fn bind_request(&self, request_id: &str, session: &str, key: &str) {
-        self.requests
-            .lock()
-            .unwrap()
-            .insert(request_id.to_owned(), (session.to_owned(), key.to_owned()));
+    fn enqueue_request(self: &Arc<Self>, request_id: &str) -> RequestTicket {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let token = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        lock_or_recover(&self.requests)
+            .entry(request_id.to_owned())
+            .or_default()
+            .push_back(McpRequest {
+                seq,
+                token: Arc::clone(&token),
+                done: Arc::clone(&done),
+            });
+        RequestTicket {
+            controls: Arc::clone(self),
+            request_id: request_id.to_owned(),
+            seq,
+            token,
+            done,
+        }
     }
 
-    fn unbind_request(&self, request_id: &str) {
-        self.requests.lock().unwrap().remove(request_id);
+    fn enter_request(self: &Arc<Self>, token: Arc<AtomicBool>) -> ActiveMcpRequest {
+        *lock_or_recover(&self.current_request) = Some(token);
+        ActiveMcpRequest {
+            controls: Arc::clone(self),
+        }
+    }
+
+    fn finish_request(&self, request_id: &str, seq: u64) {
+        let mut requests = lock_or_recover(&self.requests);
+        let remove_key = if let Some(queue) = requests.get_mut(request_id) {
+            if let Some(pos) = queue.iter().position(|entry| entry.seq == seq) {
+                queue.remove(pos);
+            }
+            queue.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            requests.remove(request_id);
+        }
+        drop(requests);
+        self.timers.cancel_seq(seq);
+    }
+
+    fn request_entry(&self, request_id: &str) -> Option<(u64, Arc<AtomicBool>, Arc<AtomicBool>)> {
+        lock_or_recover(&self.requests)
+            .get(request_id)
+            .and_then(|queue| queue.front())
+            .map(|entry| (entry.seq, Arc::clone(&entry.token), Arc::clone(&entry.done)))
     }
 
     fn cancel_request(&self, request_id: &str) {
-        if let Some((session, key)) = self.requests.lock().unwrap().get(request_id).cloned() {
-            self.cancel(&session, &key);
+        if let Some((seq, token, _)) = self.request_entry(request_id) {
+            token.store(true, Ordering::Release);
+            self.timers.cancel_seq(seq);
         }
+    }
+
+    fn timeout_request(&self, request_id: &str, millis: u64) {
+        let Some((seq, token, done)) = self.request_entry(request_id) else {
+            return;
+        };
+        if token.load(Ordering::Acquire) || done.load(Ordering::Acquire) {
+            return;
+        }
+        if millis == 0 {
+            token.store(true, Ordering::Release);
+            self.timers.cancel_seq(seq);
+            return;
+        }
+        let Some(deadline) = Instant::now().checked_add(Duration::from_millis(millis)) else {
+            return;
+        };
+        self.timers.schedule(seq, deadline, token, done);
     }
 
     fn timeout_after(self: &Arc<Self>, session: String, key: String, millis: u64) {
@@ -336,14 +594,6 @@ impl Hub {
             };
         }
         dispatcher.dispatch(tool, args)
-    }
-
-    fn bind_request(&self, request_id: &str, session: &str, key: &str) {
-        self.controls.bind_request(request_id, session, key);
-    }
-
-    fn unbind_request(&self, request_id: &str) {
-        self.controls.unbind_request(request_id);
     }
 }
 
@@ -890,6 +1140,8 @@ impl Dispatcher {
         let mut clamped = None;
         for (index, (step, target)) in plan.steps().iter().zip(effective).enumerate() {
             let step_number = index + 1;
+            #[cfg(test)]
+            cancel_test::checkpoint(key, step_number, progress.changed, &token);
             if token.load(Ordering::Acquire) {
                 let _ = store.interrupt(&self.session, key, energon_domain::Interrupt::Cancel);
                 return Self::status_body(
@@ -3374,23 +3626,38 @@ fn serve(reply: fn(&mut Hub, &str) -> String, mcp: bool, path: Option<&Path>) ->
         }
     }
     let (sender, receiver) = mpsc::channel();
+    let reader_controls = Arc::clone(&controls);
     let stdin = io::stdin();
     thread::spawn(move || {
         for line in stdin.lock().lines() {
             let Ok(line) = line else {
                 break;
             };
-            if !handle_control_line(&controls, &line, mcp) && sender.send(line).is_err() {
+            if handle_control_line(&reader_controls, &line, mcp) {
+                continue;
+            }
+            let ticket = if mcp {
+                queued_mcp_request_id(&line).map(|id| reader_controls.enqueue_request(&id))
+            } else {
+                None
+            };
+            if sender.send(QueuedLine { line, ticket }).is_err() {
                 break;
             }
         }
     });
     let mut out = io::stdout().lock();
-    while let Ok(line) = receiver.recv() {
+    while let Ok(queued) = receiver.recv() {
+        let QueuedLine { line, ticket } = queued;
         if line.trim().is_empty() {
             continue;
         }
+        let active_request = ticket
+            .as_ref()
+            .map(|entry| controls.enter_request(Arc::clone(&entry.token)));
         let response = reply(&mut hub, &line);
+        drop(active_request);
+        drop(ticket);
         if hub.failed {
             // Do not acknowledge an unsealed mutation or accept a later one.
             let _ = hub.close();
@@ -3407,10 +3674,41 @@ fn serve(reply: fn(&mut Hub, &str) -> String, mcp: bool, path: Option<&Path>) ->
     hub.close()
 }
 
+fn queued_mcp_request_id(line: &str) -> Option<String> {
+    let value = Reader(line).envelope().ok()?;
+    let object = value.object().ok()?;
+    let id = object.get("id")?;
+    if !matches!(id, Value::Number(_) | Value::String(_)) {
+        return None;
+    }
+    if object.get("method").and_then(|value| value.text().ok()) != Some("tools/call") {
+        return None;
+    }
+    let params = object.get("params").and_then(|value| value.object().ok())?;
+    match (params.get("session"), params.get("sessionId")) {
+        (None, None) => (),
+        (Some(a), Some(b)) if a != b => return None,
+        (Some(value), _) | (_, Some(value)) => {
+            value.text().ok()?;
+        }
+    }
+    let name = params.get("name").and_then(|value| value.text().ok())?;
+    if !registry::TOOLS.contains(&name) {
+        return None;
+    }
+    if let Some(arguments) = params.get("arguments")
+        && arguments.object().is_err()
+    {
+        return None;
+    }
+    Some(value_json(id))
+}
+
 /// Transport controls are deliberately outside the four-tool registry. CLI
-/// uses a session/key envelope, while MCP follows notifications/cancelled and
-/// uses requestId binding from the active tools/call. Neither route exposes a
-/// new tool or a production fault-injection operation.
+/// uses a session/key envelope, while MCP follows JSON-RPC 2.0
+/// notifications/cancelled (without a top-level id) and uses queued/active
+/// requestId lifecycle entries registered by the reader. Neither route exposes
+/// a new tool or a production fault-injection operation.
 fn handle_control_line(controls: &Arc<ControlRegistry>, line: &str, mcp: bool) -> bool {
     let Ok(value) = parse_value(line) else {
         return false;
@@ -3419,8 +3717,10 @@ fn handle_control_line(controls: &Arc<ControlRegistry>, line: &str, mcp: bool) -
         return false;
     };
     if mcp {
-        if object.get("method").and_then(|value| value.text().ok())
-            != Some("notifications/cancelled")
+        if object.get("jsonrpc").and_then(|value| value.text().ok()) != Some("2.0")
+            || object.contains_key("id")
+            || object.get("method").and_then(|value| value.text().ok())
+                != Some("notifications/cancelled")
         {
             return false;
         }
@@ -3444,14 +3744,7 @@ fn handle_control_line(controls: &Arc<ControlRegistry>, line: &str, mcp: bool) -
                 .and_then(|value| value.number().ok())
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(0);
-            if let Some((session, key)) =
-                controls.requests.lock().unwrap().get(&request_id).cloned()
-            {
-                controls.timeout_after(session, key, millis);
-            } else {
-                // A zero-delay timeout is retained as a pending cancellation.
-                controls.cancel_request(&request_id);
-            }
+            controls.timeout_request(&request_id, millis);
         } else {
             controls.cancel_request(&request_id);
         }
@@ -3544,13 +3837,7 @@ fn mcp_line(d: &mut Hub, line: &str) -> String {
                 .get("arguments")
                 .map(value_json)
                 .unwrap_or_else(|| "{}".into());
-            if let Ok(Value::Object(arguments)) = Reader(&args).envelope()
-                && let Some(key) = arguments.get("key").and_then(|value| value.text().ok())
-            {
-                d.bind_request(&id, session, key);
-            }
             let body = d.dispatch(session, name, &args);
-            d.unbind_request(&id);
             let is_error = matches!(parse_value(&body), Ok(Value::Object(ref o)) if o.get("ok") == Some(&Value::Bool(false)));
             let content = if is_error {
                 mcp_receipt_summary(&body)
