@@ -17,6 +17,7 @@ GUIDE = "docs/07-usage.md"
 MIGRATION = "docs/09-migration.md"
 DOCUMENTS = ("README.md", PROTOCOL, GUIDE, "docs/08-limits-and-metrics.md", MIGRATION)
 ROUTES = ("cli-json", "cli-pipe", "mcp-json", "mcp-pipe")
+EXPECTED_PACKAGE_VERSION = "1.0.1"
 
 
 def require(condition, message):
@@ -54,6 +55,22 @@ def error_codes(section):
 
 def check_discovery(docs, bins, work, env):
     manual = docs[MIGRATION]
+    require(f"`{EXPECTED_PACKAGE_VERSION}`" in manual and f'serverInfo.version="{EXPECTED_PACKAGE_VERSION}"' in manual,
+            "migration package version")
+    require("`0.1.0`" not in manual, "stale 0.1.0 in migration guide")
+    for binary in ("energon", "energon-mcp"):
+        ver = subprocess.run([bins / binary, "--version"], cwd=work, env=env, text=True,
+                             timeout=30, capture_output=True, check=True)
+        require(ver.stdout.strip() == f"{binary} {EXPECTED_PACKAGE_VERSION}",
+                f"{binary} version mismatch: {ver.stdout.strip()!r}")
+    init_rpc = subprocess.run([bins / "energon-mcp"], cwd=work, env=env, text=True, timeout=30,
+                              input='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n',
+                              capture_output=True, check=True)
+    init_reply = json.loads(init_rpc.stdout)
+    require(init_reply.get("result", {}).get("protocolVersion") == "2025-11-25"
+            and init_reply.get("result", {}).get("serverInfo") == {
+                "name": "energon-mcp", "version": EXPECTED_PACKAGE_VERSION},
+            f"MCP initialize serverInfo mismatch: {init_reply!r}")
     tools = inventory(manual, "工具清单")
     static = inventory(manual, "静态主题")
     dynamic = inventory(manual, "动态主题")

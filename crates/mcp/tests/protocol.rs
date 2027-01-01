@@ -28,6 +28,23 @@ fn fixture_path(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn mcp_initialize_reports_aligned_server_version() {
+    let lines = mcp_run("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n");
+    assert_eq!(lines.len(), 1);
+    assert!(
+        lines[0].contains(r#""protocolVersion":"2025-11-25""#),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains(r#""serverInfo":{"name":"energon-mcp","version":"1.0.1"}"#),
+        "{}",
+        lines[0]
+    );
+    assert!(!lines[0].contains("0.1.0"), "{}", lines[0]);
+}
+
+#[test]
 fn mcp_lists_exactly_four_tools_and_keeps_images_explicit() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_energon-mcp"))
         .stdin(Stdio::piped())

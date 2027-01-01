@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and package the Energon v1.0.0-rc1 Release candidate.
+"""Build and package the Energon v1.0.1 Release bundle.
 
 All build and package output is written below the external ``--out`` directory.
 The source checkout is used only as read-only input, except for Git's own
@@ -26,7 +26,8 @@ from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "v1.0.0-rc1"
+PACKAGE_VERSION = "1.0.1"
+VERSION = f"v{PACKAGE_VERSION}"
 SCOPES = ("energon-cli", "energon-mcp", "energon-gpu", "workspace")
 CORE_BINARIES = ("energon", "energon-mcp")
 FULL_BINARIES = CORE_BINARIES + ("energon-gpu",)
@@ -71,6 +72,22 @@ def run_checked(command: list[str], *, cwd: Path = ROOT, env: dict[str, str] | N
 
 def git_value(*args: str) -> str:
     return run_checked(["git", *args]).strip()
+
+
+def verify_workspace_version() -> str:
+    text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    section = re.search(r"(?ms)^\[workspace\.package\]\s*(.*?)(?:^\[|\Z)", text)
+    if section is None:
+        raise PackageError("missing [workspace.package] section in Cargo.toml")
+    match = re.search(r'^\s*version\s*=\s*"([^"]+)"', section.group(1), re.M)
+    if match is None:
+        raise PackageError("missing workspace package version in Cargo.toml")
+    actual = match.group(1)
+    if actual != PACKAGE_VERSION:
+        raise PackageError(
+            f"Cargo.toml workspace version {actual!r} does not match expected {PACKAGE_VERSION!r}"
+        )
+    return actual
 
 
 def rust_metadata() -> dict[str, str]:
@@ -142,7 +159,7 @@ def audit_reports(audit_dir: Path | None) -> dict[str, dict]:
 
 def third_party_notices(reports: dict[str, dict]) -> str:
     lines = [
-        "Energon v1.0.0-rc1 third-party attribution",
+        f"Energon {VERSION} third-party attribution",
         "",
         "This inventory is generated from tools/license_audit.py. The selected",
         "license expression for every dependency is recorded in the JSON reports",
@@ -171,16 +188,16 @@ def third_party_notices(reports: dict[str, dict]) -> str:
 
 def package_readme(bundle: str) -> str:
     gpu_note = " The full bundle also installs `energon-gpu`." if bundle == "full" else ""
-    return f"""# Energon {VERSION} candidate ({bundle} bundle)
+    return f"""# Energon {VERSION} ({bundle} bundle)
 
-This is a Release-only candidate package bound to the commit and tree recorded
-in `VERSION.json`. The core bundle installs the CPU CLI and MCP entry points.{gpu_note}
+This is a Release-only package bound to the commit and tree recorded in
+`VERSION.json`. The core bundle installs the CPU CLI and MCP entry points.{gpu_note}
 
 ## Install
 
 Run `./install.sh /path/to/prefix`, then put `/path/to/prefix/bin` on `PATH`.
 The installer verifies `SHA256SUMS` before it writes any files. Run
-`./uninstall.sh /path/to/prefix` to remove the installed candidate.
+`./uninstall.sh /path/to/prefix` to remove the installed release.
 
 ## Usage summary
 
@@ -191,11 +208,12 @@ redo, runs diagnostics, and exports a verified result. See `docs/usage.md` for
 the full empty-directory walkthrough and `docs/migration.md` for discovery,
 receipt fields, retries, and error recovery.
 
-## Candidate checks
+## Release checks
 
-`energon --self-check`, `energon-mcp --self-check`, and the GPU self-check do
-not require a project checkout. `VERSION.json` contains the exact commit, tree,
-toolchain, platform, binary hashes, and reproducibility command template.
+`energon --version`, `energon-mcp --version`, `energon --self-check`,
+`energon-mcp --self-check`, and the GPU self-check do not require a project
+checkout. `VERSION.json` contains the exact commit, tree, toolchain, platform,
+binary hashes, and reproducibility command template.
 """
 
 
@@ -207,6 +225,7 @@ def reproduction_metadata(bundle: str, binaries: dict[str, dict], toolchain: dic
     return {
         "schema": 1,
         "version": VERSION,
+        "package_version": PACKAGE_VERSION,
         "bundle": bundle,
         "profile": "release",
         "commit_sha": commit,
@@ -322,6 +341,14 @@ def binary_inventory(bin_dir: Path, names: tuple[str, ...]) -> dict[str, dict]:
     core_size = sum(inventory[name]["size_bytes"] for name in CORE_BINARIES)
     if core_size > CORE_LIMIT_BYTES:
         raise PackageError(f"core binaries exceed 15 MiB: {core_size} bytes")
+    for name in names:
+        path = bin_dir / name
+        expected = f"{name} {PACKAGE_VERSION}"
+        actual = run_checked([str(path), "--version"]).strip()
+        if actual != expected:
+            raise PackageError(
+                f"{name} --version mismatch: expected {expected!r}, got {actual!r}"
+            )
     return inventory
 
 
@@ -416,6 +443,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
+    verify_workspace_version()
     out = external_path(args.out, "--out")
     out.mkdir(parents=True, exist_ok=True)
     if args.bin_dir and args.target_dir:

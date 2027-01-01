@@ -142,32 +142,32 @@ dependencies = [
 
 [[package]]
 name = "energon-adapter"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "energon-domain",
 ]
 
 [[package]]
 name = "energon-cli"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "energon-adapter",
 ]
 
 [[package]]
 name = "energon-core"
-version = "0.1.0"
+version = "1.0.1"
 
 [[package]]
 name = "energon-domain"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "energon-core",
 ]
 
 [[package]]
 name = "energon-gpu"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "bytemuck",
  "energon-core",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "energon-mcp"
-version = "0.1.0"
+version = "1.0.1"
 dependencies = [
  "energon-adapter",
 ]
