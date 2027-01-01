@@ -162,3 +162,59 @@ set `isError` to true and carry a JSON summary object. A successful task also
 needs the expected non-zero edit receipt, export readback and non-empty output,
 dual-asset bundle manifest when applicable, and `render=ready` for render
 tasks. The M01 mesh export uses a `.ply` output name to match its PLY input.
+
+# M3-W1 independent same-SHA audit
+
+R3 audits Release only. Use a clean checkout on a Mac with one Metal device,
+the pinned Rust toolchain, Apple Clang, cached Cargo dependencies and both
+offline Node tokenizer resources. Run from the checkout with an empty external
+directory. Every Cargo build, test, Clippy check and native probe uses Release.
+
+~~~sh
+EVIDENCE_DIR="$(mktemp -d)"
+unset CARGO_TARGET_DIR ENERGON_D5_BIN_DIR ENERGON_M0_CORPUS_DIR
+export CARGO_BUILD_JOBS=6
+python3 -B benchmarks/m3/audit_m3_w1.py --out "$EVIDENCE_DIR/audit"
+python3 -B benchmarks/m3/audit_m3_w1.py   --manifest "$EVIDENCE_DIR/audit/m3-w1-audit-manifest.json"
+(cd "$EVIDENCE_DIR/audit" && shasum -a 256 -c SHA256SUMS)
+~~~
+
+The runner generates and verifies the 42 frozen M0 inputs, builds all Release
+targets, sets ENERGON_D5_BIN_DIR and runs the W1 controls five times in empty,
+read-only directories. Each machine gate runs once with its required sample
+count. The manifest binds every row to the Git commit, tree, parent, profile,
+toolchain, device and frozen input digest. Logs after the build also record the
+three executable hashes. The runner removes its own target and large generated
+fixtures. An external CARGO_TARGET_DIR supplied by the caller is retained.
+Optional --corpus and --bin-dir inputs must match the frozen digest and local
+Release build respectively.
+
+* Protocol covers PV1–PV9, 57 cases, 14 judge tests, both protocol targets and
+  91 post-commit tests per client. V1 wire and W2 guide checks appear in the
+  benchmark matrix alongside M0, U3, V2, V3 and all 600 V4 records.
+* V3 keeps the standard RSS and upload checks. A separate native harness links
+  the same Release libraries and imports the unchanged standard fixture. It
+  samples MTLDevice.currentAllocatedSize inside the renderer and reads it at
+  each of eight synchronous frame boundaries. The validator checks process-tree
+  RSS, repeated poses, revision and payload identity, and the upload ledger.
+  A separate 2500 × 2000 grid run measures 200 undo/redo pairs after ten warm-ups.
+  The two sorted columns must each have index 190 at or below 5,000,000 ns.
+  The additional repeated-face control cannot satisfy the grid requirement.
+* Recovery covers eight cold-history routes, eight EOF cases, directory sync,
+  an actual MCP SIGKILL and restart, bad geometry and invalid arguments.
+* Quality covers formatting, offline locked Clippy, exactly 986 executed Rust
+  tests including ignored cases and cancellation coverage, four reproducible
+  license reports with nine tests, three self-checks, GPU and Mach-O checks.
+
+The audit prints PASS only after validating all commands, evidence and zero
+blockers. It keeps audit-report.json, m3-w1-audit-manifest.json, raw logs,
+SHA256SUMS and rerun-m3-w1.sh under --out. To replay a saved audit from the
+report-only delivery commit, run the following command. It checks out the
+recorded commit in a disposable clone, verifies its tree and runs a fresh audit.
+
+~~~sh
+"$EVIDENCE_DIR/audit/rerun-m3-w1.sh" "$PWD" "$(mktemp -d)"
+~~~
+
+See [the independent audit report](../../docs/m3-w1-independent-audit-report.md)
+for the exact audited revision and evidence locations.
