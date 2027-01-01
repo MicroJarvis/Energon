@@ -590,3 +590,65 @@ fn staged_import_accounts_for_undo_pages_and_refunds_aborts() -> Result<(), Stri
     assert_eq!(limited.usage(), (0, 0));
     Ok(())
 }
+
+#[test]
+fn publish_with_overwrite_reports_already_exists_and_replaces_atomically()
+-> Result<(), Box<dyn std::error::Error>> {
+    let frame = SourceTransform::identity();
+    let mesh = read_mesh_ply_bytes(TRI, &frame)?;
+    let case = Case::new(Object::Mesh(mesh));
+    let target = case.dir.join("out.ply");
+    fs::write(&target, b"sentinel")?;
+
+    let blocked = energon_domain::output::publish_with_overwrite(
+        &case.store,
+        case.at,
+        Format::MeshPly,
+        &case.dir,
+        Path::new("out.ply"),
+        false,
+    );
+    assert_eq!(blocked.code(), Some("already_exists"));
+    assert_eq!(blocked.file, FileState::Failed);
+    assert_eq!(fs::read(&target)?, b"sentinel");
+
+    let replaced = energon_domain::output::publish_with_overwrite(
+        &case.store,
+        case.at,
+        Format::MeshPly,
+        &case.dir,
+        Path::new("out.ply"),
+        true,
+    );
+    assert_eq!(replaced.code(), None);
+    assert_eq!(replaced.file, FileState::Published);
+    assert_eq!(replaced.staged_readback, Readback::Passed);
+    assert_eq!(replaced.readback, Readback::Passed);
+    let roundtrip = read_mesh_ply_bytes(&fs::read(&target)?, &frame)?;
+    assert_eq!(roundtrip.faces().count(), Ok(1));
+    Ok(())
+}
+
+#[test]
+fn shaded_render_mesh_derives_normals_when_source_has_none()
+-> Result<(), Box<dyn std::error::Error>> {
+    let frame = SourceTransform::identity();
+    let plain_ply = b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+    let mesh = read_mesh_ply_bytes(plain_ply, &frame)?;
+    assert!(mesh.columns().vertex_normals.is_none());
+    let case = Case::new(Object::Mesh(mesh));
+    let receipt = publish(
+        &case.store,
+        case.at,
+        Format::RenderMesh { shaded: true },
+        &case.dir,
+        Path::new("derived.ply"),
+    );
+    assert_eq!(receipt.code(), None);
+    assert_eq!(receipt.readback, Readback::Passed);
+    let live = read_mesh_ply_bytes(&fs::read(case.dir.join("derived.ply"))?, &frame)?;
+    assert_eq!(live.faces().count(), Ok(1));
+    assert!(live.columns().vertex_normals.is_some());
+    assert!(live.vertex_normal(0).unwrap().is_some());
+    Ok(())
+}

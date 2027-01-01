@@ -5,7 +5,7 @@ use energon_domain::{
     GaussianPlyExportOptions, Mesh, PlyShPolicy, StorageError, write_gaussian_ply_bytes,
 };
 
-pub(super) const HELP: &str = r#"{"ok":true,"topic":"render","commands":["output"],"kind":"render","tile":384,"views":["front","right","back","left","top","bottom","iso"],"mesh":["flat","wire","shaded"],"shaded":"requires vertex or corner normals","gs":"color (framed PLY)","gaussian":["color"],"mixed":["hybrid","flat","shaded"],"mixed_flat_shaded":"front,right,back,left in order","hybrid":"1-4 views from front,right,back,left, flat mesh + full SH, enDZ-v1 in PNG, mesh wins equal distance"}"#;
+pub(super) const HELP: &str = r#"{"ok":true,"topic":"render","commands":["output"],"kind":"render","tile":384,"views":["front","right","back","left","top","bottom","iso"],"mesh":["flat","wire","shaded"],"shaded":"uses vertex/corner normals or derived smooth normals","gs":"color (framed PLY)","gaussian":["color"],"mixed":["hybrid","flat","shaded"],"mixed_flat_shaded":"front,right,back,left in order","hybrid":"1-4 views from front,right,back,left, flat mesh + full SH, enDZ-v1 in PNG, mesh wins equal distance"}"#;
 const BAD: &str = "bad_args";
 const STALE: &str = "stale_rev";
 const FAILED: &str = "render_failed";

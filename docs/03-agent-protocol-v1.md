@@ -315,7 +315,7 @@ g1@7 | use("s1") | assert("fraction","<=",0.05) | delete()
 ]}
 ```
 
-`对象@版本` 展开为 on。其余 `名称(参数…)` 逐项映射为 op 和位置参数 args，签名按注册表的操作名与参数个数匹配。参数只能是 JSON 值，字符串内的竖线不分段。管道连接相同工作快照内的步骤。on 切换目标并清除当前选区，load 建立新目标，select 和 use 设置显式成员，delete 消费后清空。断言保持上下文不变。
+`对象@版本` 展开为 on（此简写中对象 ID 不加引号）。其余 `名称(参数…)` 逐项映射为 op 和位置参数 args，签名按注册表的操作名与参数个数匹配。参数只能是严格 JSON 值，因此显式调用 `on("m1",1)` 时对象 ID 必须加双引号（`on(m1,1)` 报 `bad_args`），步骤之间一律用 `|` 分隔（不使用 `;`），字符串内的竖线不分段。CLI 与 MCP 的 `eval.p` 接受完全一致的 JSON 步骤数组与管道字符串。可通过 `inspect({"topic":"ops"})` 查询全部命令、修复算子清单及管道语法。管道连接相同工作快照内的步骤。on 切换目标并清除当前选区，load 建立新目标，select 和 use 设置显式成员，delete 消费后清空。断言保持上下文不变。
 
 每批 1–64 步，条件分支展开计入上限。`when(metric,cmp,value,[op…])` 只执行条件为真的局部操作，假值记 skipped，未知即失败。条件体不允许嵌套或切换对象。`assert` 为假必须中止。禁止宿主代码、循环、外部求值和动态命令名。没有命中时可用 when 明确跳过。
 
@@ -323,7 +323,7 @@ g1@7 | use("s1") | assert("fraction","<=",0.05) | delete()
 | --- | --- |
 | 输入及选择 | load、on、select、use、rebind。四工具的 select 支持 vertex、face、splat，edge 执行返回 unsupported。重新选择用新的 select。 |
 | 比较谓词 | 顶点和面可比较 x、y、z，长度阈值带单位。面可比较 row，高斯可比较归一化 opacity。每个谓词使用单个比较。 |
-| 编辑及变形 | delete()、mesh.repair()、mesh.simplify(target)、gs.opacity(scope,value)、deform(scope,params) 等。选区和作用域依具体操作检查。 |
+| 编辑及变形 | delete()、mesh.repair()、mesh.orient()、mesh.split_nonmanifold()、mesh.fill_holes()、mesh.simplify(target)、mesh.remesh(length)、gs.opacity(scope,value)、deform(scope,params) 等。选区和作用域依具体操作检查。 |
 | 度量和回读 | measure、assert、when。回读通过独立 output 或已提交编辑的子输出请求。 |
 | 可选受限解码 | 下方 GBNF 是客户端模板示例。当前 CLI 没有 spec 子命令，inspect 也不接受 q.format。 |
 
@@ -381,7 +381,7 @@ g1@7 | use("s1") | assert("fraction","<=",0.05) | delete()
 
 ### 网格修复与定向（M1-R1 / R2）
 
-CLI 与 MCP 共用 `eval` 计划。整网格清理 `mesh.repair()` 去退化面和重复面、焊接、分拆非流形扇区，拒绝显式选区。输入绕序冲突时可先执行独立步骤 `mesh.orient()`。它只改变有把握的面绕序，保留设计开口。以下两条 eval 写法等价，实际调用任选其一，键和对象版本由调用方提供。
+CLI 与 MCP 共用 `eval` 计划。整网格清理 `mesh.repair()` 去退化面和重复面、焊接、分拆非流形扇区，拒绝显式选区。输入绕序冲突时可先执行独立步骤 `mesh.orient()`。它只改变有把握的面绕序，保留设计开口。对含局部不可定向补片但需要独立消除非流形边/顶点的真实扫描网格，可调用 `mesh.split_nonmanifold()`（整网格、不删除面、不改坐标、不要求全局一致绕序），将过满边与蝴蝶结/捏合顶点拆分为流形扇区并标记修复缝，保持面积与 `mesh-v1` 回读一致。以下两条 eval 写法等价，实际调用任选其一，键和对象版本由调用方提供。
 
 ```jsonl
 {"key":"orient","p":"m1@1 | mesh.orient() | assert(\"changed\",\">=\",0)"}
@@ -432,7 +432,7 @@ CLI 使用逐行 JSON。下面在新会话载入网格，沿世界 X 轴平移 1
 - 小写 `.glb` 配合 `mesh` 和 `mesh-v1`。读取 glTF 2.0 JSON 与单个内嵌 BIN，按 I1 的单网格实例模型载入一棵或多棵树。若声明场景，须为覆盖全部根的单场景。无节点和场景时补一个单位节点。局部 TRS 使用 XYZW 四元数和 T·R·S，矩阵为列主序。编辑使用带精度偏移的世界米制坐标，法线用逆转置，反射时一同调整角序。导出保留局部矩阵及父子关系，位置和法线恢复到网格局部空间。
 - 支持一个或多个 TRIANGLES 图元（默认 mode 4），可省略索引，或用无符号 8、16、32 位索引。POSITION 必须为带 min 和 max 的 float VEC3。可选单位 NORMAL 和单套 TEXCOORD_0，所有图元的属性种类须一致。UV 可用 float 或归一化无符号 8、16 位。支持对齐的偏移和交错步幅。写出按连续材质分段，按顶点和逐角 UV、法线拆点。保留面序与角属性，顶点编号、未引用顶点、原始图元分段、JSON extras 和编码布局不保证保留。
 - 支持基础色贴图、材质因子、采样器及共享引用。PNG、JPEG 必须嵌在 bufferView 中。产品检查 MIME 和文件容器结构，原样保存编码数据，不解压像素。禁止 URI，含 data URI。拒绝动画、蒙皮、形变目标或权重、非三角模式、稀疏访问器、扩展声明（含 Draco、Meshopt）、相机、多实例、奇异或剪切局部变换、额外顶点属性和其他贴图槽。
-- 载入遇不支持的能力返回 `unsupported`，结构、越界或引用错误返回 `bad_args`，GLB 解码原因见 `detail`。失败批次为 `scene=aborted`、`changed=0`，不产生子输出。独立输出只读已固定的版本，无法保留的属性在暂存前拒绝。成功要求 `file=published`、`staged_readback=passed`、`readback=passed`。已存在目标返回 `io_failed` 并保留原文件。若编辑已提交而子输出失败，沿用下文的仅重试输出规则。
+- 载入遇不支持的能力返回 `unsupported`，结构、越界或引用错误返回 `bad_args`，法线为零/非有限或与几何面法向整体反转返回 `normal_mismatch`，GLB 解码原因见 `detail`。失败批次为 `scene=aborted`、`changed=0`，不产生子输出。独立输出只读已固定的版本，无法保留的属性在暂存前拒绝。成功要求 `file=published`、`staged_readback=passed`、`readback=passed`。已存在目标默认返回 `already_exists` 并保留原文件；在独立 `output(kind=export)` 的 `q` 中显式传 `"overwrite":true` 可原子替换已有常规文件（不支持目录包）。若编辑已提交而子输出失败，沿用下文的仅重试输出规则。
 
 ### GBNF 固定任务子集示例
 

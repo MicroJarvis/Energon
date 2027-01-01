@@ -67,7 +67,7 @@ fn glb_export_edit_history_reopen_and_collision() {
             .object()
             .unwrap();
         assert_eq!(r["ok"], Value::Bool(false));
-        assert_eq!(r["code"].text().unwrap(), "io_failed");
+        assert_eq!(r["code"].text().unwrap(), "already_exists");
         assert_eq!(r["scene"].text().unwrap(), "unchanged");
         assert_eq!(r["staged_readback"].text().unwrap(), "passed");
         assert_eq!(r["readback"].text().unwrap(), "not_requested");

@@ -22,6 +22,7 @@ pub enum Output {
     Export {
         path: String,
         verify: String,
+        overwrite: bool,
         package_version: Option<u32>,
         package_revision: Option<u64>,
         max_distance_m: Option<f64>,
@@ -67,26 +68,46 @@ fn profile(verify: &str, kinds: &[Kind]) -> Check<()> {
 struct ExportSpec {
     path: String,
     verify: String,
+    overwrite: bool,
     package_version: Option<u32>,
     package_revision: Option<u64>,
     max_distance_m: Option<f64>,
 }
 
-fn export(q: &Object) -> Check<ExportSpec> {
-    closed(
-        q,
-        &[
-            "path",
-            "verify",
-            "package_version",
-            "package_revision",
-            "max_distance_m",
-        ],
-    )?;
+fn export(q: &Object, allow_overwrite: bool) -> Check<ExportSpec> {
+    if allow_overwrite {
+        closed(
+            q,
+            &[
+                "path",
+                "verify",
+                "overwrite",
+                "package_version",
+                "package_revision",
+                "max_distance_m",
+            ],
+        )?;
+    } else {
+        closed(
+            q,
+            &[
+                "path",
+                "verify",
+                "package_version",
+                "package_revision",
+                "max_distance_m",
+            ],
+        )?;
+    }
     let path = field(q, "path")?.text()?;
     if Path::new(path).file_name().is_none() || path.ends_with('/') || path.ends_with("/.") {
         return Err(BadArgs);
     }
+    let overwrite = match q.get("overwrite") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(BadArgs),
+    };
     let package_version = q
         .get("package_version")
         .map(Value::positive)
@@ -101,6 +122,7 @@ fn export(q: &Object) -> Check<ExportSpec> {
     Ok(ExportSpec {
         path: path.into(),
         verify: field(q, "verify")?.text()?.into(),
+        overwrite,
         package_version,
         package_revision,
         max_distance_m,
@@ -116,7 +138,7 @@ pub(crate) fn post_commit(value: &Value) -> Check<PostCommit> {
         "render" => return Err(Unsupported),
         _ => return Err(BadArgs),
     }
-    let spec = export(field(obj, "q")?.object()?)?;
+    let spec = export(field(obj, "q")?.object()?, false)?;
     if spec.verify == "dual-asset-v1" {
         return Err(BadArgs);
     }
@@ -269,7 +291,7 @@ fn other(tool: &str, args: &str, context: Option<&Context>) -> Check<Request> {
             let query = match field(obj, "kind")?.text()? {
                 "render" => render(q, &kinds, context)?,
                 "export" => {
-                    let spec = export(q)?;
+                    let spec = export(q, true)?;
                     profile(&spec.verify, &kinds)?;
                     if spec.verify == "dual-asset-v1"
                         && (spec.package_version.is_none() || spec.package_revision.is_none())
@@ -279,6 +301,7 @@ fn other(tool: &str, args: &str, context: Option<&Context>) -> Check<Request> {
                     Output::Export {
                         path: spec.path,
                         verify: spec.verify,
+                        overwrite: spec.overwrite,
                         package_version: spec.package_version,
                         package_revision: spec.package_revision,
                         max_distance_m: spec.max_distance_m,

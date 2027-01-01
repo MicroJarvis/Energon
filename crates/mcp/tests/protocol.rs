@@ -151,7 +151,7 @@ fn mcp_json_and_pipe_export_failure_preserves_independent_states() {
             r#"{{"ok":true,"scene":"unchanged","changed":0,"at":{{"m1": 1}},"file":"published","staged_readback":"passed","readback":"passed","path":{:?},"verify":"mesh-v1"}}"#,
             output.display()
         );
-        let expected_failure = r#"{"ok":false,"scene":"unchanged","code":"io_failed","first_error_step":1,"step":1,"changed":0,"file":"failed","staged_readback":"passed","readback":"not_requested","recovery":"inspect the output path and retry with a new key"}"#;
+        let expected_failure = r#"{"ok":false,"scene":"unchanged","code":"already_exists","first_error_step":1,"step":1,"changed":0,"file":"failed","staged_readback":"passed","readback":"not_requested","recovery":"choose a new output path or pass q.overwrite=true with a new key"}"#;
         assert!(
             lines[1].contains(&format!("\"structuredContent\":{expected_success}")),
             "line={}",
@@ -180,7 +180,7 @@ fn mcp_json_and_pipe_export_failure_preserves_independent_states() {
             lines[2]
         );
         assert!(
-            lines[2].contains("\"code\":\"io_failed\""),
+            lines[2].contains("\"code\":\"already_exists\""),
             "line={}",
             lines[2]
         );
@@ -265,4 +265,147 @@ fn mcp_cancelled_request_id_isolates_unknown_completed_and_reused_ids() {
 #[test]
 fn mcp_cancelled_rejects_malformed_controls_and_reclaims_timeout_threads() {
     cancel::check_mcp_control_envelope_and_timeout_cleanup(env!("CARGO_BIN_EXE_energon-mcp"));
+}
+
+#[test]
+fn mcp_trial_bugs_regression_multi_load_reload_overwrite_split_and_normal_mismatch() {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("energon-mcp-trial-{}-{ts}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+
+    let a_path = dir.join("mesh_a.ply");
+    fs::write(
+        &a_path,
+        "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n",
+    )
+    .unwrap();
+    let b_path = dir.join("mesh_b.ply");
+    fs::write(
+        &b_path,
+        "ply\nformat ascii 1.0\nelement vertex 5\nproperty float x\nproperty float y\nproperty float z\nelement face 3\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n0 -1 0\n0 0 1\n3 0 1 2\n3 0 1 3\n3 0 1 4\n",
+    )
+    .unwrap();
+    let bad_n_path = dir.join("bad_normals.ply");
+    fs::write(
+        &bad_n_path,
+        "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0 0 0 -1\n1 0 0 0 0 -1\n0 1 0 0 0 -1\n3 0 1 2\n",
+    )
+    .unwrap();
+    let zero_n_path = dir.join("zero_normals.ply");
+    fs::write(
+        &zero_n_path,
+        "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0 0 0 0\n1 0 0 0 0 0\n0 1 0 0 0 0\n3 0 1 2\n",
+    )
+    .unwrap();
+    let export_path = dir.join("exported.ply");
+    fs::write(&export_path, b"preexisting").unwrap();
+
+    let requests = [
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"session":"trial","name":"eval","arguments":{{"key":"l1","p":[{{"op":"load","args":[{:?},"mesh"]}}]}}}}}}"#,
+            a_path.display()
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"session":"trial","name":"eval","arguments":{{"key":"l2","p":{:?}}}}}}}"#,
+            format!(r#"load({:?},"mesh")"#, b_path.display())
+        ),
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"session":"trial","name":"inspect","arguments":{"topic":"core"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"session":"trial","name":"inspect","arguments":{"topic":"ops"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"session":"trial","name":"inspect","arguments":{"topic":"no_such_topic"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"session":"trial","name":"eval","arguments":{"key":"split","p":"on(\"m2\",1)|mesh.split_nonmanifold()"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"session":"trial","name":"inspect","arguments":{"topic":"mesh.health","id":"m2"}}}"#.to_owned(),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"session":"trial","name":"output","arguments":{{"key":"ex1","kind":"export","at":{{"m2":2}},"q":{{"path":{:?},"verify":"mesh-v1"}}}}}}}}"#,
+            export_path.display()
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"session":"trial","name":"output","arguments":{{"key":"ex2","kind":"export","at":{{"m2":2}},"q":{{"path":{:?},"verify":"mesh-v1","overwrite":true}}}}}}}}"#,
+            export_path.display()
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"session":"trial","name":"eval","arguments":{{"key":"badn","p":[{{"op":"load","args":[{:?},"mesh"]}}]}}}}}}"#,
+            bad_n_path.display()
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"session":"trial","name":"eval","arguments":{{"key":"zeron","p":[{{"op":"load","args":[{:?},"mesh"]}}]}}}}}}"#,
+            zero_n_path.display()
+        ),
+    ];
+    let lines = mcp_run(&(requests.join("\n") + "\n"));
+    assert_eq!(lines.len(), 11);
+    assert!(lines[0].contains(r#""ok":true"#), "{}", lines[0]);
+    assert!(lines[1].contains(r#""loaded":["m2"]"#), "{}", lines[1]);
+    assert!(
+        lines[2].contains(r#""id":"m1""#) && lines[2].contains(r#""id":"m2""#),
+        "{}",
+        lines[2]
+    );
+    assert!(
+        lines[3].contains(r#""mesh.split_nonmanifold""#) && lines[3].contains(r#""mesh.simplify""#),
+        "{}",
+        lines[3]
+    );
+    assert!(
+        lines[4].contains(r#""isError":true"#) && lines[4].contains(r#""code":"unsupported""#),
+        "{}",
+        lines[4]
+    );
+    assert!(
+        lines[5].contains(r#""scene":"committed""#) && lines[5].contains(r#""split_edges":1"#),
+        "{}",
+        lines[5]
+    );
+    assert!(
+        lines[6].contains(r#""non_manifold_edges":0"#)
+            && lines[6].contains(r#""non_manifold_vertices":0"#),
+        "{}",
+        lines[6]
+    );
+    assert!(
+        lines[7].contains(r#""code":"already_exists""#),
+        "{}",
+        lines[7]
+    );
+    assert!(
+        lines[8].contains(r#""file":"published""#) && lines[8].contains(r#""readback":"passed""#),
+        "{}",
+        lines[8]
+    );
+    assert!(
+        lines[9].contains(r#""code":"normal_mismatch""#),
+        "{}",
+        lines[9]
+    );
+    assert!(
+        lines[10].contains(r#""code":"normal_mismatch""#),
+        "{}",
+        lines[10]
+    );
+
+    // Externally modify mesh_a.ply at same path and reload in fresh MCP process.
+    fs::write(
+        &a_path,
+        "ply\nformat ascii 1.0\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\nelement face 2\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n2 0 0\n0 2 0\n2 2 0\n3 0 1 2\n3 1 3 2\n",
+    )
+    .unwrap();
+    let reload_reqs = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"session\":\"trial2\",\"name\":\"eval\",\"arguments\":{{\"key\":\"r1\",\"p\":[{{\"op\":\"load\",\"args\":[{:?},\"mesh\"]}}]}}}}}}\n{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"session\":\"trial2\",\"name\":\"inspect\",\"arguments\":{{\"topic\":\"mesh.health\",\"id\":\"m1\"}}}}}}\n",
+        a_path.display()
+    );
+    let reload_lines = mcp_run(&reload_reqs);
+    assert!(
+        reload_lines[0].contains(r#""ok":true"#),
+        "{}",
+        reload_lines[0]
+    );
+    assert!(
+        reload_lines[1].contains(r#""faces":2"#),
+        "{}",
+        reload_lines[1]
+    );
+
+    let _ = fs::remove_dir_all(dir);
 }
