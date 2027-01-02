@@ -166,7 +166,7 @@ x_a=k_a+u_a+y_a^+-x_a^-,\qquad
 u_a\in\{0,1\},\quad y_a^+\in\mathbb{N}_0,\quad x_a^-\in\{0,\ldots,k_a\}.
 \]
 
-对每个 \(x_a\in\mathbb{N}_0\) 取下述规范代表元时，实数绝对偏差的精确等价线性目标为。在允许全部辅助变量的线性模型中，当 \(f_a\in(0,1)\) 时，最小化该表达式会选出同一规范代表元；当 \(f_a=0\) 时按下文固定的等价类规范化处理。
+对每个 \(x_a\in\mathbb{N}_0\) 取下述规范代表元时，实数绝对偏差的精确等价线性目标为。在允许全部辅助变量的线性模型中，当 \(f_a\in(0,1)\) 时，最小化该表达式会选出同一规范代表元。当 \(f_a=0\) 时，也必须在输出前按下文唯一规则归一化。
 
 \[
 \sum_{a\in\mathcal A}|x_a-\ell_a|
@@ -178,7 +178,7 @@ u_a\in\{0,1\},\quad y_a^+\in\mathbb{N}_0,\quad x_a^-\in\{0,\ldots,k_a\}.
 
 - \(x_a>k_a\)：\(u_a=1\)、\(y_a^+=x_a-k_a-1\)、\(x_a^-=0\)，即 \(y_a^+>0\Rightarrow u_a=1,\ x_a^-=0\)。
 - \(x_a=k_a\)：\(u_a=0\)、\(y_a^+=0\)、\(x_a^-=0\)。
-- \(x_a<k_a\)：\(u_a=0\)、\(y_a^+=0\)、\(x_a^-=k_a-x_a\)，即 \(x_a^->0\Rightarrow u_a=0, y_a^+=0\)。
+- \(x_a<k_a\)：\(u_a=0\)、\(y_a^+=0\)、\(x_a^-=k_a-x_a\)，即 \(x_a^->0\Rightarrow u_a=0,\ y_a^+=0\)。
 
 当 \(f_a\in(0,1)\) 时，\((1-2f_a)<1\)，并且
 \[
@@ -187,7 +187,7 @@ u_a\in\{0,1\},\quad y_a^+\in\mathbb{N}_0,\quad x_a^-\in\{0,\ldots,k_a\}.
 因此把一个 \(y_a^+\) 单位替换为 \(u_a\) 会严格降低目标，任意非规范分解都会严格抬高目标值，最优化自动强制 \(u_a\) 先于 \(y_a^+\) 激活并使 \(x_a^-\) 与 \((u_a,y_a^+)\) 互斥。
 
 当 \(f_a=0\)（即 \(\ell_a=k_a\in\mathbb{N}_0\)）时，\(1-2f_a=1\)，\(u_a\) 和 \(y_a^+\) 的边际斜率同为 1。对 \(x_a\ge k_a+1\)，松弛规划中的
-\((u_a=0,y_a^+=d)\) 与 \((u_a=1,y_a^+=d-1)\) 还原同一 \(x_a\)，目标值均精确等于 \(|x_a-\ell_a|\)。本台账冻结规范代表元为上面的 \(u_a=1,\ y_a^+=x_a-k_a-1,\ x_a^-=0\) 形式，oracle 校验以原始弧变量 \(x_a\) 或该规范分解代表元为规范等价类，不把两种松弛表示当作不同解。实现也可以在 \(f_a=0\) 时直接固定 \(u_a=0\)，但若保留 \(u_a\)，输出必须归一化到本规范代表元。
+\((u_a=0,y_a^+=d)\) 与 \((u_a=1,y_a^+=d-1)\) 还原同一 \(x_a\)，目标值均精确等于 \(|x_a-\ell_a|\)。无论 \(f_a=0\) 还是 \(f_a\in(0,1)\)，本台账只承认上面的唯一规范代表元。任何规范代表元都必须满足 \(y_a^+>0\Rightarrow u_a=1,\ x_a^-=0\) 与 \(x_a^->0\Rightarrow u_a=0,\ y_a^+=0\)。因此 \((u_a=0,y_a^+>0)\) 既不得作为 oracle 输出，也不得写入 provenance 字节流；求解器若在 \(f_a=0\) 的松弛中得到同成本的非规范分解，必须在出口按唯一映射归一化后再进行输出、比较和哈希。
 
 当 \(f_a=0.5\) 时，\(1-2f_a=0\)，原问题中的 \(x_a=k_a\) 与 \(x_a=k_a+1\) 本身并列最优，二者的 \(|x_a-\ell_a|\) 都是 \(0.5\)。每个给定的 \(x_a\) 仍按上述规则映射到唯一的 \((u_a,y_a^+,x_a^-)\) 规范代表元。
 
@@ -202,27 +202,53 @@ u_a\in\{0,1\},\quad y_a^+\in\mathbb{N}_0,\quad x_a^-\in\{0,\ldots,k_a\}.
 
 ### 全局最优流与二级字典序 tie-break
 
-为冻结并列最优的原始弧流，先按 RFC 第 2.3 节的 canonical ordering 规则为每条弧构造 `canonical arc_id`。该 ID 是不截断的规范元组，不使用哈希摘要作为比较键：
+为冻结并列最优的原始弧流，先按 RFC 第 2.3 节的稳定排序原则为每条弧构造 `canonical arc_id`。RFC 第 2.3 节的通用 `FeatureGraph` canonical bytes 仍按其原文使用无符号小端整数编码。Bi-MDF 的 `canonical arc_id` 是一个独立的、专门用于原始无符号字节 `memcmp` 比较的规范字节串，其数值字段统一使用大端编码以保持数值序。该比较字节串不把哈希摘要当作比较键，也不把小端数值字段混入比较键。
+
+定义 `u32_be(n)` 为固定 4 字节无符号大端整数，`u64_be(n)` 为固定 8 字节无符号大端整数，`lp32(s)=u32_be(len(s)) || s`。所有 `s` 都是原始字节串，禁止文本编码转换；节点、patch、path 和 source half-edge 字节串必须非空，长度超过 `u32` 可表示范围时拒绝。`lp32` 的长度前缀消除变长字段的前缀碰撞。定义固定 ASCII 域标签 `HE_TAG = "energon/bi-mdf-half-edge/v1"`、`ARC_TAG = "energon/bi-mdf-arc/v1"`、`HE_SOURCE_TAG = "energon/bi-mdf-source-half-edge/v1"` 和 `ARC_LINEAGE_TAG = "energon/bi-mdf-source-arc/v1"`，其字节按 UTF-8 ASCII 原样写入。`source_half_edge_bytes_i` 必须是 `HE_SOURCE_TAG || lp32(source_half_edge_payload_i)`，`source_arc_lineage_bytes` 必须是 `ARC_LINEAGE_TAG || lp32(source_arc_lineage_payload)`；两个 payload 都是上游 lineage 契约提供的非空原始身份字节串。
+
+每个端点 \(i\in\{1,2\}\) 的 half-edge 记录分别绑定到该端点自身的字段，并按以下精确顺序编码为
 
 \[
-\operatorname{arc\_id}(a)=
-(\operatorname{min}_{\mathrm{lex}}(H_1,H_2),
- \operatorname{max}_{\mathrm{lex}}(H_1,H_2),
- \operatorname{source\_arc\_lineage\_bytes}),
+\begin{aligned}
+\operatorname{he}_i={}&HE\_TAG
+  \,||\,lp32(\operatorname{node\_stable\_id\_bytes}(v_i(a)))
+  \,||\,lp32(\operatorname{patch\_id\_bytes}_i)\\
+ &||\,lp32(\operatorname{path\_id\_bytes}_i)
+  \,||\,lp32(\operatorname{source\_half\_edge\_bytes}_i)
+  \,||\,\operatorname{sigma\_u8}(\sigma_i(a)).
+\end{aligned}
 \]
 
-其中每个 half-edge key
+其中 `source_half_edge_bytes_i` 是上述固定版本标签封装的上游 lineage 稳定身份字节串；本文只允许按原始字节接收和封装，不允许实现自行改用路径、指针地址、线程顺序或平台编码推导它。记 \(H_i=\operatorname{he}_i\)，半边先保留为两个独立槽位，再按完整字节串的无符号逐字节 `memcmp` 排序为 \((\operatorname{min}_{\mathrm{lex}}(H_1,H_2),\operatorname{max}_{\mathrm{lex}}(H_1,H_2))\)。若两条半边连同 `source_half_edge_bytes_i` 在上述完整编码中完全相同，则两个槽位不可区分，输入直接拒绝为非 canonical；自环也必须保留两个槽位，禁止按节点去重。
+
 \[
-H_i=(\operatorname{node\_stable\_id\_bytes}(v_i(a)),
-     \operatorname{patch\_id\_bytes},
-     \operatorname{path\_id\_bytes},
-     \operatorname{source\_half\_edge\_bytes},
-     \sigma_i(a))
+\operatorname{canonical\_arc\_id}(a)=ARC\_TAG
+\,||\,lp32(\operatorname{min}_{\mathrm{lex}}(\operatorname{he}_1,\operatorname{he}_2))
+\,||\,lp32(\operatorname{max}_{\mathrm{lex}}(\operatorname{he}_1,\operatorname{he}_2))
+\,||\,lp32(\operatorname{source\_arc\_lineage\_bytes}).
 \]
-按字节字典序比较，整数按 RFC 第 2.3 节的规范无符号小端编码比较。`source_arc_lineage_bytes` 必须是非空且稳定的来源弧 lineage 字节串，用于区分同端点的平行弧；缺失或导致两个弧生成相同 `canonical arc_id` 时，图直接拒绝为非 canonical。自环也保留两个 half-edge key，不能先按节点去重。按该完整元组的字典序严格全序排列所有弧
+
+`source_arc_lineage_bytes` 是上述固定版本标签封装的非空、稳定原始 lineage 身份字节串，并整体按 `lp32` 封装。它用于区分拥有相同 \((\operatorname{min\_he},\operatorname{max\_he})\) 的平行弧。缺失 lineage、空 lineage、任意两个弧生成相同完整 `canonical arc_id` 字节串，或任意一条弧的两个 half-edge 完整字节串相同，均直接拒绝为非 canonical。所有弧按完整 `canonical arc_id` 的无符号逐字节 `memcmp` 严格全序排列
 \[
 a_1<a_2<\cdots<a_m.
 \]
+
+方向符号单独使用一个字节编码，
+\[
+\operatorname{sigma\_u8}(-1)=0x00,\qquad
+\operatorname{sigma\_u8}(+1)=0x01.
+\]
+`0x00` 表示负端点/流出，`0x01` 表示正端点/流入，其他字节一律拒绝。因比较是无符号字节序，方向顺序唯一固定为 \(-1\ (0x00)<+1\ (0x01)\)，并与 half-edge 字节字典序一致。
+
+弧容量的规范边界编码也固定为
+\[
+\operatorname{bound}(U_a)=
+\begin{cases}
+0x00\,||\,u64\_be(U_a),&U_a\in\mathbb{N}_0,\\
+0x01,&U_a=+\infty.
+\end{cases}
+\]
+有限上界的首字节为 `0x00`，因此任何有限上界都按无符号字节序小于 `+\infty` 的单字节 `0x01`。下界使用 `u64_be(L_a)`，并且必须满足 \(0\le L_a\le U_a\)；有限 \(U_a\) 还必须满足 \(L_a\le U_a\)。所有可行和最优流量 \(x_a\) 都是有限的非负 `u64`，不会编码为 `+\infty`。因此 \(X^*\subseteq\mathbb{N}_0^m\) 在 \(a_1<\cdots<a_m\) 的字典序下始终有良定义的唯一最小值，即使某些上界为半无界。
 
 令
 \[
@@ -244,20 +270,59 @@ x^*=\operatorname{lex\_min}_{a_1<a_2<\cdots<a_m}
 (x_{a_1},x_{a_2},\ldots,x_{a_m})\quad\text{over }X^*.
 \]
 
-该最小值存在且唯一。每条弧都满足 \(x_a\ge L_a\ge0\)，所以可行流是有限维非负整数向量。即使某些 \(U_a=+\infty\)，按 \(i=1,\ldots,m\) 逐坐标从非空的非负整数投影集中取最小值，仍得到字典序下的最小向量；字典序在 \(\mathbb{N}_0^m\) 上是严格全序且良序。因此只要 \(X^*\) 非空，\(x^*\) 必然存在且唯一。确定 \(x^*\) 后，再按前文的三段规范映射唯一得到每条弧的 \((u_a,y_a^+,x_a^-)\)。
+该最小值存在且唯一。每条弧都满足 \(x_a\ge L_a\ge0\)，所以可行流是有限维非负整数向量。即使某些 \(U_a=+\infty\)，按 \(i=1,\ldots,m\) 逐坐标从非空的非负整数投影集中取最小值，仍得到字典序下的最小向量；字典序在 \(\mathbb{N}_0^m\) 上是严格全序且良序。因此只要 \(X^*\ne\varnothing\)，\(x^*\) 必然存在且唯一。确定 \(x^*\) 后，再按前文的三段规范映射唯一得到每条弧的 \((u_a,y_a^+,x_a^-)\)。
 
-该二级规则的标识固定为 `lex_min_canonical_arc_id`。比较顺序、完整 `canonical arc_id` 序列、(x^*)、(J^*) 和规范辅助变量代表元都进入 provenance hash，作为 E3-03 最小图 oracle 的唯一解判定硬契约。该 tie-break 只在全局目标达到 (J^*) 后生效，不改变原始目标值。
+该二级规则的标识固定为 `lex_min_canonical_arc_id`。比较顺序、完整 `canonical arc_id` 序列、\(x^*\)、\(J^*\) 和规范辅助变量代表元都进入 provenance hash，作为 E3-03 最小图 oracle 的唯一解判定硬契约。该 tie-break 只在全局目标达到 \(J^*\) 后生效，不改变原始目标值。
 
-单弧例中，若 (\ell_a=0.5)、(L_a=0)、(U_a\ge1)，则 (k_a=0)，(x_a=0) 与 (x_a=1) 的目标均为 (0.5)。字典序最小选择 (x_a^*=0)，其规范代表元为
+单弧例中，若 \(\ell_a=0.5\)、\(L_a=0\)、\(U_a\ge1\)，则 \(k_a=0\)，\(x_a=0\) 与 \(x_a=1\) 的目标均为 \(0.5\)。字典序最小选择 \(x_a^*=0\)，其规范代表元为
 \[
 (u_a,y_a^+,x_a^-)=(0,0,0).
 \]
 
-多弧或对称并列例中，若 (a_1<a_2)、(\ell_{a_1}=\ell_{a_2}=0.5)，且约束为 (x_{a_1}+x_{a_2}=1)，则 ((0,1)) 与 ((1,0)) 的目标都为 (1.0)。按 `canonical arc_id` 字典序先比较 (a_1) 的流量，唯一选择
+多弧或对称并列例中，若 \(a_1<a_2\)、\(\ell_{a_1}=\ell_{a_2}=0.5\)，且约束为 \(x_{a_1}+x_{a_2}=1\)，则 \((0,1)\) 与 \((1,0)\) 的目标都为 \(1.0\)。按 `canonical arc_id` 字典序先比较 \(a_1\) 的流量，唯一选择
 \[
 (x_{a_1}^*,x_{a_2}^*)=(0,1).
 \]
 零代价对称环或自环造成的其他并列最优向量使用完全相同的规则。
+
+### provenance 字节序列与哈希边界
+
+RFC 第 2.3 节的 `FeatureGraph` stable hash 仍严格使用固定前缀 `energon.feature-graph.v1` 和 RFC 规定的小端整数编码。Bi-MDF provenance 是另一个独立哈希域，为了让 `canonical arc_id` 的 `memcmp` 顺序与数值顺序一致，本节专用哈希负载统一使用以下大端编码；`canonical arc_id` 在负载中作为已经排序完成的**不透明字节串**写入，不再重新解释其中的字段。任何实现不得用平台字节序、Rust `Hash`、指针地址、线程顺序或浮点文本格式。
+
+定义 `u32_be`、`u64_be`、`i64_be` 如上，`lp32(s)=u32_be(len(s)) || s`。定义 `f64_be(q)` 为规范 IEEE-754 binary64 原始位：拒绝 `NaN`、`+\infty` 和 `-\infty`，将 `-0.0` 归零为 `+0.0`，其余有限值按 binary64 位模式以 `u64_be` 写入。节点列表按 `node_stable_id_bytes` 的无符号逐字节 `memcmp` 升序，弧列表按完整 `canonical arc_id` 升序。
+
+输入 provenance 的精确字节序列为
+\[
+\begin{aligned}
+B_{in}={}&\texttt{energon/bi-mdf-provenance/v1/input}
+||lp32(\texttt{lex\_min\_canonical\_arc\_id})\\
+&||u32\_be(|N|)
+||\prod_{n\in N\ \mathrm{sorted}}
+  [lp32(\operatorname{node\_stable\_id\_bytes}(n))||i64\_be(b_n)]\\
+&||u32\_be(|\mathcal A|)
+||\prod_{a\in\mathcal A\ \mathrm{sorted}}
+  [lp32(\operatorname{canonical\_arc\_id}(a))
+   ||u64\_be(L_a)||\operatorname{bound}(U_a)||f64\_be(\ell_a)].
+\end{aligned}
+\]
+其中 `|N|` 和 `|A|` 必须不超过 `u32`，每个 \(b_n\) 必须落在 `i64` 范围内。输入哈希固定为 \(H_{in}=\operatorname{SHA256}(B_{in})\)。
+
+求解结果/oracle 验收记录与输入哈希分离，其精确字节序列为
+\[
+\begin{aligned}
+B_{out}={}&\texttt{energon/bi-mdf-provenance/v1/result}
+||H_{in}||lp32(\texttt{lex\_min\_canonical\_arc\_id})\\
+&||f64\_be(J^*)
+||u32\_be(|\mathcal A|)
+||\prod_{a\in\mathcal A\ \mathrm{sorted}}
+ [lp32(\operatorname{canonical\_arc\_id}(a))
+  ||u64\_be(x_a^*)
+  ||u8(u_a)||u64\_be(y_a^+)||u64\_be(x_a^-)].
+\end{aligned}
+\]
+其中 `u8(u_a)` 只能是 `0x00` 或 `0x01`，并且结果字段必须先经过唯一规范代表元映射；任何 \((u_a=0,y_a^+>0)\) 都是拒绝输入。oracle 验收哈希固定为 \(H_{out}=\operatorname{SHA256}(B_{out})\)，它绑定 \(H_{in}\)、\(J^*\)、按 canonical arc ID 排序的 \(x^*\) 以及所有规范三段变量，因而输入变更和结果变更均不能复用旧记录。
+
+不可行图和重复 `canonical arc_id` 也必须产生稳定错误证据。重复 ID 使用域标签 `energon/bi-mdf-provenance/v1/error/duplicate-arc-id` 后接 `lp32(canonical_arc_id)`，不可行图使用域标签 `energon/bi-mdf-provenance/v1/error/infeasible` 后接 `H_in`；两者均取完整字节序列的 SHA-256，禁止以实现自定义错误字符串替代。
 
 ### 容量边界与辅助变量约束
 
