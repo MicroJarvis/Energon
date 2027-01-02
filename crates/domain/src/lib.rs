@@ -12,7 +12,7 @@ pub mod gaussian_local_tint;
 pub mod gaussian_ply;
 mod gaussians;
 pub mod glb;
-mod mesh;
+pub mod mesh;
 pub mod mesh_diagnostics;
 pub mod obj;
 #[cfg(unix)]
@@ -64,6 +64,11 @@ pub use gaussians::{GaussianColumns, Gaussians};
 pub use glb::{
     GlbIoError, read_mesh_glb_bytes, read_mesh_glb_reader, write_mesh_glb_bytes,
     write_mesh_glb_writer,
+};
+pub use mesh::features::{
+    ConstraintBits, FeatureComponent, FeatureEdge, FeatureGraph, FeatureGraphBuilder,
+    FeatureGraphError, FeatureKind, FeatureNode, FeatureRelation, Hash256, Revision, StableId,
+    UserMark,
 };
 pub use mesh::{
     Material, MaterialLibrary, Mesh, MeshColumns, MeshNode, MeshNodes, NO_MATERIAL, TextureRef,
