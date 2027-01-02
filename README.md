@@ -6,6 +6,7 @@ Energon 通过 CLI 和 MCP 处理已有的 Mesh 与 3DGS 资产。只需 CPU 即
 2. [格式、配额与指标](docs/08-limits-and-metrics.md) 说明能读写哪些资产、怎样解读几何界与渲染结果，以及怎样安全发布。
 3. [客户端迁移与错误恢复](docs/09-migration.md) 列出 M3-V1 的发现主题、回执字段、版本兼容表和重试方法。
 4. [自动验收脚本](benchmarks/m3/verify_m3_w2_docs.py) 直接运行指南示例，核对协议和磁盘产物。用法见安装指南末尾。
+5. [v1.1 Remesh Clean-Room Provenance 与许可证台账](docs/11-remesh-v1.1-provenance.md) 登记公开论文、clean-room 来源、许可证禁用清单、稀疏候选准入和 `Cargo.lock` 基准。
 
 ## D4 四入口 CLI 与 MCP
 

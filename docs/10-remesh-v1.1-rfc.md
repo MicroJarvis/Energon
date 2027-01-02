@@ -15,6 +15,7 @@
 - [OBJ、PLY、GLB 导出与回读](#6-objplyglb-导出与回读)
 - [v1.0.1 兼容策略与迁移](#7-v101-兼容策略与迁移)
 - [Bi-MDF clean-room 来源边界](#8-bi-mdf-clean-room-来源边界)
+- [Clean-room provenance 与许可证台账](11-remesh-v1.1-provenance.md)
 - [E0-02 稀疏候选准入](#9-e0-02-稀疏候选准入)
 - [主线质量门槛与 Release 门槛](#10-主线质量门槛与-release-门槛)
 - [文档校验](#12-文档校验)
@@ -1140,6 +1141,8 @@ v1.1 的 schema 版本与导出版本分别管理。
 | FeatureGraph hash | `energon.feature-graph.v1` | 编码改变时提升 hash domain |
 
 ## 8. Bi-MDF clean-room 来源边界
+
+完整论文引用、数学变量登记、Hard Denylist、候选依赖准入和当前 `Cargo.lock` 基准见 [v1.1 Remesh Clean-Room Provenance 与许可证台账](11-remesh-v1.1-provenance.md)。
 
 Bi-MDF 的实现只能在 clean-room 边界内形成。E0-01 冻结的允许来源与禁止来源如下。
 

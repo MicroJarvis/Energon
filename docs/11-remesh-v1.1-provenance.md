@@ -1,0 +1,259 @@
+# Energon v1.1 Remesh Clean-Room Provenance 与许可证台账
+
+状态为 `v1.1-M0` 收官台账，登记基线为 `fb38326e85af980bfc9d914d50d6e0298c0ce81a`。本台账只记录公开论文中的数学对象、输入输出契约和工程审计结果。它不引入 Rust 依赖，也不授权复制任何第三方实现。
+
+本文是 [v1.1 Remesh RFC](10-remesh-v1.1-rfc.md) 第 8、9 节的可复核登记册。RFC 的接口、FeatureGraph、事务、质量证书、哈希、预算和导出契约优先于本文的摘要。本文的四范围报告对应当前基线的 `Cargo.lock`，候选版本和依赖版本在准入前必须重新审计。
+
+## 目录
+
+- [登记范围与证据规则](#登记范围与证据规则)
+- [公开论文登记](#公开论文登记)
+- [共同数学对象与边界条件](#共同数学对象与边界条件)
+- [Botsch–Kobbelt 局部增量等向重网格](#botschkobbelt-局部增量等向重网格)
+- [QuadWild 的公开算法契约](#quadwild-的公开算法契约)
+- [Bi-MDF 双向图最小偏差流](#bi-mdf-双向图最小偏差流)
+- [Clean-room Rust 实现规范](#clean-room-rust-实现规范)
+- [Hard Denylist](#hard-denylist)
+- [纯 Rust 稀疏线性代数候选准入](#纯-rust-稀疏线性代数候选准入)
+- [Cargo.lock 许可证基准快照](#cargolock-许可证基准快照)
+- [复核命令与审查清单](#复核命令与审查清单)
+
+## 登记范围与证据规则
+
+本台账覆盖三类公开算法论文、四类边界约束、clean-room 交接、禁用依赖、三个纯 Rust 稀疏线性代数候选，以及当前锁文件的全传递依赖审计。每条结论必须能由以下证据之一复核。
+
+1. 公开论文或出版方页面的书目信息、公式和算法定义。
+2. [10-remesh-v1.1-rfc.md](10-remesh-v1.1-rfc.md) 已冻结的接口和不变量。
+3. 当前仓库中的 `Cargo.lock`、策略 JSON、审计脚本和单测输出。
+4. 由实现者独立生成的输入、输出、失败样本和摘要哈希。
+
+任何来源不确定、版本未核实、许可证未核实或实现来源无法证明的项都不得进入主线或 release artifact。本文不把来源不确定性表示为质量证书的 `unchecked`，它属于工程准入失败。
+
+## 公开论文登记
+
+### Botsch–Kobbelt
+
+- Mario Botsch and Leif Kobbelt, “A Remeshing Approach to Multiresolution Modeling,” *Symposium on Geometry Processing 2004*, pages 189–196, 2004.
+- Eurographics DOI 页面：[10.2312/SGP/SGP04/189-196](https://doi.org/10.2312/SGP/SGP04/189-196)。
+- ACM 书目 DOI：[10.1145/1057432.1057457](https://doi.org/10.1145/1057432.1057457)。
+- 本项目登记范围是局部增量等向重网格的独立工程契约。论文中的多分辨率建模上下文不能被解释为 Energon 已实现的全部多分辨率功能。
+
+### QuadWild
+
+- Nico Pietroni, Stefano Nuvoli, Thomas Alderighi, Paolo Cignoni, and Marco Tarini, “Reliable Feature-Line Driven Quad-Remeshing,” *ACM Transactions on Graphics*, 40(4), SIGGRAPH 2021, Article 155.
+- DOI：[10.1145/3450626.3459941](https://doi.org/10.1145/3450626.3459941)。
+- 本项目只登记公开论文中的 feature-line、4-RoSy cross-field、patch layout 和纯四边形 tessellation 契约。论文作者的参考实现及其依赖不属于 Energon 的实现来源。
+
+### Bi-MDF
+
+- Martin Heistermann, Jethro Warnett, and David Bommes, “Min-Deviation-Flow in Bi-directed Graphs for T-Mesh Quantization,” *ACM Transactions on Graphics*, 42(4), SIGGRAPH 2023.
+- DOI：[10.1145/3592437](https://doi.org/10.1145/3592437)。
+- 本项目登记双向图中的最小偏差流建模、非负整数长度、patch consistency 和确定性求解结果契约。Bi-MDF 相关参考代码、`quadwild-bimdf` 代码和任何 GPL-3.0 代码均在 [Hard Denylist](#hard-denylist) 中拒绝。
+
+## 共同数学对象与边界条件
+
+### 变量定义表
+
+| 符号 | 定义 | 约束或来源 |
+| --- | --- | --- |
+| \(M=(V,E,F)\) | 输入三角网格，分别为顶点、边和面集合 | 由 `TriangleMesh` 提供，拓扑先验收 RFC 的 preflight |
+| \(p_i\in\mathbb{R}^3\) | 顶点 \(i\) 的规范米制位置 | 必须经过 `CoordinateFrame` 变换，不能混用源坐标 |
+| \(e_{ij}\) | 连接顶点 \(i,j\) 的边 | 记录边界、锐边、UV 缝、材质缝和修复隔离位 |
+| \(\ell_{ij}=\lVert p_i-p_j\rVert\) | 欧氏边长 | 仅作为局部几何量，投影后重新计算 |
+| \(h>0\) | 请求的目标边长 | 对应 RFC 的 `target_m`，必须有限且为正 |
+| \(A_i\) | 顶点的 Voronoi 或等价局部面积权重 | 用于面积均衡和离散算子权重，具体离散化需在实现报告中固定 |
+| \(X_f\) | 面 \(f\) 上的 4-RoSy cross-field | 四个方向按 90° 旋转等价，必须与 feature-line 对齐 |
+| \(P_k\) | patch \(k\) 的有向边界或 path 集合 | 由 layout 产生，feature-line 必须成为 patch 边界 |
+| \(e_i(P_k)\) | patch 某一侧的整数边数 | 用于 patch tessellation 约束，按边界方向规范排序 |
+| \(G=(N,A)\) | Bi-MDF 的双向图 | 节点表示 patch 对向侧，弧表示可传递的长度调整 |
+| \(x_a\in\mathbb{N}_0\) | 弧或 T-mesh 边上的非负整数长度 | 必须满足 patch consistency 和非负性 |
+| \(\ell_a\in\mathbb{R}_{\ge 0}\) | 弧 \(a\) 的实数目标长度 | 由几何长度和目标四边形边长得到 |
+| \(x_a^+,x_a^-\) | 正、负偏差辅助变量 | 满足 \(x_a=\hat\ell_a+x_a^+-x_a^-\)，并保持 \(x_a\ge0\) |
+| \(Q=(V_Q,E_Q,F_Q)\) | 输出纯四边形网格 | 每个面有四个角，保留 lineage 和属性隔离 |
+| \(L_Q\) | 输出 lineage | 每个 quad 记录源三角形 ID、源 revision 和选择来源 |
+| \(H_X\) | FeatureGraph 或选择 provenance hash | 采用 RFC 的版本前缀和规范字节序列 |
+
+### 统一边界条件
+
+以下条件在三种算法的 preflight、候选生成、求解和提交阶段都必须保持。
+
+- **尖锐特征边**属于 `SharpEdge`，只能作为 patch 或操作边界，不能被平滑、翻转、塌缩或跨越。
+- **开口边界**属于 `Boundary`，输出必须保留边界环的方向、连通性和闭合状态。开口边界不能被当作可填充内部孔洞。
+- **材质接缝和 UV 接缝**分别属于 `MaterialSeam` 与 `UvSeam`。任何合并顶点、重建角点或 quad 配对不得跨缝合并属性域。
+- **修复边和 user mark**属于高优先级隔离。`USER_MARK` 永远不得被 `preserve_features=false` 关闭，触碰不同 mark 的候选必须整项拒绝。
+- **拓扑不变量**包括面绕序、非流形拒绝、退化面拒绝、重复面检测、连通分量和 lineage 可追溯性。输出失败时 source root、scene revision、history head 和外部文件保持不变。
+- **确定性**要求输入 canonical ordering、候选排序、整数求解结果、face 顺序、哈希和错误回执在相同输入下逐字节一致。
+- **坐标和单位**必须由 `FrozenReference` 固定。缺少单位、不可逆变换、非有限坐标或未绑定到 source revision 的数据不得进入求解。
+
+## Botsch–Kobbelt 局部增量等向重网格
+
+### 登记的算法对象
+
+Energon 将该公开方法登记为局部增量操作序列的数学契约。每轮以当前候选边长 \(\ell_{ij}\) 和目标边长 \(h\) 为输入，按稳定排序处理以下操作。
+
+1. **长边分裂**。当 \(\ell_{ij}\) 超过冻结阈值时，在边上生成新点，沿局部表面投影并继承两侧面属性域。
+2. **短边塌缩**。仅当塌缩不跨越 FeatureGraph 硬边、不改变材质或 UV 域、不产生非流形或退化面时执行。
+3. **度均衡边翻转**。只在局部拓扑仍为二流形、不会跨越隔离边且 canonical tie-break 选中时执行。
+4. **切向平滑与表面投影**。自由顶点先按局部切向方向更新，再投影回当前参考表面。锐边顶点投影到对应特征折线，边界顶点留在边界曲线或边界折线上。
+5. **轮次结束检查**。执行非流形、退化、重复面、绕序、自交、边界和属性缝检查。达到 RFC 的轮数、预算或质量条件后停止。
+
+局部操作的候选优先级必须由 `(operation_rank, edge_id, vertex_id, source_revision)` 固定。操作失败返回确定性错误证据，不能换用随机顺序继续。
+
+### 数学约束
+
+局部长度误差记录为 \(r_{ij}=\ell_{ij}/h\)。实现可以用离散阈值表达分裂、塌缩和翻转策略，但必须在准入报告中声明阈值，并证明同一输入的操作顺序稳定。顶点局部面积均衡以 \(A_i\) 记录，任何使用 cotangent 或 Laplacian 权重的模块必须把权重生成版本绑定进 provenance hash。
+
+该登记不授权复制论文、示例代码或第三方实现中的内部布局。只允许依据公开公式、本文变量表、RFC 的数据契约和独立测试向量实现。
+
+## QuadWild 的公开算法契约
+
+### cross-field 与 patch layout
+
+对每个三角面 \(f\)，`X_f` 是四重旋转对称的切向方向集合。与 feature-line 相邻的面先分割或标记，使至少一个 field direction 与对应 feature-line 对齐。其余面通过确定性传播或等价的公开数学方法获得 field 值，不能把第三方实现的内部缓存、符号名或 hash 当作 Energon 契约。
+
+layout 由沿 `X_f` 的 paths 组成。所有 feature-line 都必须成为 path，且最终成为 patch 边界。允许非矩形 patch 和 T-junction，但每个输出 patch 必须满足 RFC 的拓扑检查，不能穿过 user mark、锐边、UV 缝或材质缝。patch 边界按面 ID、边 ID 和方向规范排序。
+
+### patch tessellation
+
+对 patch \(P_k\)，令其有向侧边数为 \(e_0,\ldots,e_{n-1}\)。实现必须保存每个侧边的路径来源、方向和整数长度。对于常见的三至六侧 patch，公开论文给出的有效性约束作为独立测试向量登记。
+
+- 三侧 patch：\(e_i\le e_{i+1}+e_{i+2}\)。
+- 四侧 patch：\(e_i=e_{i+2}\)。
+- 五侧 patch：\(e_i+e_{i+1}+e_{i+4}\ge e_{i+2}+e_{i+3}\)。
+- 六侧 patch：\(e_i\le e_{i+2}+e_{i+4}\)。
+
+下标按 patch 边界的环形顺序取模。若 patch 不满足有效性条件，返回确定性失败或在 clean-room 规格中加入独立的合法路径，不能静默改变 feature-line 或跨越隔离边。
+
+## Bi-MDF 双向图最小偏差流
+
+### 图和目标函数
+
+对每个 patch 对向侧建立节点，对可传递的 T-mesh arc 建立双向图弧。令 \(x_a\) 是弧的非负整数长度，\(\ell_a\) 是实数目标长度。最小偏差登记为
+
+\[
+\min_{x\in\mathbb{N}_0^{\mathcal A}}\sum_{a\in\mathcal A}|x_a-\ell_a|.
+\]
+
+为转成线性目标，令 \(\hat\ell_a\) 是目标长度的整数基准，并定义
+
+\[
+x_a=\hat\ell_a+x_a^+-x_a^- ,\qquad x_a^+,x_a^-\ge0,
+\]
+
+同时加入 \(x_a^-\le\hat\ell_a\) 以保证 \(x_a\ge0\)。等价线性目标为
+
+\[
+\min\sum_{a\in\mathcal A}(x_a^++x_a^-).
+\]
+
+### consistency 与确定性
+
+每个 patch 的对向侧必须满足相同的总长度或边数约束。工程实现把这些约束编码为图上的流守恒。对于节点 \(n\)，进入和离开该节点的有效流必须满足固定的平衡量，且每个 arc 的方向、容量、目标长度和 tie-break 都进入 provenance hash。求解器必须返回整数解、目标值、残差或可验证的约束证据、迭代或 refinement 计数，以及 infeasible、非有限或预算失败的确定性错误。
+
+Energon 不使用论文或参考实现的求解器内部布局。任意求解器候选必须先通过下文的依赖、许可证、原生链接和包体预算审计。
+
+## Clean-room Rust 实现规范
+
+### 来源隔离
+
+- specification room 只接收本文、RFC、公开论文和出版方页面、标准、公开数据集说明、独立测试向量、失败样本和许可证清单。
+- implementation room 只接收版本化数学规格、输入输出样本、错误契约、哈希规则、性能预算和许可证清单。
+- 实现者严禁查阅、复制、改写、转译或反编译任何 GPL-3.0 参考实现，尤其是 `quadwild-bimdf`、QuadWild 参考仓库、私有 header、内部测试和未授权二进制。
+- 不得把第三方内部类型、缓存布局、hash 算法、错误字符串、线程安排或常量搬入 Energon。公开论文中的符号可以独立实现，源码结构必须由 Energon 的 RFC 契约重新设计。
+- clean-room 交接包只包含来源类型、来源日期、公开资料标识、摘要 hash、变量映射、输入输出样本和审查人，不包含第三方源码或反编译产物。
+
+### PR 审查核对清单
+
+- [ ] PR 说明列出每个数学对象的公开来源和对应 RFC 条款。
+- [ ] PR 不包含第三方源码、私有 header、反编译产物、未授权二进制或复制的内部测试。
+- [ ] 实现只依赖公开论文公式、本台账变量表和 Energon 现有 API、测试与 fixture。
+- [ ] FeatureGraph、selection、lineage、MeshAsset、质量证书和预算回执没有被算法模块重新定义。
+- [ ] 尖锐特征边、开口边界、材质/UV 接缝、repair barrier 和 user mark 都有正反测试。
+- [ ] 候选排序、求解结果、错误回执、输出 face 顺序和 hash 重复运行稳定。
+- [ ] 失败路径在提交前不产生 scene root、history 或外部文件写入。
+- [ ] 依赖审计报告覆盖完整 `Cargo.lock` 传递树、构建依赖、平台条件、原生 `links` 和着色器。
+- [ ] 没有引入 Hard Denylist 项目、动态加载的专有求解器或未经审计的 C/C++ 运行时。
+- [ ] 非实现者完成同版独立审查，交接记录包含审查日期、摘要 hash 和结论。
+
+## Hard Denylist
+
+以下包名、链接特征和许可证家族硬拒绝，命中时 `tools/license_audit.py` 返回非零退出码并在 JSON 对应条目写入 `error`。
+
+| 类别 | 拒绝项 |
+| --- | --- |
+| 代码或求解器包 | `quadwild`、`quadwild-bimdf`、`CGAL`、`MMG`、`Gurobi`、`Mosek`、`CPLEX` |
+| 许可证家族 | `GPL-*`、`AGPL-*`、`LGPL-*`，以及含不可规避传染条款的 `AND` 表达式 |
+| 非商业许可证 | `CC-BY-NC-*`、`*-NC*`、`NonCommercial` |
+| 未知或缺失 | 空串、缺失、`NONE`、`NOASSERTION`、`UNLICENSED`、`Proprietary` |
+| 原生链接 | Cargo `links` 字段按大小写无关、`-`/`_` 归一化后按完整分词序列匹配上述包名 |
+
+许可证表达式遵循 SPDX 风格的 `AND` 与 `OR`。`AND` 的每一项都必须有合规分支，因此 `MIT AND GPL-3.0-only` 拒绝。`OR` 可以选择白名单中的完整分支，因此 `GPL-3.0-only OR MIT` 选择 `MIT`。未知、非商业或硬拒绝项不能成为唯一合规分支。当前白名单明确包含 `MIT`、`Apache-2.0`、`BSD-2-Clause`、`BSD-3-Clause`，并保留当前锁文件已审计通过的 `ISC`、`Zlib`、`Unicode-3.0`、`Unlicense` 和 `CC0-1.0`。
+
+包名匹配使用 `-` 和 `_` 作为分词边界，允许 `gurobi-sys`、`mmg_wrapper` 等 Cargo 常见前后缀，避免把 `gurobin` 或 `cgalaxy` 等无关包名误判为命中。`links` 与包名使用相同规则。
+
+## 纯 Rust 稀疏线性代数候选准入
+
+下列三个 crate 只是候选，当前 `Cargo.lock` 未引入它们，本文不登记未核实版本或传递依赖版本。
+
+| 候选 | 定位 | 许可证与传递依赖关注点 | 当前状态 |
+| --- | --- | --- | --- |
+| `nalgebra-sparse` | 结构化稀疏矩阵表示，适合 CSR/CSC 等数据结构和格式转换 | 核对 crate 声明、所有 feature、完整锁文件传递树、是否引入非纯 Rust 后端 | 未准入，等待独立报告 |
+| `sprs` | 轻量 CSR/CSC 稀疏矩阵操作 | 核对可选 feature、构建依赖、平台条件、原生 `links` 和所有传递许可证 | 未准入，等待独立报告 |
+| `faer` | 纯 Rust 数值线性代数和分解内核候选 | 核对数值后端、unsafe、线程池、平台特定 BLAS、feature 组合和包体影响 | 未准入，等待独立报告 |
+
+### 强制准入流程
+
+1. 在引入候选的隔离分支锁定准确版本、feature flags、平台和编译器版本，记录候选 crate 的 clean-room 声明。
+2. 对完整 `Cargo.lock` 传递依赖树分别运行四范围 `tools/license_audit.py`，覆盖 `energon-cli`、`energon-mcp`、`energon-gpu` 和 `workspace`。必须同时运行 `tools/test_license_audit.py`，包括现有正控和全部负控。
+3. 许可证必须落在白名单，GPL、AGPL、LGPL、非商业、未知、缺失、专有和不可规避的复合表达式全部失败。Cargo `links` 与包名都必须通过 Hard Denylist 检查。
+4. 在 macOS 产物上对 CLI 和 MCP 运行 `otool -L`，除系统项 `/usr/lib/libSystem.B.dylib` 外不得出现图形库、商业运行时或未登记动态库。其他平台使用对应的系统链接清单并保留证据。
+5. 复核核心包体预算。CLI 与 MCP 核心 Release 包体总量必须 `≤ 15 MiB`，候选引入后重新测量，不能由压缩归档大小替代核心二进制预算。
+6. 运行稀疏矩阵的确定性、残差、奇异矩阵、病态矩阵、空行、预算和失败路径测试。相同 canonical CSR/CSC 输入重复 20 次的输出 hash 必须一致。
+7. 候选通过后再运行 OBJ、PLY、GLB 回读、FeatureGraph hash、lineage、事务回滚和预算 receipt 验收。任何失败都会撤回候选准入。
+
+## Cargo.lock 许可证基准快照
+
+以下结果是在基线 `fb38326e85af980bfc9d914d50d6e0298c0ce81a` 的工作区实跑得到。`packages` 是四范围遍历后的包数，`shaders` 是发现并登记的着色器数，`edges` 是依赖边数。私有 Energon crate 的许可证记录为 `private Energon source (A1)`，不计入第三方许可证分布。
+
+| 范围 | packages | shaders | edges | 许可证分布 | 结果 |
+| --- | ---: | ---: | ---: | --- | --- |
+| `energon-cli` | 4 | 0 | 3 | private Energon source (A1): 4 | pass |
+| `energon-mcp` | 4 | 0 | 3 | private Energon source (A1): 4 | pass |
+| `energon-gpu` | 105 | 21 | 265 | private Energon source (A1): 3；MIT: 97；Apache-2.0: 2；ISC: 1；MIT AND Unicode-3.0: 1；Zlib: 1 | pass |
+| `workspace` | 108 | 21 | 268 | private Energon source (A1): 6；MIT: 97；Apache-2.0: 2；ISC: 1；MIT AND Unicode-3.0: 1；Zlib: 1 | pass |
+
+包数包含 workspace 私有成员和可达构建依赖。GPU 与 workspace 的 `shaders` 数量相同，是因为全工作区的着色器在这两个范围均可达。四范围报告的 `passed` 均为 `true`，没有失败条目。
+
+### 精确复核命令
+
+以下命令从仓库根目录执行。输出目录由 `mktemp` 创建在工作树之外，命令本身不写入 `ROOT/target`。
+
+```sh
+set -eu
+reports="$(mktemp -d)"
+for scope in energon-cli energon-mcp energon-gpu workspace; do
+    python3 -B tools/license_audit.py "$scope" > "$reports/$scope.1.json"
+    python3 -B tools/license_audit.py "$scope" > "$reports/$scope.2.json"
+    cmp "$reports/$scope.1.json" "$reports/$scope.2.json"
+done
+PYTHONPATH="$PWD/tools" python3 -B -m unittest tools/test_license_audit.py -v
+```
+
+两次相同范围的 JSON 必须逐字节相同。标准输出仍是现有 `schema=1` 报告，包含 `target`、`policy`、`packages`、`edges`、`shaders` 和 `passed`，因此 `tools/package_release.py` 与 `benchmarks/m3/verify_m3_w2_docs.py` 的既有调用契约保持有效。
+
+## 复核命令与审查清单
+
+### 自动化门禁
+
+- [ ] `PYTHONPATH="$PWD/tools" python3 -B -m unittest tools/test_license_audit.py -v` 全绿，原有 9 项和新增硬拒绝负控均通过。
+- [ ] 四个范围分别连续运行两次，退出码均为 0，`cmp` 逐字节通过。
+- [ ] `python3 -B -m unittest tools/test_package_release.py -v` 全绿。
+- [ ] `tools/license-policy.json` 通过严格 JSON 解析且无重复键。
+- [ ] 测试夹具使用系统临时目录，仓库 `target` 不产生测试残留。
+
+### 文档和路径安全
+
+- [ ] 本文以及被修改文档的相对 Markdown 链接和 `.md#anchor` 均指向现有文件和标题锚点。
+- [ ] 文档、JSON、Python 脚本和单测无用户主目录或私有临时目录绝对路径字面量。
+- [ ] 只修改 `docs/` 和 `tools/` 允许文件，`Cargo.toml`、`Cargo.lock`、`crates/*` 与 `benchmarks/m0–m2/*` 保持基线不变。
+- [ ] 提交前核对 diff、父提交、Tree SHA、远端分支 SHA 和干净工作树。
