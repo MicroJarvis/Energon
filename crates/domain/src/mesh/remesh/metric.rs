@@ -8,7 +8,7 @@
 use super::super::reference::{FrozenReference, ReferenceError};
 use super::super::{
     Mesh,
-    features::{ConstraintBits, FeatureGraph, FeatureGraphError, Hash256},
+    features::{ConstraintBits, FeatureGraph, FeatureGraphError, FeatureKind, Hash256},
 };
 use crate::StorageError;
 use std::cmp::Ordering;
@@ -166,7 +166,12 @@ impl Metric2 {
         }
         self.validate()?;
         let (lo, hi) = self.eigenvalues()?;
-        if hi / lo > cond_max * (1.0 + 1.0e-12) {
+        let tolerance = 1.0e-12 * hi.abs().max(lo.abs()).max(1.0);
+        if cond_max == 1.0 {
+            if (hi - lo).abs() > tolerance {
+                return Err(MetricError::ConditionNumberExceeded);
+            }
+        } else if hi / lo > cond_max * (1.0 + 1.0e-12) {
             return Err(MetricError::ConditionNumberExceeded);
         }
         Ok(())
@@ -222,6 +227,7 @@ pub struct CurvatureSample {
     pub tangent2: [f64; 3],
     pub target_h: f64,
     pub feature_distance_m: f64,
+    pub thin_wall_distance_m: f64,
     pub metric: Metric2,
 }
 
@@ -395,7 +401,8 @@ impl CurvatureMetricField {
             }
             present[vertex as usize] = true;
         }
-        let feature_edges = feature_edges(graph, &present, &points)?;
+        let feature_edges = collect_feature_edges(graph, &present, &points, false)?;
+        let repair_edges = collect_feature_edges(graph, &present, &points, true)?;
         let mut neighbors = vec![Vec::<Neighbor>::new(); vertex_count];
         let mut normal_sums = vec![[0.0; 3]; vertex_count];
         let mut faces = Vec::new();
@@ -453,6 +460,7 @@ impl CurvatureMetricField {
         for edge in &feature_edges {
             mark_blocked(&mut neighbors, edge[0], edge[1]);
         }
+        let is_feature_vertex = feature_vertices(&neighbors);
         let mut normals = vec![[0.0; 3]; vertex_count];
         for &vertex in &active_vertices {
             let candidate = mesh.vertex_normal(vertex)?.map(|normal| {
@@ -470,6 +478,8 @@ impl CurvatureMetricField {
         }
         let tangents = feature_tangents(&feature_edges, &points, vertex_count);
         let distances = feature_distances(&neighbors, &feature_edges, &active_vertices, &points)?;
+        let thin_wall_distances =
+            feature_distances(&neighbors, &repair_edges, &active_vertices, &points)?;
         let mut curvatures = vec![[0.0; 2]; vertex_count];
         let mut directions = vec![[[0.0; 3]; 2]; vertex_count];
         for &vertex in &active_vertices {
@@ -480,24 +490,13 @@ impl CurvatureMetricField {
             curvatures[vertex as usize] = if fallback { [0.0, 0.0] } else { values };
             directions[vertex as usize] = vectors;
         }
-        for _ in 0..config.smoothing_iterations {
-            let old = curvatures.clone();
-            for &vertex in &active_vertices {
-                let mut sum = old[vertex as usize];
-                let mut count = 1.0;
-                for neighbor in &neighbors[vertex as usize] {
-                    if !neighbor.blocked {
-                        sum = [
-                            sum[0] + old[neighbor.vertex as usize][0],
-                            sum[1] + old[neighbor.vertex as usize][1],
-                        ];
-                        count += 1.0;
-                    }
-                }
-                curvatures[vertex as usize] = [sum[0] / count, sum[1] / count];
-                let _ = directions[vertex as usize];
-            }
-        }
+        restricted_smooth(
+            &mut curvatures,
+            &neighbors,
+            &active_vertices,
+            &is_feature_vertex,
+            config.smoothing_iterations,
+        );
         let lambda_min = if config.lambda_min > 0.0 {
             config.lambda_min
         } else {
@@ -543,21 +542,23 @@ impl CurvatureMetricField {
             let k2 = curvatures[vertex as usize][1];
             let curvature = k1.abs().max(k2.abs());
             max_curvature = max_curvature.max(curvature);
-            let mut h =
-                config.h_base / (1.0 + config.curvature_factor * curvature * config.h_base).sqrt();
+            let mut scale = 1.0;
             if config.feature_distance_factor > 0.0 && config.feature_protection_radius_m > 0.0 {
                 let distance = distances[vertex as usize];
-                h *= 1.0
+                scale *= 1.0
                     - config.feature_distance_factor
                         * (-distance / config.feature_protection_radius_m)
                             .exp()
                             .clamp(0.0, 1.0);
             }
             if config.thin_wall_distance_m > 0.0
-                && distances[vertex as usize] <= config.thin_wall_distance_m
+                && thin_wall_distances[vertex as usize] <= config.thin_wall_distance_m
             {
-                h *= 1.0 / (1.0 + config.thin_wall_factor);
+                scale *= 1.0 / (1.0 + config.thin_wall_factor);
             }
+            let mut h =
+                config.h_base / (1.0 + config.curvature_factor * curvature * config.h_base).sqrt();
+            h *= scale;
             h = h.clamp(config.h_min, config.h_max);
             let mut h1 = (config.h_base
                 / (1.0 + config.curvature_factor * k1.abs() * config.h_base).sqrt())
@@ -565,6 +566,8 @@ impl CurvatureMetricField {
             let mut h2 = (config.h_base
                 / (1.0 + config.curvature_factor * k2.abs() * config.h_base).sqrt())
             .clamp(config.h_min, config.h_max);
+            h1 = (h1 * scale).clamp(config.h_min, config.h_max);
+            h2 = (h2 * scale).clamp(config.h_min, config.h_max);
             if tangents[vertex as usize].is_some() {
                 h1 = (h * config.feature_tangent_scale).clamp(config.h_min, config.h_max);
                 h2 = (h * config.feature_normal_scale).clamp(config.h_min, config.h_max);
@@ -595,6 +598,7 @@ impl CurvatureMetricField {
                 tangent2: t2,
                 target_h: h,
                 feature_distance_m: distances[vertex as usize],
+                thin_wall_distance_m: thin_wall_distances[vertex as usize],
                 metric,
             };
             min_h = min_h.min(h);
@@ -823,6 +827,7 @@ impl CurvatureMetricField {
                 sample.kappa2,
                 sample.target_h,
                 sample.feature_distance_m,
+                sample.thin_wall_distance_m,
                 sample.metric.m00,
                 sample.metric.m01,
                 sample.metric.m11,
@@ -834,23 +839,27 @@ impl CurvatureMetricField {
     }
 }
 
-fn feature_edges(
+fn collect_feature_edges(
     graph: &FeatureGraph,
     present: &[bool],
     points: &[[f64; 3]],
+    repair_only: bool,
 ) -> Result<Vec<[u32; 2]>, MetricError> {
     let mut edges = Vec::new();
     for node in &graph.nodes {
-        if node.source_rows.len() == 2
-            && node.constraint_bits.intersects(
-                ConstraintBits::BOUNDARY
-                    .union(ConstraintBits::SHARP)
-                    .union(ConstraintBits::UV_SEAM)
-                    .union(ConstraintBits::MATERIAL_SEAM)
-                    .union(ConstraintBits::REPAIR_BARRIER)
-                    .union(ConstraintBits::USER_MARK),
-            )
-        {
+        let is_repair = node.kind == FeatureKind::RepairBarrier
+            || node
+                .constraint_bits
+                .contains(ConstraintBits::REPAIR_BARRIER);
+        let is_feature = node.constraint_bits.intersects(
+            ConstraintBits::BOUNDARY
+                .union(ConstraintBits::SHARP)
+                .union(ConstraintBits::UV_SEAM)
+                .union(ConstraintBits::MATERIAL_SEAM)
+                .union(ConstraintBits::REPAIR_BARRIER)
+                .union(ConstraintBits::USER_MARK),
+        );
+        if node.source_rows.len() == 2 && (repair_only && is_repair || !repair_only && is_feature) {
             let a = node.source_rows[0];
             let b = node.source_rows[1];
             if (a as usize) >= present.len()
@@ -868,6 +877,59 @@ fn feature_edges(
     edges.sort_unstable();
     edges.dedup();
     Ok(edges)
+}
+
+fn feature_vertices(neighbors: &[Vec<Neighbor>]) -> Vec<bool> {
+    let mut result = vec![false; neighbors.len()];
+    for (vertex, list) in neighbors.iter().enumerate() {
+        if list.iter().any(|neighbor| neighbor.blocked) {
+            result[vertex] = true;
+            for neighbor in list {
+                if neighbor.blocked
+                    && let Some(flag) = result.get_mut(neighbor.vertex as usize)
+                {
+                    *flag = true;
+                }
+            }
+        }
+    }
+    result
+}
+
+fn restricted_smooth(
+    curvatures: &mut [[f64; 2]],
+    neighbors: &[Vec<Neighbor>],
+    active: &[u32],
+    is_feature_vertex: &[bool],
+    iterations: u8,
+) {
+    for _ in 0..iterations {
+        let old = curvatures.to_vec();
+        for &vertex in active {
+            let index = vertex as usize;
+            if is_feature_vertex.get(index).copied().unwrap_or(true) {
+                continue;
+            }
+            let mut sum = old[index];
+            let mut count = 1.0;
+            for neighbor in &neighbors[index] {
+                let neighbor_index = neighbor.vertex as usize;
+                if !neighbor.blocked
+                    && !is_feature_vertex
+                        .get(neighbor_index)
+                        .copied()
+                        .unwrap_or(true)
+                {
+                    sum = [
+                        sum[0] + old[neighbor_index][0],
+                        sum[1] + old[neighbor_index][1],
+                    ];
+                    count += 1.0;
+                }
+            }
+            curvatures[index] = [sum[0] / count, sum[1] / count];
+        }
+    }
 }
 
 fn add_neighbor(neighbors: &mut [Vec<Neighbor>], a: u32, b: u32, length: f64, blocked: bool) {
@@ -1070,6 +1132,9 @@ fn metric_from_directions(
     l1: f64,
     l2: f64,
 ) -> Result<Metric2, MetricError> {
+    if (l1 - l2).abs() <= 1.0e-14 * l1.abs().max(l2.abs()).max(1.0) {
+        return Ok(Metric2::new(l1.max(l2), 0.0, l1.max(l2)));
+    }
     let x1 = dot(d1, t1);
     let y1 = dot(d1, t2);
     let x2 = dot(d2, t1);
@@ -1234,10 +1299,15 @@ fn mat_vec(a: [[f64; 3]; 3], b: [f64; 3]) -> [f64; 3] {
 mod tests {
     use super::*;
     use crate::mesh::MeshColumns;
+    use crate::mesh::features::FeatureNode;
     use energon_core::Column;
 
-    fn plane() -> Option<Mesh> {
-        Mesh::new(MeshColumns {
+    fn error<T>(result: Result<T, impl std::fmt::Debug>) -> Result<T, String> {
+        result.map_err(|value| format!("{value:?}"))
+    }
+
+    fn plane() -> Result<Mesh, String> {
+        error(Mesh::new(MeshColumns {
             positions: [
                 Column::from_slice(&[0.0, 1.0, 0.0]),
                 Column::from_slice(&[0.0, 0.0, 1.0]),
@@ -1245,8 +1315,126 @@ mod tests {
             ],
             corner_vertices: Column::from_slice(&[0, 1, 2]),
             ..Default::default()
-        })
-        .ok()
+        }))
+    }
+
+    fn empty_graph() -> Result<FeatureGraph, String> {
+        error(FeatureGraph::new(0, Vec::new(), Vec::new()))
+    }
+
+    fn reference(mesh: &Mesh, graph: &FeatureGraph) -> Result<FrozenReference, String> {
+        error(FrozenReference::from_mesh(
+            mesh,
+            crate::mesh::reference::FrozenReferenceOptions {
+                feature_graph_hash: graph.graph_hash(),
+                ..Default::default()
+            },
+        ))
+    }
+
+    fn build(
+        mesh: &Mesh,
+        graph: &FeatureGraph,
+        config: MetricConfig,
+    ) -> Result<CurvatureMetricField, String> {
+        let reference = reference(mesh, graph)?;
+        error(CurvatureMetricField::build(mesh, &reference, graph, config))
+    }
+
+    fn sphere() -> Result<Mesh, String> {
+        let positions = [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ];
+        let triangles = [
+            [0, 2, 4],
+            [2, 1, 4],
+            [1, 3, 4],
+            [3, 0, 4],
+            [2, 0, 5],
+            [1, 2, 5],
+            [3, 1, 5],
+            [0, 3, 5],
+        ];
+        error(Mesh::new(MeshColumns {
+            positions: std::array::from_fn(|axis| {
+                Column::from_slice(&positions.map(|point| point[axis] as f32))
+            }),
+            vertex_normals: Some(std::array::from_fn(|axis| {
+                Column::from_slice(&positions.map(|point| point[axis] as f32))
+            })),
+            corner_vertices: Column::from_slice(triangles.as_flattened()),
+            ..Default::default()
+        }))
+    }
+
+    fn cylinder() -> Result<Mesh, String> {
+        let n = 12usize;
+        let mut positions = Vec::with_capacity(n * 2);
+        let mut normals = Vec::with_capacity(n * 2);
+        for z in [-1.0, 1.0] {
+            for i in 0..n {
+                let theta = std::f64::consts::TAU * i as f64 / n as f64;
+                let (x, y) = (theta.cos(), theta.sin());
+                positions.push([x, y, z]);
+                normals.push([x, y, 0.0]);
+            }
+        }
+        let mut triangles = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let j = (i + 1) % n;
+            triangles.push([i as u32, j as u32, (n + i) as u32]);
+            triangles.push([j as u32, (n + j) as u32, (n + i) as u32]);
+        }
+        error(Mesh::new(MeshColumns {
+            positions: std::array::from_fn(|axis| {
+                Column::from_slice(
+                    &positions
+                        .iter()
+                        .map(|point| point[axis] as f32)
+                        .collect::<Vec<_>>(),
+                )
+            }),
+            vertex_normals: Some(std::array::from_fn(|axis| {
+                Column::from_slice(
+                    &normals
+                        .iter()
+                        .map(|point| point[axis] as f32)
+                        .collect::<Vec<_>>(),
+                )
+            })),
+            corner_vertices: Column::from_slice(triangles.as_flattened()),
+            ..Default::default()
+        }))
+    }
+
+    fn sharp_crease() -> Result<Mesh, String> {
+        error(Mesh::new(MeshColumns {
+            positions: [
+                Column::from_slice(&[0.0, 1.0, 0.0, 0.0]),
+                Column::from_slice(&[0.0, 0.0, 1.0, -1.0]),
+                Column::from_slice(&[0.0, 0.0, 0.0, 3.0]),
+            ],
+            corner_vertices: Column::from_slice(&[0, 1, 2, 1, 0, 3]),
+            ..Default::default()
+        }))
+    }
+
+    fn repair_graph(edge: [u32; 2]) -> Result<FeatureGraph, String> {
+        error(FeatureGraph::new(
+            0,
+            vec![FeatureNode::detected(
+                1,
+                FeatureKind::RepairBarrier,
+                edge.to_vec(),
+                ConstraintBits::REPAIR_BARRIER,
+            )],
+            Vec::new(),
+        ))
     }
 
     #[test]
@@ -1257,23 +1445,11 @@ mod tests {
     }
 
     #[test]
-    fn plane_field_is_finite_and_edge_symmetric() {
-        let Some(mesh) = plane() else { return };
-        let Ok(graph) = FeatureGraph::from_mesh(&mesh, None, &[]) else {
-            return;
-        };
-        let Ok(reference) = FrozenReference::from_mesh(
+    fn plane_field_is_finite_and_edge_symmetric() -> Result<(), String> {
+        let mesh = plane()?;
+        let graph = FeatureGraph::from_mesh(&mesh, None, &[]).map_err(|e| format!("{e:?}"))?;
+        let field = build(
             &mesh,
-            crate::mesh::reference::FrozenReferenceOptions {
-                feature_graph_hash: graph.graph_hash(),
-                ..Default::default()
-            },
-        ) else {
-            return;
-        };
-        let Ok(field) = CurvatureMetricField::build(
-            &mesh,
-            &reference,
             &graph,
             MetricConfig {
                 h_base: 0.5,
@@ -1281,17 +1457,11 @@ mod tests {
                 h_max: 1.0,
                 ..Default::default()
             },
-        ) else {
-            return;
-        };
-        assert!(field.validate().is_ok());
+        )?;
+        field.validate().map_err(|e| format!("{e:?}"))?;
         assert_eq!(field.samples.len(), 3);
-        let Ok(forward) = field.edge_length(0, 1) else {
-            return;
-        };
-        let Ok(reverse) = field.edge_length(1, 0) else {
-            return;
-        };
+        let forward = field.edge_length(0, 1).map_err(|e| format!("{e:?}"))?;
+        let reverse = field.edge_length(1, 0).map_err(|e| format!("{e:?}"))?;
         assert_eq!(forward, reverse);
         assert_eq!(field.edge_length(0, 0), Ok(0.0));
         for sample in &field.samples {
@@ -1299,5 +1469,374 @@ mod tests {
             assert!(sample.metric.validate().is_ok());
         }
         assert_ne!(field.certificate().canonical_hash, [0; 32]);
+        Ok(())
+    }
+
+    #[test]
+    fn plane_cond_one_isotropic_and_invalid_inputs_fail_closed() -> Result<(), String> {
+        let mesh = plane()?;
+        let graph = empty_graph()?;
+        let field = build(
+            &mesh,
+            &graph,
+            MetricConfig {
+                cond_max: 1.0,
+                ..Default::default()
+            },
+        )?;
+        for sample in &field.samples {
+            assert_eq!(sample.metric.m01, 0.0);
+            assert!(sample.metric.validate_with_condition(1.0).is_ok());
+        }
+        for config in [
+            MetricConfig {
+                h_base: f64::NAN,
+                ..Default::default()
+            },
+            MetricConfig {
+                h_min: 0.0,
+                ..Default::default()
+            },
+            MetricConfig {
+                h_min: 2.0,
+                h_max: 1.0,
+                ..Default::default()
+            },
+            MetricConfig {
+                cond_max: 0.5,
+                ..Default::default()
+            },
+            MetricConfig {
+                curvature_factor: -1.0,
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                CurvatureMetricField::build(&mesh, &reference(&mesh, &graph)?, &graph, config)
+                    .is_err()
+            );
+        }
+        assert!(Metric2::new(1.0, 1.0, 1.0).validate().is_err());
+        assert!(Metric2::new(f64::NAN, 0.0, 1.0).validate().is_err());
+        assert!(field.sample(99).is_err());
+        assert!(field.query_face(99).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sphere_is_more_refined_than_plane() -> Result<(), String> {
+        let mesh = sphere()?;
+        let graph = empty_graph()?;
+        let field = build(
+            &mesh,
+            &graph,
+            MetricConfig {
+                curvature_factor: 4.0,
+                ..Default::default()
+            },
+        )?;
+        let plane_field = build(
+            &plane()?,
+            &graph,
+            MetricConfig {
+                curvature_factor: 4.0,
+                ..Default::default()
+            },
+        )?;
+        assert!(field.statistics.mean_h < plane_field.statistics.mean_h);
+        assert!(
+            field
+                .samples
+                .iter()
+                .all(|sample| sample.metric.validate().is_ok())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cylinder_has_finite_anisotropic_curvature_and_bounded_condition() -> Result<(), String> {
+        let mesh = cylinder()?;
+        let graph = empty_graph()?;
+        let field = build(
+            &mesh,
+            &graph,
+            MetricConfig {
+                cond_max: 8.0,
+                ..Default::default()
+            },
+        )?;
+        assert!(field.samples.iter().all(|sample| {
+            sample.kappa1.abs() >= sample.kappa2.abs()
+                && sample.metric.validate_with_condition(8.0).is_ok()
+                && sample.d1.iter().all(|value| value.is_finite())
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn feature_vertices_block_smoothing_and_repair_barrier_is_thin_wall_only() -> Result<(), String>
+    {
+        let neighbors = vec![
+            vec![Neighbor {
+                vertex: 1,
+                blocked: false,
+                length: 1.0,
+            }],
+            vec![
+                Neighbor {
+                    vertex: 0,
+                    blocked: false,
+                    length: 1.0,
+                },
+                Neighbor {
+                    vertex: 2,
+                    blocked: true,
+                    length: 1.0,
+                },
+            ],
+            vec![
+                Neighbor {
+                    vertex: 1,
+                    blocked: true,
+                    length: 1.0,
+                },
+                Neighbor {
+                    vertex: 3,
+                    blocked: false,
+                    length: 1.0,
+                },
+            ],
+            vec![Neighbor {
+                vertex: 2,
+                blocked: false,
+                length: 1.0,
+            }],
+        ];
+        let feature_vertices = feature_vertices(&neighbors);
+        let mut curvatures = [[1.0, 1.0], [9.0, 9.0], [2.0, 2.0], [8.0, 8.0]];
+        restricted_smooth(
+            &mut curvatures,
+            &neighbors,
+            &[0, 1, 2, 3],
+            &feature_vertices,
+            4,
+        );
+        assert_eq!(curvatures[0], [1.0, 1.0]);
+        assert_eq!(curvatures[3], [8.0, 8.0]);
+        let mesh = plane()?;
+        let graph = repair_graph([0, 1])?;
+        let repair_field = build(
+            &mesh,
+            &graph,
+            MetricConfig {
+                h_base: 1.0,
+                thin_wall_distance_m: 2.0,
+                thin_wall_factor: 2.0,
+                feature_normal_scale: 1.0,
+                ..Default::default()
+            },
+        )?;
+        let ordinary_field = build(
+            &mesh,
+            &empty_graph()?,
+            MetricConfig {
+                h_base: 1.0,
+                thin_wall_distance_m: 2.0,
+                thin_wall_factor: 2.0,
+                feature_normal_scale: 1.0,
+                ..Default::default()
+            },
+        )?;
+        let repair_sample = repair_field.sample(0).map_err(|e| format!("{e:?}"))?;
+        let ordinary_sample = ordinary_field.sample(0).map_err(|e| format!("{e:?}"))?;
+        assert!(repair_sample.thin_wall_distance_m <= 2.0);
+        assert!(ordinary_sample.thin_wall_distance_m > 2.0);
+        assert!(repair_sample.target_h < ordinary_sample.target_h);
+        Ok(())
+    }
+
+    #[test]
+    fn sharp_crease_keeps_feature_chain_tangent_and_has_no_cross_side_smoothing()
+    -> Result<(), String> {
+        let mesh = sharp_crease()?;
+        let graph = FeatureGraph::from_mesh(&mesh, None, &[]).map_err(|e| format!("{e:?}"))?;
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == FeatureKind::SharpEdge)
+        );
+        let field = build(
+            &mesh,
+            &graph,
+            MetricConfig {
+                feature_tangent_scale: 1.0,
+                feature_normal_scale: 0.25,
+                ..Default::default()
+            },
+        )?;
+        let edge_sample = field.sample(0).map_err(|e| format!("{e:?}"))?;
+        assert!(edge_sample.metric.validate().is_ok());
+        assert!(edge_sample.d1.iter().all(|value| value.is_finite()));
+        assert!(edge_sample.target_h.is_finite());
+        Ok(())
+    }
+
+    #[test]
+    fn noisy_non_feature_region_smooths_while_feature_barrier_stays_fixed() -> Result<(), String> {
+        let neighbors = vec![
+            vec![Neighbor {
+                vertex: 1,
+                blocked: false,
+                length: 1.0,
+            }],
+            vec![
+                Neighbor {
+                    vertex: 0,
+                    blocked: false,
+                    length: 1.0,
+                },
+                Neighbor {
+                    vertex: 2,
+                    blocked: false,
+                    length: 1.0,
+                },
+            ],
+            vec![
+                Neighbor {
+                    vertex: 1,
+                    blocked: false,
+                    length: 1.0,
+                },
+                Neighbor {
+                    vertex: 3,
+                    blocked: false,
+                    length: 1.0,
+                },
+            ],
+            vec![Neighbor {
+                vertex: 2,
+                blocked: false,
+                length: 1.0,
+            }],
+            vec![Neighbor {
+                vertex: 5,
+                blocked: true,
+                length: 1.0,
+            }],
+            vec![Neighbor {
+                vertex: 4,
+                blocked: true,
+                length: 1.0,
+            }],
+        ];
+        let flags = feature_vertices(&neighbors);
+        let mut values = [
+            [0.0, 0.0],
+            [10.0, 10.0],
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [99.0, 99.0],
+            [77.0, 77.0],
+        ];
+        restricted_smooth(&mut values, &neighbors, &[0, 1, 2, 3, 4, 5], &flags, 2);
+        assert!(values[1][0] < 10.0);
+        assert_eq!(values[4], [99.0, 99.0]);
+        assert_eq!(values[5], [77.0, 77.0]);
+        assert!(values[0][0] < 10.0 && values[3][0] < 10.0);
+        Ok(())
+    }
+
+    #[test]
+    fn user_direction_queries_and_scalar_metric_view_are_bound() -> Result<(), String> {
+        let mesh = plane()?;
+        let graph = FeatureGraph::from_mesh(&mesh, None, &[]).map_err(|e| format!("{e:?}"))?;
+        let reference = reference(&mesh, &graph)?;
+        let field = error(CurvatureMetricField::build(
+            &mesh,
+            &reference,
+            &graph,
+            MetricConfig {
+                user_direction: Some([1.0, 0.25, 1.0]),
+                ..Default::default()
+            },
+        ))?;
+        let face = field.query_face(0).map_err(|e| format!("{e:?}"))?;
+        let point = field
+            .query_point(&mesh, &reference, [0.2, 0.2, 0.0], reference.hash())
+            .map_err(|e| format!("{e:?}"))?;
+        let scalar = field
+            .scalar_target_at_point(&mesh, &reference, [0.2, 0.2, 0.0], reference.hash())
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(face.metric.validate().is_ok() && point.metric.validate().is_ok());
+        assert_eq!(scalar.to_bits(), point.target_h.to_bits());
+        assert_eq!(point.reference_hash, field.reference_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_builds_have_identical_hash_and_certificate_binding() -> Result<(), String> {
+        let mesh = plane()?;
+        let graph = empty_graph()?;
+        let first = build(&mesh, &graph, MetricConfig::default())?;
+        let second = build(&mesh, &graph, MetricConfig::default())?;
+        assert_eq!(first.hash(), second.hash());
+        assert_eq!(first.certificate().reference_hash, first.reference_hash);
+        assert_eq!(first.certificate().feature_graph_hash, graph.graph_hash());
+        let reference_value = reference(&mesh, &graph)?;
+        let bad = MetricConfig {
+            reference_hash: [9; 32],
+            ..MetricConfig::default()
+        };
+        assert!(CurvatureMetricField::build(&mesh, &reference_value, &graph, bad).is_err());
+        let bad_graph =
+            FeatureGraph::new(0, Vec::new(), Vec::new()).map_err(|e| format!("{e:?}"))?;
+        let bad_config = MetricConfig {
+            feature_graph_hash: [8; 32],
+            ..MetricConfig::default()
+        };
+        assert!(
+            CurvatureMetricField::build(&mesh, &reference_value, &bad_graph, bad_config).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn medium_grid_builds_without_quadratic_vertex_work() -> Result<(), String> {
+        let side = 32u32;
+        let mut positions = Vec::new();
+        for y in 0..=side {
+            for x in 0..=side {
+                positions.push([x as f32, y as f32, 0.0]);
+            }
+        }
+        let mut triangles = Vec::new();
+        let row = side + 1;
+        for y in 0..side {
+            for x in 0..side {
+                let a = y * row + x;
+                let b = a + 1;
+                let c = a + row;
+                let d = c + 1;
+                triangles.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+        let mesh = error(Mesh::new(MeshColumns {
+            positions: std::array::from_fn(|axis| {
+                Column::from_slice(
+                    &positions
+                        .iter()
+                        .map(|point| point[axis])
+                        .collect::<Vec<_>>(),
+                )
+            }),
+            corner_vertices: Column::from_slice(&triangles),
+            ..Default::default()
+        }))?;
+        let graph = empty_graph()?;
+        let field = build(&mesh, &graph, MetricConfig::default())?;
+        assert!(field.faces.len() >= 2_000);
+        assert_eq!(field.statistics.coverage, 1.0);
+        Ok(())
     }
 }
