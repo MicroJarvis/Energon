@@ -148,6 +148,7 @@ struct Bounds {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct BvhNode {
     bounds: Bounds,
+    min_face: u32,
     start: u32,
     end: u32,
     left: u32,
@@ -1058,9 +1059,13 @@ fn build_bvh(triangles: &[Triangle], parameters: BvhParameters) -> (Vec<BvhNode>
                 lo: [0.0; 3],
                 hi: [0.0; 3],
             });
+        let min_face = indices.iter().fold(u32::MAX, |current, &index| {
+            current.min(triangles[index].face)
+        });
         let position = nodes.len();
         nodes.push(BvhNode {
             bounds,
+            min_face,
             start: 0,
             end: 0,
             left: u32::MAX,
@@ -1131,12 +1136,19 @@ fn make_bvh_surface(triangles: Vec<Triangle>, parameters: BvhParameters) -> BvhS
 }
 
 const BVH_SAFETY_ULPS: f64 = 128.0 * f64::EPSILON;
+const BVH_ZERO_LINEAR_TOLERANCE_ULPS: f64 = 128.0 * f64::EPSILON;
 
 fn lower_bound_is_prunable(lower: f64, best_sq: f64) -> bool {
     best_sq.is_finite()
         && best_sq > 0.0
         && lower > best_sq
         && lower > best_sq * (1.0 + BVH_SAFETY_ULPS)
+}
+
+fn zero_distance_lower_tolerance_squared(point: [f64; 3]) -> f64 {
+    let scale = point.into_iter().map(f64::abs).fold(1.0_f64, f64::max);
+    let tolerance = scale * BVH_ZERO_LINEAR_TOLERANCE_ULPS;
+    tolerance * tolerance
 }
 
 fn nearest_surface(
@@ -1160,7 +1172,14 @@ fn nearest_surface(
         let node = nodes
             .get(node_index as usize)
             .ok_or(ReferenceError::MalformedEncoding)?;
-        if best.is_some_and(|candidate| lower_bound_is_prunable(lower, candidate.0 * candidate.0)) {
+        if best.is_some_and(|candidate| {
+            let best_sq = candidate.0 * candidate.0;
+            if best_sq == 0.0 {
+                node.min_face > candidate.1 || lower > zero_distance_lower_tolerance_squared(point)
+            } else {
+                lower_bound_is_prunable(lower, best_sq)
+            }
+        }) {
             stats.nodes_pruned += 1;
             continue;
         }
@@ -1331,10 +1350,19 @@ fn intersection_pairs_bvh(
             let candidate = triangles
                 .get(candidate_index)
                 .ok_or(ReferenceError::MalformedEncoding)?;
-            if source
+            let shared_points: Vec<_> = source
                 .vertices
                 .iter()
-                .any(|vertex| candidate.vertices.contains(vertex))
+                .enumerate()
+                .filter_map(|(index, vertex)| {
+                    candidate
+                        .vertices
+                        .contains(vertex)
+                        .then_some(source.points[index])
+                })
+                .collect();
+            if !shared_points.is_empty()
+                && !coplanar_substantive_overlap(source.points, candidate.points, &shared_points)
             {
                 continue;
             }
@@ -1424,6 +1452,110 @@ fn select_samples(triangles: &[Triangle], limit: u32) -> Vec<Triangle> {
         .map(|index| triangles[(index as f64 * step).floor() as usize])
         .collect()
 }
+
+fn coplanar_substantive_overlap(
+    a: [[f64; 3]; 3],
+    b: [[f64; 3]; 3],
+    shared_points: &[[f64; 3]],
+) -> bool {
+    let normal = cross(sub(a[1], a[0]), sub(a[2], a[0]));
+    let normal_length = length(normal);
+    if !normal_length.is_finite() || normal_length <= 1e-15 {
+        return false;
+    }
+    let coordinate_scale = a
+        .into_iter()
+        .chain(b)
+        .flatten()
+        .map(f64::abs)
+        .fold(1.0_f64, f64::max);
+    let plane_tolerance = 1e-10 * normal_length * coordinate_scale;
+    if b.iter()
+        .any(|point| dot(normal, sub(*point, a[0])).abs() > plane_tolerance)
+    {
+        return false;
+    }
+    if shared_points.len() >= 3 {
+        return true;
+    }
+
+    let drop_axis = dominant_axis(normal);
+    let a2 = a.map(|point| project_2d(point, drop_axis));
+    let b2 = b.map(|point| project_2d(point, drop_axis));
+    let shared2: Vec<_> = shared_points
+        .iter()
+        .map(|point| project_2d(*point, drop_axis))
+        .collect();
+    if shared2.len() == 2 {
+        let shared_pair = [shared2[0], shared2[1]];
+        let side_a = orient_2d(shared2[0], shared2[1], third_point_2d(a2, shared_pair));
+        let side_b = orient_2d(shared2[0], shared2[1], third_point_2d(b2, shared_pair));
+        if side_a != 0.0 && side_b != 0.0 && side_a * side_b > 0.0 {
+            return true;
+        }
+    }
+    if a2.iter().any(|point| point_in_triangle_strict(*point, b2))
+        || b2.iter().any(|point| point_in_triangle_strict(*point, a2))
+    {
+        return true;
+    }
+    (0..3).any(|i| {
+        (0..3).any(|j| segments_cross_interior(a2[i], a2[(i + 1) % 3], b2[j], b2[(j + 1) % 3]))
+    })
+}
+
+fn dominant_axis(vector: [f64; 3]) -> usize {
+    let absolute = vector.map(f64::abs);
+    if absolute[0] >= absolute[1] && absolute[0] >= absolute[2] {
+        0
+    } else if absolute[1] >= absolute[2] {
+        1
+    } else {
+        2
+    }
+}
+
+fn project_2d(point: [f64; 3], drop_axis: usize) -> [f64; 2] {
+    match drop_axis {
+        0 => [point[1], point[2]],
+        1 => [point[0], point[2]],
+        _ => [point[0], point[1]],
+    }
+}
+
+fn third_point_2d(triangle: [[f64; 2]; 3], shared: [[f64; 2]; 2]) -> [f64; 2] {
+    for point in triangle {
+        if !same_point_2d(point, shared[0]) && !same_point_2d(point, shared[1]) {
+            return point;
+        }
+    }
+    triangle[0]
+}
+
+fn same_point_2d(a: [f64; 2], b: [f64; 2]) -> bool {
+    a[0].to_bits() == b[0].to_bits() && a[1].to_bits() == b[1].to_bits()
+}
+
+fn orient_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn point_in_triangle_strict(point: [f64; 2], triangle: [[f64; 2]; 3]) -> bool {
+    let first = orient_2d(triangle[0], triangle[1], point);
+    let second = orient_2d(triangle[1], triangle[2], point);
+    let third = orient_2d(triangle[2], triangle[0], point);
+    (first > 0.0 && second > 0.0 && third > 0.0) || (first < 0.0 && second < 0.0 && third < 0.0)
+}
+
+fn segments_cross_interior(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) -> bool {
+    let first = orient_2d(a0, a1, b0);
+    let second = orient_2d(a0, a1, b1);
+    let third = orient_2d(b0, b1, a0);
+    let fourth = orient_2d(b0, b1, a1);
+    ((first > 0.0 && second < 0.0) || (first < 0.0 && second > 0.0))
+        && ((third > 0.0 && fourth < 0.0) || (third < 0.0 && fourth > 0.0))
+}
+
 fn triangles_intersect(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
     let edges_a = [sub(a[1], a[0]), sub(a[2], a[1]), sub(a[0], a[2])];
     let edges_b = [sub(b[1], b[0]), sub(b[2], b[1]), sub(b[0], b[2])];
@@ -1873,6 +2005,17 @@ mod tests {
         }
     }
 
+    fn planar_triangle(face: u32, xy: [[f64; 2]; 3], vertices: [u32; 3]) -> Triangle {
+        let points = xy.map(|[x, y]| [x, y, 0.0]);
+        Triangle {
+            face,
+            vertices,
+            points,
+            normal: [0.0, 0.0, 1.0],
+            bounds: triangle_bounds(points),
+        }
+    }
+
     fn brute_force_nearest(triangles: &[Triangle], point: [f64; 3]) -> ProjectionCandidate {
         let mut best = None;
         for triangle in triangles {
@@ -1962,6 +2105,21 @@ mod tests {
             stats.triangles_tested,
             stats.nodes_pruned,
         );
+        let zero_point = [0.2, 0.2, 0.0];
+        let (zero_actual, zero_stats) =
+            nearest_surface(&triangles, &nodes, &indices, zero_point).expect("zero BVH query");
+        assert_candidate_bits(zero_actual, brute_force_nearest(&triangles, zero_point));
+        assert_eq!(zero_actual.0.to_bits(), 0.0_f64.to_bits());
+        assert!(zero_stats.nodes_pruned > 0);
+        assert!(zero_stats.triangles_tested < (triangles.len() / 100) as u64);
+        println!(
+            "large_zero_nearest faces={} nodes={} leaves={} triangles={} pruned={}",
+            triangles.len(),
+            zero_stats.nodes_visited,
+            zero_stats.leaves_visited,
+            zero_stats.triangles_tested,
+            zero_stats.nodes_pruned,
+        );
     }
 
     #[test]
@@ -1996,6 +2154,50 @@ mod tests {
             stats.triangles_tested,
             stats.nodes_pruned,
         );
+    }
+
+    fn intersection_pair(a: Triangle, b: Triangle) -> Vec<[u32; 2]> {
+        let triangles = vec![a, b];
+        let (nodes, indices) = build_bvh(
+            &triangles,
+            BvhParameters {
+                leaf_size: 1,
+                max_depth: 8,
+            },
+        );
+        intersection_pairs_bvh(&triangles, &nodes, &indices, &[0, 1])
+            .expect("coplanar pair query")
+            .0
+    }
+
+    #[test]
+    fn coplanar_shared_vertex_and_edge_overlap_classification_is_robust() {
+        let adjacent_a = planar_triangle(0, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], [0, 1, 2]);
+        let adjacent_b = planar_triangle(1, [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], [1, 3, 2]);
+        assert!(intersection_pair(adjacent_a, adjacent_b).is_empty());
+
+        let touching_a = planar_triangle(0, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], [0, 1, 2]);
+        let touching_b = planar_triangle(1, [[0.0, 0.0], [-2.0, 2.0], [-2.0, 3.0]], [0, 3, 4]);
+        assert!(intersection_pair(touching_a, touching_b).is_empty());
+
+        let vertex_overlap_a = planar_triangle(0, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], [0, 1, 2]);
+        let vertex_overlap_b = planar_triangle(1, [[0.0, 0.0], [0.2, 0.2], [2.0, 0.0]], [0, 3, 4]);
+        assert_eq!(
+            intersection_pair(vertex_overlap_a, vertex_overlap_b),
+            vec![[0, 1]]
+        );
+
+        let folded_a = planar_triangle(0, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], [0, 1, 2]);
+        let folded_b = planar_triangle(1, [[1.0, 0.0], [0.25, 0.25], [0.0, 1.0]], [1, 3, 2]);
+        assert_eq!(intersection_pair(folded_a, folded_b), vec![[0, 1]]);
+
+        let crossing_a = planar_triangle(0, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], [0, 1, 2]);
+        let crossing_b = planar_triangle(1, [[0.0, 0.0], [-0.2, 0.8], [0.8, -0.2]], [0, 3, 4]);
+        assert_eq!(intersection_pair(crossing_a, crossing_b), vec![[0, 1]]);
+
+        let nonshared_a = planar_triangle(0, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], [0, 1, 2]);
+        let nonshared_b = planar_triangle(1, [[0.25, 0.25], [1.25, 0.25], [0.25, 1.25]], [3, 4, 5]);
+        assert_eq!(intersection_pair(nonshared_a, nonshared_b), vec![[0, 1]]);
     }
 
     #[test]
