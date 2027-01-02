@@ -935,6 +935,12 @@ fn validate_reference_mesh_binding(
     if topology_hash != reference.topology_hash {
         return Err(MetricError::InvalidMesh("reference topology hash mismatch"));
     }
+    let attribute_hash = FrozenReference::attribute_hash(mesh)?;
+    if attribute_hash != reference.attribute_hash {
+        return Err(MetricError::InvalidMesh(
+            "reference attribute hash mismatch",
+        ));
+    }
     Ok(())
 }
 
@@ -1496,6 +1502,32 @@ mod tests {
                 Column::filled(4, 0.0),
             ],
             corner_vertices: Column::from_slice(&[0, 1, 2, 1, 3, 2]),
+            ..Default::default()
+        }))
+    }
+
+    fn attribute_plane() -> Result<Mesh, String> {
+        error(Mesh::new(MeshColumns {
+            positions: [
+                Column::from_slice(&[0.0, 1.0, 0.0]),
+                Column::from_slice(&[0.0, 0.0, 1.0]),
+                Column::filled(3, 0.0),
+            ],
+            vertex_normals: Some([
+                Column::filled(3, 0.0),
+                Column::filled(3, 0.0),
+                Column::from_slice(&[1.0, 1.0, 1.0]),
+            ]),
+            corner_normals: Some([
+                Column::filled(3, 0.0),
+                Column::filled(3, 0.0),
+                Column::from_slice(&[1.0, 1.0, 1.0]),
+            ]),
+            uv_sets: vec![[
+                Column::from_slice(&[0.0, 1.0, 0.0]),
+                Column::from_slice(&[0.0, 0.0, 1.0]),
+            ]],
+            corner_vertices: Column::from_slice(&[0, 1, 2]),
             ..Default::default()
         }))
     }
@@ -2246,6 +2278,68 @@ mod tests {
         };
         assert!(
             CurvatureMetricField::build(&mesh, &reference_value, &bad_graph, bad_config).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn attribute_hash_binding_rejects_uv_and_corner_normal_changes() -> Result<(), String> {
+        let mesh = attribute_plane()?;
+        let graph = empty_graph()?;
+        let reference_value = reference(&mesh, &graph)?;
+        let mut changed = mesh.clone();
+        changed
+            .set_corner_uv(0, 0, [0.125, 0.0])
+            .map_err(|error| format!("{error:?}"))?;
+        changed
+            .set_corner_normal(0, [0.0, 1.0, 0.0])
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            FrozenReference::geometry_hash(&mesh).map_err(|error| format!("{error:?}"))?,
+            FrozenReference::geometry_hash(&changed).map_err(|error| format!("{error:?}"))?
+        );
+        assert_eq!(
+            FrozenReference::topology_hash(&mesh).map_err(|error| format!("{error:?}"))?,
+            FrozenReference::topology_hash(&changed).map_err(|error| format!("{error:?}"))?
+        );
+        assert_ne!(
+            FrozenReference::attribute_hash(&mesh).map_err(|error| format!("{error:?}"))?,
+            FrozenReference::attribute_hash(&changed).map_err(|error| format!("{error:?}"))?
+        );
+        let field = error(CurvatureMetricField::build(
+            &mesh,
+            &reference_value,
+            &graph,
+            MetricConfig::default(),
+        ))?;
+        assert!(
+            CurvatureMetricField::build(
+                &changed,
+                &reference_value,
+                &graph,
+                MetricConfig::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            field
+                .query_point(
+                    &changed,
+                    &reference_value,
+                    [0.2, 0.2, 0.0],
+                    reference_value.hash()
+                )
+                .is_err()
+        );
+        assert!(
+            field
+                .scalar_target_at_point(
+                    &changed,
+                    &reference_value,
+                    [0.2, 0.2, 0.0],
+                    reference_value.hash()
+                )
+                .is_err()
         );
         Ok(())
     }
