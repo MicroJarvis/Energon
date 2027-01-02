@@ -2,7 +2,7 @@
 
 2026-12-26 · R1 · 设计评审稿 · 4 个里程碑 · 16 个故事 · 67 项任务 · 335 SP
 
-[任务明细 CSV](tasks.csv) · [Agent 协议规范](03-agent-protocol-v1.md)
+[任务明细 CSV](tasks.csv) · [Agent 协议规范](03-agent-protocol-v1.md) · [v1.1 Remesh RFC](10-remesh-v1.1-rfc.md)
 
 ## M0 要证明什么？
 
