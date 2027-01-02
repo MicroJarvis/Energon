@@ -35,10 +35,9 @@ def write(path, data):
 
 
 @contextmanager
-def fixture(change="leaf", expression=DUAL):
+def fixture(change="leaf", expression=DUAL, leaf_name="leaf", leaf_links=None):
     """Generate real locked crates. Keep samples outside the production scan."""
-    (ROOT / "target").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         write(root / "Cargo.toml", """
 [workspace]
@@ -49,9 +48,10 @@ exclude = ["vendor"]
         (root / "tools").mkdir()
         shutil.copy(TOOLS / "license-policy.json", root / "tools")
 
-        def package(path, name, license_id, deps=""):
+        def package(path, name, license_id, deps="", links=None):
             value = expression if name == change else license_id
             license_line = f'license = "{value}"' if value is not None else ""
+            links_line = f'links = "{links}"' if links is not None else ""
             write(root / path / "Cargo.toml", f"""
 [package]
 name = "{name}"
@@ -59,9 +59,12 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 {license_line}
+{links_line}
 {deps}
 """)
             write(root / path / "src/lib.rs", "pub fn probe() {}\n")
+            if links is not None:
+                write(root / path / "build.rs", "fn main() {}\n")
 
         package("crates/cli", "energon-cli", None)
         package("crates/mcp", "energon-mcp", None)
@@ -72,11 +75,11 @@ renamed = { package = "direct", path = "../../vendor/direct" }
 builder = { path = "../../vendor/builder" }
 """)
         write(root / "crates/gpu/build.rs", "fn main() { builder::probe(); }\n")
-        package("vendor/direct", "direct", "ISC", """
+        package("vendor/direct", "direct", "ISC", f"""
 [dependencies]
-leaf = { path = "../leaf" }
+leaf = {{ package = "{leaf_name}", path = "../leaf" }}
 """)
-        package("vendor/leaf", "leaf", DUAL)
+        package("vendor/leaf", leaf_name, DUAL, links=leaf_links)
         package("vendor/builder", "builder", "BSD-2-Clause", """
 [dependencies]
 helper = { path = "../helper" }
@@ -243,7 +246,8 @@ class AuditTests(unittest.TestCase):
                 leaf = next(p for p in report["packages"] if p["name"] == "leaf")
                 self.assertEqual(leaf["selected"], expected)
         denied = ("GPL-2.0-only", "AGPL-3.0-only", "LGPL-2.1-or-later",
-                  "MPL-2.0", "Non-Commercial", "CC-BY-NC-4.0",
+                  "MPL-2.0", "Non-Commercial", "NonCommercial", "CC-BY-NC-4.0",
+                  "Foo-NC-License", "NONE", "NOASSERTION", "UNLICENSED", "Proprietary",
                   "(MIT OR Apache-2.0) AND LicenseRef-Unknown", "LicenseRef-WITH-Probe")
         invalid = ("MIT OR", "MIT OR (ISC", "MIT WITH unknown", "MIT/Apache-2.0",
                    "MIT OR (Apache-2.0 WITH LLVM-exception)")
@@ -252,6 +256,41 @@ class AuditTests(unittest.TestCase):
                 error = ("invalid or unsupported license expression" if expression in invalid
                          else "forbidden or unknown license")
                 self.audit(root, "energon-gpu", error, "leaf@0.1.0#vendor/leaf/Cargo.toml")
+
+        with fixture("leaf", "GPL-3.0-only OR MIT") as root:
+            report = json.loads(self.audit(root))
+            leaf = next(p for p in report["packages"] if p["name"] == "leaf")
+            self.assertEqual(leaf["selected"], "MIT")
+        with fixture("leaf", "(MIT OR Apache-2.0) AND GPL-3.0-only") as root:
+            self.audit(root, error="forbidden or unknown license",
+                       location="leaf@0.1.0#vendor/leaf/Cargo.toml")
+
+    def test_hard_deny_package_names_and_links(self):
+        denied_names = ("gurobi", "quadwild-bimdf", "cgal", "mmg", "cplex", "mosek")
+        for name in denied_names:
+            with self.subTest(package=name), fixture(name, DUAL, leaf_name=name) as root:
+                result = invoke(root, "energon-gpu", capture_output=True)
+                self.assertEqual(result.returncode, 1, result.stderr.decode())
+                report = json.loads(result.stdout)
+                failures = [item for item in report["packages"] if "error" in item]
+                self.assertEqual(len(failures), 1)
+                self.assertEqual(failures[0]["name"], name)
+                self.assertEqual(failures[0]["error"],
+                                 f"forbidden package or links feature (package: {name})")
+
+        for link in denied_names:
+            with self.subTest(links=link), fixture(leaf_links=link) as root:
+                result = invoke(root, "energon-gpu", capture_output=True)
+                self.assertEqual(result.returncode, 1, result.stderr.decode())
+                report = json.loads(result.stdout)
+                failures = [item for item in report["packages"] if "error" in item]
+                self.assertEqual(len(failures), 1)
+                self.assertEqual(failures[0]["name"], "leaf")
+                self.assertEqual(failures[0]["error"],
+                                 f"forbidden package or links feature (links: {link})")
+
+        with fixture("cgalaxy", DUAL, leaf_name="cgalaxy") as root:
+            self.audit(root)
 
 
 if __name__ == "__main__":

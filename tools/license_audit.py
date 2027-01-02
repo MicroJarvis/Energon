@@ -2,6 +2,7 @@
 
 import argparse
 from collections import defaultdict, deque
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -16,6 +17,50 @@ SHADERS = set("""
     .rgen .rint .rahit .rchit .rmiss .rcall .vs .fs .ps .glslinc
     .hlsl .hlsli .metal .metallib .msl .spv .spirv .spvasm .slang .shader .dxil
 """.split())
+
+
+def _normalized_tokens(value):
+    """Return lowercase package/link tokens with Cargo separators normalized."""
+    if not isinstance(value, str):
+        return ()
+    return tuple(token for token in re.split(r"[-_]+", value.lower()) if token)
+
+
+def forbidden_package_feature(name, links, policy):
+    """Return a hard-deny error for a prohibited package name or native link."""
+    denied = policy.get("hard_deny_packages", ())
+    for field, value in (("package", name), ("links", links)):
+        tokens = _normalized_tokens(value)
+        for candidate in denied:
+            needle = _normalized_tokens(candidate)
+            if not needle:
+                continue
+            # Match a complete token sequence, allowing ordinary Cargo name
+            # prefixes and suffixes such as `gurobi-sys` or `mmg-wrapper`.
+            if any(tokens[index:index + len(needle)] == needle
+                   for index in range(len(tokens) - len(needle) + 1)):
+                return f"forbidden package or links feature ({field}: {value})"
+    return None
+
+
+def hard_denied_license(name, policy):
+    """Recognize explicit hard-deny SPDX values before allowlist selection."""
+    if not isinstance(name, str):
+        return False
+    value = name.strip()
+    upper = value.upper()
+    unknown = {str(item).strip().upper()
+               for item in policy.get("hard_deny_unknown_values", ())}
+    if upper in unknown:
+        return True
+    families = policy.get("hard_deny_license_families", ())
+    if any(fnmatchcase(upper, str(pattern).upper())
+           or upper == str(pattern).upper().rstrip("-*") for pattern in families):
+        return True
+    noncommercial = policy.get("hard_deny_noncommercial_patterns", ())
+    if any(fnmatchcase(upper, str(pattern).upper()) for pattern in noncommercial):
+        return True
+    return False
 
 
 def unique_object(pairs):
@@ -65,7 +110,7 @@ def decision(expression, policy):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*\+?", name):
             raise ValueError
         accept(name)
-        return {name} if name in order else set()
+        return {name} if name in order and not hard_denied_license(name, policy) else set()
 
     def conjunction():
         value = atom()
@@ -100,7 +145,13 @@ def load_policy():
     order = policy["allow_in_preference_order"]
     if (not isinstance(order, list) or not all(isinstance(s, str) and s for s in order)
             or len(set(order)) != len(order) or not isinstance(policy["private_packages"], dict)
-            or not isinstance(policy["or_reason"], str) or not policy["or_reason"].strip()):
+            or not isinstance(policy["or_reason"], str) or not policy["or_reason"].strip()
+            or not isinstance(policy.get("hard_deny_packages"), list)
+            or not all(isinstance(s, str) and s for s in policy["hard_deny_packages"])
+            or len(set(policy["hard_deny_packages"])) != len(policy["hard_deny_packages"])
+            or not isinstance(policy.get("hard_deny_license_families"), list)
+            or not isinstance(policy.get("hard_deny_noncommercial_patterns"), list)
+            or not isinstance(policy.get("hard_deny_unknown_values"), list)):
         raise ValueError("invalid license policy")
     dual = policy["dual_license"]
     choice = decision(dual["declared"], policy)
@@ -194,6 +245,9 @@ def cargo_graph(target, policy):
             item.update(declared=None, selected=None, reason="private Energon source (A1)")
         else:
             item.update(package_decision(labels[key], pkg, policy))
+        item_error = forbidden_package_feature(item["name"], item["links"], policy)
+        if item_error:
+            item["error"] = item_error
         records.append(item)
     owners = {Path(pkg["manifest_path"]).parent: labels[key]
               for key, pkg in packages.items()}
