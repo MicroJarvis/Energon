@@ -70,6 +70,17 @@ pub use mesh::features::{
     FeatureGraphError, FeatureKind, FeatureNode, FeatureRelation, Hash256, Revision, StableId,
     UserMark,
 };
+pub use mesh::quad::{
+    AbortReceipt, AssetRevision, BoundaryEdge, BudgetMeasure, BudgetReason, BudgetReceipt,
+    CommitReceipt, CompareOp, DefaultTriangleQuadSelector, ExportSchema, FrozenReference,
+    GlbDiagonalPolicy, HalfEdge, MeshAsset, MeshAssetHistory, MeshAssetTxn, MeshGeometry,
+    MetricBounds, MetricUnit, MetricValue, QuadAdjacency, QuadAttributes, QuadExportMetadata,
+    QuadFace, QuadLineage, QuadMesh, QuadQuality, QuadSelection, QuadSelectionError, QuadTopology,
+    QualityAssert, QualityCertificate, QualityExportSummary, QualityReason, QualityState,
+    RejectedTriangle, RejectionReason, ResourceState, Scalar2, Scalar3, SourceFormat,
+    TopologyError, TransactionDelta, TriangleQuadSelector, TxError, VertexId,
+};
+
 pub use mesh::{
     Material, MaterialLibrary, Mesh, MeshColumns, MeshNode, MeshNodes, NO_MATERIAL, TextureRef,
     WeldBlock, WeldIndex, clip as mesh_clip, remesh as mesh_remesh, repair as mesh_repair,
