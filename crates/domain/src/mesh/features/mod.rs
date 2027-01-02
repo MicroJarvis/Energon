@@ -486,8 +486,17 @@ impl FeatureGraph {
             .enumerate()
             .map(|(index, node)| (node.id, index))
             .collect();
+        let user_marked_nodes: HashSet<StableId> = self
+            .nodes
+            .iter()
+            .filter(|node| node.is_user_mark())
+            .map(|node| node.id)
+            .collect();
         for edge in &self.edges {
-            if edge.is_user_mark() {
+            if edge.is_user_mark()
+                || user_marked_nodes.contains(&edge.from)
+                || user_marked_nodes.contains(&edge.to)
+            {
                 continue;
             }
             let Some(&from) = node_index.get(&edge.from) else {
@@ -793,8 +802,9 @@ fn encode_payload(revision: Revision, nodes: &[FeatureNode], edges: &[FeatureEdg
     push_u32(&mut out, edges.len() as u32);
     for edge in edges {
         push_u128(&mut out, edge.id);
-        push_u128(&mut out, edge.from);
-        push_u128(&mut out, edge.to);
+        let (from, to) = (edge.from.min(edge.to), edge.from.max(edge.to));
+        push_u128(&mut out, from);
+        push_u128(&mut out, to);
         out.push(edge.relation.rank());
         push_u64(&mut out, edge.constraint_bits.bits());
         encode_mark(&mut out, edge.user_mark);
@@ -1115,8 +1125,42 @@ mod tests {
         assert_eq!(graph.validate(), Ok(()));
         let bytes = graph.to_bytes().expect("encoding");
         let decoded = FeatureGraph::from_bytes(&bytes).expect("decoding");
-        assert_eq!(decoded, graph);
+        assert_eq!(decoded.canonical_bytes(), graph.canonical_bytes());
         assert_eq!(decoded.graph_hash(), graph.stable_hash());
+    }
+
+    #[test]
+    fn reversed_edge_endpoints_have_identical_canonical_bytes_and_hash() {
+        let nodes = vec![
+            FeatureNode::detected(1, FeatureKind::Boundary, vec![1], ConstraintBits::BOUNDARY),
+            FeatureNode::detected(2, FeatureKind::SharpEdge, vec![2], ConstraintBits::SHARP),
+        ];
+        let forward = FeatureGraph::new(
+            2,
+            nodes.clone(),
+            vec![FeatureEdge::detected(
+                9,
+                1,
+                2,
+                FeatureRelation::Adjacent,
+                ConstraintBits::SHARP,
+            )],
+        )
+        .expect("forward graph");
+        let reverse = FeatureGraph::new(
+            2,
+            nodes,
+            vec![FeatureEdge::detected(
+                9,
+                2,
+                1,
+                FeatureRelation::Adjacent,
+                ConstraintBits::SHARP,
+            )],
+        )
+        .expect("reverse graph");
+        assert_eq!(forward.canonical_bytes(), reverse.canonical_bytes());
+        assert_eq!(forward.graph_hash(), reverse.graph_hash());
     }
 
     #[test]
@@ -1186,6 +1230,46 @@ mod tests {
         assert_eq!(
             graph.validate_request(ConstraintBits::USER_MARK, true),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn user_marked_node_splits_the_minimal_chain() {
+        let mut builder = FeatureGraphBuilder::new(1);
+        for id in 1..=3 {
+            builder
+                .add_detected_node(FeatureNode::detected(
+                    id,
+                    FeatureKind::Patch,
+                    vec![id as u32],
+                    ConstraintBits::PATCH_LIMIT,
+                ))
+                .expect("node");
+        }
+        for (edge_id, from, to) in [(11, 1, 2), (12, 2, 3)] {
+            builder
+                .add_detected_edge(FeatureEdge::detected(
+                    edge_id,
+                    from,
+                    to,
+                    FeatureRelation::Adjacent,
+                    ConstraintBits::empty(),
+                ))
+                .expect("edge");
+        }
+        builder.add_user_mark_node(2, mark(88)).expect("mark");
+        let components = builder
+            .build()
+            .expect("graph")
+            .split_at_user_marks()
+            .expect("split");
+        assert_eq!(
+            components,
+            vec![
+                FeatureComponent { node_ids: vec![1] },
+                FeatureComponent { node_ids: vec![2] },
+                FeatureComponent { node_ids: vec![3] },
+            ]
         );
     }
 
