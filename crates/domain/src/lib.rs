@@ -70,6 +70,14 @@ pub use mesh::features::{
     FeatureGraphBuildOptions, FeatureGraphBuilder, FeatureGraphError, FeatureKind, FeatureNode,
     FeatureRelation, Hash256, MeshUserMark, Revision, StableId, UserMark,
 };
+pub use mesh::quad::{
+    AbortReceipt, AssetRevision, BoundaryEdge, CommitReceipt, DefaultTriangleQuadSelector,
+    ExportSchema, GlbDiagonalPolicy, HalfEdge, MeshAsset, MeshAssetHistory, MeshAssetTxn,
+    MeshGeometry, QuadAdjacency, QuadAttributes, QuadExportMetadata, QuadFace, QuadLineage,
+    QuadMesh, QuadQuality, QuadSelection, QuadSelectionError, QuadTopology, QualityExportSummary,
+    RejectedTriangle, RejectionReason, Scalar2, Scalar3, SourceFormat, TopologyError,
+    TransactionDelta, TriangleQuadSelector, TxError, VertexId,
+};
 pub use mesh::quality::{
     BudgetMeasure, BudgetReason, BudgetReceipt, CompareOp, MetricBounds, MetricState, MetricUnit,
     MetricValue, QUALITY_ASSERT_FAILED, QualityAssert, QualityCertificate, QualityError,

@@ -2,6 +2,7 @@ mod attributes;
 pub mod clip;
 pub mod features;
 pub(crate) mod frame;
+pub mod quad;
 pub mod quality;
 pub mod reference;
 pub mod remesh;
@@ -138,6 +139,10 @@ impl Asset for Mesh {
 }
 
 impl Mesh {
+    pub(crate) fn stamp_revisions_for_quad(&self) -> (u64, u64) {
+        self.stamp.revisions()
+    }
+
     pub fn new(columns: MeshColumns) -> Result<Self, LayoutError> {
         let vertices = columns.positions[0].len();
         let corners = columns.corner_vertices.len();
