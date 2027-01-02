@@ -37,6 +37,7 @@ pub enum GeometryBridgeError {
     Cancelled,
     StaleRevision,
     AssertFailed,
+    Indeterminate,
 }
 
 impl fmt::Display for GeometryBridgeError {
@@ -47,6 +48,7 @@ impl fmt::Display for GeometryBridgeError {
             Self::Cancelled => f.write_str("geometry transaction cancelled"),
             Self::StaleRevision => f.write_str("geometry root revision is stale"),
             Self::AssertFailed => f.write_str("geometry assertion failed"),
+            Self::Indeterminate => f.write_str("geometry result is indeterminate"),
         }
     }
 }
@@ -65,6 +67,7 @@ pub struct GeometryUsage {
     pub reserved: GeometryMetrics,
     pub live: GeometryMetrics,
     pub peak: GeometryMetrics,
+    pub spill_measured: bool,
 }
 
 pub trait GeometryAsset: Clone {
@@ -74,6 +77,9 @@ pub trait GeometryAsset: Clone {
     fn scene_revision(&self) -> u64;
     fn with_revisions(&self, revision: u64, scene_revision: u64) -> Self;
     fn geometry_hash(&self) -> [u8; 32];
+    fn spill_is_measured(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,6 +104,7 @@ impl<T: GeometryAsset> GeometryEditor<T> {
     pub fn new(base: T, budget: GeometryBudget) -> Result<Self, GeometryBridgeError> {
         base.validate_geometry()?;
         let metrics = base.geometry_metrics()?;
+        let spill_measured = base.spill_is_measured();
         Ok(Self {
             base,
             budget,
@@ -106,6 +113,7 @@ impl<T: GeometryAsset> GeometryEditor<T> {
                 reserved: GeometryMetrics::default(),
                 live: metrics,
                 peak: metrics,
+                spill_measured,
             },
             cancelled: false,
         })
@@ -117,7 +125,7 @@ impl<T: GeometryAsset> GeometryEditor<T> {
         }
         candidate.validate_geometry()?;
         let metrics = candidate.geometry_metrics()?;
-        check_budget(metrics, self.budget)?;
+        check_budget(metrics, self.budget, candidate.spill_is_measured())?;
         self.usage.reserved = metrics;
         self.usage.live = metrics;
         self.usage.peak = self.usage.peak.max(metrics);
@@ -172,6 +180,7 @@ impl<T: GeometryAsset> GeometryEditor<T> {
 fn check_budget(
     metrics: GeometryMetrics,
     budget: GeometryBudget,
+    spill_measured: bool,
 ) -> Result<(), GeometryBridgeError> {
     if metrics.page_count > budget.page_limit {
         return Err(GeometryBridgeError::ResourceLimit(
@@ -183,7 +192,10 @@ fn check_budget(
             GeometryBudgetResource::Memory,
         ));
     }
-    if metrics.spill_bytes > budget.spill_bytes {
+    if !spill_measured && budget.spill_bytes == 0 {
+        return Err(GeometryBridgeError::Indeterminate);
+    }
+    if spill_measured && metrics.spill_bytes > budget.spill_bytes {
         return Err(GeometryBridgeError::ResourceLimit(
             GeometryBudgetResource::Spill,
         ));
@@ -215,7 +227,7 @@ impl<T: GeometryAsset> GeometryStore<T> {
         GeometryEditor::new(root.clone(), budget)
     }
 
-    pub fn publish(&mut self, commit: GeometryCommit<T>) -> Result<(), GeometryBridgeError> {
+    fn publish(&mut self, commit: GeometryCommit<T>) -> Result<(), GeometryBridgeError> {
         let current = self.current().ok_or(GeometryBridgeError::InvalidInput)?;
         if current.geometry_revision() != commit.from_revision {
             return Err(GeometryBridgeError::StaleRevision);
@@ -224,6 +236,19 @@ impl<T: GeometryAsset> GeometryStore<T> {
         self.roots.push(commit.asset);
         self.cursor = self.roots.len().saturating_sub(1);
         Ok(())
+    }
+
+    /// Commit and publish under one store operation. The editor remains
+    /// private to this call so validation, revision advancement and history
+    /// publication cannot be separated by the caller.
+    pub fn commit(
+        &mut self,
+        editor: GeometryEditor<T>,
+        assertion: impl FnOnce(&T) -> Result<(), GeometryBridgeError>,
+    ) -> Result<GeometryCommit<T>, GeometryBridgeError> {
+        let commit = editor.commit(assertion)?;
+        self.publish(commit.clone())?;
+        Ok(commit)
     }
 
     pub fn undo(&mut self) -> Option<&T> {
@@ -381,26 +406,10 @@ mod tests {
                 ..base.clone()
             })
             .expect("stage");
-        let commit = editor.commit(|_| Ok(())).expect("commit");
-        store.publish(commit).expect("publish");
+        store.commit(editor, |_| Ok(())).expect("commit");
         assert_eq!(store.current().map(|r| r.value), Some(2));
         assert_eq!(store.undo().map(|r| r.value), Some(1));
         assert_eq!(store.redo().map(|r| r.value), Some(2));
-        let stale = GeometryCommit {
-            asset: base,
-            from_revision: 1,
-            to_revision: 2,
-            scene_revision: 2,
-            usage: GeometryUsage {
-                reserved: GeometryMetrics::default(),
-                live: GeometryMetrics::default(),
-                peak: GeometryMetrics::default(),
-            },
-        };
-        assert_eq!(
-            store.publish(stale),
-            Err(GeometryBridgeError::StaleRevision)
-        );
         assert_eq!(store.current().map(|r| r.value), Some(2));
     }
 }

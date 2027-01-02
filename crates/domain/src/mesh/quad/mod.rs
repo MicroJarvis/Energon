@@ -997,9 +997,9 @@ impl TriangleQuadSelector for DefaultTriangleQuadSelector {
         graph
             .validate()
             .map_err(|_| QuadSelectionError::FeatureConflict)?;
-        if selection
-            .feature_graph_hash()
-            .is_some_and(|hash| hash != graph.graph_hash())
+        if selection.mesh_revision() != mesh.stamp_revisions_for_quad().0
+            || selection.feature_graph_revision() != Some(graph.revision)
+            || selection.feature_graph_hash() != Some(graph.graph_hash())
         {
             return Err(QuadSelectionError::StaleSelection);
         }
@@ -1327,7 +1327,53 @@ impl MeshAssetTxn {
             .commit(|asset| {
                 verify_assertions(&asset.mesh, assertions).map_err(|error| match error {
                     TxError::AssertFailed => GeometryBridgeError::AssertFailed,
-                    TxError::Indeterminate => GeometryBridgeError::AssertFailed,
+                    TxError::Indeterminate => GeometryBridgeError::Indeterminate,
+                    TxError::InvalidInput => GeometryBridgeError::InvalidInput,
+                    _ => GeometryBridgeError::AssertFailed,
+                })
+            })
+            .map_err(map_bridge_error)?;
+        let mut next = committed.asset;
+        delta.source_topology_revision = base_revision;
+        delta.target_topology_revision = committed.to_revision;
+        next.transaction = AssetRevision {
+            from_revision: base_revision,
+            to_revision: committed.to_revision,
+            source_topology_revision: delta.source_topology_revision,
+            target_topology_revision: delta.target_topology_revision,
+        };
+        next.mesh = staged_mesh;
+        let receipt = CommitReceipt {
+            from_revision: base_revision,
+            to_revision: committed.to_revision,
+            delta,
+            budget: budget_receipt_from_usage(committed.usage),
+        };
+        self.committed = true;
+        Ok((next, receipt))
+    }
+
+    /// Atomically commit this transaction into the supplied history. The core
+    /// bridge owns the editor through validation and publication, so callers
+    /// cannot publish a partially verified geometry root by accident.
+    pub fn commit_into(
+        mut self,
+        history: &mut MeshAssetHistory,
+        assertions: &[QualityAssert],
+    ) -> Result<(MeshAsset, CommitReceipt), TxError> {
+        if self.cancelled {
+            return Err(TxError::Cancelled);
+        }
+        let staged_mesh = self.staged.clone().ok_or(TxError::InvalidInput)?;
+        let mut delta = self.delta.take().ok_or(TxError::InvalidInput)?;
+        let base_revision = self.base.revision;
+        let bridge = self.bridge.take().ok_or(TxError::InvalidInput)?;
+        let store = history.store.as_mut().ok_or(TxError::InvalidInput)?;
+        let committed = store
+            .commit(bridge, |asset| {
+                verify_assertions(&asset.mesh, assertions).map_err(|error| match error {
+                    TxError::AssertFailed => GeometryBridgeError::AssertFailed,
+                    TxError::Indeterminate => GeometryBridgeError::Indeterminate,
                     TxError::InvalidInput => GeometryBridgeError::InvalidInput,
                     _ => GeometryBridgeError::AssertFailed,
                 })
@@ -1400,10 +1446,15 @@ impl MeshAssetHistory {
         if editor.stage(root).is_err() {
             return false;
         }
-        let Ok(commit) = editor.commit(|_| Ok(())) else {
-            return false;
-        };
-        store.publish(commit).is_ok()
+        store.commit(editor, |_| Ok(())).is_ok()
+    }
+
+    pub fn commit(
+        &mut self,
+        transaction: MeshAssetTxn,
+        assertions: &[QualityAssert],
+    ) -> Result<(MeshAsset, CommitReceipt), TxError> {
+        transaction.commit_into(self, assertions)
     }
 
     pub fn undo(&mut self) -> Option<&MeshAsset> {
@@ -1422,6 +1473,7 @@ fn map_bridge_error(error: GeometryBridgeError) -> TxError {
         GeometryBridgeError::Cancelled => TxError::Cancelled,
         GeometryBridgeError::StaleRevision => TxError::StaleRevision,
         GeometryBridgeError::AssertFailed => TxError::AssertFailed,
+        GeometryBridgeError::Indeterminate => TxError::Indeterminate,
     }
 }
 
@@ -1442,17 +1494,31 @@ fn budget_receipt_from_usage(usage: energon_core::transaction::GeometryUsage) ->
             usage.live.memory_bytes,
             usage.peak.memory_bytes,
         ),
-        spill: state(
-            usage.reserved.spill_bytes,
-            usage.live.spill_bytes,
-            usage.peak.spill_bytes,
-        ),
+        spill: if usage.spill_measured {
+            state(
+                usage.reserved.spill_bytes,
+                usage.live.spill_bytes,
+                usage.peak.spill_bytes,
+            )
+        } else {
+            ResourceState {
+                reserved: BudgetMeasure::Unchecked {
+                    reason: BudgetReason::SpillUnavailable,
+                },
+                live: BudgetMeasure::Unchecked {
+                    reason: BudgetReason::SpillUnavailable,
+                },
+                peak: BudgetMeasure::Unchecked {
+                    reason: BudgetReason::SpillUnavailable,
+                },
+            }
+        },
     }
 }
 
 #[cfg(test)]
 fn mesh_revisions(mesh: &Mesh) -> (u64, u64) {
-    mesh.stamp_revisions_for_quad()
+    mesh.stamp.revisions()
 }
 
 fn pair_incompatibility(
@@ -1880,20 +1946,11 @@ fn geometry_metrics(mesh: &MeshGeometry) -> Result<GeometryMetrics, GeometryBrid
                 );
         }
     }
-    let spill_bytes = match mesh {
-        MeshGeometry::Triangle(_) => memory,
-        MeshGeometry::Quad(quad) => quad
-            .topology
-            .to_bytes()
-            .len()
-            .saturating_add(memory)
-            .saturating_add(
-                quad.lineage
-                    .rejected_triangles
-                    .len()
-                    .saturating_mul(std::mem::size_of::<RejectedTriangle>()),
-            ),
-    };
+    // The geometry bridge has no spill worker or persisted spill pages. Keep
+    // this field zero as an internal placeholder and mark the resource
+    // explicitly unchecked in the receipt instead of reporting a synthetic
+    // measured lifecycle.
+    let spill_bytes = 0;
     Ok(GeometryMetrics {
         page_count: pages.len() as u64,
         memory_bytes: memory as u64,
@@ -1934,6 +1991,10 @@ impl GeometryAsset for MeshAsset {
 
     fn geometry_hash(&self) -> [u8; 32] {
         self.stable_hash()
+    }
+
+    fn spill_is_measured(&self) -> bool {
+        false
     }
 }
 
@@ -2276,10 +2337,13 @@ mod tests {
         let handle = scene
             .insert(crate::Object::Mesh(mesh.clone()))
             .expect("insert");
-        let index = SelectionIndex::new(&scene, handle, Domain::Face).expect("index");
-        let selection = index.explicit([0, 1]).expect("selection");
+        let mut index = SelectionIndex::new(&scene, handle, Domain::Face).expect("index");
         let graph =
             FeatureGraph::new(mesh_revisions(&mesh).0, Vec::new(), Vec::new()).expect("graph");
+        let selection = index
+            .with_feature_graph(&graph)
+            .explicit([0, 1])
+            .expect("selection");
         let selected = DefaultTriangleQuadSelector
             .select(&mesh, &selection, &graph)
             .expect("pair");
@@ -2373,10 +2437,13 @@ mod tests {
         let handle = scene
             .insert(crate::Object::Mesh(mesh.clone()))
             .expect("insert");
-        let index = SelectionIndex::new(&scene, handle, Domain::Face).expect("index");
-        let selection = index.explicit([0, 1, 2]).expect("selection");
+        let mut index = SelectionIndex::new(&scene, handle, Domain::Face).expect("index");
         let graph =
             FeatureGraph::new(mesh_revisions(&mesh).0, Vec::new(), Vec::new()).expect("graph");
+        let selection = index
+            .with_feature_graph(&graph)
+            .explicit([0, 1, 2])
+            .expect("selection");
         let stale = selection.clone().with_feature_graph_hash([99; 32]);
         let error = DefaultTriangleQuadSelector
             .select(&mesh, &stale, &graph)
@@ -2384,6 +2451,36 @@ mod tests {
         assert_eq!(error, QuadSelectionError::StaleSelection);
         assert_eq!(error.code(), "stale_selection");
         assert_eq!(error.provenance_state(), SelectionProvenanceState::Stale);
+
+        let stale_mesh = selection
+            .clone()
+            .with_mesh_revision(selection.mesh_revision() + 1);
+        assert_eq!(
+            DefaultTriangleQuadSelector
+                .select(&mesh, &stale_mesh, &graph)
+                .expect_err("stale mesh revision"),
+            QuadSelectionError::StaleSelection
+        );
+        let mut changed_mesh = mesh.clone();
+        changed_mesh
+            .set_position(0, [0.25, 0.0, 0.0])
+            .expect("change mesh revision");
+        assert_eq!(
+            DefaultTriangleQuadSelector
+                .select(&changed_mesh, &selection, &graph)
+                .expect_err("changed mesh asset"),
+            QuadSelectionError::StaleSelection
+        );
+
+        let stale_graph_revision = selection
+            .clone()
+            .with_feature_graph_revision(graph.revision + 1);
+        assert_eq!(
+            DefaultTriangleQuadSelector
+                .select(&mesh, &stale_graph_revision, &graph)
+                .expect_err("stale graph revision"),
+            QuadSelectionError::StaleSelection
+        );
 
         let ambiguous = DefaultTriangleQuadSelector
             .select(&mesh, &selection, &graph)
@@ -2396,7 +2493,14 @@ mod tests {
         );
         assert_eq!(
             DefaultTriangleQuadSelector
-                .select(&mesh, &index.explicit([]).expect("empty"), &graph)
+                .select(
+                    &mesh,
+                    &index
+                        .with_feature_graph(&graph)
+                        .explicit([])
+                        .expect("empty"),
+                    &graph,
+                )
                 .expect_err("empty mapping"),
             QuadSelectionError::IndeterminateMapping
         );
@@ -2438,11 +2542,10 @@ mod tests {
         );
         assert_eq!(
             receipt.budget.spill.peak,
-            BudgetMeasure::Measured {
-                value: expected.spill_bytes
+            BudgetMeasure::Unchecked {
+                reason: BudgetReason::SpillUnavailable
             }
         );
-        assert!(expected.spill_bytes > 0);
 
         for budget in [
             BudgetRequest {
@@ -2455,11 +2558,6 @@ mod tests {
                 memory_bytes: expected.memory_bytes.saturating_sub(1),
                 spill_bytes: 1_000_000,
             },
-            BudgetRequest {
-                page_limit: 16,
-                memory_bytes: 1_000_000,
-                spill_bytes: expected.spill_bytes.saturating_sub(1),
-            },
         ] {
             let mut tx = MeshAssetTxn::begin(&base, budget).expect("begin");
             assert_eq!(
@@ -2469,6 +2567,20 @@ mod tests {
             assert_eq!(base.stable_hash(), original_hash);
             assert_eq!(base.scene_revision, 1);
         }
+        let mut unchecked = MeshAssetTxn::begin(
+            &base,
+            BudgetRequest {
+                page_limit: 16,
+                memory_bytes: 1_000_000,
+                spill_bytes: 0,
+            },
+        )
+        .expect("begin");
+        assert_eq!(
+            unchecked.replace_quad_mesh(mesh),
+            Err(TxError::Indeterminate)
+        );
+        assert_eq!(base.stable_hash(), original_hash);
     }
 
     #[test]
@@ -2530,6 +2642,26 @@ mod tests {
         }]);
         assert!(matches!(failed, Err(TxError::AssertFailed)));
         assert_eq!(base.stable_hash(), original_hash);
+
+        let mut indeterminate = MeshAssetTxn::begin(
+            &base,
+            BudgetRequest {
+                page_limit: 10,
+                memory_bytes: 1_000_000,
+                spill_bytes: 1_000_000,
+            },
+        )
+        .expect("begin");
+        indeterminate.replace_quad_mesh(quad_mesh()).expect("stage");
+        let indeterminate_result = indeterminate.commit(&[QualityAssert {
+            metric: "missing".to_owned(),
+            op: CompareOp::Ge,
+            value: 0.0,
+            unit: MetricUnit::Count,
+            coverage_min: 1.0,
+        }]);
+        assert!(matches!(indeterminate_result, Err(TxError::Indeterminate)));
+        assert_eq!(base.stable_hash(), original_hash);
     }
 
     #[test]
@@ -2552,13 +2684,38 @@ mod tests {
         )
         .expect("begin");
         tx.replace_quad_mesh(mesh).expect("stage");
-        let (next, receipt) = tx.commit(&[]).expect("commit");
+        let mut history = MeshAssetHistory::new(base.clone());
+        let mut failed_tx = MeshAssetTxn::begin(
+            &base,
+            BudgetRequest {
+                page_limit: 10,
+                memory_bytes: 1_000_000,
+                spill_bytes: 1_000_000,
+            },
+        )
+        .expect("begin failed transaction");
+        failed_tx
+            .replace_quad_mesh(quad_mesh())
+            .expect("stage failed transaction");
+        assert!(matches!(
+            history.commit(
+                failed_tx,
+                &[QualityAssert {
+                    metric: "faces".to_owned(),
+                    op: CompareOp::Gt,
+                    value: 2.0,
+                    unit: MetricUnit::Count,
+                    coverage_min: 1.0,
+                }]
+            ),
+            Err(TxError::AssertFailed)
+        ));
+        assert_eq!(history.current().map(|asset| asset.revision), Some(1));
+        let (next, receipt) = history.commit(tx, &[]).expect("atomic commit");
         assert_eq!(receipt.from_revision, 1);
         assert_eq!(receipt.to_revision, 2);
         assert_eq!(receipt.delta.source_topology_revision, 1);
         assert_eq!(receipt.delta.target_topology_revision, 2);
-        let mut history = MeshAssetHistory::new(base.clone());
-        history.publish(next.clone());
         assert_eq!(history.current().map(|asset| asset.revision), Some(2));
         assert_eq!(history.undo().map(|asset| asset.revision), Some(1));
         assert_eq!(history.redo().map(|asset| asset.revision), Some(2));

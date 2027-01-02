@@ -23,6 +23,7 @@ pub use energon_core::{
 pub use query::{Attribute, Channel, Comparison, Predicate};
 pub use rebind::{Mapping, Rebound};
 
+use crate::mesh::features::FeatureGraph;
 use crate::{Gaussians, Mesh, Object, Scene};
 use energon_core::{ActiveRows, StorageError, selection::Members, transaction::Root};
 use std::{
@@ -128,9 +129,11 @@ struct Screen {
 #[derive(Debug, Clone)]
 pub struct FrozenSelection {
     binding: Binding,
+    mesh_revision: u64,
     screen: Option<Screen>,
     members: Members,
     predicate: Option<Predicate>,
+    feature_graph_revision: Option<u64>,
     feature_graph_hash: Option<[u8; 32]>,
 }
 
@@ -155,6 +158,14 @@ impl FrozenSelection {
     pub fn binding(&self) -> Binding {
         self.binding
     }
+    pub fn mesh_revision(&self) -> u64 {
+        self.mesh_revision
+    }
+
+    pub fn with_mesh_revision(mut self, revision: u64) -> Self {
+        self.mesh_revision = revision;
+        self
+    }
     pub fn view(&self) -> Option<View> {
         self.screen.as_ref().map(|s| s.view)
     }
@@ -177,7 +188,10 @@ impl FrozenSelection {
     /// This keeps stale selection rejection in one place instead of letting a
     /// conversion inspect only the topology ticket.
     pub fn validate_mesh(&self, mesh: &Mesh) -> Result<()> {
-        if self.binding.domain != Domain::Face || !self.matches_mesh(mesh) {
+        if self.binding.domain != Domain::Face
+            || self.mesh_revision != mesh.stamp.data
+            || !self.matches_mesh(mesh)
+        {
             return Err(SelectionError::StaleSelection);
         }
         for row in self.members.iter() {
@@ -190,11 +204,32 @@ impl FrozenSelection {
         Ok(())
     }
 
-    /// Bind an optional FeatureGraph hash during preview. A selector using a
-    /// different graph must reject the selection as stale.
+    /// Bind the exact FeatureGraph provenance during preview. A selector using
+    /// a different graph revision or hash must reject the selection as stale.
+    pub fn with_feature_graph(self, graph: &FeatureGraph) -> Self {
+        self.with_feature_graph_provenance(graph.revision, graph.graph_hash())
+    }
+
+    pub fn with_feature_graph_provenance(mut self, revision: u64, hash: [u8; 32]) -> Self {
+        self.feature_graph_revision = Some(revision);
+        self.feature_graph_hash = Some(hash);
+        self
+    }
+
+    /// Bind a FeatureGraph hash during preview. Callers that use this legacy
+    /// helper must also bind its revision with `with_feature_graph_provenance`.
     pub fn with_feature_graph_hash(mut self, hash: [u8; 32]) -> Self {
         self.feature_graph_hash = Some(hash);
         self
+    }
+
+    pub fn with_feature_graph_revision(mut self, revision: u64) -> Self {
+        self.feature_graph_revision = Some(revision);
+        self
+    }
+
+    pub fn feature_graph_revision(&self) -> Option<u64> {
+        self.feature_graph_revision
     }
 
     pub fn feature_graph_hash(&self) -> Option<[u8; 32]> {
@@ -224,6 +259,7 @@ pub struct SelectionIndex<'a> {
     limit: u32,
     components: OnceCell<Vec<u32>>,
     pages: query::Pages,
+    feature_graph: Option<(u64, [u8; 32])>,
 }
 
 impl<'a> SelectionIndex<'a> {
@@ -270,6 +306,7 @@ impl<'a> SelectionIndex<'a> {
             screen: None,
             components: OnceCell::new(),
             pages: query::Pages::default(),
+            feature_graph: None,
         })
     }
 
@@ -327,11 +364,17 @@ impl<'a> SelectionIndex<'a> {
         index.binding.rev = self.binding.rev;
         index.root = self.root;
         index.screen.clone_from(&self.screen);
+        index.feature_graph = self.feature_graph;
         query(&mut index)
     }
 
     pub fn binding(&self) -> Binding {
         self.binding
+    }
+
+    pub fn with_feature_graph(&mut self, graph: &FeatureGraph) -> &mut Self {
+        self.feature_graph = Some((graph.revision, graph.graph_hash()));
+        self
     }
 
     fn revision(&self, id: ObjectHandle) -> Result<u64> {
@@ -370,10 +413,12 @@ impl<'a> SelectionIndex<'a> {
     fn freeze(&self, members: Members, predicate: Option<Predicate>) -> FrozenSelection {
         FrozenSelection {
             binding: self.binding,
+            mesh_revision: self.binding.data,
             screen: self.screen.clone(),
             members,
             predicate,
-            feature_graph_hash: None,
+            feature_graph_revision: self.feature_graph.map(|(revision, _)| revision),
+            feature_graph_hash: self.feature_graph.map(|(_, hash)| hash),
         }
     }
 
