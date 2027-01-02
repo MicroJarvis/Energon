@@ -1,6 +1,6 @@
 # Energon v1.1-E0-01 Remesh RFC
 
-状态为接口冻结，基线是提交 `327a9cddc37d8ffb58249e51c8a5b68df5eb4561`。本文冻结可直接编码的契约，只增加文档，不改变当前 Rust 实现。术语“必须”“不得”“可以”分别表示实现要求、禁止行为和可选行为。
+状态为接口冻结，R2 唯一基线父提交是 `91674a2d0edee2fefa56b411815c0f47d193c722`。本文冻结可直接编码的契约，只增加文档，不改变当前 Rust 实现。术语“必须”“不得”“可以”分别表示实现要求、禁止行为和可选行为。
 
 本文与[四入口协议](03-agent-protocol-v1.md)、[核心架构](05-rust-core-architecture-v1.md)、[输入与指标](08-limits-and-metrics.md)、[迁移手册](09-migration.md)共同构成接口来源。若旧文档与本文对 v1.1 四边形重网格发生冲突，以本文为准。旧的三角形 `mesh.remesh` 语义按[兼容迁移](#7-v101-兼容策略与迁移)锁定。
 
@@ -58,6 +58,16 @@ pub type Revision = u64;
 pub type PageCount = u64;
 pub type ByteCount = u64;
 pub type Hash256 = [u8; 32];
+
+pub enum MeshGeometry {
+    Triangle(TriangleMesh),
+    Quad(QuadMesh),
+}
+
+/// The existing `crates/domain::mesh::Mesh`, carried without a second copy.
+pub struct TriangleMesh {
+    pub domain_mesh: Mesh,
+}
 
 pub enum FeatureKind {
     Boundary,
@@ -199,25 +209,57 @@ pub enum QualityCertificate {
     },
 }
 
+pub enum QualityState {
+    Measured,
+    Indeterminate,
+    Unchecked,
+}
+
 pub struct BudgetRequest {
     pub page_limit: PageCount,
     pub memory_bytes: ByteCount,
     pub spill_bytes: ByteCount,
 }
 
+#[derive(Serialize, Deserialize)]
+pub enum BudgetReason {
+    NotCollected,
+    CounterUnavailable,
+    ReadFailed,
+    Overflow,
+    SpillUnavailable,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum BudgetMeasure<T> {
+    Measured { value: T },
+    Indeterminate {
+        reason: BudgetReason,
+        lower_bound: Option<T>,
+        upper_bound: Option<T>,
+    },
+    Unchecked { reason: BudgetReason },
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ResourceState<T> {
+    pub reserved: BudgetMeasure<T>,
+    pub live: BudgetMeasure<T>,
+    pub peak: BudgetMeasure<T>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct BudgetReceipt {
-    pub page_reserved: PageCount,
-    pub page_peak: PageCount,
-    pub memory_reserved: ByteCount,
-    pub memory_peak: ByteCount,
-    pub spill_reserved: ByteCount,
-    pub spill_peak: ByteCount,
+    pub page: ResourceState<PageCount>,
+    pub memory: ResourceState<ByteCount>,
+    pub spill: ResourceState<ByteCount>,
 }
 
 pub struct MeshAsset {
     pub id: StableId,
     pub revision: Revision,
-    pub mesh: QuadMesh,
+    pub mesh: MeshGeometry,
     pub source: FrozenReference,
     pub transaction: AssetRevision,
 }
@@ -230,6 +272,8 @@ pub trait MeshAssetTxn {
     ) -> Result<Self, TxError>
     where
         Self: Sized;
+    fn replace_geometry(&mut self, mesh: MeshGeometry) -> Result<(), TxError>;
+    fn replace_triangle_mesh(&mut self, mesh: TriangleMesh) -> Result<(), TxError>;
     fn replace_quad_mesh(&mut self, mesh: QuadMesh) -> Result<(), TxError>;
     fn certify(
         &mut self,
@@ -243,6 +287,12 @@ pub trait MeshAssetTxn {
 }
 ```
 
+`MeshGeometry` 是 `MeshAsset` 的冻结根类型。`Triangle(TriangleMesh)` 是现有三角形资产变体，`TriangleMesh.domain_mesh` 直接映射 `crates/domain/src/mesh.rs` 的现有 `Mesh`，不复制列、页或历史。`Quad(QuadMesh)` 是本 RFC 的固定四边形变体。实现可以用等价的私有包装，但持久化、事务回执和迁移语义必须保持这两个变体及其名称。
+
+`mesh.remesh` 只接受 `MeshGeometry::Triangle` 输入，并且成功的 `PrivateAssetRoot` 也必须是 `MeshGeometry::Triangle`。传入 `Quad` 必须在 preflight 返回 `bad_args` 或 `unsupported`，不得隐式三角化、覆盖或改变输出变体。`mesh.quad_remesh` 只接受 `MeshGeometry::Triangle` 输入，成功输出必须是 `MeshGeometry::Quad`，其 `TriangleQuadSelector` 输入是同一 `TriangleMesh`。它不得接受 `Quad` 作为 source，也不得把未配对三角形包装成 quad。
+
+迁移操作的冻结形状如下。迁移读取 `MeshAsset { mesh: MeshGeometry::Triangle(_) }`，生成新的 `PrivateAssetRoot { mesh: MeshGeometry::Quad(_) }`，保留 source asset ID、source revision 和每对源三角形的 lineage。迁移从不原地改变 triangle root，也不接受 `Quad` 输入。撤销、重做和历史恢复切换完整的 `MeshGeometry` 根。
+
 ### 1.3 适配器和 GPU 只读签名
 
 ```rust
@@ -251,17 +301,30 @@ pub trait RemeshOperation {
     fn execute(
         &self,
         plan: &CanonicalPlan,
-        base: &MeshAsset,
+        base: &MeshAsset, // requires MeshGeometry::Triangle
     ) -> Result<PrivateAssetRoot, AdapterError>;
 }
 
 pub trait QuadRemeshOperation {
+    fn execute(
+        &self,
+        plan: &CanonicalPlan,
+        base: &MeshAsset, // requires MeshGeometry::Triangle
+    ) -> Result<PrivateAssetRoot, AdapterError>; // returns MeshGeometry::Quad
     fn select_pairs(
         &self,
         source: &TriangleMesh,
         selection: &FrozenSelection,
         graph: &FeatureGraph,
     ) -> Result<QuadSelection, DomainError>;
+}
+
+pub trait TriangleToQuadMigration {
+    fn migrate(
+        &self,
+        source: &MeshAsset, // requires MeshGeometry::Triangle
+        request: QuadMigrationRequest,
+    ) -> Result<PrivateAssetRoot, AdapterError>; // returns MeshGeometry::Quad
 }
 
 pub trait MeshAssetReadback {
@@ -330,7 +393,7 @@ canonical ordering 同时适用于 selection provenance、quad ID、导出 face 
 - `target_m` 必须为有限正数。重复、失活、越界面 ID 直接返回 `bad_args`。
 - 默认路径继续是局部各向同性三角重网格，最多 12 轮。结果必须通过非流形、退化、重复面、绕序和自交检查。
 - 边界、UV 缝、材质边、修复边和用户标记保持锁定。v1.1 的 FeatureGraph 只补充可观测稳定身份，不改变旧输出的拓扑决策。
-- 无变化返回 `scene=unchanged`、`changed=0`，不创建新的 MeshAsset revision。发生变化时仍只产生一个三角形 Mesh 资产版本。
+- 无变化返回 `scene=unchanged`、`changed=0`，不创建新的 MeshAsset revision。发生变化时输入必须是 `MeshGeometry::Triangle`，输出仍只产生一个 `MeshGeometry::Triangle` MeshAsset 版本。
 - 旧请求不能通过新增字段切换成四边形输出。四边形必须调用 `mesh.quad_remesh`。
 - legacy 请求先由 adapter 注入 v1.0.1 默认 policy、budget、assert=[] 和 `on_failure.mode=rollback`，再进入 v1.1 事务。注入失败返回 `bad_args`。
 - 旧请求的 canonical plan hash 继续使用原字段顺序。注入字段只用于内部执行，不改变旧 key 的幂等匹配指纹。
@@ -366,7 +429,7 @@ evidence hash 覆盖以下规范序列。
 - canonical sample IDs、权重和实际参与状态。
 - 每个 metric 的名称、单位、值的原始浮点位、上下界和 measured 状态。
 - `QuadTopology`、`QuadLineage` 和 `FeatureGraph` 的 hash。
-- page、memory、spill 预算的实际 reserved、live 和 peak。
+- page、memory、spill 预算的 `BudgetMeasure` 状态、实际值或合法上下界，以及 reason。
 
 如果任何样本读不到、采样覆盖不足、指标在当前拓扑上没有定义或数值不稳定，证书进入 `indeterminate`。如果尚未运行 checker，进入 `unchecked`。两者都不产生 evidence hash。证据生成失败不能沿用旧证据 hash。
 
@@ -383,6 +446,17 @@ pub struct QuadMesh {
     pub export: QuadExportMetadata,
 }
 
+pub struct Scalar3 {
+    pub x: Column<f32>,
+    pub y: Column<f32>,
+    pub z: Column<f32>,
+}
+
+pub struct Scalar2 {
+    pub u: Column<f32>,
+    pub v: Column<f32>,
+}
+
 pub struct QuadTopology {
     pub vertex_ids: PageRef<StableId>,
     pub quads: PageRef<[u32; 4]>,
@@ -392,13 +466,13 @@ pub struct QuadTopology {
 }
 
 pub struct QuadAttributes {
-    pub positions: Column<[f32; 3]>,
-    pub normals: Option<Column<[f32; 3]>>,
-    pub uv_sets: Vec<CornerColumn<[f32; 2]>>,
-    pub corner_normals: Option<CornerColumn<[f32; 3]>>,
-    pub corner_colors: Option<CornerColumn<[u8; 4]>>,
-    pub material_ids: Option<FaceColumn<u32>>,
-    pub group_ids: Option<FaceColumn<u32>>,
+    pub positions: Scalar3,
+    pub normals: Option<Scalar3>,
+    pub uv_sets: Vec<Scalar2>,
+    pub corner_normals: Option<Scalar3>,
+    pub corner_colors_rgba: Option<Column<u32>>,
+    pub material_ids: Option<Column<u32>>,
+    pub group_ids: Option<Column<u32>>,
 }
 
 pub struct QuadLineage {
@@ -419,18 +493,30 @@ pub struct QuadQuality {
     pub degenerate_quads: u64,
 }
 
+pub struct QualityExportSummary {
+    pub schema: ExportSchema, // quad-quality/v1
+    pub state: QualityState, // measured | indeterminate | unchecked
+    pub coverage: Option<f32>,
+    pub reason: Option<QualityReason>,
+    pub evidence_hash: Option<Hash256>,
+}
+
 pub struct QuadExportMetadata {
     pub schema: ExportSchema,
     pub source_format: SourceFormat,
     pub source_transform: SourceTransform,
     pub topology_hash: Hash256,
     pub lineage_hash: Hash256,
-    pub quality_evidence_hash: Option<Hash256>,
+    pub quality: QualityExportSummary,
     pub glb_diagonal_policy: GlbDiagonalPolicy,
 }
 ```
 
 `QuadTopology::quads` 是固定四元索引。任何退化四元组、重复顶点、反向法线或跨 user mark 的四边形都必须在生成阶段拒绝。`QuadAttributes` 的顶点列和面角列分别计数。UV 缝和面角法线不得为了形成四边形而静默焊接。
+
+`Scalar3` 和 `Scalar2` 是现有标量列的字段分组，不是新的存储列类型。每个 `x`、`y`、`z`、`u`、`v` 都必须是 `Column<f32>`，颜色、材质和 group ID 必须是 `Column<u32>`。这与 `crates/core/src/column.rs` 的 sealed `Scalar` 集合、`PAGE_BYTES = 16 * 1024` 和固定 `PAGE_LEN` 完全一致。实现必须沿用现有 SoA 页、cold-page 编码、共享页去重和计费规则，不得使用向量值列、corner/face 专用列别名或改变页元素宽度。现有 domain `MeshColumns` 的 `positions`、`vertex_normals`、`uv_sets`、`corner_normals`、`face_materials` 和 `face_groups` 直接按同样的标量列方式映射，四边形属性不重造页布局。
+
+`corner_colors_rgba` 按现有 `Column<u32>` 打包规则存储四个颜色字节，低地址字节依次为 R、G、B、A。没有颜色列时省略该字段，不用零列伪造属性。
 
 所有五个部分必须使用相同的 `MeshAsset` revision。revision 不一致的组件不得合并。`QuadMesh` 不允许用 triangle soup、可变长度 polygon 或隐式的三角形对替代固定四元组。
 
@@ -480,7 +566,7 @@ pub trait TriangleQuadSelector {
 
 ### 4.4 三层 page、memory、spill 预算闸门
 
-预算请求必须显式给出三层上限。所有计量写入 receipt，任何一层未测都使用 `unchecked` 资源状态，不能写零冒充无占用。
+预算请求必须显式给出三层上限。所有计量写入 receipt，每个资源的 `reserved`、`live`、`peak` 都独立选择 `measured`、`indeterminate` 或 `unchecked`。尚未运行计量器的值使用 `unchecked`，无法完成但有合法界限的值使用 `indeterminate`，两者都不能写零冒充无占用。
 
 | 闸门 | 计量 | 触发时机 | 失败语义 |
 | --- | --- | --- | --- |
@@ -489,6 +575,77 @@ pub trait TriangleQuadSelector {
 | `spill` | 临时持久化的逻辑 live bytes 与峰值 | 写入 spill 前和 commit 前 | `resource_limit`，删除本次 spill，源根不变 |
 
 共享页只计一次。page gate 以页数乘 16 KiB 计费，partial page 也按完整页计费。memory gate 计列、索引、lineage、证据和临时工作区的实际字节。spill gate 计压缩前的逻辑字节，以便跨实现一致。`reserved`、`live` 和 `peak` 三种值都必须有独立字段。
+
+`BudgetMeasure<T>`、`ResourceState<T>` 和 `BudgetReceipt` 是可序列化的公共类型。`reserved`、`live` 和 `peak` 各自带有独立的 `measured`、`indeterminate` 或 `unchecked` 状态。`measured` 必须有真实 `value`。`indeterminate` 可以有真实的 `lower_bound` 或 `upper_bound`，但不得有 `value`。`unchecked` 只有 `reason`。两种未测状态都必须省略未知数值，严禁用 `0`、空字符串或空数组表示未测预算。资源状态之间不得互相推断，例如 `reserved=measured` 不会使 `live` 或 `peak` 自动变为 measured。
+
+预算回执的 JSON Schema 冻结如下。`page` 的值是 `PageCount`，`memory` 和 `spill` 的值是 `ByteCount`，三者在 JSON 中都为非负整数。`BudgetReason` 的序列化值也冻结，未知值必须拒绝。
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:energon:v1.1:budget-receipt.schema",
+  "title": "Energon v1.1 BudgetReceipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["page", "memory", "spill"],
+  "properties": {
+    "page": { "$ref": "#/$defs/resourceState" },
+    "memory": { "$ref": "#/$defs/resourceState" },
+    "spill": { "$ref": "#/$defs/resourceState" }
+  },
+  "$defs": {
+    "reason": {
+      "type": "string",
+      "enum": ["not_collected", "counter_unavailable", "read_failed", "overflow", "spill_unavailable"]
+    },
+    "measure": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "value"],
+          "properties": {
+            "state": { "const": "measured" },
+            "value": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "reason"],
+          "properties": {
+            "state": { "const": "indeterminate" },
+            "reason": { "$ref": "#/$defs/reason" },
+            "lower_bound": { "type": "integer", "minimum": 0 },
+            "upper_bound": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "reason"],
+          "properties": {
+            "state": { "const": "unchecked" },
+            "reason": { "$ref": "#/$defs/reason" }
+          }
+        }
+      ]
+    },
+    "resourceState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reserved", "live", "peak"],
+      "properties": {
+        "reserved": { "$ref": "#/$defs/measure" },
+        "live": { "$ref": "#/$defs/measure" },
+        "peak": { "$ref": "#/$defs/measure" }
+      }
+    }
+  }
+}
+```
+
+一个真实的未测资源层例如 `{"state":"unchecked","reason":"counter_unavailable"}`。它不能写成 `{"state":"measured","value":0}`。`indeterminate` 的上下界若同时出现必须满足 `lower_bound <= upper_bound`，实现还必须保留原始状态和 reason 到 `inspect` 回执及证据哈希中。
 
 ## 5. 四工具低 token 契约
 
@@ -775,7 +932,9 @@ pub trait TriangleQuadSelector {
 
 ### 5.8 delta-first receipt
 
-成功或失败的结构化回执都把 `delta` 放在第一个键。成功回执至少包含 `ok`、`scene`、`delta`、`rev` 和 `quality`。失败回执至少包含 `ok=false`、`scene`、`delta`、`error` 和 `recovery`。`delta` 只描述本次请求变化，不复制完整资产。
+成功或失败的结构化回执都把 `delta` 放在第一个键。常规成功回执固定为 `delta`、`ok`、`scene`、`certificate_id` 四个字段，不复制完整资产、预算计数或质量指标。`delta` 保留 `asset`、`from_rev`、`to_rev`、`geometry` 和最小 `counts`。`geometry` 只能是 `triangle` 或 `quad`，并且必须与 `MeshGeometry` 的输出变体一致。`certificate_id` 是按需调用 `inspect({"topic":"receipt","id":...})` 获取预算、质量和证据详单的句柄。`mesh.remesh` 返回 `geometry=triangle`，`mesh.quad_remesh` 返回 `geometry=quad`。
+
+失败回执仍然把 `delta` 放在第一个键，只保留 `asset`、`from_rev` 和 `geometry`，然后是 `ok=false`、`scene`、`error` 和 `recovery`。失败时不得出现 `to_rev` 或 `certificate_id`。质量、预算和 lineage 详单均通过 `inspect` 查询，不能塞回常规成功线缆。
 
 ```json
 {
@@ -783,22 +942,30 @@ pub trait TriangleQuadSelector {
     "asset": "m7",
     "from_rev": 18,
     "to_rev": 19,
-    "topology": {"vertices": 2048, "quads": 1024, "triangles": 0},
-    "lineage": {"paired_triangles": 2048, "rejected_triangles": 0},
-    "budget": {"page_peak": 24, "memory_peak": 1572864, "spill_peak": 0}
+    "geometry": "quad",
+    "counts": {"quads": 1024, "triangles": 0}
   },
   "ok": true,
   "scene": "committed",
-  "rev": 19,
-  "quality": {
-    "state": "measured",
-    "coverage": 1,
-    "evidence_hash": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-  }
+  "certificate_id": "c19"
 }
 ```
 
-失败时 `to_rev` 省略，`from_rev` 保留。质量状态为 `indeterminate` 或 `unchecked` 时不能出现 `coverage`、`evidence_hash` 或伪造 metric。
+上面的示例按紧凑 JSON 序列化测量。完整 MCP JSON-RPC 成功线缆回包如下，`structuredContent` 直接承载上述完整回执，`content[0].text` 只返回状态摘要。
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok:committed"}],"structuredContent":{"delta":{"asset":"m7","from_rev":18,"to_rev":19,"geometry":"quad","counts":{"quads":1024,"triangles":0}},"ok":true,"scene":"committed","certificate_id":"c19"}}}
+```
+
+成功摘要的 CLI 紧凑 JSON 形式是 `{"ok":true,"scene":"committed","changed":1,"rev":19}`，MCP `content[0].text` 形式是 `ok:committed`。使用 `o200k_base` 和 `cl100k_base` 双编码器对以上固定紧凑字符串实测，结果如下。两种编码器都必须通过 M3-V1 的既有门槛，不能因为 remesh 增加例外或放宽门槛。
+
+| 口径 | `o200k_base` | `cl100k_base` | 门槛 |
+| --- | ---: | ---: | ---: |
+| CLI 成功摘要 JSON | 18 | 18 | ≤ 80 |
+| MCP `content[0].text` 成功摘要 | 4 | 4 | ≤ 80 |
+| 完整 MCP JSON-RPC 成功线缆回包 | 83 | 83 | ≤ 100 |
+
+计量口径与[格式与指标](08-limits-and-metrics.md)相同。它测量无空白的完整 JSON-RPC 响应，包含 `content` 和 `structuredContent`，不删去证据字段来换取预算。`certificate_id` 详单和大数组只能由后续 `inspect` 请求按需拉取。
 
 ## 6. OBJ、PLY、GLB 导出与回读
 
@@ -810,7 +977,9 @@ pub trait TriangleQuadSelector {
 - 顶点、面、面角属性和 lineage 都按 canonical ordering 输出。输出顺序不得由 hash map、线程调度或文件系统目录顺序决定。
 - 每个格式都必须回读检查顶点数量、quad 数量、稳定 vertex ID、quad canonical winding、属性值的允许二进制误差、topology hash 和 lineage hash。
 - 回读只接受目标格式声明的版本键。未知 `energon` metadata 版本返回 `unsupported`，不猜测语义。
-- `QuadQuality` 的 `measured`、`indeterminate`、`unchecked` 状态必须原样保留。没有证据时不得在导出文件中写全零 hash。
+- `QualityExportSummary` 的 `schema=quad-quality/v1`、`state`、条件性的 `coverage`、`reason` 和 `evidence_hash` 是 OBJ、PLY、GLB 共用的持久化契约。`measured` 必须有有限 `coverage` 和非全零 `evidence_hash`，并省略 `reason`。`indeterminate` 和 `unchecked` 必须有 `reason`，并省略 `coverage` 与 `evidence_hash`。没有证据时不得写全零 hash、零 coverage 或空 reason 冒充值。
+
+decoder 的输入契约是 `verify_export(expected_metadata, bytes)`。`expected_metadata` 必须来自导出所引用的固定 `MeshAsset` revision，`bytes` 必须包含本格式规定的 schema、拓扑、lineage 和 quality 摘要。独立 decoder 先从 `bytes` 重建 observed metadata，再与 expected metadata 逐字段比较。OBJ 和 PLY 不接受 sidecar、外部 receipt 或调用方单独提供的 quality 状态来补齐文件缺失字段。文件自身缺少或重复 quality 字段时回读失败。
 
 ### 6.2 OBJ 四边形
 
@@ -823,8 +992,13 @@ OBJ exporter 使用单个 `f` 记录表示一个 quad，记录始终有四个顶
 - `# energon.lineage_hash=sha256:<64 lowercase hex>`
 - `# energon.diagonal_policy=not_applicable`
 - `# energon.asset_revision=<u64>`
+- `# energon.quality_schema=quad-quality/v1`
+- `# energon.quality_state=measured|indeterminate|unchecked`
+- `# energon.quality_coverage=<finite ratio>` (only for `measured`)
+- `# energon.quality_evidence_hash=sha256:<64 lowercase hex>` (only for `measured`)
+- `# energon.quality_reason=<reason>` (only for `indeterminate` or `unchecked`)
 
-注释键重复、缺失、值格式错误或版本不匹配都返回 `bad_args`。OBJ 回读不得把四边形拆成三角形后丢弃原四元组。材质与纹理引用仍按[四入口协议](03-agent-protocol-v1.md)的 OBJ 规则处理。
+OBJ 的 quality 注释键是文件内唯一的质量摘要。`measured` 必须同时出现 coverage 和 evidence hash，另外两态必须只出现 reason。注释键重复、条件字段错误、缺失、值格式错误或版本不匹配都返回 `bad_args`。OBJ 回读不得把四边形拆成三角形后丢弃原四元组。材质与纹理引用仍按[四入口协议](03-agent-protocol-v1.md)的 OBJ 规则处理。
 
 ### 6.3 PLY 四边形
 
@@ -836,8 +1010,21 @@ PLY header 的版本化注释键如下。
 - `comment energon.topology_hash sha256:<64 lowercase hex>`
 - `comment energon.lineage_hash sha256:<64 lowercase hex>`
 - `comment energon.asset_revision <u64>`
+- `comment energon.quality_schema quad-quality/v1`
 
-回读必须拒绝 list count 不为 4、越界索引、重复顶点、缺失必需的 metadata 或四元组绕序变化。PLY 的 `quality` 和 `evidence_hash` 由同版本 `QuadExportMetadata` 回执携带，缺失证书时状态为 `unchecked`，不能填零。
+PLY 还必须包含一个受控扩展元素，且只能有一行。它的 header 固定如下。
+
+```text
+element energon_quality 1
+property uchar state_code
+property list uchar float coverage
+property list uchar uchar evidence_hash
+property list uchar uchar reason_utf8
+```
+
+`state_code` 为 `0=measured`、`1=indeterminate`、`2=unchecked`。`measured` 行的 `coverage` 列表恰好有一个有限 f32，`evidence_hash` 列表恰好有 32 个字节，`reason_utf8` 列表为空。另两态的 coverage 和 evidence_hash 列表都为空，reason 列表包含 canonical lower-snake-case UTF-8 reason。ASCII 与 little-endian binary PLY 都使用相同字段、顺序和列表计数。缺少扩展元素、重复元素、未知 state code、错误列表计数或全零 evidence hash 都返回 `bad_args`。
+
+回读必须拒绝 list count 不为 4、越界索引、重复顶点、缺失必需的 metadata 或四元组绕序变化。PLY 的 quality 和 evidence 只从上述文件内扩展元素读取，不能用外部 `QuadExportMetadata` receipt 补齐。缺失证书必须在导出前以 `unchecked` 和明确 reason 写入文件，不能填零。
 
 ### 6.4 GLB 四边形与确定性对角线排序
 
@@ -859,7 +1046,9 @@ GLB 的 JSON 根对象和每个 quad primitive 使用版本化 extras 键。根�
         "lineage_hash": "sha256:abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd",
         "diagonal_policy": "stable_id_pair_lexicographic_v1",
         "quad_count": 1024,
+        "quality_schema": "quad-quality/v1",
         "quality_state": "measured",
+        "quality_coverage": 1,
         "quality_evidence_hash": "sha256:fedcbafedcbafedcbafedcbafedcbafedcbafedcbafedcbafedcbafedcbafedcba"
       }
     }
@@ -874,6 +1063,8 @@ GLB 的 JSON 根对象和每个 quad primitive 使用版本化 extras 键。根�
 - `energon.quad_export.quad_index` 是 canonical quad 序号。
 - `energon.quad_export.source_triangles` 是升序的两个源三角形 ID。
 - `energon.quad_export.source_order` 是 `0` 或 `1`，表示 quad winding 中的源三角形顺序。
+
+GLB 根 extras 也必须遵守 `QualityExportSummary` 的条件字段规则。`measured` 使用 `quality_schema`、`quality_state`、`quality_coverage` 和 `quality_evidence_hash`，而 `indeterminate` 或 `unchecked` 使用 `quality_schema`、`quality_state` 和 `quality_reason`，省略 coverage 与 evidence hash。三种格式因此共享同一状态、版本和证据语义。
 
 GLB 回读先读取 extras，再按 diagonal policy 将两个三角形重建成 quad，最后比较 `source_triangles`、`source_order`、topology hash 和 lineage hash。缺少 extras、两个三角形不能按 policy 配对、对角线顺序与 stable ID 规则不符或 extras 版本未知时返回 `unsupported`，不把文件降级为普通三角网格。
 
@@ -898,7 +1089,7 @@ v1.0.1 客户端继续使用四工具、旧的三角形 `mesh.remesh`、旧的 `
 
 ### 7.2 triangle 到 quad 迁移
 
-迁移必须从固定的三角形 MeshAsset revision 开始，生成 `FrozenReference`，冻结 selection 和 FeatureGraph，然后执行 `mesh.quad_remesh`。迁移过程不能修改 source asset，也不能把未配对三角形包装成退化 quad。
+迁移必须从 `MeshAsset.mesh = MeshGeometry::Triangle(TriangleMesh)` 的固定 revision 开始，生成 `FrozenReference`，冻结 selection 和 FeatureGraph，然后执行 `mesh.quad_remesh`。成功结果必须是新的 `MeshAsset.mesh = MeshGeometry::Quad(QuadMesh)` revision。迁移过程不能修改 source asset，也不能把未配对三角形包装成退化 quad。
 
 迁移失败时 source root、scene revision、history head、selection 和外部文件都保持不变。迁移成功时发布新的 quad asset revision，lineage 中记录 source asset ID、source revision 和每对源三角形。撤销和重做切换完整 MeshAsset 根，不逐组件重放。
 
@@ -945,14 +1136,15 @@ specification room 只维护本 RFC、公开资料索引、测试向量和失败
 
 候选准入条件如下。
 
-1. 许可证与仓库政策兼容，依赖树无未审查的传递依赖。
-2. 对同一 canonical CSR/CSC 输入，排序、重复项合并、零项处理和失败结果完全确定。
-3. 求解器必须能返回残差、迭代次数、条件失败和非有限结果，不能只返回一个可能错误的向量。
-4. f64 参考结果与候选结果的相对残差必须不高于 `1e-9`，绝对残差必须不高于 `1e-11`，测试矩阵覆盖 SPD、非 SPD、奇异、病态和空行。
-5. 不得改变 FeatureGraph、selection、lineage 或 MeshAsset 的 hash。候选只能接收规范化数值矩阵，并返回带证据的结果。
-6. 矩阵构建、排序和释放都必须纳入 page、memory、spill 预算。候选内部无法计量的常驻分配直接拒绝。
-7. 在主线 A 和主线 B 的确定性测试中，重复运行 20 次的输出 hash 必须完全相同。
-8. 若候选使用 unsafe、线程池或平台特定 BLAS，必须提供可关闭的确定性配置和等价的离线参考路径。
+1. 许可证必须属于白名单 `MIT`、`Apache-2.0`、`BSD-2-Clause` 或 `BSD-3-Clause`，并且依赖树无未审查的传递依赖。GPL、GPLv2、GPLv3、LGPL、AGPL 及其同族许可证一律拒绝，非商业许可和未知许可一律拒绝。
+2. 候选不得引入 Gurobi 或任何专有商业求解器。求解器实现、运行时和传递依赖都必须满足同一许可证白名单，许可证边界不能由 feature flag、动态加载或部署环境绕过。
+3. 对同一 canonical CSR/CSC 输入，排序、重复项合并、零项处理和失败结果完全确定。
+4. 求解器必须能返回残差、迭代次数、条件失败和非有限结果，不能只返回一个可能错误的向量。
+5. f64 参考结果与候选结果的相对残差必须不高于 `1e-9`，绝对残差必须不高于 `1e-11`，测试矩阵覆盖 SPD、非 SPD、奇异、病态和空行。
+6. 不得改变 FeatureGraph、selection、lineage 或 MeshAsset 的 hash。候选只能接收规范化数值矩阵，并返回带证据的结果。
+7. 矩阵构建、排序和释放都必须纳入 page、memory、spill 预算。候选内部无法计量的常驻分配直接拒绝。
+8. 在主线 A 和主线 B 的确定性测试中，重复运行 20 次的输出 hash 必须完全相同。
+9. 若候选使用 unsafe、线程池或平台特定 BLAS，必须提供可关闭的确定性配置和等价的离线参考路径。
 
 `nalgebra-sparse` 适合作为结构化稀疏矩阵表示候选，`sprs` 适合作为轻量 CSR/CSC 候选，`faer` 适合作为分解和数值内核候选。以上只是候选方向，不代表准入或最终选择。任何候选通过后仍要运行完整的 OBJ、PLY、GLB 回读和事务回滚验收。
 
