@@ -70,6 +70,16 @@ pub use mesh::features::{
     FeatureGraphError, FeatureKind, FeatureNode, FeatureRelation, Hash256, Revision, StableId,
     UserMark,
 };
+pub use mesh::quality::{
+    BudgetMeasure, BudgetReason, BudgetReceipt, CompareOp, MetricBounds, MetricState, MetricUnit,
+    MetricValue, QUALITY_ASSERT_FAILED, QualityAssert, QualityCertificate, QualityError,
+    QualityReason, QualityState, ResourceState, Threshold,
+};
+pub use mesh::reference::{
+    BvhParameters, DeviationStatistics, FeatureDeviation, FrozenReference, FrozenReferenceOptions,
+    NormalConsistency, Projection, ReferenceError, SamplingStrategy, SelfIntersectionReport,
+    Tolerance,
+};
 pub use mesh::{
     Material, MaterialLibrary, Mesh, MeshColumns, MeshNode, MeshNodes, NO_MATERIAL, TextureRef,
     WeldBlock, WeldIndex, clip as mesh_clip, remesh as mesh_remesh, repair as mesh_repair,
