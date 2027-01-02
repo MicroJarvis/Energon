@@ -5,7 +5,12 @@
 
 use super::features::{FeatureGraph, Hash256, Revision, StableId};
 use crate::{Mesh, SourceTransform};
-use energon_core::{Column, PAGE_BYTES, StorageError};
+use energon_core::{
+    Column, StorageError,
+    transaction::{
+        GeometryAsset, GeometryBridgeError, GeometryBudget, GeometryEditor, GeometryMetrics,
+    },
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
@@ -128,6 +133,9 @@ impl QuadTopology {
             }
             if !faces.insert(canonical_face(*quad)) {
                 return Err(TopologyError::DuplicateFace(face));
+            }
+            if *quad != rotate_face_to_min(*quad) {
+                return Err(TopologyError::InvalidWinding(face));
             }
             for edge in 0..4_u8 {
                 let from = quad[edge as usize];
@@ -715,23 +723,92 @@ impl QuadMesh {
         quality: QuadQuality,
         export: QuadExportMetadata,
     ) -> Result<Self, TopologyError> {
-        topology.validate()?;
-        attributes.validate(&topology)?;
-        lineage.validate(topology.quads.len())?;
-        validate_geometry(&topology, &attributes)?;
-        if quality.feature_graph_hash != quality.reference.feature_graph_hash {
-            return Err(TopologyError::InvalidWinding(0));
-        }
-        if export.topology_hash != topology.topology_hash {
-            return Err(TopologyError::InvalidWinding(0));
-        }
-        Ok(Self {
+        let mesh = Self {
             topology,
             attributes,
             lineage,
             quality,
             export,
-        })
+        };
+        mesh.validate_complete()?;
+        Ok(mesh)
+    }
+
+    /// Validate every component that can be carried through a generic
+    /// replacement entry point. Public fields make a QuadMesh easy to clone
+    /// and deliberately malformed, so topology-only validation is insufficient.
+    pub fn validate_complete(&self) -> Result<(), TopologyError> {
+        self.topology.validate()?;
+        self.attributes.validate(&self.topology)?;
+        self.lineage.validate(self.topology.quads.len())?;
+        if self.lineage.source_order.len() != self.topology.quads.len()
+            || self.lineage.source_order.iter().any(|order| *order > 1)
+        {
+            return Err(TopologyError::LengthMismatch("lineage"));
+        }
+        for pair in &self.lineage.source_triangles {
+            if pair[0] >= pair[1] {
+                return Err(TopologyError::InvalidWinding(0));
+            }
+        }
+        let mut rejected = BTreeSet::new();
+        for item in &self.lineage.rejected_triangles {
+            if !rejected.insert(item.triangle_id) {
+                return Err(TopologyError::InvalidEncoding);
+            }
+        }
+        validate_geometry(&self.topology, &self.attributes)?;
+        if self.quality.feature_graph_hash != self.quality.reference.feature_graph_hash
+            || self.quality.reference.topology_hash != self.topology.topology_hash
+            || self.quality.reference.selection_hash == [0; 32]
+        {
+            return Err(TopologyError::InvalidWinding(0));
+        }
+        validate_quality(&self.quality)?;
+        if self.export.topology_hash != self.topology.topology_hash
+            || self.export.lineage_hash != hash_lineage(&self.lineage)
+        {
+            return Err(TopologyError::InvalidWinding(0));
+        }
+        if self.export.quality.state != self.quality.certificate.state() {
+            return Err(TopologyError::InvalidEncoding);
+        }
+        match (&self.quality.certificate, &self.export.quality) {
+            (
+                QualityCertificate::Measured {
+                    coverage,
+                    evidence_hash,
+                    ..
+                },
+                QualityExportSummary {
+                    coverage: Some(export_coverage),
+                    evidence_hash: Some(export_hash),
+                    reason: None,
+                    ..
+                },
+            ) if export_coverage.to_bits() == coverage.to_bits()
+                && export_hash == evidence_hash => {}
+            (
+                QualityCertificate::Indeterminate { reason, .. },
+                QualityExportSummary {
+                    coverage: None,
+                    evidence_hash: None,
+                    reason: Some(export_reason),
+                    ..
+                },
+            ) if export_reason == reason => {}
+            (
+                QualityCertificate::Unchecked { reason },
+                QualityExportSummary {
+                    coverage: None,
+                    evidence_hash: None,
+                    reason: Some(export_reason),
+                    ..
+                },
+            ) if export_reason == reason => {}
+            _ => return Err(TopologyError::InvalidEncoding),
+        }
+        Ok(())
     }
 
     pub fn from_triangle_selection(
@@ -849,6 +926,39 @@ pub enum QuadSelectionError {
     Storage(StorageError),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionProvenanceState {
+    Invalid,
+    Stale,
+    Indeterminate,
+    Rejected,
+}
+
+impl QuadSelectionError {
+    pub fn provenance_state(self) -> SelectionProvenanceState {
+        match self {
+            Self::StaleSelection => SelectionProvenanceState::Stale,
+            Self::IndeterminateMapping => SelectionProvenanceState::Indeterminate,
+            Self::UnpairedTriangle(_) | Self::FeatureConflict | Self::InvalidTopology => {
+                SelectionProvenanceState::Rejected
+            }
+            Self::InvalidDomain | Self::Storage(_) => SelectionProvenanceState::Invalid,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::InvalidDomain => "invalid_domain",
+            Self::StaleSelection => "stale_selection",
+            Self::UnpairedTriangle(_) => "unpaired_triangle",
+            Self::FeatureConflict => "feature_conflict",
+            Self::InvalidTopology => "invalid_topology",
+            Self::IndeterminateMapping => "indeterminate_mapping",
+            Self::Storage(_) => "storage",
+        }
+    }
+}
+
 impl From<StorageError> for QuadSelectionError {
     fn from(error: StorageError) -> Self {
         Self::Storage(error)
@@ -881,14 +991,19 @@ impl TriangleQuadSelector for DefaultTriangleQuadSelector {
         if selected.is_empty() {
             return Err(QuadSelectionError::IndeterminateMapping);
         }
-        let (_, topology_revision) = mesh_revisions(mesh);
-        let binding = selection.binding();
-        if binding.topology_rev != topology_revision {
-            return Err(QuadSelectionError::StaleSelection);
-        }
+        selection
+            .validate_mesh(mesh)
+            .map_err(|_| QuadSelectionError::StaleSelection)?;
         graph
             .validate()
             .map_err(|_| QuadSelectionError::FeatureConflict)?;
+        if selection
+            .feature_graph_hash()
+            .is_some_and(|hash| hash != graph.graph_hash())
+        {
+            return Err(QuadSelectionError::StaleSelection);
+        }
+        let binding = selection.binding();
         let selection_hash = hash_selection(
             stable_handle_id(binding.object),
             binding.rev,
@@ -915,6 +1030,9 @@ impl TriangleQuadSelector for DefaultTriangleQuadSelector {
                     }
                 }
             }
+        }
+        if candidates.values().any(|items| items.len() > 1) {
+            return Err(QuadSelectionError::IndeterminateMapping);
         }
         let mut used = HashSet::new();
         let mut pairs = Vec::new();
@@ -1023,21 +1141,6 @@ pub struct BudgetReceipt {
     pub spill: ResourceState<u64>,
 }
 
-impl BudgetReceipt {
-    fn measured(page: u64, memory: u64, spill: u64) -> Self {
-        let state = |value| ResourceState {
-            reserved: BudgetMeasure::Measured { value },
-            live: BudgetMeasure::Measured { value },
-            peak: BudgetMeasure::Measured { value },
-        };
-        Self {
-            page: state(page),
-            memory: state(memory),
-            spill: state(spill),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct AssetRevision {
     pub from_revision: Revision,
@@ -1130,11 +1233,11 @@ pub enum TxError {
 #[derive(Clone)]
 pub struct MeshAssetTxn {
     base: MeshAsset,
-    budget: BudgetRequest,
     staged: Option<MeshGeometry>,
     delta: Option<TransactionDelta>,
     cancelled: bool,
     committed: bool,
+    bridge: Option<GeometryEditor<MeshAsset>>,
 }
 
 impl MeshAssetTxn {
@@ -1142,13 +1245,22 @@ impl MeshAssetTxn {
         if budget.page_limit == 0 || budget.memory_bytes == 0 {
             return Err(TxError::InvalidInput);
         }
+        let bridge = GeometryEditor::new(
+            base.clone(),
+            GeometryBudget {
+                page_limit: budget.page_limit,
+                memory_bytes: budget.memory_bytes,
+                spill_bytes: budget.spill_bytes,
+            },
+        )
+        .map_err(map_bridge_error)?;
         Ok(Self {
             base: base.clone(),
-            budget,
             staged: None,
             delta: None,
             cancelled: false,
             committed: false,
+            bridge: Some(bridge),
         })
     }
 
@@ -1156,17 +1268,18 @@ impl MeshAssetTxn {
         if self.cancelled || self.committed {
             return Err(TxError::Cancelled);
         }
-        match (&self.base.mesh, &mesh) {
-            (MeshGeometry::Triangle(_), MeshGeometry::Quad(quad)) => quad
-                .topology
-                .validate()
-                .map_err(|_| TxError::InvalidTopology)?,
-            (MeshGeometry::Triangle(_), MeshGeometry::Triangle(_))
-            | (MeshGeometry::Quad(_), MeshGeometry::Quad(_))
-            | (MeshGeometry::Quad(_), MeshGeometry::Triangle(_)) => {}
+        if let MeshGeometry::Quad(quad) = &mesh {
+            quad.validate_complete()
+                .map_err(|_| TxError::InvalidTopology)?;
         }
         let delta = build_delta(&self.base.mesh, &mesh, self.base.revision)?;
-        self.preflight(&mesh)?;
+        let mut candidate = self.base.clone();
+        candidate.mesh = mesh.clone();
+        self.bridge
+            .as_mut()
+            .ok_or(TxError::Cancelled)?
+            .stage(candidate)
+            .map_err(map_bridge_error)?;
         self.staged = Some(mesh);
         self.delta = Some(delta);
         Ok(())
@@ -1184,6 +1297,9 @@ impl MeshAssetTxn {
         self.cancelled = true;
         self.staged = None;
         self.delta = None;
+        if let Some(bridge) = self.bridge.as_mut() {
+            bridge.cancel();
+        }
     }
 
     pub fn verify(&self, assertions: &[QualityAssert]) -> Result<(), TxError> {
@@ -1203,34 +1319,35 @@ impl MeshAssetTxn {
         if self.cancelled {
             return Err(TxError::Cancelled);
         }
-        self.verify(assertions)?;
-        let Some(mesh) = self.staged.take() else {
-            return Err(TxError::InvalidInput);
-        };
-        let budget = budget_receipt_for(&mesh);
+        let staged_mesh = self.staged.clone().ok_or(TxError::InvalidInput)?;
         let mut delta = self.delta.take().ok_or(TxError::InvalidInput)?;
-        let next_revision = self
-            .base
-            .revision
-            .checked_add(1)
-            .ok_or(TxError::InvalidInput)?;
-        delta.source_topology_revision = self.base.revision;
-        delta.target_topology_revision = next_revision;
-        let mut next = self.base.clone();
-        next.revision = next_revision;
-        next.scene_revision = self.base.scene_revision.saturating_add(1);
+        let base_revision = self.base.revision;
+        let bridge = self.bridge.take().ok_or(TxError::InvalidInput)?;
+        let committed = bridge
+            .commit(|asset| {
+                verify_assertions(&asset.mesh, assertions).map_err(|error| match error {
+                    TxError::AssertFailed => GeometryBridgeError::AssertFailed,
+                    TxError::Indeterminate => GeometryBridgeError::AssertFailed,
+                    TxError::InvalidInput => GeometryBridgeError::InvalidInput,
+                    _ => GeometryBridgeError::AssertFailed,
+                })
+            })
+            .map_err(map_bridge_error)?;
+        let mut next = committed.asset;
+        delta.source_topology_revision = base_revision;
+        delta.target_topology_revision = committed.to_revision;
         next.transaction = AssetRevision {
-            from_revision: self.base.revision,
-            to_revision: next_revision,
+            from_revision: base_revision,
+            to_revision: committed.to_revision,
             source_topology_revision: delta.source_topology_revision,
             target_topology_revision: delta.target_topology_revision,
         };
-        next.mesh = mesh;
+        next.mesh = staged_mesh;
         let receipt = CommitReceipt {
-            from_revision: self.base.revision,
-            to_revision: next_revision,
+            from_revision: base_revision,
+            to_revision: committed.to_revision,
             delta,
-            budget,
+            budget: budget_receipt_from_usage(committed.usage),
         };
         self.committed = true;
         Ok((next, receipt))
@@ -1242,60 +1359,98 @@ impl MeshAssetTxn {
             reason,
         }
     }
-
-    fn preflight(&self, mesh: &MeshGeometry) -> Result<(), TxError> {
-        let (pages, memory, spill) = estimate_geometry(mesh)?;
-        if pages > self.budget.page_limit
-            || memory > self.budget.memory_bytes
-            || spill > self.budget.spill_bytes
-        {
-            return Err(TxError::ResourceLimit);
-        }
-        Ok(())
-    }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct MeshAssetHistory {
-    roots: Vec<MeshAsset>,
-    cursor: usize,
+    store: Option<energon_core::transaction::GeometryStore<MeshAsset>>,
+}
+
+impl Clone for MeshAssetHistory {
+    fn clone(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+        }
+    }
 }
 
 impl MeshAssetHistory {
     pub fn new(root: MeshAsset) -> Self {
         Self {
-            roots: vec![root],
-            cursor: 0,
+            store: energon_core::transaction::GeometryStore::new(root).ok(),
         }
     }
 
     pub fn current(&self) -> Option<&MeshAsset> {
-        self.roots.get(self.cursor)
+        self.store.as_ref().and_then(|store| store.current())
     }
 
-    pub fn publish(&mut self, root: MeshAsset) {
-        self.roots.truncate(self.cursor.saturating_add(1));
-        self.roots.push(root);
-        self.cursor = self.roots.len().saturating_sub(1);
+    pub fn publish(&mut self, root: MeshAsset) -> bool {
+        let Some(store) = self.store.as_mut() else {
+            return false;
+        };
+        let Ok(editor) = store.begin(GeometryBudget {
+            page_limit: u64::MAX,
+            memory_bytes: u64::MAX,
+            spill_bytes: u64::MAX,
+        }) else {
+            return false;
+        };
+        let mut editor = editor;
+        if editor.stage(root).is_err() {
+            return false;
+        }
+        let Ok(commit) = editor.commit(|_| Ok(())) else {
+            return false;
+        };
+        store.publish(commit).is_ok()
     }
 
     pub fn undo(&mut self) -> Option<&MeshAsset> {
-        if self.cursor == 0 {
-            return None;
-        }
-        self.cursor -= 1;
-        self.roots.get(self.cursor)
+        self.store.as_mut().and_then(|store| store.undo())
     }
 
     pub fn redo(&mut self) -> Option<&MeshAsset> {
-        if self.cursor + 1 >= self.roots.len() {
-            return None;
-        }
-        self.cursor += 1;
-        self.roots.get(self.cursor)
+        self.store.as_mut().and_then(|store| store.redo())
     }
 }
 
+fn map_bridge_error(error: GeometryBridgeError) -> TxError {
+    match error {
+        GeometryBridgeError::InvalidInput => TxError::InvalidInput,
+        GeometryBridgeError::ResourceLimit(_) => TxError::ResourceLimit,
+        GeometryBridgeError::Cancelled => TxError::Cancelled,
+        GeometryBridgeError::StaleRevision => TxError::StaleRevision,
+        GeometryBridgeError::AssertFailed => TxError::AssertFailed,
+    }
+}
+
+fn budget_receipt_from_usage(usage: energon_core::transaction::GeometryUsage) -> BudgetReceipt {
+    let state = |reserved: u64, live: u64, peak: u64| ResourceState {
+        reserved: BudgetMeasure::Measured { value: reserved },
+        live: BudgetMeasure::Measured { value: live },
+        peak: BudgetMeasure::Measured { value: peak },
+    };
+    BudgetReceipt {
+        page: state(
+            usage.reserved.page_count,
+            usage.live.page_count,
+            usage.peak.page_count,
+        ),
+        memory: state(
+            usage.reserved.memory_bytes,
+            usage.live.memory_bytes,
+            usage.peak.memory_bytes,
+        ),
+        spill: state(
+            usage.reserved.spill_bytes,
+            usage.live.spill_bytes,
+            usage.peak.spill_bytes,
+        ),
+    }
+}
+
+#[cfg(test)]
 fn mesh_revisions(mesh: &Mesh) -> (u64, u64) {
     mesh.stamp_revisions_for_quad()
 }
@@ -1360,7 +1515,62 @@ fn pair_triangles(a: [u32; 3], b: [u32; 3]) -> Option<[u32; 4]> {
     let (i, x, y) = edge?;
     let outside_a = a[(i + 2) % 3];
     let outside_b = b.iter().copied().find(|v| *v != x && *v != y)?;
-    Some([outside_a, x, outside_b, y])
+    Some(rotate_face_to_min([outside_a, x, outside_b, y]))
+}
+
+fn rotate_face_to_min(face: [u32; 4]) -> [u32; 4] {
+    let start = face
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, id)| *id)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    [
+        face[start],
+        face[(start + 1) % 4],
+        face[(start + 2) % 4],
+        face[(start + 3) % 4],
+    ]
+}
+
+fn validate_quality(quality: &QuadQuality) -> Result<(), TopologyError> {
+    if !quality.reference.coverage_min.is_finite()
+        || !(0.0..=1.0).contains(&quality.reference.coverage_min)
+        || quality.reference.topology_hash == [0; 32]
+        || quality.reference.feature_graph_hash == [0; 32]
+        || quality.reference.selection_hash == [0; 32]
+    {
+        return Err(TopologyError::InvalidEncoding);
+    }
+    match &quality.certificate {
+        QualityCertificate::Measured {
+            coverage,
+            evidence_hash,
+            metrics,
+        } => {
+            if !coverage.is_finite()
+                || !(0.0..=1.0).contains(coverage)
+                || *evidence_hash == [0; 32]
+                || metrics.iter().any(|metric| {
+                    !metric.measured || !metric.value.is_finite() || metric.name.is_empty()
+                })
+            {
+                return Err(TopologyError::InvalidEncoding);
+            }
+        }
+        QualityCertificate::Indeterminate { bounds, .. } => {
+            if let Some(bounds) = bounds
+                && !bounds
+                    .lower
+                    .zip(bounds.upper)
+                    .is_none_or(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi)
+            {
+                return Err(TopologyError::InvalidEncoding);
+            }
+        }
+        QualityCertificate::Unchecked { .. } => {}
+    }
+    Ok(())
 }
 
 fn validate_geometry(
@@ -1544,44 +1754,187 @@ fn compare(left: f64, op: CompareOp, right: f64) -> bool {
     }
 }
 
-fn budget_receipt_for(mesh: &MeshGeometry) -> BudgetReceipt {
-    match estimate_geometry(mesh) {
-        Ok((page, memory, spill)) => BudgetReceipt::measured(page, memory, spill),
-        Err(_) => {
-            let state = || ResourceState {
-                reserved: BudgetMeasure::Unchecked {
-                    reason: BudgetReason::ReadFailed,
-                },
-                live: BudgetMeasure::Unchecked {
-                    reason: BudgetReason::ReadFailed,
-                },
-                peak: BudgetMeasure::Unchecked {
-                    reason: BudgetReason::ReadFailed,
-                },
-            };
-            BudgetReceipt {
-                page: state(),
-                memory: state(),
-                spill: state(),
+fn geometry_metrics(mesh: &MeshGeometry) -> Result<GeometryMetrics, GeometryBridgeError> {
+    let mut pages = HashSet::new();
+    let mut memory = 0usize;
+    macro_rules! add_f32 {
+        ($column:expr) => {{
+            pages.extend($column.page_ids());
+            memory =
+                memory.saturating_add($column.len().saturating_mul(std::mem::size_of::<f32>()));
+        }};
+    }
+    macro_rules! add_u32 {
+        ($column:expr) => {{
+            pages.extend($column.page_ids());
+            memory =
+                memory.saturating_add($column.len().saturating_mul(std::mem::size_of::<u32>()));
+        }};
+    }
+    match mesh {
+        MeshGeometry::Triangle(mesh) => {
+            for column in &mesh.columns().positions {
+                add_f32!(column);
+            }
+            for column in mesh.columns().vertex_normals.iter().flatten() {
+                add_f32!(column);
+            }
+            for column in mesh.columns().uv_sets.iter().flatten() {
+                add_f32!(column);
+            }
+            for column in mesh.columns().corner_normals.iter().flatten() {
+                add_f32!(column);
+            }
+            add_u32!(&mesh.columns().corner_vertices);
+            for column in [
+                &mesh.columns().vertex_rgb,
+                &mesh.columns().face_materials,
+                &mesh.columns().face_groups,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                add_u32!(column);
+            }
+            for column in [mesh.vertices().words(), mesh.faces().words()] {
+                add_u32!(column);
+            }
+            for column in [&mesh.marked, &mesh.repair_marked].into_iter().flatten() {
+                add_u32!(column);
             }
         }
+        MeshGeometry::Quad(quad) => {
+            for column in [
+                &quad.attributes.positions.x,
+                &quad.attributes.positions.y,
+                &quad.attributes.positions.z,
+            ] {
+                add_f32!(column);
+            }
+            for normal in quad
+                .attributes
+                .normals
+                .iter()
+                .chain(&quad.attributes.corner_normals)
+            {
+                for column in [&normal.x, &normal.y, &normal.z] {
+                    add_f32!(column);
+                }
+            }
+            for uv in &quad.attributes.uv_sets {
+                add_f32!(&uv.u);
+                add_f32!(&uv.v);
+            }
+            for column in [
+                &quad.attributes.corner_colors_rgba,
+                &quad.attributes.material_ids,
+                &quad.attributes.group_ids,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                add_u32!(column);
+            }
+            memory = memory
+                .saturating_add(
+                    quad.topology
+                        .vertex_ids
+                        .len()
+                        .saturating_mul(std::mem::size_of::<StableId>()),
+                )
+                .saturating_add(
+                    quad.topology
+                        .quads
+                        .len()
+                        .saturating_mul(std::mem::size_of::<QuadFace>()),
+                )
+                .saturating_add(
+                    quad.topology
+                        .boundary_edges
+                        .len()
+                        .saturating_mul(std::mem::size_of::<BoundaryEdge>()),
+                )
+                .saturating_add(
+                    quad.topology
+                        .adjacency
+                        .len()
+                        .saturating_mul(std::mem::size_of::<QuadAdjacency>()),
+                )
+                .saturating_add(
+                    quad.topology
+                        .half_edges
+                        .len()
+                        .saturating_mul(std::mem::size_of::<HalfEdge>()),
+                )
+                .saturating_add(
+                    quad.topology
+                        .valence
+                        .len()
+                        .saturating_mul(std::mem::size_of::<u32>()),
+                )
+                .saturating_add(
+                    quad.lineage
+                        .source_triangles
+                        .len()
+                        .saturating_mul(std::mem::size_of::<[u32; 2]>()),
+                );
+        }
     }
+    let spill_bytes = match mesh {
+        MeshGeometry::Triangle(_) => memory,
+        MeshGeometry::Quad(quad) => quad
+            .topology
+            .to_bytes()
+            .len()
+            .saturating_add(memory)
+            .saturating_add(
+                quad.lineage
+                    .rejected_triangles
+                    .len()
+                    .saturating_mul(std::mem::size_of::<RejectedTriangle>()),
+            ),
+    };
+    Ok(GeometryMetrics {
+        page_count: pages.len() as u64,
+        memory_bytes: memory as u64,
+        spill_bytes: spill_bytes as u64,
+    })
 }
 
-fn estimate_geometry(mesh: &MeshGeometry) -> Result<(u64, u64, u64), TxError> {
-    let bytes = match mesh {
-        MeshGeometry::Triangle(mesh) => mesh.columns().positions[0].len().saturating_mul(12),
-        MeshGeometry::Quad(q) => q
-            .topology
-            .vertex_ids
-            .len()
-            .saturating_mul(16)
-            .saturating_add(q.topology.quads.len().saturating_mul(16))
-            .saturating_add(q.attributes.positions.len().saturating_mul(12))
-            .saturating_add(q.lineage.source_triangles.len().saturating_mul(8)),
-    } as u64;
-    let pages = bytes.div_ceil(PAGE_BYTES as u64);
-    Ok((pages, bytes, 0))
+impl GeometryAsset for MeshAsset {
+    fn validate_geometry(&self) -> Result<(), GeometryBridgeError> {
+        match &self.mesh {
+            MeshGeometry::Triangle(mesh) => mesh
+                .verify_pages()
+                .map_err(|_| GeometryBridgeError::InvalidInput),
+            MeshGeometry::Quad(mesh) => mesh
+                .validate_complete()
+                .map_err(|_| GeometryBridgeError::InvalidInput),
+        }
+    }
+
+    fn geometry_metrics(&self) -> Result<GeometryMetrics, GeometryBridgeError> {
+        geometry_metrics(&self.mesh)
+    }
+
+    fn geometry_revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn scene_revision(&self) -> u64 {
+        self.scene_revision
+    }
+
+    fn with_revisions(&self, revision: u64, scene_revision: u64) -> Self {
+        let mut next = self.clone();
+        next.revision = revision;
+        next.scene_revision = scene_revision;
+        next
+    }
+
+    fn geometry_hash(&self) -> [u8; 32] {
+        self.stable_hash()
+    }
 }
 
 fn geometry_hash(mesh: &MeshGeometry) -> Hash256 {
@@ -1937,6 +2290,188 @@ mod tests {
     }
 
     #[test]
+    fn replacement_entry_rejects_every_quad_invariant_failure_atomically() {
+        let mesh = quad_mesh();
+        let topology = mesh.topology.clone();
+        let base = MeshAsset::new(
+            9,
+            1,
+            MeshGeometry::Quad(mesh.clone()),
+            reference(&topology, [6; 32]),
+        );
+        let original_hash = base.stable_hash();
+        let mut invalid = Vec::new();
+
+        let mut duplicate = mesh.clone();
+        duplicate.topology.quads[0] = [0, 0, 2, 3];
+        invalid.push(duplicate);
+
+        let mut degenerate = mesh.clone();
+        degenerate
+            .attributes
+            .positions
+            .x
+            .set(1, 0.0)
+            .expect("test column");
+        invalid.push(degenerate);
+
+        let mut non_manifold = mesh.clone();
+        non_manifold.topology.quads.push([0, 1, 2, 3]);
+        invalid.push(non_manifold);
+
+        let t_topology = QuadTopology::new(vec![0, 1, 2, 3, 4], vec![[0, 1, 2, 3]])
+            .expect("t-junction topology");
+        let t_positions = Scalar3::from_slices(
+            &[0.0, 1.0, 1.0, 0.0, 0.5],
+            &[0.0, 0.0, 1.0, 1.0, 0.0],
+            &[0.0; 5],
+        )
+        .expect("t-junction positions");
+        let mut t_junction = mesh.clone();
+        t_junction.topology = t_topology;
+        t_junction.attributes = QuadAttributes::new(t_positions);
+        t_junction.quality.reference.topology_hash = t_junction.topology.topology_hash;
+        t_junction.export.topology_hash = t_junction.topology.topology_hash;
+        invalid.push(t_junction);
+
+        let mut reversed = mesh.clone();
+        reversed.topology.quads[0] = [0, 3, 2, 1];
+        invalid.push(reversed);
+
+        for candidate in invalid {
+            let mut tx = MeshAssetTxn::begin(
+                &base,
+                BudgetRequest {
+                    page_limit: 16,
+                    memory_bytes: 1_000_000,
+                    spill_bytes: 1_000_000,
+                },
+            )
+            .expect("begin");
+            assert_eq!(
+                tx.replace_geometry(MeshGeometry::Quad(candidate)),
+                Err(TxError::InvalidTopology)
+            );
+            assert_eq!(base.stable_hash(), original_hash);
+            assert!(tx.commit(&[]).is_err());
+        }
+    }
+
+    #[test]
+    fn stale_selection_and_ambiguous_mapping_have_explicit_provenance_status() {
+        let mesh = Mesh::new(MeshColumns {
+            positions: [
+                Column::from_slice(&[0.0, 1.0, 1.0, 0.0, 0.5]),
+                Column::from_slice(&[0.0, 0.0, 1.0, 1.0, 0.0]),
+                Column::from_slice(&[0.0; 5]),
+            ],
+            corner_vertices: Column::from_slice(&[0, 1, 2, 0, 2, 3, 0, 2, 4]),
+            ..MeshColumns::default()
+        })
+        .expect("mesh");
+        let mut scene = crate::Scene::default();
+        let handle = scene
+            .insert(crate::Object::Mesh(mesh.clone()))
+            .expect("insert");
+        let index = SelectionIndex::new(&scene, handle, Domain::Face).expect("index");
+        let selection = index.explicit([0, 1, 2]).expect("selection");
+        let graph =
+            FeatureGraph::new(mesh_revisions(&mesh).0, Vec::new(), Vec::new()).expect("graph");
+        let stale = selection.clone().with_feature_graph_hash([99; 32]);
+        let error = DefaultTriangleQuadSelector
+            .select(&mesh, &stale, &graph)
+            .expect_err("stale graph");
+        assert_eq!(error, QuadSelectionError::StaleSelection);
+        assert_eq!(error.code(), "stale_selection");
+        assert_eq!(error.provenance_state(), SelectionProvenanceState::Stale);
+
+        let ambiguous = DefaultTriangleQuadSelector
+            .select(&mesh, &selection, &graph)
+            .expect_err("multiple pairings");
+        assert_eq!(ambiguous, QuadSelectionError::IndeterminateMapping);
+        assert_eq!(ambiguous.code(), "indeterminate_mapping");
+        assert_eq!(
+            ambiguous.provenance_state(),
+            SelectionProvenanceState::Indeterminate
+        );
+        assert_eq!(
+            DefaultTriangleQuadSelector
+                .select(&mesh, &index.explicit([]).expect("empty"), &graph)
+                .expect_err("empty mapping"),
+            QuadSelectionError::IndeterminateMapping
+        );
+    }
+
+    #[test]
+    fn budget_receipt_measures_all_layers_and_each_overrun_rolls_back() {
+        let mesh = quad_mesh();
+        let topology = mesh.topology.clone();
+        let base = MeshAsset::new(
+            9,
+            1,
+            MeshGeometry::Quad(mesh.clone()),
+            reference(&topology, [6; 32]),
+        );
+        let original_hash = base.stable_hash();
+        let expected = geometry_metrics(&base.mesh).expect("metrics");
+        let receipt = |budget: BudgetRequest| {
+            let mut tx = MeshAssetTxn::begin(&base, budget).expect("begin");
+            tx.replace_quad_mesh(mesh.clone()).expect("stage");
+            tx.commit(&[]).expect("commit").1
+        };
+        let receipt = receipt(BudgetRequest {
+            page_limit: 16,
+            memory_bytes: 1_000_000,
+            spill_bytes: 1_000_000,
+        });
+        assert_eq!(
+            receipt.budget.page.reserved,
+            BudgetMeasure::Measured {
+                value: expected.page_count
+            }
+        );
+        assert_eq!(
+            receipt.budget.memory.live,
+            BudgetMeasure::Measured {
+                value: expected.memory_bytes
+            }
+        );
+        assert_eq!(
+            receipt.budget.spill.peak,
+            BudgetMeasure::Measured {
+                value: expected.spill_bytes
+            }
+        );
+        assert!(expected.spill_bytes > 0);
+
+        for budget in [
+            BudgetRequest {
+                page_limit: expected.page_count.saturating_sub(1),
+                memory_bytes: 1_000_000,
+                spill_bytes: 1_000_000,
+            },
+            BudgetRequest {
+                page_limit: 16,
+                memory_bytes: expected.memory_bytes.saturating_sub(1),
+                spill_bytes: 1_000_000,
+            },
+            BudgetRequest {
+                page_limit: 16,
+                memory_bytes: 1_000_000,
+                spill_bytes: expected.spill_bytes.saturating_sub(1),
+            },
+        ] {
+            let mut tx = MeshAssetTxn::begin(&base, budget).expect("begin");
+            assert_eq!(
+                tx.replace_quad_mesh(mesh.clone()),
+                Err(TxError::ResourceLimit)
+            );
+            assert_eq!(base.stable_hash(), original_hash);
+            assert_eq!(base.scene_revision, 1);
+        }
+    }
+
+    #[test]
     fn transaction_rolls_back_cancel_quota_and_assertion_failures() {
         let mesh = quad_mesh();
         let topology = mesh.topology.clone();
@@ -1951,8 +2486,8 @@ mod tests {
             &base,
             BudgetRequest {
                 page_limit: 10,
-                memory_bytes: 100_000,
-                spill_bytes: 0,
+                memory_bytes: 1_000_000,
+                spill_bytes: 1_000_000,
             },
         )
         .expect("begin");
@@ -1966,7 +2501,7 @@ mod tests {
             BudgetRequest {
                 page_limit: 1,
                 memory_bytes: 1,
-                spill_bytes: 0,
+                spill_bytes: 1_000_000,
             },
         )
         .expect("begin");
@@ -1980,8 +2515,8 @@ mod tests {
             &base,
             BudgetRequest {
                 page_limit: 10,
-                memory_bytes: 100_000,
-                spill_bytes: 0,
+                memory_bytes: 1_000_000,
+                spill_bytes: 1_000_000,
             },
         )
         .expect("begin");
@@ -2011,8 +2546,8 @@ mod tests {
             &base,
             BudgetRequest {
                 page_limit: 10,
-                memory_bytes: 100_000,
-                spill_bytes: 0,
+                memory_bytes: 1_000_000,
+                spill_bytes: 1_000_000,
             },
         )
         .expect("begin");

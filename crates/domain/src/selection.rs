@@ -131,6 +131,7 @@ pub struct FrozenSelection {
     screen: Option<Screen>,
     members: Members,
     predicate: Option<Predicate>,
+    feature_graph_hash: Option<[u8; 32]>,
 }
 
 impl FrozenSelection {
@@ -169,6 +170,35 @@ impl FrozenSelection {
     /// Original preview, even after edits. Use SelectionIndex::resolve for writes.
     pub fn members(&self) -> &Members {
         &self.members
+    }
+
+    /// Validate the immutable data and topology tickets captured by this
+    /// selection against the exact triangle mesh used by a quad conversion.
+    /// This keeps stale selection rejection in one place instead of letting a
+    /// conversion inspect only the topology ticket.
+    pub fn validate_mesh(&self, mesh: &Mesh) -> Result<()> {
+        if self.binding.domain != Domain::Face || !self.matches_mesh(mesh) {
+            return Err(SelectionError::StaleSelection);
+        }
+        for row in self.members.iter() {
+            if row as usize >= mesh.columns().corner_vertices.len() / 3
+                || !mesh.faces().is_active(row)?
+            {
+                return Err(SelectionError::StaleSelection);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind an optional FeatureGraph hash during preview. A selector using a
+    /// different graph must reject the selection as stale.
+    pub fn with_feature_graph_hash(mut self, hash: [u8; 32]) -> Self {
+        self.feature_graph_hash = Some(hash);
+        self
+    }
+
+    pub fn feature_graph_hash(&self) -> Option<[u8; 32]> {
+        self.feature_graph_hash
     }
 }
 
@@ -343,6 +373,7 @@ impl<'a> SelectionIndex<'a> {
             screen: self.screen.clone(),
             members,
             predicate,
+            feature_graph_hash: None,
         }
     }
 

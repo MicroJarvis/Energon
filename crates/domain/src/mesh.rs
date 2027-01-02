@@ -137,6 +137,7 @@ impl Asset for Mesh {
 }
 
 impl Mesh {
+    #[cfg(test)]
     pub(crate) fn stamp_revisions_for_quad(&self) -> (u64, u64) {
         self.stamp.revisions()
     }

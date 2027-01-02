@@ -14,6 +14,11 @@
 
 mod spill;
 pub use spill::SpillStats;
+pub mod geometry;
+pub use geometry::{
+    GeometryAsset, GeometryBridgeError, GeometryBudget, GeometryBudgetResource, GeometryCommit,
+    GeometryEditor, GeometryMetrics, GeometryStore, GeometryUsage,
+};
 mod edit;
 mod history;
 mod import;
