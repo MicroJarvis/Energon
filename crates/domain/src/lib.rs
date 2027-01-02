@@ -93,6 +93,10 @@ pub use mesh::remesh::metric::{
     MetricCertificate, MetricConfig, MetricError, MetricFace, MetricField, MetricQuery,
     MetricTensor, MetricVertex, SpdMetric,
 };
+pub use mesh::remesh::{
+    CandidateKey, EdgeColoringInterface, MetricRemeshOptions, OperationCandidate, OperationKind,
+    canonical_candidates, remesh_with_field, remesh_with_metric,
+};
 pub use mesh::{
     Material, MaterialLibrary, Mesh, MeshColumns, MeshNode, MeshNodes, NO_MATERIAL, TextureRef,
     WeldBlock, WeldIndex, clip as mesh_clip, remesh as mesh_remesh, repair as mesh_repair,

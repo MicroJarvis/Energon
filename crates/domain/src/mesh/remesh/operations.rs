@@ -8,11 +8,26 @@ impl Patch {
             .edges()
             .into_iter()
             .filter_map(|e| {
-                let d = self.length(e);
-                (d > self.high()).then_some((d, e))
+                let d = if self.metric.is_some() {
+                    self.metric_ratio(e)
+                } else {
+                    self.length(e)
+                };
+                let long = if self.metric.is_some() {
+                    self.edge_is_long(e)
+                } else {
+                    d > self.high()
+                };
+                long.then_some((d, e))
             })
             .collect();
-        long.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        if self.metric.is_some() {
+            long.sort_unstable_by_key(|(_, edge)| {
+                CandidateKey::new(0, OperationKind::Split, [edge[0] as u32, edge[1] as u32])
+            });
+        } else {
+            long.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        }
         for (_, e) in long {
             self.split(e)?;
         }
@@ -20,11 +35,26 @@ impl Patch {
             .edges()
             .into_iter()
             .filter_map(|e| {
-                let d = self.length(e);
-                (d < self.low()).then_some((d, e))
+                let d = if self.metric.is_some() {
+                    self.metric_ratio(e)
+                } else {
+                    self.length(e)
+                };
+                let short = if self.metric.is_some() {
+                    self.edge_is_short(e)
+                } else {
+                    d < self.low()
+                };
+                short.then_some((d, e))
             })
             .collect();
-        short.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        if self.metric.is_some() {
+            short.sort_unstable_by_key(|(_, edge)| {
+                CandidateKey::new(0, OperationKind::Collapse, [edge[0] as u32, edge[1] as u32])
+            });
+        } else {
+            short.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        }
         for (_, [a, b]) in short {
             let (u, v) = if self.vertices[a].fan.len() < self.vertices[b].fan.len() {
                 (b, a)
@@ -48,7 +78,11 @@ impl Patch {
         let Some(sides) = self.pair(e) else {
             return Ok(());
         };
-        if self.length(e) <= self.high() {
+        if self.metric.is_some() {
+            if !self.edge_is_long(e) {
+                return Ok(());
+            }
+        } else if self.length(e) <= self.high() {
             return Ok(());
         }
         if self.vertices.len() >= MAX_VERTICES
@@ -163,7 +197,8 @@ impl Patch {
     fn collapse(&mut self, a: usize, b: usize) -> bool {
         if self.vertices[a].fixed
             || self.vertices[a].fan.is_empty()
-            || self.length([a, b]) >= self.low()
+            || (self.metric.is_some() && !self.edge_is_short([a, b]))
+            || (self.metric.is_none() && self.length([a, b]) >= self.low())
             || self.vertices[a].fan.len() + self.vertices[b].fan.len() > MAX_FAN
         {
             return false;
@@ -193,10 +228,14 @@ impl Patch {
                 edits.push((i, Face { live: false, ..f }));
             } else {
                 let [_, x, y] = f.ids;
-                if [x, y]
-                    .iter()
-                    .any(|&id| !tips.contains(&id) && self.length([b, id]) > self.high())
-                {
+                if [x, y].iter().any(|&id| {
+                    !tips.contains(&id)
+                        && if self.metric.is_some() {
+                            self.edge_is_long([b, id])
+                        } else {
+                            self.length([b, id]) > self.high()
+                        }
+                }) {
                     return false;
                 }
                 let new = Face {
@@ -231,7 +270,8 @@ impl Patch {
     fn midpoint(&mut self, a: usize, b: usize) -> Result<bool, Fault> {
         if self.vertices[a].fixed
             || self.vertices[b].fixed
-            || self.length([a, b]) >= self.low()
+            || (self.metric.is_some() && !self.edge_is_short([a, b]))
+            || (self.metric.is_none() && self.length([a, b]) >= self.low())
             || self.vertices[a].fan.len() + self.vertices[b].fan.len() > MAX_FAN
         {
             return Ok(false);
@@ -447,7 +487,12 @@ impl Patch {
         let Some(n) = unit(normal) else { return Ok(()) };
         let offset = scale(sum, 1. / weight);
         let tangent = sub(offset, scale(n, dot(n, offset)));
-        let proposal = add(p, scale(tangent, 0.6));
+        let step = self
+            .metric
+            .as_ref()
+            .map(|_| (0.6 * self.local_target(v) / self.target).clamp(0.1, 2.0))
+            .unwrap_or(0.6);
+        let proposal = add(p, scale(tangent, step));
         if norm(sub(proposal, p)) < self.target * 1e-4 {
             return Ok(());
         }

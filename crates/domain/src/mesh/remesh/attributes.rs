@@ -31,7 +31,15 @@ fn normal(values: [Option<[f32; 3]>; 3], weights: Point) -> Result<Option<[f32; 
 }
 
 impl Patch {
-    pub(super) fn load(mesh: &Mesh, selected: Vec<bool>, target: f64) -> Result<Self, Fault> {
+    pub(super) fn load(
+        mesh: &Mesh,
+        selected: Vec<bool>,
+        target: f64,
+        metric: Option<metric::CurvatureMetricField>,
+        feature_graph: Option<FeatureGraph>,
+        frozen_reference: Option<FrozenReference>,
+        deviation_factor: Option<f64>,
+    ) -> Result<Self, Fault> {
         let c = mesh.columns();
         let mut vertices = vec![Vertex::default(); c.positions[0].len()];
         let mut lo = [f64::INFINITY; 3];
@@ -136,6 +144,10 @@ impl Patch {
             surface,
             cover: None,
             reference: None,
+            frozen_reference,
+            metric,
+            feature_graph,
+            deviation_factor,
             normals,
             target,
             min_area: 2e-12 * diag * diag,
