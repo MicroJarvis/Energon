@@ -750,7 +750,7 @@ impl FeatureGraph {
                     ChainSignature {
                         kind: node.kind,
                         constraint_bits: node.constraint_bits,
-                        user_mark_id: node.user_mark.map(|mark| mark.mark_id),
+                        user_mark: node.user_mark,
                     },
                 ));
             }
@@ -1315,7 +1315,7 @@ fn add_chain_relations(
 struct ChainSignature {
     kind: FeatureKind,
     constraint_bits: ConstraintBits,
-    user_mark_id: Option<StableId>,
+    user_mark: Option<UserMark>,
 }
 
 type ChainEntry = (StableId, [u32; 2], ChainSignature);
@@ -2403,7 +2403,7 @@ mod tests {
         let signature = ChainSignature {
             kind: FeatureKind::Boundary,
             constraint_bits: ConstraintBits::BOUNDARY,
-            user_mark_id: None,
+            user_mark: None,
         };
         let path = build_feature_chains(
             FeatureKind::Boundary,
@@ -2435,17 +2435,17 @@ mod tests {
         let plain = ChainSignature {
             kind: FeatureKind::Boundary,
             constraint_bits: ConstraintBits::BOUNDARY,
-            user_mark_id: None,
+            user_mark: None,
         };
         let sharp = ChainSignature {
             kind: FeatureKind::Boundary,
             constraint_bits: ConstraintBits::BOUNDARY.union(ConstraintBits::SHARP),
-            user_mark_id: None,
+            user_mark: None,
         };
         let marked = ChainSignature {
             kind: FeatureKind::Boundary,
             constraint_bits: ConstraintBits::BOUNDARY.union(ConstraintBits::USER_MARK),
-            user_mark_id: Some(mark(91).mark_id),
+            user_mark: Some(mark(91)),
         };
         let chains = build_feature_chains(
             FeatureKind::Boundary,
@@ -2456,6 +2456,48 @@ mod tests {
         assert_eq!(chains[0].edges, vec![[0, 1]]);
         assert_eq!(chains[1].edges, vec![[1, 2]]);
         assert_eq!(chains[2].edges, vec![[2, 3]]);
+    }
+
+    #[test]
+    fn feature_chain_signature_splits_same_mark_id_on_revision_and_hash() {
+        let first_mark = UserMark::new(77, 1, [1; 32]);
+        let revision_mark = UserMark::new(77, 2, [1; 32]);
+        let hash_mark = UserMark::new(77, 1, [2; 32]);
+        let signature = |user_mark| ChainSignature {
+            kind: FeatureKind::Boundary,
+            constraint_bits: ConstraintBits::BOUNDARY.union(ConstraintBits::USER_MARK),
+            user_mark: Some(user_mark),
+        };
+
+        let revision_result = build_feature_chains(
+            FeatureKind::Boundary,
+            vec![
+                (1, [0, 1], signature(first_mark)),
+                (2, [1, 2], signature(revision_mark)),
+            ],
+        );
+        assert!(revision_result.is_ok());
+        let Ok(revision_chains) = revision_result else {
+            return;
+        };
+        assert_eq!(revision_chains.len(), 2);
+        assert_eq!(revision_chains[0].edges, vec![[0, 1]]);
+        assert_eq!(revision_chains[1].edges, vec![[1, 2]]);
+
+        let hash_result = build_feature_chains(
+            FeatureKind::Boundary,
+            vec![
+                (1, [0, 1], signature(first_mark)),
+                (2, [1, 2], signature(hash_mark)),
+            ],
+        );
+        assert!(hash_result.is_ok());
+        let Ok(hash_chains) = hash_result else {
+            return;
+        };
+        assert_eq!(hash_chains.len(), 2);
+        assert_eq!(hash_chains[0].edges, vec![[0, 1]]);
+        assert_eq!(hash_chains[1].edges, vec![[1, 2]]);
     }
 
     #[test]
