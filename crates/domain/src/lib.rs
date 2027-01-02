@@ -88,6 +88,11 @@ pub use mesh::reference::{
     FrozenReference, FrozenReferenceOptions, NormalConsistency, Projection, ProjectionQuery,
     ReferenceError, SamplingStrategy, SelfIntersectionQuery, SelfIntersectionReport, Tolerance,
 };
+pub use mesh::remesh::metric::{
+    CurvatureMetricField, CurvatureMetricOptions, CurvatureSample, FieldStatistics, Metric2,
+    MetricCertificate, MetricConfig, MetricError, MetricFace, MetricField, MetricQuery,
+    MetricTensor, MetricVertex, SpdMetric,
+};
 pub use mesh::{
     Material, MaterialLibrary, Mesh, MeshColumns, MeshNode, MeshNodes, NO_MATERIAL, TextureRef,
     WeldBlock, WeldIndex, clip as mesh_clip, remesh as mesh_remesh, repair as mesh_repair,

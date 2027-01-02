@@ -335,6 +335,11 @@ impl FrozenReference {
         Ok(mesh_hashes(mesh)?.0)
     }
 
+    pub fn topology_hash(mesh: &Mesh) -> Result<Hash256, ReferenceError> {
+        mesh.verify_pages()?;
+        Ok(mesh_hashes(mesh)?.2)
+    }
+
     pub fn attribute_hash(mesh: &Mesh) -> Result<Hash256, ReferenceError> {
         mesh.verify_pages()?;
         Ok(mesh_hashes(mesh)?.1)
@@ -342,6 +347,21 @@ impl FrozenReference {
 
     pub const fn hash(&self) -> Hash256 {
         self.reference_hash
+    }
+
+    pub(crate) fn face_count(&self) -> usize {
+        self.triangles.len()
+    }
+
+    pub(crate) fn referenced_vertex_count(&self) -> usize {
+        let mut vertices = self
+            .triangles
+            .iter()
+            .flat_map(|triangle| triangle.vertices)
+            .collect::<Vec<_>>();
+        vertices.sort_unstable();
+        vertices.dedup();
+        vertices.len()
     }
 
     pub fn bvh_node_count(&self) -> usize {
