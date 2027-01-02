@@ -8,9 +8,11 @@
 
 use super::Mesh;
 use super::features::{ConstraintBits, FeatureGraph, Hash256};
-use super::reference::{FrozenReference, ReferenceError, sha256};
+use super::reference::{FrozenReference, FrozenReferenceOptions, ReferenceError, sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::{PI, TAU};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 const FIELD_DOMAIN: &[u8] = b"energon.cross-field.4rosy.v1";
 const SINGULARITY_DOMAIN: &[u8] = b"energon.cross-field.singularity.v1";
@@ -67,6 +69,10 @@ pub struct CrossFieldConfig {
     pub smooth_weight: f64,
     pub feature_weight: f64,
     pub constraints: Vec<DirectionConstraint>,
+    /// Optional provenance bindings required when a frozen reference is supplied.
+    pub source_asset: Option<u128>,
+    pub source_revision: Option<u64>,
+    pub selection_hash: Option<Hash256>,
 }
 
 impl Default for CrossFieldConfig {
@@ -78,6 +84,9 @@ impl Default for CrossFieldConfig {
             smooth_weight: 1.0,
             feature_weight: 100.0,
             constraints: Vec::new(),
+            source_asset: None,
+            source_revision: None,
+            selection_hash: None,
         }
     }
 }
@@ -158,12 +167,13 @@ pub struct FaceField {
     pub u4: [f64; 2],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PeriodicJump {
     pub edge: [u32; 2],
     pub face_a: u32,
     pub face_b: u32,
     pub kappa: i32,
+    pub transport_residue: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -171,6 +181,7 @@ pub struct Singularity {
     pub vertex: u32,
     pub position: [f64; 3],
     pub index: f64,
+    pub winding_index: f64,
     pub angle_defect: f64,
     pub valence: u32,
     pub allowed_valence: Option<u32>,
@@ -197,6 +208,7 @@ pub struct CrossFieldResult {
     pub singularity_hash: Hash256,
     pub poincare_hopf_sum: f64,
     pub euler_characteristic: Option<i32>,
+    pub workers_used: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,6 +221,9 @@ pub enum CrossFieldError {
     NonFinitePosition(u32),
     DegenerateFace(u32),
     InvalidTopology(u32),
+    DuplicateGeometryFace(u32),
+    InconsistentWinding([u32; 2]),
+    NonManifoldVertexFan(u32),
     NonManifoldEdge([u32; 2]),
     DuplicateFace(u32),
     ConflictingHardConstraint { face: u32 },
@@ -240,13 +255,15 @@ pub fn solve_cross_field(
         request.mesh,
         request.feature_graph,
         request.frozen_reference,
+        &request.config,
     )?;
     let bases = build_bases(request.mesh, &topology)?;
-    let constraints =
+    let (constraints, barriers) =
         collect_constraints(&request.config, request.feature_graph, &topology, &bases)?;
-    let fields = solve_fields(&topology, &bases, &constraints, &request.config)?;
+    let (fields, workers_used) =
+        solve_fields(&topology, &bases, &constraints, &barriers, &request.config)?;
     let jumps = extract_jumps(&topology, &bases, &fields)?;
-    let singularities = extract_singularities(request.mesh, &topology, &bases)?;
+    let singularities = extract_singularities(request.mesh, &topology, &bases, &fields)?;
     let euler_characteristic = topology.euler_characteristic();
     if topology.is_closed() {
         let expected = euler_characteristic.ok_or(CrossFieldError::OpenMeshPoincareHopf)? as f64;
@@ -276,6 +293,7 @@ pub fn solve_cross_field(
         singularity_hash,
         poincare_hopf_sum,
         euler_characteristic,
+        workers_used,
     })
 }
 
@@ -309,6 +327,7 @@ struct Topology {
 }
 
 impl Topology {
+    #[allow(clippy::manual_unwrap_or, clippy::manual_unwrap_or_default)]
     fn read(mesh: &Mesh) -> Result<Self, CrossFieldError> {
         mesh.verify_pages()?;
         let face_ids: Vec<u32> = mesh.faces().iter()?.collect();
@@ -317,6 +336,8 @@ impl Topology {
         }
         let mut faces = Vec::with_capacity(face_ids.len());
         let mut seen_faces = BTreeSet::new();
+        let mut seen_vertices = BTreeMap::<[u64; 3], u32>::new();
+        let mut seen_geometry = BTreeMap::<[[u64; 3]; 3], u32>::new();
         let mut edge_map = BTreeMap::<[u32; 2], Vec<(u32, usize)>>::new();
         let mut vertex_faces = BTreeMap::<u32, Vec<usize>>::new();
         let mut vertex_edges = BTreeMap::<u32, Vec<[u32; 2]>>::new();
@@ -330,6 +351,31 @@ impl Topology {
                 || vertices[2] == vertices[0]
             {
                 return Err(CrossFieldError::DegenerateFace(face));
+            }
+            let mut geometry = [[0_u64; 3]; 3];
+            for (index, vertex) in vertices.iter().enumerate() {
+                let point = mesh.position(*vertex)?;
+                if !point.iter().all(|value| value.is_finite()) {
+                    return Err(CrossFieldError::NonFinitePosition(*vertex));
+                }
+                let point_bits = point.map(|value| {
+                    let value = if value == 0.0 { 0.0 } else { value };
+                    f64::from(value).to_bits()
+                });
+                if let Some(previous) = seen_vertices.insert(point_bits, *vertex)
+                    && previous != *vertex
+                {
+                    return Err(CrossFieldError::DuplicateGeometryFace(face));
+                }
+                for (axis, value) in point.iter().enumerate() {
+                    let value = if *value == 0.0 { 0.0 } else { *value };
+                    geometry[index][axis] = f64::from(value).to_bits();
+                }
+            }
+            let mut canonical_geometry = geometry;
+            canonical_geometry.sort_unstable();
+            if let Some(previous) = seen_geometry.insert(canonical_geometry, face) {
+                return Err(CrossFieldError::DuplicateGeometryFace(previous.min(face)));
             }
             let index = faces.len();
             faces.push(FaceRecord { id: face, vertices });
@@ -376,6 +422,20 @@ impl Topology {
                         .ok_or(CrossFieldError::InvalidTopology(face))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            if faces_for_edge.len() == 2 {
+                let first = faces
+                    .get(faces_for_edge[0].0)
+                    .ok_or(CrossFieldError::InvalidTopology(vertices[0]))?;
+                let second = faces
+                    .get(faces_for_edge[1].0)
+                    .ok_or(CrossFieldError::InvalidTopology(vertices[0]))?;
+                let directed = |face: &FaceRecord, local: usize| {
+                    [face.vertices[local], face.vertices[(local + 1) % 3]]
+                };
+                if directed(first, faces_for_edge[0].1) == directed(second, faces_for_edge[1].1) {
+                    return Err(CrossFieldError::InconsistentWinding(vertices));
+                }
+            }
             edges.push(EdgeRecord {
                 vertices,
                 faces: faces_for_edge,
@@ -400,6 +460,44 @@ impl Topology {
         for edges_at_vertex in vertex_edges.values_mut() {
             edges_at_vertex.sort_unstable();
         }
+        for (&vertex, incident) in &vertex_faces {
+            let incident_set: BTreeSet<usize> = incident.iter().copied().collect();
+            let mut remaining = incident_set.clone();
+            let mut components = 0_u32;
+            while let Some(start) = remaining.iter().next().copied() {
+                components += 1;
+                let mut queue = VecDeque::from([start]);
+                remaining.remove(&start);
+                while let Some(face) = queue.pop_front() {
+                    for &(neighbor, edge) in &adjacency[face] {
+                        if edge.contains(&vertex)
+                            && incident_set.contains(&neighbor)
+                            && remaining.remove(&neighbor)
+                        {
+                            queue.push_back(neighbor);
+                        }
+                    }
+                }
+            }
+            if components > 1 {
+                return Err(CrossFieldError::NonManifoldVertexFan(vertex));
+            }
+            let degree = incident
+                .iter()
+                .map(|face| {
+                    adjacency[*face]
+                        .iter()
+                        .filter(|(neighbor, edge)| {
+                            edge.contains(&vertex) && incident_set.contains(neighbor)
+                        })
+                        .count()
+                })
+                .max();
+            let degree = optional_usize_or_zero(degree);
+            if degree > 2 {
+                return Err(CrossFieldError::NonManifoldVertexFan(vertex));
+            }
+        }
         Ok(Self {
             faces,
             edges,
@@ -420,13 +518,22 @@ impl Topology {
     }
 }
 
+#[allow(clippy::manual_unwrap_or, clippy::manual_unwrap_or_default)]
+fn optional_usize_or_zero(value: Option<usize>) -> usize {
+    match value {
+        Some(value) => value,
+        None => 0,
+    }
+}
+
 fn validate_reference(
     mesh: &Mesh,
     graph: Option<&FeatureGraph>,
     reference: Option<&FrozenReference>,
+    config: &CrossFieldConfig,
 ) -> Result<(), CrossFieldError> {
     if let Some(graph) = graph {
-        if graph.hash == [0; 32] {
+        if graph.validate().is_err() || graph.hash == [0; 32] {
             return Err(CrossFieldError::FeatureGraphMismatch);
         }
         if graph
@@ -439,15 +546,48 @@ fn validate_reference(
     }
     if let Some(reference) = reference {
         reference.validate()?;
-        if reference.geometry_hash != FrozenReference::geometry_hash(mesh)?
-            || reference.attribute_hash != FrozenReference::attribute_hash(mesh)?
+        let Some(source_asset) = config.source_asset else {
+            return Err(CrossFieldError::ReferenceMismatch("source asset binding"));
+        };
+        let Some(source_revision) = config.source_revision else {
+            return Err(CrossFieldError::ReferenceMismatch(
+                "source revision binding",
+            ));
+        };
+        let Some(selection_hash) = config.selection_hash else {
+            return Err(CrossFieldError::ReferenceMismatch("selection hash binding"));
+        };
+        let feature_graph_matches = match graph {
+            Some(graph) => reference.feature_graph_hash == graph.hash,
+            None => reference.feature_graph_hash == [0; 32],
+        };
+        if source_asset != reference.source_asset
+            || source_revision != reference.source_revision
+            || selection_hash != reference.selection_hash
+            || !feature_graph_matches
+            || reference.source_transform != *mesh.source_transform()
+        {
+            return Err(CrossFieldError::ReferenceMismatch("provenance binding"));
+        }
+        let options = FrozenReferenceOptions {
+            source_asset,
+            source_revision,
+            feature_graph_hash: reference.feature_graph_hash,
+            selection_hash,
+            tolerance: reference.tolerance,
+            bvh: reference.bvh,
+            sampling: reference.sampling,
+        };
+        let current = FrozenReference::from_mesh(mesh, options)?;
+        if current.reference_hash != reference.reference_hash
+            || current.topology_hash != reference.topology_hash
+            || current.geometry_hash != reference.geometry_hash
+            || current.attribute_hash != reference.attribute_hash
+            || current.topology_revision != reference.topology_revision
         {
             return Err(CrossFieldError::ReferenceMismatch(
-                "geometry or attribute hash",
+                "topology, asset, revision, frame, tolerance, or sampling",
             ));
-        }
-        if reference.source_transform != *mesh.source_transform() {
-            return Err(CrossFieldError::ReferenceMismatch("source transform"));
         }
     }
     Ok(())
@@ -483,12 +623,15 @@ fn build_bases(mesh: &Mesh, topology: &Topology) -> Result<Vec<FaceBasis>, Cross
     Ok(bases)
 }
 
+type FaceConstraints = Vec<Vec<DirectionConstraint>>;
+type BarrierEdges = BTreeSet<[u32; 2]>;
+
 fn collect_constraints(
     config: &CrossFieldConfig,
     graph: Option<&FeatureGraph>,
     topology: &Topology,
     bases: &[FaceBasis],
-) -> Result<Vec<Vec<DirectionConstraint>>, CrossFieldError> {
+) -> Result<(FaceConstraints, BarrierEdges), CrossFieldError> {
     let index_by_face: BTreeMap<u32, usize> = topology
         .faces
         .iter()
@@ -496,6 +639,13 @@ fn collect_constraints(
         .map(|(i, f)| (f.id, i))
         .collect();
     let mut by_face = vec![Vec::new(); bases.len()];
+    let mut barriers = BTreeSet::new();
+    let constrained_bits = ConstraintBits::BOUNDARY
+        .union(ConstraintBits::SHARP)
+        .union(ConstraintBits::UV_SEAM)
+        .union(ConstraintBits::MATERIAL_SEAM)
+        .union(ConstraintBits::REPAIR_BARRIER)
+        .union(ConstraintBits::USER_MARK);
     for constraint in &config.constraints {
         let index = index_by_face
             .get(&constraint.face)
@@ -504,48 +654,69 @@ fn collect_constraints(
         by_face[index].push(constraint.clone());
     }
     if let Some(graph) = graph {
-        for edge in &graph.edges {
-            let hard = edge.constraint_bits.intersects(
-                ConstraintBits::BOUNDARY
-                    .union(ConstraintBits::SHARP)
-                    .union(ConstraintBits::USER_MARK),
-            );
-            if !hard {
+        let nodes_by_id: BTreeMap<_, _> = graph.nodes.iter().map(|node| (node.id, node)).collect();
+        let mut marked_edges = BTreeMap::<[u32; 2], Hash256>::new();
+        for node in &graph.nodes {
+            if !node.constraint_bits.intersects(constrained_bits) {
                 continue;
             }
-            let from = graph
-                .nodes
-                .iter()
-                .find(|node| node.id == edge.from)
-                .and_then(|node| node.source_rows.first())
-                .copied();
-            let to = graph
-                .nodes
-                .iter()
-                .find(|node| node.id == edge.to)
-                .and_then(|node| node.source_rows.first())
-                .copied();
-            let (Some(from), Some(to)) = (from, to) else {
-                continue;
-            };
-            let direction = [from, to];
+            if node.source_rows.len() != 2 || node.source_rows[0] == node.source_rows[1] {
+                return Err(CrossFieldError::FeatureGraphMismatch);
+            }
+            let mut direction = [node.source_rows[0], node.source_rows[1]];
+            if direction[1] < direction[0] {
+                direction.swap(0, 1);
+            }
+            if !topology.edges.iter().any(|edge| edge.vertices == direction) {
+                return Err(CrossFieldError::FeatureGraphMismatch);
+            }
+            if let Some(mark) = node.user_mark
+                && let Some(previous) = marked_edges.insert(direction, mark.hash)
+                && previous != mark.hash
+            {
+                return Err(CrossFieldError::ConflictingHardConstraint { face: direction[0] });
+            }
+            if node.constraint_bits.intersects(
+                ConstraintBits::UV_SEAM
+                    .union(ConstraintBits::MATERIAL_SEAM)
+                    .union(ConstraintBits::REPAIR_BARRIER),
+            ) {
+                barriers.insert(direction);
+            }
+            let hard = node
+                .constraint_bits
+                .intersects(ConstraintBits::SHARP.union(ConstraintBits::USER_MARK));
             for (index, basis) in bases.iter().enumerate() {
-                if basis.vertices.contains(&from) && basis.vertices.contains(&to) {
+                if basis.vertices.contains(&direction[0]) && basis.vertices.contains(&direction[1])
+                {
                     let p = direction_vector_in_basis(basis, direction)?;
                     by_face[index].push(DirectionConstraint {
                         face: basis.face,
                         theta: p,
                         weight: config.feature_weight.max(1.0),
-                        hard: edge.is_user_mark()
-                            || edge.constraint_bits.intersects(ConstraintBits::USER_MARK),
-                        priority: if edge.is_user_mark() { u8::MAX } else { 200 },
-                        source: if edge.is_user_mark() {
+                        hard,
+                        priority: if node.is_user_mark() { u8::MAX } else { 200 },
+                        source: if node.is_user_mark() {
                             ConstraintSource::User
                         } else {
                             ConstraintSource::FeatureGraph
                         },
                     });
                 }
+            }
+        }
+        for edge in &graph.edges {
+            if !edge.constraint_bits.intersects(constrained_bits) {
+                continue;
+            }
+            let Some(from) = nodes_by_id.get(&edge.from) else {
+                return Err(CrossFieldError::FeatureGraphMismatch);
+            };
+            let Some(to) = nodes_by_id.get(&edge.to) else {
+                return Err(CrossFieldError::FeatureGraphMismatch);
+            };
+            if from.source_rows.len() != 2 || to.source_rows.len() != 2 {
+                return Err(CrossFieldError::FeatureGraphMismatch);
             }
         }
     }
@@ -565,15 +736,16 @@ fn collect_constraints(
             }
         }
     }
-    Ok(by_face)
+    Ok((by_face, barriers))
 }
 
 fn solve_fields(
     topology: &Topology,
     bases: &[FaceBasis],
     constraints: &[Vec<DirectionConstraint>],
+    barriers: &BTreeSet<[u32; 2]>,
     config: &CrossFieldConfig,
-) -> Result<Vec<FaceField>, CrossFieldError> {
+) -> Result<(Vec<FaceField>, u8), CrossFieldError> {
     let mut angles = vec![f64::NAN; bases.len()];
     let mut queue = VecDeque::new();
     for root in 0..bases.len() {
@@ -588,6 +760,9 @@ fn solve_fields(
         while let Some(face) = queue.pop_front() {
             let neighbors = &topology.adjacency[face];
             for &(neighbor, edge) in neighbors {
+                if barriers.contains(&edge) {
+                    continue;
+                }
                 let transported =
                     transport_angle(bases.get(face), bases.get(neighbor), angles[face], edge)?;
                 if !angles[neighbor].is_finite() {
@@ -625,32 +800,83 @@ fn solve_fields(
     }
     // A fixed number of Jacobi-like rounds preserves the same reduction order for every
     // requested thread count.  Hard user constraints are restored after every round.
+    let mut workers_used = 1_u8;
     for _ in 0..config.smoothing_iterations {
         let old = angles.clone();
-        for index in 0..angles.len() {
-            let mut sum = [
-                config.smooth_weight * (4.0 * old[index]).cos(),
-                config.smooth_weight * (4.0 * old[index]).sin(),
-            ];
-            let mut weight = config.smooth_weight;
-            for &(neighbor, edge) in &topology.adjacency[index] {
-                let transported =
-                    transport_angle(bases.get(neighbor), bases.get(index), old[neighbor], edge)?;
-                sum[0] += config.smooth_weight * (4.0 * transported).cos();
-                sum[1] += config.smooth_weight * (4.0 * transported).sin();
-                weight += config.smooth_weight;
+        let requested_workers = config.thread_count.max(1) as usize;
+        let worker_count = requested_workers.min(angles.len().max(1));
+        let active_workers = AtomicUsize::new(0);
+        let blocks = if worker_count == 1 {
+            vec![(0, angles.len())]
+        } else {
+            (0..worker_count)
+                .map(|worker| {
+                    let start = worker * angles.len() / worker_count;
+                    let end = (worker + 1) * angles.len() / worker_count;
+                    (start, end)
+                })
+                .collect()
+        };
+        let next_angles: Result<Vec<(usize, f64)>, CrossFieldError> = if worker_count == 1 {
+            let mut values = Vec::with_capacity(angles.len());
+            for index in 0..angles.len() {
+                values.push((
+                    index,
+                    smooth_angle(index, &old, topology, bases, constraints, barriers, config)?,
+                ));
             }
-            if weight > 0.0 && sum[0].hypot(sum[1]) > EPSILON {
-                angles[index] = normalize_theta(0.25 * sum[1].atan2(sum[0]));
-            }
-            if let Some(constraint) = constraints[index]
-                .iter()
-                .filter(|item| item.hard)
-                .max_by_key(|item| (item.priority, item.source))
-            {
-                angles[index] = normalize_theta(constraint.theta);
-            }
+            Ok(values)
+        } else {
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(blocks.len());
+                for (block, &(start, end)) in blocks.iter().enumerate() {
+                    let old = &old;
+                    let active_workers = &active_workers;
+                    handles.push((
+                        block,
+                        scope.spawn(move || {
+                            active_workers.fetch_add(1, Ordering::SeqCst);
+                            let mut values = Vec::with_capacity(end.saturating_sub(start));
+                            for index in start..end {
+                                values.push((
+                                    index,
+                                    smooth_angle(
+                                        index,
+                                        old,
+                                        topology,
+                                        bases,
+                                        constraints,
+                                        barriers,
+                                        config,
+                                    )?,
+                                ));
+                            }
+                            Ok::<_, CrossFieldError>(values)
+                        }),
+                    ));
+                }
+                let mut values = Vec::with_capacity(angles.len());
+                for (_, handle) in handles {
+                    let block_values = handle
+                        .join()
+                        .map_err(|_| CrossFieldError::InvalidConfig("parallel worker"))??;
+                    values.extend(block_values);
+                }
+                values.sort_by_key(|item| item.0);
+                Ok(values)
+            })
+        };
+        let next_angles = next_angles?;
+        if next_angles.len() != angles.len() {
+            return Err(CrossFieldError::InvalidConfig("parallel reduction"));
         }
+        for (index, value) in next_angles {
+            angles[index] = value;
+        }
+        workers_used = active_workers
+            .load(Ordering::SeqCst)
+            .max(1)
+            .min(u8::MAX as usize) as u8;
     }
     let mut fields = Vec::with_capacity(angles.len());
     for (index, theta) in angles.into_iter().enumerate() {
@@ -663,7 +889,45 @@ fn solve_fields(
             u4: [(4.0 * theta).cos(), (4.0 * theta).sin()],
         });
     }
-    Ok(fields)
+    Ok((fields, workers_used))
+}
+
+fn smooth_angle(
+    index: usize,
+    old: &[f64],
+    topology: &Topology,
+    bases: &[FaceBasis],
+    constraints: &[Vec<DirectionConstraint>],
+    barriers: &BTreeSet<[u32; 2]>,
+    config: &CrossFieldConfig,
+) -> Result<f64, CrossFieldError> {
+    let mut sum = [
+        config.smooth_weight * (4.0 * old[index]).cos(),
+        config.smooth_weight * (4.0 * old[index]).sin(),
+    ];
+    let mut weight = config.smooth_weight;
+    for &(neighbor, edge) in &topology.adjacency[index] {
+        if barriers.contains(&edge) {
+            continue;
+        }
+        let transported =
+            transport_angle(bases.get(neighbor), bases.get(index), old[neighbor], edge)?;
+        sum[0] += config.smooth_weight * (4.0 * transported).cos();
+        sum[1] += config.smooth_weight * (4.0 * transported).sin();
+        weight += config.smooth_weight;
+    }
+    let mut angle = old[index];
+    if weight > 0.0 && sum[0].hypot(sum[1]) > EPSILON {
+        angle = normalize_theta(0.25 * sum[1].atan2(sum[0]));
+    }
+    if let Some(constraint) = constraints[index]
+        .iter()
+        .filter(|item| item.hard)
+        .max_by_key(|item| (item.priority, item.source))
+    {
+        angle = normalize_theta(constraint.theta);
+    }
+    Ok(angle)
 }
 
 fn extract_jumps(
@@ -680,12 +944,16 @@ fn extract_jumps(
         let (b, _) = edge.faces[1];
         let predicted =
             transport_angle(bases.get(a), bases.get(b), fields[a].theta, edge.vertices)?;
-        let kappa = ((predicted - fields[b].theta) / (PI / 2.0)).round() as i32;
+        let period = PI / 2.0;
+        let raw = fields[b].theta - predicted;
+        let kappa = (raw / period).round() as i32;
+        let transport_residue = raw - f64::from(kappa) * period;
         result.push(PeriodicJump {
             edge: edge.vertices,
             face_a: fields[a].face,
             face_b: fields[b].face,
             kappa,
+            transport_residue,
         });
     }
     result.sort_by_key(|jump| (jump.edge, jump.face_a, jump.face_b));
@@ -696,6 +964,7 @@ fn extract_singularities(
     mesh: &Mesh,
     topology: &Topology,
     bases: &[FaceBasis],
+    fields: &[FaceField],
 ) -> Result<Vec<Singularity>, CrossFieldError> {
     let mut result = Vec::new();
     for (&vertex, faces) in &topology.vertex_faces {
@@ -729,6 +998,7 @@ fn extract_singularities(
             angle_sum += clamp(dot(a, b), -1.0, 1.0).acos();
         }
         let defect = TAU - angle_sum;
+        let winding = winding_index(vertex, faces, topology, bases, fields, mesh)?;
         let index = defect / TAU;
         if index.abs() > 1.0e-10 {
             let position = read_point(mesh, vertex)?;
@@ -737,6 +1007,7 @@ fn extract_singularities(
                 vertex,
                 position,
                 index,
+                winding_index: winding,
                 angle_defect: defect,
                 valence,
                 allowed_valence,
@@ -746,6 +1017,76 @@ fn extract_singularities(
     }
     result.sort_by_key(|item| item.vertex);
     Ok(result)
+}
+
+fn winding_index(
+    vertex: u32,
+    faces: &[usize],
+    topology: &Topology,
+    bases: &[FaceBasis],
+    fields: &[FaceField],
+    mesh: &Mesh,
+) -> Result<f64, CrossFieldError> {
+    if faces.len() < 2 {
+        return Ok(0.0);
+    }
+    let origin = read_point(mesh, vertex)?;
+    let mut normal = [0.0; 3];
+    let mut directions = Vec::with_capacity(faces.len());
+    for &face in faces {
+        let basis = bases
+            .get(face)
+            .ok_or(CrossFieldError::InvalidTopology(vertex))?;
+        normal = add(normal, basis.normal);
+        let center = scale(
+            add(add(basis.corners[0], basis.corners[1]), basis.corners[2]),
+            1.0 / 3.0,
+        );
+        let direction = sub(center, origin);
+        directions.push((face, direction));
+    }
+    let normal = unit(normal).ok_or(CrossFieldError::InvalidTopology(vertex))?;
+    let reference = directions
+        .first()
+        .and_then(|(_, direction)| unit(sub(*direction, scale(normal, dot(*direction, normal)))))
+        .ok_or(CrossFieldError::InvalidTopology(vertex))?;
+    let second = unit(cross(normal, reference)).ok_or(CrossFieldError::InvalidTopology(vertex))?;
+    directions.sort_by(|left, right| {
+        let angle = |direction: [f64; 3]| {
+            let projected = sub(direction, scale(normal, dot(direction, normal)));
+            dot(projected, second).atan2(dot(projected, reference))
+        };
+        angle(left.1)
+            .total_cmp(&angle(right.1))
+            .then_with(|| bases[left.0].face.cmp(&bases[right.0].face))
+    });
+    let mut total = 0.0;
+    for index in 0..directions.len() {
+        let current = directions[index].0;
+        let next = directions[(index + 1) % directions.len()].0;
+        let edge = topology.adjacency[current]
+            .iter()
+            .find(|(neighbor, edge)| *neighbor == next && edge.contains(&vertex))
+            .map(|(_, edge)| *edge)
+            .ok_or(CrossFieldError::NonManifoldVertexFan(vertex))?;
+        let transported = transport_angle(
+            bases.get(current),
+            bases.get(next),
+            fields[current].theta,
+            edge,
+        )?;
+        let period = PI / 2.0;
+        let raw = fields[next].theta - transported;
+        let mut kappa = (raw / period).round() as i32;
+        kappa = kappa.rem_euclid(4);
+        if kappa > 2 {
+            kappa -= 4;
+        }
+        let residue = raw - f64::from(kappa) * period;
+        total += f64::from(kappa) * period + residue;
+    }
+    let winding = -total / TAU;
+    Ok(winding - winding.round())
 }
 
 fn transport_angle(
@@ -862,6 +1203,7 @@ fn field_hash(
         bytes.extend_from_slice(&jump.face_a.to_le_bytes());
         bytes.extend_from_slice(&jump.face_b.to_le_bytes());
         bytes.extend_from_slice(&jump.kappa.to_le_bytes());
+        bytes.extend_from_slice(&jump.transport_residue.to_bits().to_le_bytes());
     }
     if let Some(graph) = graph {
         bytes.extend_from_slice(&graph.hash);
@@ -881,6 +1223,7 @@ fn singularity_hash(singularities: &[Singularity]) -> Hash256 {
             bytes.extend_from_slice(&value.to_bits().to_le_bytes());
         }
         bytes.extend_from_slice(&singularity.index.to_bits().to_le_bytes());
+        bytes.extend_from_slice(&singularity.winding_index.to_bits().to_le_bytes());
         bytes.extend_from_slice(&singularity.angle_defect.to_bits().to_le_bytes());
         bytes.extend_from_slice(&singularity.valence.to_le_bytes());
         bytes.push(match singularity.source {
@@ -960,6 +1303,7 @@ fn clamp(value: f64, low: f64, high: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::features::{FeatureGraph, FeatureKind, FeatureNode};
     use energon_core::Column;
 
     fn mesh(points: &[[f32; 3]], triangles: &[[u32; 3]]) -> Result<Mesh, crate::LayoutError> {
@@ -975,9 +1319,42 @@ mod tests {
         Mesh::new(columns)
     }
 
+    fn must_mesh(points: &[[f32; 3]], triangles: &[[u32; 3]]) -> Result<Mesh, String> {
+        mesh(points, triangles).map_err(|error| format!("test mesh construction failed: {error:?}"))
+    }
+
+    fn cube_mesh() -> Result<Mesh, String> {
+        must_mesh(
+            &[
+                [-1.0, -1.0, -1.0],
+                [1.0, -1.0, -1.0],
+                [1.0, 1.0, -1.0],
+                [-1.0, 1.0, -1.0],
+                [-1.0, -1.0, 1.0],
+                [1.0, -1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [-1.0, 1.0, 1.0],
+            ],
+            &[
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [1, 2, 6],
+                [1, 6, 5],
+                [2, 3, 7],
+                [2, 7, 6],
+                [3, 0, 4],
+                [3, 4, 7],
+            ],
+        )
+    }
+
     #[test]
-    fn planar_field_is_deterministic_across_thread_counts() {
-        let source = match mesh(
+    fn planar_field_is_deterministic_across_thread_counts() -> Result<(), String> {
+        let source = must_mesh(
             &[
                 [0.0, 0.0, 0.0],
                 [1.0, 0.0, 0.0],
@@ -985,10 +1362,7 @@ mod tests {
                 [0.0, 1.0, 0.0],
             ],
             &[[0, 1, 2], [0, 2, 3]],
-        ) {
-            Ok(value) => value,
-            Err(_error) => return,
-        };
+        )?;
         let mut hashes = BTreeSet::new();
         for thread_count in [1, 2, 8] {
             let result = compute_cross_field(
@@ -998,48 +1372,21 @@ mod tests {
                     ..Default::default()
                 },
             );
-            let Some(result) = result.ok() else {
-                return;
-            };
+            let result = result.map_err(|error| format!("determinism solve failed: {error:?}"))?;
             hashes.insert((result.field_hash, result.singularity_hash));
+            if thread_count > 1 {
+                assert!(result.workers_used > 1);
+            }
         }
         assert_eq!(hashes.len(), 1);
+        Ok(())
     }
 
     #[test]
-    fn closed_cube_has_euler_two() {
-        let points = [
-            [-1.0, -1.0, -1.0],
-            [1.0, -1.0, -1.0],
-            [1.0, 1.0, -1.0],
-            [-1.0, 1.0, -1.0],
-            [-1.0, -1.0, 1.0],
-            [1.0, -1.0, 1.0],
-            [1.0, 1.0, 1.0],
-            [-1.0, 1.0, 1.0],
-        ];
-        let triangles = [
-            [0, 2, 1],
-            [0, 3, 2],
-            [4, 5, 6],
-            [4, 6, 7],
-            [0, 1, 5],
-            [0, 5, 4],
-            [1, 2, 6],
-            [1, 6, 5],
-            [2, 3, 7],
-            [2, 7, 6],
-            [3, 0, 4],
-            [3, 4, 7],
-        ];
-        let source = match mesh(&points, &triangles) {
-            Ok(value) => value,
-            Err(_error) => return,
-        };
-        let result = compute_cross_field(&source, CrossFieldConfig::default());
-        let Some(result) = result.ok() else {
-            return;
-        };
+    fn closed_cube_has_euler_two() -> Result<(), String> {
+        let source = cube_mesh()?;
+        let result = compute_cross_field(&source, CrossFieldConfig::default())
+            .map_err(|error| format!("cube solve failed: {error:?}"))?;
         assert_eq!(result.euler_characteristic, Some(2));
         assert_eq!(result.singularities.len(), 8);
         assert!(
@@ -1048,19 +1395,23 @@ mod tests {
                 .iter()
                 .all(|item| (item.index - 0.25).abs() < 1.0e-9)
         );
+        assert!(
+            result
+                .singularities
+                .iter()
+                .all(|item| (item.winding_index - 0.25).abs() < 1.0e-9)
+        );
         assert!((result.poincare_hopf_sum - 2.0).abs() < 1.0e-9);
+        Ok(())
     }
 
     #[test]
-    fn open_plane_and_cylinder_are_accepted_and_user_direction_wins() {
-        let plane = match mesh(
+    fn open_plane_and_cylinder_are_accepted_and_user_direction_wins() -> Result<(), String> {
+        let plane = must_mesh(
             &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             &[[0, 1, 2]],
-        ) {
-            Ok(value) => value,
-            Err(_error) => return,
-        };
-        let plane_result = match compute_cross_field(
+        )?;
+        let plane_result = compute_cross_field(
             &plane,
             CrossFieldConfig {
                 constraints: vec![DirectionConstraint::hard(
@@ -1070,10 +1421,8 @@ mod tests {
                 )],
                 ..Default::default()
             },
-        ) {
-            Ok(value) => value,
-            Err(_error) => return,
-        };
+        )
+        .map_err(|error| format!("plane solve failed: {error:?}"))?;
         assert_eq!(plane_result.euler_characteristic, None);
         assert!((plane_result.fields[0].theta - PI / 4.0).abs() < 1.0e-12);
 
@@ -1094,19 +1443,15 @@ mod tests {
             triangles.push([a, b, c]);
             triangles.push([a, c, d]);
         }
-        let cylinder = match mesh(&points, &triangles) {
-            Ok(value) => value,
-            Err(_error) => return,
-        };
-        let cylinder_result = match compute_cross_field(&cylinder, CrossFieldConfig::default()) {
-            Ok(value) => value,
-            Err(_error) => return,
-        };
+        let cylinder = must_mesh(&points, &triangles)?;
+        let cylinder_result = compute_cross_field(&cylinder, CrossFieldConfig::default())
+            .map_err(|error| format!("cylinder solve failed: {error:?}"))?;
         assert_eq!(cylinder_result.euler_characteristic, None);
+        Ok(())
     }
 
     #[test]
-    fn closed_torus_has_zero_poincare_hopf_sum() {
+    fn closed_torus_has_zero_poincare_hopf_sum() -> Result<(), String> {
         let n = 4usize;
         let mut points = Vec::new();
         for i in 0..n {
@@ -1133,15 +1478,262 @@ mod tests {
                 triangles.push([a, c, d]);
             }
         }
-        let source = match mesh(&points, &triangles) {
-            Ok(value) => value,
-            Err(_error) => return,
-        };
-        let result = match compute_cross_field(&source, CrossFieldConfig::default()) {
-            Ok(value) => value,
-            Err(_error) => return,
-        };
+        let source = must_mesh(&points, &triangles)?;
+        let result = compute_cross_field(&source, CrossFieldConfig::default())
+            .map_err(|error| format!("torus solve failed: {error:?}"))?;
         assert_eq!(result.euler_characteristic, Some(0));
         assert!(result.poincare_hopf_sum.abs() < 1.0e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn cube_feature_graph_has_twelve_aligned_sharp_edges_and_negative_control() -> Result<(), String>
+    {
+        let source = cube_mesh()?;
+        let graph = FeatureGraph::from_mesh(&source, None, &[])
+            .map_err(|error| format!("feature graph construction failed: {error:?}"))?;
+        let sharp: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|node| node.kind == FeatureKind::SharpEdge)
+            .collect();
+        assert_eq!(sharp.len(), 12);
+        let result = CrossFieldRequest::new(&source)
+            .with_feature_graph(&graph)
+            .solve()
+            .map_err(|error| format!("feature graph solve failed: {error:?}"))?;
+        for node in sharp {
+            let edge = [node.source_rows[0], node.source_rows[1]];
+            let mut aligned_faces = 0_u32;
+            for (index, basis) in result.bases.iter().enumerate() {
+                if basis.vertices.contains(&edge[0]) && basis.vertices.contains(&edge[1]) {
+                    let theta = direction_vector_in_basis(basis, edge)
+                        .map_err(|error| format!("edge direction failed: {error:?}"))?;
+                    assert!(periodic_distance(result.fields[index].theta, theta).abs() <= 1.0e-3);
+                    aligned_faces += 1;
+                }
+            }
+            assert_eq!(aligned_faces, 2);
+        }
+
+        let face = 0_u32;
+        let bad_theta = result.fields[0].theta + 0.01;
+        let negative = CrossFieldRequest::new(&source)
+            .with_feature_graph(&graph)
+            .with_config(CrossFieldConfig {
+                constraints: vec![DirectionConstraint::hard(
+                    face,
+                    bad_theta,
+                    ConstraintSource::User,
+                )],
+                ..Default::default()
+            })
+            .solve();
+        assert!(matches!(
+            negative,
+            Err(CrossFieldError::ConflictingHardConstraint { face: 0 })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn jumps_record_signed_kappa_and_transport_residue_and_stable_winding() -> Result<(), String> {
+        let source = cube_mesh()?;
+        let result = compute_cross_field(&source, CrossFieldConfig::default())
+            .map_err(|error| format!("cube solve failed: {error:?}"))?;
+        assert!(
+            result
+                .jumps
+                .iter()
+                .all(|jump| jump.transport_residue.abs() <= PI / 4.0 + 1.0e-10)
+        );
+        let faces =
+            Topology::read(&source).map_err(|error| format!("topology read failed: {error:?}"))?;
+        let bases = build_bases(&source, &faces)
+            .map_err(|error| format!("basis build failed: {error:?}"))?;
+        let incident = faces
+            .vertex_faces
+            .get(&0)
+            .ok_or_else(|| String::from("cube vertex fan missing"))?;
+        let baseline = winding_index(0, incident, &faces, &bases, &result.fields, &source)
+            .map_err(|error| format!("winding computation failed: {error:?}"))?;
+        let mut perturbed = result.fields.clone();
+        perturbed[incident[0]].theta = normalize_theta(perturbed[incident[0]].theta + 0.4);
+        let changed = winding_index(0, incident, &faces, &bases, &perturbed, &source)
+            .map_err(|error| format!("perturbed winding computation failed: {error:?}"))?;
+        assert!((changed - baseline).abs() < 1.0e-12);
+        let perturbed_jumps = extract_jumps(&faces, &bases, &perturbed)
+            .map_err(|error| format!("perturbed jump extraction failed: {error:?}"))?;
+        assert!(
+            result
+                .jumps
+                .iter()
+                .zip(&perturbed_jumps)
+                .any(|(before, after)| {
+                    (before.transport_residue - after.transport_residue).abs() > 1.0e-6
+                })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn feature_graph_seams_and_missing_rows_fail_closed() -> Result<(), String> {
+        let columns = super::super::super::MeshColumns {
+            positions: [
+                Column::from_slice(&[0.0, 1.0, 1.0, 0.0]),
+                Column::from_slice(&[0.0, 0.0, 1.0, 1.0]),
+                Column::from_slice(&[0.0, 0.0, 0.0, 0.0]),
+            ],
+            corner_vertices: Column::from_slice(&[0, 1, 2, 0, 2, 3]),
+            uv_sets: vec![[
+                Column::from_slice(&[0.0, 1.0, 1.0, 0.0, 0.0, 0.9]),
+                Column::from_slice(&[0.0, 0.0, 1.0, 0.0, 1.0, 1.0]),
+            ]],
+            face_materials: Some(Column::from_slice(&[1, 2])),
+            ..Default::default()
+        };
+        let source = Mesh::new(columns)
+            .map_err(|error| format!("seam mesh construction failed: {error:?}"))?;
+        let graph = FeatureGraph::from_mesh(&source, None, &[])
+            .map_err(|error| format!("seam graph construction failed: {error:?}"))?;
+        assert!(
+            graph
+                .aggregate_constraints()
+                .contains(ConstraintBits::UV_SEAM)
+        );
+        assert!(
+            graph
+                .aggregate_constraints()
+                .contains(ConstraintBits::MATERIAL_SEAM)
+        );
+        CrossFieldRequest::new(&source)
+            .with_feature_graph(&graph)
+            .solve()
+            .map_err(|error| format!("seam solve failed: {error:?}"))?;
+
+        let missing = FeatureGraph::new(
+            0,
+            vec![FeatureNode::detected(
+                1,
+                FeatureKind::SharpEdge,
+                Vec::new(),
+                ConstraintBits::SHARP,
+            )],
+            Vec::new(),
+        )
+        .map_err(|error| format!("missing-row graph construction failed: {error:?}"))?;
+        assert!(matches!(
+            CrossFieldRequest::new(&source)
+                .with_feature_graph(&missing)
+                .solve(),
+            Err(CrossFieldError::FeatureGraphMismatch)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn topology_preflight_rejects_bad_geometry_winding_and_vertex_fans() -> Result<(), String> {
+        let duplicate = must_mesh(
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            &[[0, 1, 2], [3, 4, 5]],
+        )?;
+        assert!(matches!(
+            compute_cross_field(&duplicate, CrossFieldConfig::default()),
+            Err(CrossFieldError::DuplicateGeometryFace(_))
+        ));
+
+        let winding = must_mesh(
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            &[[0, 1, 2], [0, 1, 3]],
+        )?;
+        assert!(matches!(
+            compute_cross_field(&winding, CrossFieldConfig::default()),
+            Err(CrossFieldError::InconsistentWinding(_))
+        ));
+
+        let fan = must_mesh(
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+            ],
+            &[[0, 1, 2], [0, 3, 4]],
+        )?;
+        assert!(matches!(
+            compute_cross_field(&fan, CrossFieldConfig::default()),
+            Err(CrossFieldError::NonManifoldVertexFan(0))
+        ));
+
+        let nan = must_mesh(
+            &[[f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            &[[0, 1, 2]],
+        )?;
+        assert!(matches!(
+            compute_cross_field(&nan, CrossFieldConfig::default()),
+            Err(CrossFieldError::NonFinitePosition(0))
+        ));
+
+        let degenerate = must_mesh(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], &[[0, 1, 0]])?;
+        assert!(matches!(
+            compute_cross_field(&degenerate, CrossFieldConfig::default()),
+            Err(CrossFieldError::DegenerateFace(0))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_reference_binds_all_provenance_and_rejects_mismatch() -> Result<(), String> {
+        let source = cube_mesh()?;
+        let graph = FeatureGraph::from_mesh(&source, None, &[])
+            .map_err(|error| format!("reference graph construction failed: {error:?}"))?;
+        let selection_hash = [7_u8; 32];
+        let options = FrozenReferenceOptions {
+            source_asset: 42,
+            source_revision: 9,
+            feature_graph_hash: graph.hash,
+            selection_hash,
+            ..Default::default()
+        };
+        let reference = FrozenReference::from_mesh(&source, options)
+            .map_err(|error| format!("reference construction failed: {error:?}"))?;
+        let config = CrossFieldConfig {
+            source_asset: Some(42),
+            source_revision: Some(9),
+            selection_hash: Some(selection_hash),
+            ..Default::default()
+        };
+        CrossFieldRequest::new(&source)
+            .with_feature_graph(&graph)
+            .with_frozen_reference(&reference)
+            .with_config(config.clone())
+            .solve()
+            .map_err(|error| format!("reference solve failed: {error:?}"))?;
+        let mismatch = CrossFieldConfig {
+            source_revision: Some(10),
+            ..config
+        };
+        assert!(matches!(
+            CrossFieldRequest::new(&source)
+                .with_feature_graph(&graph)
+                .with_frozen_reference(&reference)
+                .with_config(mismatch)
+                .solve(),
+            Err(CrossFieldError::ReferenceMismatch(_))
+        ));
+        Ok(())
     }
 }
