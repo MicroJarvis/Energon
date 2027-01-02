@@ -1,14 +1,11 @@
 //! Deterministic frozen-reference geometry and query substrate.
 //!
-//! The baseline deliberately uses a validated, deterministic triangle index and a stable
-//! exhaustive leaf query.  The BVH parameters and canonical triangle order are part of the
-//! reference hash, so a future accelerated traversal can be introduced without changing the
-//! frozen contract.
+//! The baseline uses a validated deterministic triangle index and conservative BVH traversal.
+//! BVH parameters and canonical triangle order are part of the reference hash.
 
 use crate::Mesh;
 use crate::mesh::features::Hash256;
 use energon_core::StorageError;
-use std::cmp::Ordering;
 
 const HASH_DOMAIN: &[u8] = b"energon.frozen-reference.v1";
 const MAX_SAMPLES: u32 = 10_000_000;
@@ -130,6 +127,7 @@ pub struct FrozenReference {
     pub reference_hash: Hash256,
     triangles: Vec<Triangle>,
     bvh_nodes: Vec<BvhNode>,
+    bvh_indices: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -147,23 +145,41 @@ struct Bounds {
     hi: [f64; 3],
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct BvhNode {
-    bounds: BoundsBits,
+    bounds: Bounds,
     start: u32,
     end: u32,
     left: u32,
     right: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BoundsBits {
-    lo: [u64; 3],
-    hi: [u64; 3],
+#[derive(Clone, Debug)]
+struct BvhSurface {
+    triangles: Vec<Triangle>,
+    nodes: Vec<BvhNode>,
+    indices: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ProjectionCandidate(f64, u32, [f64; 3], [f64; 3], [f64; 3]);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BvhQueryStats {
+    pub nodes_visited: u64,
+    pub leaves_visited: u64,
+    pub triangles_tested: u64,
+    pub nodes_pruned: u64,
+}
+
+impl BvhQueryStats {
+    fn add(&mut self, other: Self) {
+        self.nodes_visited += other.nodes_visited;
+        self.leaves_visited += other.leaves_visited;
+        self.triangles_tested += other.triangles_tested;
+        self.nodes_pruned += other.nodes_pruned;
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Projection {
@@ -173,6 +189,12 @@ pub struct Projection {
     pub point: [f64; 3],
     pub normal: [f64; 3],
     pub distance_m: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectionQuery {
+    pub projection: Projection,
+    pub stats: BvhQueryStats,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -195,6 +217,12 @@ pub struct DeviationStatistics {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct DeviationQuery {
+    pub statistics: DeviationStatistics,
+    pub stats: BvhQueryStats,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct FeatureDeviation {
     pub reference_hash: Hash256,
     pub feature_faces: Vec<u32>,
@@ -208,6 +236,12 @@ pub struct SelfIntersectionReport {
     pub reference_hash: Hash256,
     pub pairs: Vec<[u32; 2]>,
     pub tested_faces: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelfIntersectionQuery {
+    pub report: SelfIntersectionReport,
+    pub stats: BvhQueryStats,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,7 +294,7 @@ impl FrozenReference {
         if triangles.is_empty() {
             return Err(ReferenceError::EmptyReference);
         }
-        let bvh_nodes = build_bvh(&triangles, bvh);
+        let (bvh_nodes, bvh_indices) = build_bvh(&triangles, bvh);
         let reference_hash = reference_hash(
             options.source_asset,
             options.source_revision,
@@ -291,6 +325,7 @@ impl FrozenReference {
             reference_hash,
             triangles,
             bvh_nodes,
+            bvh_indices,
         })
     }
 
@@ -338,6 +373,10 @@ impl FrozenReference {
         if expected != self.reference_hash {
             return Err(ReferenceError::MalformedEncoding);
         }
+        let (nodes, indices) = build_bvh(&self.triangles, self.bvh);
+        if nodes != self.bvh_nodes || indices != self.bvh_indices {
+            return Err(ReferenceError::MalformedEncoding);
+        }
         Ok(())
     }
 
@@ -346,38 +385,31 @@ impl FrozenReference {
         point: [f64; 3],
         expected_hash: Hash256,
     ) -> Result<Projection, ReferenceError> {
+        self.project_with_stats(point, expected_hash)
+            .map(|query| query.projection)
+    }
+
+    pub fn project_with_stats(
+        &self,
+        point: [f64; 3],
+        expected_hash: Hash256,
+    ) -> Result<ProjectionQuery, ReferenceError> {
         self.check_hash(expected_hash)?;
         if !point.iter().all(|value| value.is_finite()) {
             return Err(ReferenceError::InvalidInput("query point"));
         }
-        let mut best: Option<ProjectionCandidate> = None;
-        for triangle in &self.triangles {
-            let (q, bary) = closest_point(triangle.points, point);
-            let distance = length(sub(point, q));
-            let replace = best.as_ref().is_none_or(|old| {
-                distance.total_cmp(&old.0).is_lt()
-                    || (distance.total_cmp(&old.0).is_eq() && triangle.face < old.1)
-            });
-            if replace {
-                best = Some(ProjectionCandidate(
-                    distance,
-                    triangle.face,
-                    q,
-                    bary,
-                    triangle.normal,
-                ));
-            }
-        }
-        let Some(ProjectionCandidate(distance_m, face, q, barycentric, normal)) = best else {
-            return Err(ReferenceError::NoHit);
-        };
-        Ok(Projection {
-            reference_hash: self.reference_hash,
-            face,
-            barycentric,
-            point: q,
-            normal,
-            distance_m,
+        let (candidate, stats) =
+            nearest_surface(&self.triangles, &self.bvh_nodes, &self.bvh_indices, point)?;
+        Ok(ProjectionQuery {
+            projection: Projection {
+                reference_hash: self.reference_hash,
+                face: candidate.1,
+                barycentric: candidate.3,
+                point: candidate.2,
+                normal: candidate.4,
+                distance_m: candidate.0,
+            },
+            stats,
         })
     }
 
@@ -419,6 +451,15 @@ impl FrozenReference {
         mesh: &Mesh,
         expected_hash: Hash256,
     ) -> Result<DeviationStatistics, ReferenceError> {
+        self.surface_deviation_with_stats(mesh, expected_hash)
+            .map(|query| query.statistics)
+    }
+
+    pub fn surface_deviation_with_stats(
+        &self,
+        mesh: &Mesh,
+        expected_hash: Hash256,
+    ) -> Result<DeviationQuery, ReferenceError> {
         self.check_hash(expected_hash)?;
         mesh.verify_pages()?;
         let triangles = read_mesh_triangles(mesh)?;
@@ -426,20 +467,27 @@ impl FrozenReference {
         if samples.is_empty() {
             return Err(ReferenceError::NoHit);
         }
-        let distances: Vec<f64> = samples
-            .iter()
-            .map(|triangle| {
-                let center = centroid(triangle.points);
-                self.project(center, expected_hash)
-                    .map(|hit| hit.distance_m)
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(statistics(
-            self.reference_hash,
-            distances,
-            samples.len() as u32,
-            triangles.len(),
-        ))
+        let mut distances = Vec::with_capacity(samples.len());
+        let mut query_stats = BvhQueryStats::default();
+        for triangle in &samples {
+            let (candidate, stats) = nearest_surface(
+                &self.triangles,
+                &self.bvh_nodes,
+                &self.bvh_indices,
+                centroid(triangle.points),
+            )?;
+            query_stats.add(stats);
+            distances.push(candidate.0);
+        }
+        Ok(DeviationQuery {
+            statistics: statistics(
+                self.reference_hash,
+                distances,
+                samples.len() as u32,
+                triangles.len(),
+            ),
+            stats: query_stats,
+        })
     }
 
     pub fn symmetric_surface_deviation(
@@ -447,36 +495,60 @@ impl FrozenReference {
         mesh: &Mesh,
         expected_hash: Hash256,
     ) -> Result<DeviationStatistics, ReferenceError> {
+        self.symmetric_surface_deviation_with_stats(mesh, expected_hash)
+            .map(|query| query.statistics)
+    }
+
+    pub fn symmetric_surface_deviation_with_stats(
+        &self,
+        mesh: &Mesh,
+        expected_hash: Hash256,
+    ) -> Result<DeviationQuery, ReferenceError> {
         self.check_hash(expected_hash)?;
-        let forward = self.surface_deviation(mesh, expected_hash)?;
-        let reverse_triangles = self.triangles.clone();
-        let candidate = read_mesh_triangles(mesh)?;
-        let reverse_distances = reverse_triangles
-            .iter()
-            .take(self.sampling.sample_count as usize)
-            .map(|triangle| nearest_distance(&candidate, centroid(triangle.points)))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut distances = reverse_distances;
-        let forward_triangles = candidate.len();
-        distances.extend(
-            (0..forward.samples as usize)
-                .filter_map(|index| {
-                    let step = forward_triangles.max(1) / forward.samples.max(1) as usize;
-                    candidate.get(index.saturating_mul(step)).map(|triangle| {
-                        nearest_distance(&self.triangles, centroid(triangle.points)).ok()
-                    })
-                })
-                .flatten(),
-        );
-        if distances.is_empty() {
+        mesh.verify_pages()?;
+        let candidate_triangles = read_mesh_triangles(mesh)?;
+        if candidate_triangles.is_empty() {
             return Err(ReferenceError::NoHit);
         }
-        Ok(statistics(
-            self.reference_hash,
-            distances,
-            forward.samples,
-            forward_triangles,
-        ))
+        let candidate_surface = make_bvh_surface(candidate_triangles, self.bvh);
+        let reference_samples = select_samples(&self.triangles, self.sampling.sample_count);
+        let candidate_samples =
+            select_samples(&candidate_surface.triangles, self.sampling.sample_count);
+        if reference_samples.is_empty() || candidate_samples.is_empty() {
+            return Err(ReferenceError::NoHit);
+        }
+        let mut distances = Vec::with_capacity(reference_samples.len() + candidate_samples.len());
+        let mut query_stats = BvhQueryStats::default();
+        for triangle in &candidate_samples {
+            let (candidate, stats) = nearest_surface(
+                &self.triangles,
+                &self.bvh_nodes,
+                &self.bvh_indices,
+                centroid(triangle.points),
+            )?;
+            query_stats.add(stats);
+            distances.push(candidate.0);
+        }
+        for triangle in &reference_samples {
+            let (candidate, stats) = nearest_surface(
+                &candidate_surface.triangles,
+                &candidate_surface.nodes,
+                &candidate_surface.indices,
+                centroid(triangle.points),
+            )?;
+            query_stats.add(stats);
+            distances.push(candidate.0);
+        }
+        let sample_count = distances.len() as u32;
+        Ok(DeviationQuery {
+            statistics: statistics(
+                self.reference_hash,
+                distances,
+                sample_count,
+                self.triangles.len() + candidate_surface.triangles.len(),
+            ),
+            stats: query_stats,
+        })
     }
 
     pub fn one_way_surface_deviation(
@@ -501,10 +573,13 @@ impl FrozenReference {
         canonical.dedup();
         for &face in &canonical {
             let triangle = mesh_triangle(mesh, face)?;
-            distances.push(
-                self.project(centroid(triangle.points), expected_hash)?
-                    .distance_m,
-            );
+            let (candidate, _) = nearest_surface(
+                &self.triangles,
+                &self.bvh_nodes,
+                &self.bvh_indices,
+                centroid(triangle.points),
+            )?;
+            distances.push(candidate.0);
         }
         if distances.is_empty() {
             return Err(ReferenceError::NoHit);
@@ -525,23 +600,43 @@ impl FrozenReference {
         center: [f64; 3],
         radius_m: f64,
     ) -> Result<SelfIntersectionReport, ReferenceError> {
+        self.local_self_intersections_with_stats(expected_hash, center, radius_m)
+            .map(|query| query.report)
+    }
+
+    pub fn local_self_intersections_with_stats(
+        &self,
+        expected_hash: Hash256,
+        center: [f64; 3],
+        radius_m: f64,
+    ) -> Result<SelfIntersectionQuery, ReferenceError> {
         self.check_hash(expected_hash)?;
         if !center.iter().all(|value| value.is_finite()) || !radius_m.is_finite() || radius_m < 0.0
         {
             return Err(ReferenceError::InvalidInput("self-intersection query"));
         }
         let radius2 = radius_m * radius_m;
-        let mut selected = Vec::new();
-        for triangle in &self.triangles {
-            if bounds_distance_squared(triangle.bounds, center) <= radius2 {
-                selected.push(*triangle);
-            }
-        }
-        let pairs = intersection_pairs(&selected);
-        Ok(SelfIntersectionReport {
-            reference_hash: self.reference_hash,
-            pairs,
-            tested_faces: selected.len() as u32,
+        let (selected, selection_stats) = local_face_indices_bvh(
+            &self.triangles,
+            &self.bvh_nodes,
+            &self.bvh_indices,
+            center,
+            radius2,
+        )?;
+        let (pairs, mut stats) = intersection_pairs_bvh(
+            &self.triangles,
+            &self.bvh_nodes,
+            &self.bvh_indices,
+            &selected,
+        )?;
+        stats.add(selection_stats);
+        Ok(SelfIntersectionQuery {
+            report: SelfIntersectionReport {
+                reference_hash: self.reference_hash,
+                pairs,
+                tested_faces: selected.len() as u32,
+            },
+            stats,
         })
     }
 
@@ -549,11 +644,29 @@ impl FrozenReference {
         &self,
         expected_hash: Hash256,
     ) -> Result<SelfIntersectionReport, ReferenceError> {
+        self.self_intersections_with_stats(expected_hash)
+            .map(|query| query.report)
+    }
+
+    pub fn self_intersections_with_stats(
+        &self,
+        expected_hash: Hash256,
+    ) -> Result<SelfIntersectionQuery, ReferenceError> {
         self.check_hash(expected_hash)?;
-        Ok(SelfIntersectionReport {
-            reference_hash: self.reference_hash,
-            pairs: intersection_pairs(&self.triangles),
-            tested_faces: self.triangles.len() as u32,
+        let selected: Vec<_> = (0..self.triangles.len()).collect();
+        let (pairs, stats) = intersection_pairs_bvh(
+            &self.triangles,
+            &self.bvh_nodes,
+            &self.bvh_indices,
+            &selected,
+        )?;
+        Ok(SelfIntersectionQuery {
+            report: SelfIntersectionReport {
+                reference_hash: self.reference_hash,
+                pairs,
+                tested_faces: selected.len() as u32,
+            },
+            stats,
         })
     }
 
@@ -671,7 +784,7 @@ impl FrozenReference {
         {
             return Err(ReferenceError::MalformedEncoding);
         }
-        let bvh_nodes = build_bvh(&triangles, bvh);
+        let (bvh_nodes, bvh_indices) = build_bvh(&triangles, bvh);
         let result = Self {
             source_asset,
             source_revision,
@@ -688,6 +801,7 @@ impl FrozenReference {
             reference_hash,
             triangles,
             bvh_nodes,
+            bvh_indices,
         };
         result.validate()?;
         Ok(result)
@@ -923,13 +1037,14 @@ fn decode_transform(
     .map_err(|_| ReferenceError::MalformedEncoding)
 }
 
-fn build_bvh(triangles: &[Triangle], parameters: BvhParameters) -> Vec<BvhNode> {
+fn build_bvh(triangles: &[Triangle], parameters: BvhParameters) -> (Vec<BvhNode>, Vec<u32>) {
     fn visit(
         triangles: &[Triangle],
         indices: &mut [usize],
         depth: u16,
         params: BvhParameters,
         nodes: &mut Vec<BvhNode>,
+        order: &mut Vec<u32>,
     ) -> usize {
         let bounds = indices
             .iter()
@@ -945,15 +1060,17 @@ fn build_bvh(triangles: &[Triangle], parameters: BvhParameters) -> Vec<BvhNode> 
             });
         let position = nodes.len();
         nodes.push(BvhNode {
-            bounds: bounds.bits(),
+            bounds,
             start: 0,
             end: 0,
             left: u32::MAX,
             right: u32::MAX,
         });
         if indices.len() <= params.leaf_size as usize || depth >= params.max_depth {
-            nodes[position].start = indices.first().copied().unwrap_or(0) as u32;
-            nodes[position].end = indices.last().map_or(0, |index| index + 1) as u32;
+            let start = order.len();
+            order.extend(indices.iter().map(|index| *index as u32));
+            nodes[position].start = start as u32;
+            nodes[position].end = order.len() as u32;
             return position;
         }
         let extent = [
@@ -970,16 +1087,269 @@ fn build_bvh(triangles: &[Triangle], parameters: BvhParameters) -> Vec<BvhNode> 
                 .then(triangles[a].face.cmp(&triangles[b].face))
         });
         let middle = indices.len() / 2;
-        let left = visit(triangles, &mut indices[..middle], depth + 1, params, nodes);
-        let right = visit(triangles, &mut indices[middle..], depth + 1, params, nodes);
+        let left = visit(
+            triangles,
+            &mut indices[..middle],
+            depth + 1,
+            params,
+            nodes,
+            order,
+        );
+        let right = visit(
+            triangles,
+            &mut indices[middle..],
+            depth + 1,
+            params,
+            nodes,
+            order,
+        );
         nodes[position].left = left as u32;
         nodes[position].right = right as u32;
         position
     }
     let mut nodes = Vec::new();
+    let mut order = Vec::with_capacity(triangles.len());
     let mut indices: Vec<_> = (0..triangles.len()).collect();
-    visit(triangles, &mut indices, 0, parameters, &mut nodes);
-    nodes
+    visit(
+        triangles,
+        &mut indices,
+        0,
+        parameters,
+        &mut nodes,
+        &mut order,
+    );
+    (nodes, order)
+}
+
+fn make_bvh_surface(triangles: Vec<Triangle>, parameters: BvhParameters) -> BvhSurface {
+    let (nodes, indices) = build_bvh(&triangles, parameters);
+    BvhSurface {
+        triangles,
+        nodes,
+        indices,
+    }
+}
+
+const BVH_SAFETY_ULPS: f64 = 128.0 * f64::EPSILON;
+
+fn lower_bound_is_prunable(lower: f64, best_sq: f64) -> bool {
+    best_sq.is_finite()
+        && best_sq > 0.0
+        && lower > best_sq
+        && lower > best_sq * (1.0 + BVH_SAFETY_ULPS)
+}
+
+fn nearest_surface(
+    triangles: &[Triangle],
+    nodes: &[BvhNode],
+    indices: &[u32],
+    point: [f64; 3],
+) -> Result<(ProjectionCandidate, BvhQueryStats), ReferenceError> {
+    let root = nodes.first().ok_or(ReferenceError::NoHit)?;
+    let mut pending = vec![(point_aabb_lower_squared(root.bounds, point), 0_u32)];
+    let mut stats = BvhQueryStats::default();
+    let mut best: Option<ProjectionCandidate> = None;
+    while !pending.is_empty() {
+        let next = pending
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .map(|(index, _)| index)
+            .ok_or(ReferenceError::MalformedEncoding)?;
+        let (lower, node_index) = pending.swap_remove(next);
+        let node = nodes
+            .get(node_index as usize)
+            .ok_or(ReferenceError::MalformedEncoding)?;
+        if best.is_some_and(|candidate| lower_bound_is_prunable(lower, candidate.0 * candidate.0)) {
+            stats.nodes_pruned += 1;
+            continue;
+        }
+        stats.nodes_visited += 1;
+        if node.left == u32::MAX && node.right == u32::MAX {
+            stats.leaves_visited += 1;
+            let range = node.start as usize..node.end as usize;
+            let leaf_indices = indices
+                .get(range)
+                .ok_or(ReferenceError::MalformedEncoding)?;
+            for &triangle_index in leaf_indices {
+                let triangle = triangles
+                    .get(triangle_index as usize)
+                    .ok_or(ReferenceError::MalformedEncoding)?;
+                stats.triangles_tested += 1;
+                let (q, bary) = closest_point(triangle.points, point);
+                let distance = length(sub(point, q));
+                let replace = best.as_ref().is_none_or(|old| {
+                    distance.total_cmp(&old.0).is_lt()
+                        || (distance.total_cmp(&old.0).is_eq() && triangle.face < old.1)
+                });
+                if replace {
+                    best = Some(ProjectionCandidate(
+                        distance,
+                        triangle.face,
+                        q,
+                        bary,
+                        triangle.normal,
+                    ));
+                }
+            }
+            continue;
+        }
+        if node.left == u32::MAX || node.right == u32::MAX {
+            return Err(ReferenceError::MalformedEncoding);
+        }
+        for child_index in [node.left, node.right] {
+            let child = nodes
+                .get(child_index as usize)
+                .ok_or(ReferenceError::MalformedEncoding)?;
+            pending.push((point_aabb_lower_squared(child.bounds, point), child_index));
+        }
+    }
+    best.map(|candidate| (candidate, stats))
+        .ok_or(ReferenceError::NoHit)
+}
+
+fn point_aabb_lower_squared(bounds: Bounds, point: [f64; 3]) -> f64 {
+    (0..3)
+        .map(|axis| {
+            let delta = if point[axis] < bounds.lo[axis] {
+                bounds.lo[axis] - point[axis]
+            } else if point[axis] > bounds.hi[axis] {
+                point[axis] - bounds.hi[axis]
+            } else {
+                0.0
+            };
+            delta * delta
+        })
+        .sum()
+}
+
+fn aabb_candidates(
+    source: Triangle,
+    triangles: &[Triangle],
+    nodes: &[BvhNode],
+    indices: &[u32],
+    stats: &mut BvhQueryStats,
+) -> Result<Vec<usize>, ReferenceError> {
+    let mut pending = vec![0_u32];
+    let mut candidates = Vec::new();
+    while let Some(node_index) = pending.pop() {
+        let node = nodes
+            .get(node_index as usize)
+            .ok_or(ReferenceError::MalformedEncoding)?;
+        stats.nodes_visited += 1;
+        if !aabb_overlap(source.bounds, node.bounds) {
+            stats.nodes_pruned += 1;
+            continue;
+        }
+        if node.left == u32::MAX && node.right == u32::MAX {
+            stats.leaves_visited += 1;
+            let range = node.start as usize..node.end as usize;
+            for &triangle_index in indices
+                .get(range)
+                .ok_or(ReferenceError::MalformedEncoding)?
+            {
+                let index = triangle_index as usize;
+                if index < triangles.len() && aabb_overlap(source.bounds, triangles[index].bounds) {
+                    candidates.push(index);
+                }
+            }
+            continue;
+        }
+        if node.left == u32::MAX || node.right == u32::MAX {
+            return Err(ReferenceError::MalformedEncoding);
+        }
+        pending.push(node.right);
+        pending.push(node.left);
+    }
+    Ok(candidates)
+}
+
+fn local_face_indices_bvh(
+    triangles: &[Triangle],
+    nodes: &[BvhNode],
+    indices: &[u32],
+    center: [f64; 3],
+    radius2: f64,
+) -> Result<(Vec<usize>, BvhQueryStats), ReferenceError> {
+    nodes.first().ok_or(ReferenceError::NoHit)?;
+    let mut pending = vec![0_u32];
+    let mut selected = Vec::new();
+    let mut stats = BvhQueryStats::default();
+    while let Some(node_index) = pending.pop() {
+        let node = nodes
+            .get(node_index as usize)
+            .ok_or(ReferenceError::MalformedEncoding)?;
+        stats.nodes_visited += 1;
+        if bounds_distance_squared(node.bounds, center) > radius2 {
+            stats.nodes_pruned += 1;
+            continue;
+        }
+        if node.left == u32::MAX && node.right == u32::MAX {
+            stats.leaves_visited += 1;
+            let range = node.start as usize..node.end as usize;
+            for &triangle_index in indices
+                .get(range)
+                .ok_or(ReferenceError::MalformedEncoding)?
+            {
+                let index = triangle_index as usize;
+                let triangle = triangles
+                    .get(index)
+                    .ok_or(ReferenceError::MalformedEncoding)?;
+                if bounds_distance_squared(triangle.bounds, center) <= radius2 {
+                    selected.push(index);
+                }
+            }
+            continue;
+        }
+        if node.left == u32::MAX || node.right == u32::MAX {
+            return Err(ReferenceError::MalformedEncoding);
+        }
+        pending.push(node.right);
+        pending.push(node.left);
+    }
+    selected.sort_unstable();
+    selected.dedup();
+    Ok((selected, stats))
+}
+
+fn intersection_pairs_bvh(
+    triangles: &[Triangle],
+    nodes: &[BvhNode],
+    indices: &[u32],
+    sources: &[usize],
+) -> Result<(Vec<[u32; 2]>, BvhQueryStats), ReferenceError> {
+    let mut pairs = Vec::new();
+    let mut stats = BvhQueryStats::default();
+    for &source_index in sources {
+        let source = *triangles
+            .get(source_index)
+            .ok_or(ReferenceError::MalformedEncoding)?;
+        for candidate_index in aabb_candidates(source, triangles, nodes, indices, &mut stats)? {
+            if candidate_index <= source_index {
+                continue;
+            }
+            let candidate = triangles
+                .get(candidate_index)
+                .ok_or(ReferenceError::MalformedEncoding)?;
+            if source
+                .vertices
+                .iter()
+                .any(|vertex| candidate.vertices.contains(vertex))
+            {
+                continue;
+            }
+            stats.triangles_tested += 1;
+            if triangles_intersect(source.points, candidate.points) {
+                pairs.push([
+                    source.face.min(candidate.face),
+                    source.face.max(candidate.face),
+                ]);
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    Ok((pairs, stats))
 }
 
 fn closest_point([a, b, c]: [[f64; 3]; 3], p: [f64; 3]) -> ([f64; 3], [f64; 3]) {
@@ -1054,72 +1424,43 @@ fn select_samples(triangles: &[Triangle], limit: u32) -> Vec<Triangle> {
         .map(|index| triangles[(index as f64 * step).floor() as usize])
         .collect()
 }
-fn nearest_distance(triangles: &[Triangle], point: [f64; 3]) -> Result<f64, ReferenceError> {
-    triangles
-        .iter()
-        .map(|triangle| {
-            let (q, _) = closest_point(triangle.points, point);
-            Ok(length(sub(point, q)))
-        })
-        .min_by(
-            |a: &Result<f64, ReferenceError>, b: &Result<f64, ReferenceError>| {
-                a.as_ref()
-                    .ok()
-                    .zip(b.as_ref().ok())
-                    .map_or(Ordering::Equal, |(x, y)| x.total_cmp(y))
-            },
-        )
-        .unwrap_or(Err(ReferenceError::NoHit))
-}
-fn intersection_pairs(triangles: &[Triangle]) -> Vec<[u32; 2]> {
-    let mut pairs = Vec::new();
-    for i in 0..triangles.len() {
-        for j in i + 1..triangles.len() {
-            if triangles[i]
-                .vertices
-                .iter()
-                .any(|v| triangles[j].vertices.contains(v))
-            {
-                continue;
-            }
-            if aabb_overlap(triangles[i].bounds, triangles[j].bounds)
-                && triangles_intersect(triangles[i].points, triangles[j].points)
-            {
-                pairs.push([
-                    triangles[i].face.min(triangles[j].face),
-                    triangles[i].face.max(triangles[j].face),
-                ]);
-            }
+fn triangles_intersect(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
+    let edges_a = [sub(a[1], a[0]), sub(a[2], a[1]), sub(a[0], a[2])];
+    let edges_b = [sub(b[1], b[0]), sub(b[2], b[1]), sub(b[0], b[2])];
+    let normal_a = cross(edges_a[0], sub(a[2], a[0]));
+    let normal_b = cross(edges_b[0], sub(b[2], b[0]));
+    let mut axes = Vec::with_capacity(17);
+    axes.push(normal_a);
+    axes.push(normal_b);
+    for edge in edges_a {
+        axes.push(cross(edge, normal_a));
+    }
+    for edge in edges_b {
+        axes.push(cross(edge, normal_b));
+    }
+    for edge_a in edges_a {
+        for edge_b in edges_b {
+            axes.push(cross(edge_a, edge_b));
         }
     }
-    pairs
+    for axis in axes {
+        let axis_length = length(axis);
+        if !axis_length.is_finite() || axis_length <= 1e-15 {
+            continue;
+        }
+        let (a_min, a_max) = projected_interval(a, axis);
+        let (b_min, b_max) = projected_interval(b, axis);
+        let tolerance = 1e-12 * axis_length.max(1.0);
+        if a_max < b_min - tolerance || b_max < a_min - tolerance {
+            return false;
+        }
+    }
+    true
 }
-fn triangles_intersect(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> bool {
-    (0..3).any(|i| segment_triangle(a[i], a[(i + 1) % 3], b))
-        || (0..3).any(|i| segment_triangle(b[i], b[(i + 1) % 3], a))
-}
-fn segment_triangle(start: [f64; 3], end: [f64; 3], tri: [[f64; 3]; 3]) -> bool {
-    let direction = sub(end, start);
-    let edge1 = sub(tri[1], tri[0]);
-    let edge2 = sub(tri[2], tri[0]);
-    let h = cross(direction, edge2);
-    let det = dot(edge1, h);
-    if det.abs() < 1e-12 {
-        return false;
-    }
-    let inv = 1.0 / det;
-    let s = sub(start, tri[0]);
-    let u = inv * dot(s, h);
-    if !(0.0..=1.0).contains(&u) {
-        return false;
-    }
-    let q = cross(s, edge1);
-    let v = inv * dot(direction, q);
-    if v < 0.0 || u + v > 1.0 {
-        return false;
-    }
-    let t = inv * dot(edge2, q);
-    (0.0..=1.0).contains(&t)
+fn projected_interval(triangle: [[f64; 3]; 3], axis: [f64; 3]) -> (f64, f64) {
+    let mut values = triangle.map(|point| dot(point, axis));
+    values.sort_by(f64::total_cmp);
+    (values[0], values[2])
 }
 fn point(value: [f32; 3]) -> [f64; 3] {
     value.map(f64::from)
@@ -1193,14 +1534,6 @@ fn bounds_distance_squared(bounds: Bounds, point: [f64; 3]) -> f64 {
             }
         })
         .sum()
-}
-impl Bounds {
-    fn bits(self) -> BoundsBits {
-        BoundsBits {
-            lo: self.lo.map(f64::to_bits),
-            hi: self.hi.map(f64::to_bits),
-        }
-    }
 }
 
 fn push_u8(out: &mut Vec<u8>, value: u8) {
@@ -1424,11 +1757,30 @@ mod tests {
         let mesh = mesh();
         let reference = FrozenReference::from_mesh(&mesh, FrozenReferenceOptions::default())
             .expect("reference");
-        let deviation = reference
-            .surface_deviation(&mesh, reference.hash())
+        let deviation_query = reference
+            .surface_deviation_with_stats(&mesh, reference.hash())
             .expect("deviation");
+        let deviation = &deviation_query.statistics;
         assert_eq!(deviation.samples, 1);
         assert!(deviation.maximum_m < 1e-12);
+        assert!(deviation_query.stats.nodes_visited > 0);
+        assert!(deviation_query.stats.triangles_tested > 0);
+        let symmetric_query = reference
+            .symmetric_surface_deviation_with_stats(&mesh, reference.hash())
+            .expect("symmetric deviation");
+        let symmetric = &symmetric_query.statistics;
+        assert_eq!(symmetric.samples, 2);
+        assert!(symmetric_query.stats.nodes_visited > 0);
+        assert!(symmetric_query.stats.triangles_tested > 0);
+        println!(
+            "deviation_stats nodes={} leaves={} triangles={} pruned={} symmetric_nodes={} symmetric_triangles={}",
+            deviation_query.stats.nodes_visited,
+            deviation_query.stats.leaves_visited,
+            deviation_query.stats.triangles_tested,
+            deviation_query.stats.nodes_pruned,
+            symmetric_query.stats.nodes_visited,
+            symmetric_query.stats.triangles_tested,
+        );
         let normal = reference
             .normal_consistency([0.2, 0.2, 0.0], [0.0, 0.0, 1.0], reference.hash())
             .expect("normal");
@@ -1448,17 +1800,45 @@ mod tests {
             ..MeshColumns::default()
         })
         .expect("crossing mesh");
+        let crossing_options = FrozenReferenceOptions {
+            bvh: BvhParameters {
+                leaf_size: 1,
+                max_depth: 16,
+            },
+            ..FrozenReferenceOptions::default()
+        };
         let crossing_reference =
-            FrozenReference::from_mesh(&crossing, FrozenReferenceOptions::default())
-                .expect("crossing reference");
+            FrozenReference::from_mesh(&crossing, crossing_options).expect("crossing reference");
         let intersections = crossing_reference
             .self_intersections(crossing_reference.hash())
             .expect("intersections");
         assert_eq!(intersections.pairs, vec![[0, 1]]);
+        let intersection_query = crossing_reference
+            .self_intersections_with_stats(crossing_reference.hash())
+            .expect("intersection stats");
+        assert_eq!(intersection_query.report.pairs, vec![[0, 1]]);
+        assert!(intersection_query.stats.nodes_visited > 0);
+        assert!(intersection_query.stats.triangles_tested > 0);
+        println!(
+            "intersection_stats nodes={} leaves={} triangles={} pruned={}",
+            intersection_query.stats.nodes_visited,
+            intersection_query.stats.leaves_visited,
+            intersection_query.stats.triangles_tested,
+            intersection_query.stats.nodes_pruned,
+        );
         let local = crossing_reference
             .local_self_intersections(crossing_reference.hash(), [0.25, 0.0, 0.0], 1.0)
             .expect("local intersections");
         assert_eq!(local.pairs, vec![[0, 1]]);
+        let narrow_local = crossing_reference
+            .local_self_intersections_with_stats(
+                crossing_reference.hash(),
+                [0.25, -0.25, 0.0],
+                0.01,
+            )
+            .expect("narrow local intersections");
+        assert_eq!(narrow_local.report.tested_faces, 1);
+        assert!(narrow_local.stats.nodes_pruned > 0);
     }
 
     #[test]
@@ -1480,6 +1860,192 @@ mod tests {
                 .into_iter()
                 .all(|handle| handle.join().unwrap_or(false))
         );
+    }
+
+    fn synthetic_triangle(face: u32, x: f64, vertices: [u32; 3]) -> Triangle {
+        let points = [[x, 0.0, 0.0], [x + 0.5, 0.0, 0.0], [x, 0.5, 0.0]];
+        Triangle {
+            face,
+            vertices,
+            points,
+            normal: [0.0, 0.0, 1.0],
+            bounds: triangle_bounds(points),
+        }
+    }
+
+    fn brute_force_nearest(triangles: &[Triangle], point: [f64; 3]) -> ProjectionCandidate {
+        let mut best = None;
+        for triangle in triangles {
+            let (projected, barycentric) = closest_point(triangle.points, point);
+            let distance = length(sub(point, projected));
+            let replace = best.as_ref().is_none_or(|old: &ProjectionCandidate| {
+                distance.total_cmp(&old.0).is_lt()
+                    || (distance.total_cmp(&old.0).is_eq() && triangle.face < old.1)
+            });
+            if replace {
+                best = Some(ProjectionCandidate(
+                    distance,
+                    triangle.face,
+                    projected,
+                    barycentric,
+                    triangle.normal,
+                ));
+            }
+        }
+        best.expect("synthetic oracle has triangles")
+    }
+
+    fn assert_candidate_bits(actual: ProjectionCandidate, expected: ProjectionCandidate) {
+        assert_eq!(actual.0.to_bits(), expected.0.to_bits());
+        assert_eq!(actual.1, expected.1);
+        for (actual, expected) in actual.2.into_iter().zip(expected.2) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+        for (actual, expected) in actual.3.into_iter().zip(expected.3) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+        for (actual, expected) in actual.4.into_iter().zip(expected.4) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
+    fn bvh_nearest_is_bitwise_equal_to_oracle_for_ties_and_degenerate_input() {
+        let mut triangles = vec![
+            synthetic_triangle(10, 0.0, [0, 1, 2]),
+            synthetic_triangle(2, 0.0, [3, 4, 5]),
+            synthetic_triangle(20, 100.0, [6, 7, 8]),
+        ];
+        triangles[2].points = [[100.0, 0.0, 0.0]; 3];
+        triangles[2].bounds = triangle_bounds(triangles[2].points);
+        triangles.sort_by_key(|triangle| triangle.face);
+        let (nodes, indices) = build_bvh(
+            &triangles,
+            BvhParameters {
+                leaf_size: 1,
+                max_depth: 16,
+            },
+        );
+        let point = [0.2, 0.2, 1.0];
+        let (actual, stats) =
+            nearest_surface(&triangles, &nodes, &indices, point).expect("BVH query");
+        let expected = brute_force_nearest(&triangles, point);
+        assert_candidate_bits(actual, expected);
+        assert_eq!(actual.1, 2, "canonical face ID wins the equal-distance tie");
+        assert!(stats.triangles_tested <= triangles.len() as u64);
+    }
+
+    #[test]
+    fn large_bvh_query_reports_real_pruning_and_matches_oracle() {
+        let triangles: Vec<_> = (0..10_000)
+            .map(|index| {
+                synthetic_triangle(
+                    index,
+                    f64::from(index) * 10.0,
+                    [index * 3, index * 3 + 1, index * 3 + 2],
+                )
+            })
+            .collect();
+        let (nodes, indices) = build_bvh(&triangles, BvhParameters::default());
+        let point = [0.2, 0.2, 1.0];
+        let (actual, stats) =
+            nearest_surface(&triangles, &nodes, &indices, point).expect("large BVH query");
+        assert_candidate_bits(actual, brute_force_nearest(&triangles, point));
+        assert!(stats.nodes_pruned > 0);
+        assert!(stats.triangles_tested < (triangles.len() / 100) as u64);
+        assert!(stats.nodes_visited < nodes.len() as u64);
+        println!(
+            "large_nearest faces={} nodes={} leaves={} triangles={} pruned={}",
+            triangles.len(),
+            stats.nodes_visited,
+            stats.leaves_visited,
+            stats.triangles_tested,
+            stats.nodes_pruned,
+        );
+    }
+
+    #[test]
+    fn bvh_intersection_broad_phase_handles_coplanar_boundaries_without_full_pair_scan() {
+        let coplanar_a = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let coplanar_b = [[0.25, 0.25, 0.0], [1.25, 0.25, 0.0], [0.25, 1.25, 0.0]];
+        let coplanar_disjoint = [[2.0, 2.0, 0.0], [3.0, 2.0, 0.0], [2.0, 3.0, 0.0]];
+        assert!(triangles_intersect(coplanar_a, coplanar_b));
+        assert!(!triangles_intersect(coplanar_a, coplanar_disjoint));
+
+        let triangles: Vec<_> = (0..10_000)
+            .map(|index| {
+                synthetic_triangle(
+                    index,
+                    f64::from(index) * 10.0,
+                    [index * 3, index * 3 + 1, index * 3 + 2],
+                )
+            })
+            .collect();
+        let (nodes, indices) = build_bvh(&triangles, BvhParameters::default());
+        let sources: Vec<_> = (0..triangles.len()).collect();
+        let (pairs, stats) = intersection_pairs_bvh(&triangles, &nodes, &indices, &sources)
+            .expect("intersection broad phase");
+        assert!(pairs.is_empty());
+        assert_eq!(stats.triangles_tested, 0);
+        assert!(stats.nodes_pruned > 0);
+        println!(
+            "large_intersection faces={} nodes={} leaves={} triangles={} pruned={}",
+            triangles.len(),
+            stats.nodes_visited,
+            stats.leaves_visited,
+            stats.triangles_tested,
+            stats.nodes_pruned,
+        );
+    }
+
+    #[test]
+    fn repeated_multithreaded_bvh_queries_are_bitwise_deterministic() {
+        let triangles: Vec<_> = (0..1024)
+            .map(|index| {
+                synthetic_triangle(
+                    index,
+                    f64::from(index) * 2.0,
+                    [index * 3, index * 3 + 1, index * 3 + 2],
+                )
+            })
+            .collect();
+        let (nodes, indices) = build_bvh(&triangles, BvhParameters::default());
+        let expected = nearest_surface(&triangles, &nodes, &indices, [12.2, 0.2, 1.0])
+            .expect("reference query")
+            .0;
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let triangles = triangles.clone();
+                let nodes = nodes.clone();
+                let indices = indices.clone();
+                std::thread::spawn(move || {
+                    (0..32)
+                        .map(|_| nearest_surface(&triangles, &nodes, &indices, [12.2, 0.2, 1.0]))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+            })
+            .collect();
+        for handle in handles {
+            let results = handle.join().expect("query thread").expect("query result");
+            let expected_stats = results[0].1;
+            for (candidate, stats) in results {
+                assert_candidate_bits(candidate, expected);
+                assert_eq!(stats, expected_stats);
+            }
+        }
+    }
+
+    #[test]
+    fn reference_encoding_rejects_truncated_bytes() {
+        let reference = FrozenReference::from_mesh(&mesh(), FrozenReferenceOptions::default())
+            .expect("reference");
+        let bytes = reference.to_bytes().expect("encoding");
+        for length in 0..bytes.len() {
+            assert!(
+                FrozenReference::from_bytes(&bytes[..length]).is_err(),
+                "truncated encoding at {length} bytes must fail"
+            );
+        }
     }
 
     #[test]

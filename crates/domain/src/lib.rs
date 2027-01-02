@@ -76,9 +76,9 @@ pub use mesh::quality::{
     QualityReason, QualityState, ResourceState, Threshold,
 };
 pub use mesh::reference::{
-    BvhParameters, DeviationStatistics, FeatureDeviation, FrozenReference, FrozenReferenceOptions,
-    NormalConsistency, Projection, ReferenceError, SamplingStrategy, SelfIntersectionReport,
-    Tolerance,
+    BvhParameters, BvhQueryStats, DeviationQuery, DeviationStatistics, FeatureDeviation,
+    FrozenReference, FrozenReferenceOptions, NormalConsistency, Projection, ProjectionQuery,
+    ReferenceError, SamplingStrategy, SelfIntersectionQuery, SelfIntersectionReport, Tolerance,
 };
 pub use mesh::{
     Material, MaterialLibrary, Mesh, MeshColumns, MeshNode, MeshNodes, NO_MATERIAL, TextureRef,
