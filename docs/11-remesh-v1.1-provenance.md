@@ -46,7 +46,7 @@
 
 ### Bi-MDF
 
-- Martin Heistermann, Jethro Warnett, and David Bommes, “Min-Deviation-Flow in Bi-directed Graphs for T-Mesh Quantization,” *ACM Transactions on Graphics*, 42(4), SIGGRAPH 2023.
+- Martin Heistermann, Jethro Warnett, and David Bommes, “Min-Deviation-Flow in Bi-directed Graphs for T-Mesh Quantization,” *ACM Transactions on Graphics*, 42(4), SIGGRAPH 2023, 25 pages.
 - DOI：[10.1145/3592437](https://doi.org/10.1145/3592437)。
 - 本项目登记双向图中的最小偏差流建模、非负整数长度、patch consistency 和确定性求解结果契约。Bi-MDF 相关参考代码、`quadwild-bimdf` 代码和任何 GPL-3.0 代码均在 [Hard Denylist](#hard-denylist) 中拒绝。
 
@@ -68,7 +68,11 @@
 | \(G=(N,A)\) | Bi-MDF 的双向图 | 节点表示 patch 对向侧，弧表示可传递的长度调整 |
 | \(x_a\in\mathbb{N}_0\) | 弧或 T-mesh 边上的非负整数长度 | 必须满足 patch consistency 和非负性 |
 | \(\ell_a\in\mathbb{R}_{\ge 0}\) | 弧 \(a\) 的实数目标长度 | 由几何长度和目标四边形边长得到 |
-| \(x_a^+,x_a^-\) | 正、负偏差辅助变量 | 满足 \(x_a=\hat\ell_a+x_a^+-x_a^-\)，并保持 \(x_a\ge0\) |
+| \(k_a=\lfloor\ell_a\rfloor\) | 目标长度 \(\ell_a\) 的唯一基准下取整 | \(k_a\in\mathbb{N}_0\) |
+| \(f_a=\ell_a-k_a\) | 目标长度的小数残差 | \(f_a\in[0,1)\)，不做舍入 |
+| \(u_a\) | 跨越基准下取整点的二元变量 | \(u_a\in\{0,1\}\) |
+| \(y_a^+\) | 超过 \(k_a+1\) 后的非负增量 | \(y_a^+\in\mathbb{N}_0\) |
+| \(x_a^-\) | 低于 \(k_a\) 的非负减量 | \(x_a^-\in\{0,\ldots,k_a\}\)，保证 \(x_a\in\mathbb{N}_0\) |
 | \(Q=(V_Q,E_Q,F_Q)\) | 输出纯四边形网格 | 每个面有四个角，保留 lineage 和属性隔离 |
 | \(L_Q\) | 输出 lineage | 每个 quad 记录源三角形 ID、源 revision 和选择来源 |
 | \(H_X\) | FeatureGraph 或选择 provenance hash | 采用 RFC 的版本前缀和规范字节序列 |
@@ -128,27 +132,47 @@ layout 由沿 `X_f` 的 paths 组成。所有 feature-line 都必须成为 path�
 
 ### 图和目标函数
 
-对每个 patch 对向侧建立节点，对可传递的 T-mesh arc 建立双向图弧。令 \(x_a\) 是弧的非负整数长度，\(\ell_a\) 是实数目标长度。最小偏差登记为
+对每个 patch 对向侧建立节点，对可传递的 T-mesh arc 建立双向图弧。令 \(x_a\) 是弧的非负整数长度，\(\ell_a\in\mathbb{R}_{\ge0}\) 是实数目标长度。最小偏差登记为
 
 \[
 \min_{x\in\mathbb{N}_0^{\mathcal A}}\sum_{a\in\mathcal A}|x_a-\ell_a|.
 \]
 
-为转成线性目标，令 \(\hat\ell_a\) 是目标长度的整数基准，并定义
+为得到无舍入近似误差的分段线性凸目标，对每条弧定义唯一基准下取整和小数残差
 
 \[
-x_a=\hat\ell_a+x_a^+-x_a^- ,\qquad x_a^+,x_a^-\ge0,
+k_a=\lfloor\ell_a\rfloor\in\mathbb{N}_0,\qquad f_a=\ell_a-k_a\in[0,1).
 \]
 
-同时加入 \(x_a^-\le\hat\ell_a\) 以保证 \(x_a\ge0\)。等价线性目标为
+将任意整数长度精确分解为三段非负变量
 
 \[
-\min\sum_{a\in\mathcal A}(x_a^++x_a^-).
+x_a=k_a+u_a+y_a^+-x_a^-,\qquad
+u_a\in\{0,1\},\quad y_a^+\in\mathbb{N}_0,\quad x_a^-\in\{0,\ldots,k_a\}.
 \]
+
+则对所有 \(x_a\in\mathbb{N}_0\)，实数绝对偏差的精确等价线性目标为
+
+\[
+\sum_{a\in\mathcal A}|x_a-\ell_a|
+=\sum_{a\in\mathcal A}f_a
++\sum_{a\in\mathcal A}\bigl((1-2f_a)u_a+y_a^++x_a^-\bigr).
+\]
+
+常数项 \(\sum_a f_a\) 不影响最优解。由于 \(f_a\in[0,1)\)，有 \(1-2f_a\le1\) 且 \( (1-2f_a)+1=2(1-f_a)>0\)，所以在最小化时，\(u_a\) 会先于 \(y_a^+\) 激活，\(x_a^-\) 与 \(u_a,y_a^+\) 互斥。对任意整数 \(x_a\) 逐点代入都严格等于 \( |x_a-\ell_a|\)，没有舍入误差。例如 \(\ell_1=\ell_2=0.1\) 且约束为 \(x_1+x_2=2\) 时，\((x_1,x_2)=(1,1)\) 的目标为 \(1.8\)，严格优于 \( (2,0)\) 与 \( (0,2)\) 的 \(2.0\)。
+
+更一般地，若偏差代价是凸分段线性函数 \(c_a(x_a)\)，则其在整数断点处的边际斜率为
+
+\[
+\Delta_a(k)=c_a(k+1)-c_a(k),\qquad
+\Delta_a(k)\le\Delta_a(k+1).
+\]
+
+这些单调不减的边际斜率可以映射为单位容量的平行弧或半弧代价，从而为 E3-03 的最小图 oracle 提供确定性、无近似的离散代价表示。
 
 ### consistency 与确定性
 
-每个 patch 的对向侧必须满足相同的总长度或边数约束。工程实现把这些约束编码为图上的流守恒。对于节点 \(n\)，进入和离开该节点的有效流必须满足固定的平衡量，且每个 arc 的方向、容量、目标长度和 tie-break 都进入 provenance hash。求解器必须返回整数解、目标值、残差或可验证的约束证据、迭代或 refinement 计数，以及 infeasible、非有限或预算失败的确定性错误。
+每个 patch 的对向侧必须满足相同的总长度或边数约束。工程实现把这些约束编码为图上的流守恒。每条双向弧 \(a\) 在两个端点各带方向符号 \(\sigma\in\{+1,-1\}\)，涵盖常规 head-tail 的 \((+,-)\) 以及双向特有的 head-head \((+,+)\) 和 tail-tail \((-,-)\)。对于节点 \(n\)，带符号关联写为 \(\sum_{(a,\sigma)\ni n}\sigma x_a=b_n\)。每个 arc 的端点符号、容量、目标长度和 tie-break 都进入 provenance hash。求解器必须返回整数解、目标值、残差或可验证的约束证据、迭代或 refinement 计数，以及 infeasible、非有限或预算失败的确定性错误。
 
 Energon 不使用论文或参考实现的求解器内部布局。任意求解器候选必须先通过下文的依赖、许可证、原生链接和包体预算审计。
 
@@ -245,7 +269,7 @@ PYTHONPATH="$PWD/tools" python3 -B -m unittest tools/test_license_audit.py -v
 
 ### 自动化门禁
 
-- [ ] `PYTHONPATH="$PWD/tools" python3 -B -m unittest tools/test_license_audit.py -v` 全绿，原有 9 项和新增硬拒绝负控均通过。
+- [ ] `PYTHONPATH="$PWD/tools" python3 -B -m unittest tools/test_license_audit.py -v` 全绿，当前 10/10 项测试均通过。
 - [ ] 四个范围分别连续运行两次，退出码均为 0，`cmp` 逐字节通过。
 - [ ] `python3 -B -m unittest tools/test_package_release.py -v` 全绿。
 - [ ] `tools/license-policy.json` 通过严格 JSON 解析且无重复键。
@@ -255,5 +279,5 @@ PYTHONPATH="$PWD/tools" python3 -B -m unittest tools/test_license_audit.py -v
 
 - [ ] 本文以及被修改文档的相对 Markdown 链接和 `.md#anchor` 均指向现有文件和标题锚点。
 - [ ] 文档、JSON、Python 脚本和单测无用户主目录或私有临时目录绝对路径字面量。
-- [ ] 只修改 `docs/` 和 `tools/` 允许文件，`Cargo.toml`、`Cargo.lock`、`crates/*` 与 `benchmarks/m0–m2/*` 保持基线不变。
+- [ ] 允许修改 `README.md`（入口导航链接）、`docs/` 和 `tools/`，`Cargo.toml`、`Cargo.lock`、`crates/*` 与 `benchmarks/m0–m2/*` 保持基线不变。
 - [ ] 提交前核对 diff、父提交、Tree SHA、远端分支 SHA 和干净工作树。
