@@ -3,8 +3,12 @@
 //! The graph is deliberately self-contained. Its canonical byte encoding and hash do not
 //! depend on Rust's `Hash`, platform byte order, allocation order, or thread scheduling.
 
+use crate::{
+    Mesh,
+    selection::{Domain, FrozenSelection},
+};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 pub type StableId = u128;
@@ -15,9 +19,11 @@ const HASH_DOMAIN: &[u8] = b"energon.feature-graph.v1";
 const WIRE_MAGIC: &[u8; 4] = b"EGRF";
 const WIRE_VERSION: u16 = 1;
 const MAX_ITEMS: usize = 1_000_000;
+const MAX_THIN_WALL_CANDIDATES: usize = 4_000_000;
+const DEFAULT_SHARP_ANGLE_DEGREES: f64 = 35.0;
 
 /// Feature classes are assigned a stable rank for canonical ordering.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum FeatureKind {
     Boundary = 0,
@@ -79,7 +85,7 @@ impl FeatureRelation {
 }
 
 /// Constraint flags from RFC 2.1. Bits 8..=63 are reserved and rejected.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct ConstraintBits(pub u64);
 
@@ -134,7 +140,7 @@ impl ConstraintBits {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UserMark {
     pub mark_id: StableId,
     pub priority: u8,
@@ -166,6 +172,130 @@ impl UserMark {
         }
         Ok(())
     }
+}
+
+/// A user mark attached to one or more physical mesh edges, faces, or vertices.
+/// Marks are applied after all automatically detected features and therefore
+/// always retain the RFC's highest-priority isolation semantics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshUserMark {
+    pub mark: UserMark,
+    pub edges: Vec<[u32; 2]>,
+    pub faces: Vec<u32>,
+    pub vertices: Vec<u32>,
+}
+
+impl Default for MeshUserMark {
+    fn default() -> Self {
+        Self {
+            mark: UserMark::new(0, 0, [1; 32]),
+            edges: Vec::new(),
+            faces: Vec::new(),
+            vertices: Vec::new(),
+        }
+    }
+}
+
+impl MeshUserMark {
+    pub fn edge(mark: UserMark, edge: [u32; 2]) -> Self {
+        Self {
+            mark,
+            edges: vec![edge],
+            faces: Vec::new(),
+            vertices: Vec::new(),
+        }
+    }
+
+    pub fn face(mark: UserMark, face: u32) -> Self {
+        Self {
+            mark,
+            edges: Vec::new(),
+            faces: vec![face],
+            vertices: Vec::new(),
+        }
+    }
+
+    pub fn vertex(mark: UserMark, vertex: u32) -> Self {
+        Self {
+            mark,
+            edges: Vec::new(),
+            faces: Vec::new(),
+            vertices: vec![vertex],
+        }
+    }
+
+    fn validate(&self) -> Result<(), FeatureGraphError> {
+        self.mark.validate()
+    }
+}
+
+/// Controls Mesh-driven feature extraction. The default sharp-edge threshold
+/// is the v1.0.1 value of 35 degrees.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeatureGraphBuildOptions {
+    pub revision: Revision,
+    pub sharp_angle_degrees: f64,
+    pub detect_thin_walls: bool,
+    pub thin_wall_distance_m: f64,
+}
+
+impl Default for FeatureGraphBuildOptions {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            sharp_angle_degrees: DEFAULT_SHARP_ANGLE_DEGREES,
+            detect_thin_walls: true,
+            thin_wall_distance_m: 0.,
+        }
+    }
+}
+
+impl FeatureGraphBuildOptions {
+    pub fn with_revision(mut self, revision: Revision) -> Self {
+        self.revision = revision;
+        self
+    }
+
+    pub fn with_sharp_angle_degrees(mut self, degrees: f64) -> Self {
+        self.sharp_angle_degrees = degrees;
+        self
+    }
+
+    pub fn with_thin_wall_distance_m(mut self, distance_m: f64) -> Self {
+        self.thin_wall_distance_m = distance_m;
+        self
+    }
+
+    pub fn without_thin_walls(mut self) -> Self {
+        self.detect_thin_walls = false;
+        self
+    }
+
+    fn validate(&self) -> Result<(), FeatureGraphError> {
+        if !self.sharp_angle_degrees.is_finite()
+            || !(0.0..=180.0).contains(&self.sharp_angle_degrees)
+        {
+            return Err(FeatureGraphError::InvalidSharpAngle {
+                degrees: self.sharp_angle_degrees,
+            });
+        }
+        if !self.thin_wall_distance_m.is_finite() || self.thin_wall_distance_m < 0. {
+            return Err(FeatureGraphError::InvalidThinWallDistance {
+                distance_m: self.thin_wall_distance_m,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// A maximal same-kind feature chain. Chains stop at a junction, preserving
+/// deterministic splitting where three or more feature edges meet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeatureChain {
+    pub kind: FeatureKind,
+    pub node_ids: Vec<StableId>,
+    pub edges: Vec<[u32; 2]>,
+    pub junctions: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,6 +418,23 @@ impl FeatureGraphBuilder {
         }
     }
 
+    pub fn from_mesh(
+        mesh: &Mesh,
+        selection: Option<&FrozenSelection>,
+        user_marks: &[MeshUserMark],
+    ) -> Result<FeatureGraph, FeatureGraphError> {
+        FeatureGraph::from_mesh(mesh, selection, user_marks)
+    }
+
+    pub fn from_mesh_with_options(
+        mesh: &Mesh,
+        selection: Option<&FrozenSelection>,
+        user_marks: &[MeshUserMark],
+        options: FeatureGraphBuildOptions,
+    ) -> Result<FeatureGraph, FeatureGraphError> {
+        FeatureGraph::from_mesh_with_options(mesh, selection, user_marks, options)
+    }
+
     pub fn add_detected_node(&mut self, node: FeatureNode) -> Result<(), FeatureGraphError> {
         if node.user_mark.is_some() || node.is_user_mark() {
             return Err(FeatureGraphError::UserMarkMustBeLayered);
@@ -398,6 +545,217 @@ impl FeatureGraph {
             builder.add_detected_edge(edge)?;
         }
         builder.build()
+    }
+
+    /// Build a graph directly from a Mesh. The selection is consumed exactly
+    /// as remesh consumes it. User marks are applied after automatic features.
+    pub fn from_mesh(
+        mesh: &Mesh,
+        selection: Option<&FrozenSelection>,
+        user_marks: &[MeshUserMark],
+    ) -> Result<Self, FeatureGraphError> {
+        let mut options = FeatureGraphBuildOptions::default();
+        if let Some(selection) = selection {
+            options.revision = selection.binding().rev;
+        }
+        Self::from_mesh_with_options(mesh, selection, user_marks, options)
+    }
+
+    pub fn from_mesh_with_options(
+        mesh: &Mesh,
+        selection: Option<&FrozenSelection>,
+        user_marks: &[MeshUserMark],
+        options: FeatureGraphBuildOptions,
+    ) -> Result<Self, FeatureGraphError> {
+        let selected = selected_faces(mesh, selection)?;
+        Self::from_mesh_face_mask(mesh, &selected, user_marks, options)
+    }
+
+    /// Internal entry used by remesh after it has already validated its exact
+    /// face mask. Keeping the mask here avoids manufacturing a selection that
+    /// could acquire a different revision ticket.
+    pub(crate) fn from_mesh_face_mask(
+        mesh: &Mesh,
+        selected: &[bool],
+        user_marks: &[MeshUserMark],
+        options: FeatureGraphBuildOptions,
+    ) -> Result<Self, FeatureGraphError> {
+        options.validate()?;
+        for mark in user_marks {
+            mark.validate()?;
+        }
+        let faces = mesh_faces(mesh, selected)?;
+        let face_indices: HashMap<u32, usize> = faces
+            .iter()
+            .enumerate()
+            .map(|(index, face)| (face.id, index))
+            .collect();
+        let mut detected = BTreeMap::<MeshEdge, MeshFeatureMask>::new();
+        let mut face_edges = HashMap::<u32, Vec<MeshEdge>>::new();
+        let mut edge_sides = BTreeMap::<MeshEdge, Vec<MeshHalfEdge>>::new();
+        for face in &faces {
+            let mut edges = Vec::with_capacity(3);
+            for local in 0..3 {
+                let from = face.vertices[local];
+                let to = face.vertices[(local + 1) % 3];
+                let edge = MeshEdge::new(from, to)?;
+                edges.push(edge);
+                edge_sides.entry(edge).or_default().push(MeshHalfEdge {
+                    face: face.id,
+                    local,
+                });
+            }
+            face_edges.insert(face.id, edges);
+        }
+
+        for (edge, sides) in &edge_sides {
+            let mask = detected.entry(*edge).or_default();
+            if sides.len() != 2 {
+                mask.bits |= ConstraintBits::BOUNDARY.bits();
+                mask.kinds.insert(FeatureKind::Boundary);
+            }
+            for side in sides {
+                let marked = mesh
+                    .marked
+                    .as_ref()
+                    .map(|column| column.get(side.face as usize))
+                    .transpose()?;
+                if marked.is_some_and(|value| value & (1 << side.local) != 0) {
+                    mask.bits |= ConstraintBits::USER_MARK.bits();
+                    mask.kinds.insert(FeatureKind::UserMark);
+                    mask.generated_user_mark = true;
+                }
+                let repair = mesh
+                    .repair_marked
+                    .as_ref()
+                    .map(|column| column.get(side.face as usize))
+                    .transpose()?;
+                if repair.is_some_and(|value| value & (1 << side.local) != 0) {
+                    mask.bits |= ConstraintBits::REPAIR_BARRIER.bits();
+                    mask.kinds.insert(FeatureKind::RepairBarrier);
+                }
+            }
+            if sides.len() != 2 {
+                continue;
+            }
+            let [left, right] = [&sides[0], &sides[1]];
+            let Some(&left_index) = face_indices.get(&left.face) else {
+                return Err(FeatureGraphError::InvalidMeshEdge(edge.vertices));
+            };
+            let Some(&right_index) = face_indices.get(&right.face) else {
+                return Err(FeatureGraphError::InvalidMeshEdge(edge.vertices));
+            };
+            let left_face = &faces[left_index];
+            let right_face = &faces[right_index];
+            if left_face.selected != right_face.selected {
+                mask.bits |= ConstraintBits::PATCH_LIMIT.bits();
+                mask.kinds.insert(FeatureKind::Patch);
+            }
+            if normals_dot(left_face.normal, right_face.normal)
+                < options.sharp_angle_degrees.to_radians().cos()
+            {
+                mask.bits |= ConstraintBits::SHARP.bits();
+                mask.kinds.insert(FeatureKind::SharpEdge);
+            }
+            if left_face.material != right_face.material {
+                mask.bits |= ConstraintBits::MATERIAL_SEAM.bits();
+                mask.kinds.insert(FeatureKind::MaterialSeam);
+            }
+            if left_face.group != right_face.group {
+                mask.bits |= ConstraintBits::MATERIAL_SEAM.bits();
+                mask.kinds.insert(FeatureKind::MaterialSeam);
+            }
+            if !corners_match(mesh, left_face, right_face, left.local, right.local)? {
+                mask.bits |= ConstraintBits::UV_SEAM.bits();
+                mask.kinds.insert(FeatureKind::UvSeam);
+            }
+        }
+
+        let mut merged_marks = BTreeMap::<MeshEdge, UserMark>::new();
+        for (edge, feature) in &detected {
+            if feature.generated_user_mark {
+                merge_user_mark(
+                    &mut merged_marks,
+                    *edge,
+                    derived_user_mark(options.revision, *edge),
+                )?;
+            }
+        }
+
+        if options.detect_thin_walls && options.thin_wall_distance_m > 0. {
+            detect_thin_wall_barriers(
+                &faces,
+                &face_edges,
+                &mut detected,
+                options.thin_wall_distance_m,
+            )?;
+        }
+
+        for mark in user_marks {
+            let mut targets = mark.edges.clone();
+            for face_id in &mark.faces {
+                if let Some(edges) = face_edges.get(face_id) {
+                    targets.extend(edges.iter().map(|edge| edge.vertices));
+                }
+            }
+            for vertex in &mark.vertices {
+                for edge in edge_sides.keys() {
+                    if edge.vertices.contains(vertex) {
+                        targets.push(edge.vertices);
+                    }
+                }
+            }
+            for edge in targets {
+                let edge = MeshEdge::new(edge[0], edge[1])?;
+                merge_user_mark(&mut merged_marks, edge, mark.mark)?;
+                let feature = detected.entry(edge).or_default();
+                feature.bits |= ConstraintBits::USER_MARK.bits();
+                feature.kinds.insert(FeatureKind::UserMark);
+            }
+        }
+
+        let revision = options.revision;
+        let mut nodes = Vec::new();
+        let mut edge_nodes = BTreeMap::<(FeatureKind, MeshEdge), StableId>::new();
+        for (edge, feature) in &detected {
+            let bits = ConstraintBits::from_bits(feature.bits)?;
+            let mut kinds: Vec<_> = feature.kinds.iter().copied().collect();
+            kinds.sort_by_key(|kind| kind.rank());
+            for kind in kinds {
+                let id = mesh_feature_id(kind, *edge);
+                let user_mark = merged_marks.get(edge).copied();
+                let mut node =
+                    FeatureNode::detected(id, kind, vec![edge.vertices[0], edge.vertices[1]], bits);
+                node.user_mark = user_mark;
+                edge_nodes.insert((kind, *edge), id);
+                nodes.push(node);
+            }
+        }
+
+        let mut relations = Vec::new();
+        add_chain_relations(&edge_nodes, &mut nodes, &mut relations);
+        FeatureGraph::new(revision, nodes, relations)
+    }
+
+    /// Return deterministic maximal chains for one feature kind. A chain is
+    /// split at every junction, including a user-marked edge.
+    pub fn chains(&self, kind: FeatureKind) -> Result<Vec<FeatureChain>, FeatureGraphError> {
+        self.validate()?;
+        let mut edges = Vec::new();
+        for node in self.nodes.iter().filter(|node| node.kind == kind) {
+            if node.source_rows.len() == 2 {
+                edges.push((
+                    node.id,
+                    [node.source_rows[0], node.source_rows[1]],
+                    ChainSignature {
+                        kind: node.kind,
+                        constraint_bits: node.constraint_bits,
+                        user_mark: node.user_mark,
+                    },
+                ));
+            }
+        }
+        build_feature_chains(kind, edges)
     }
 
     pub fn canonicalize(mut self) -> Result<Self, FeatureGraphError> {
@@ -598,8 +956,615 @@ pub struct FeatureComponent {
     pub node_ids: Vec<StableId>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct MeshEdge {
+    vertices: [u32; 2],
+}
+
+impl MeshEdge {
+    fn new(a: u32, b: u32) -> Result<Self, FeatureGraphError> {
+        if a == b {
+            return Err(FeatureGraphError::InvalidMeshEdge([a, b]));
+        }
+        Ok(Self {
+            vertices: [a.min(b), a.max(b)],
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MeshHalfEdge {
+    face: u32,
+    local: usize,
+}
+
+#[derive(Clone, Debug)]
+struct MeshFace {
+    id: u32,
+    vertices: [u32; 3],
+    selected: bool,
+    normal: [f64; 3],
+    centroid: [f64; 3],
+    material: Option<u32>,
+    group: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MeshFeatureMask {
+    bits: u64,
+    kinds: HashSet<FeatureKind>,
+    generated_user_mark: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ThinWallCell([i64; 3]);
+
+#[derive(Clone, Debug, Default)]
+struct ThinWallAdjacency {
+    by_vertex: HashMap<u32, Vec<usize>>,
+}
+
+impl ThinWallAdjacency {
+    fn from_faces(faces: &[MeshFace]) -> Self {
+        let mut by_vertex = HashMap::<u32, Vec<usize>>::new();
+        for (index, face) in faces.iter().enumerate() {
+            for vertex in face.vertices {
+                by_vertex.entry(vertex).or_default().push(index);
+            }
+        }
+        for indices in by_vertex.values_mut() {
+            indices.sort_unstable();
+            indices.dedup();
+        }
+        Self { by_vertex }
+    }
+
+    fn share_vertex(&self, left: &MeshFace, right_index: usize) -> bool {
+        left.vertices.iter().any(|vertex| {
+            self.by_vertex
+                .get(vertex)
+                .is_some_and(|indices| indices.binary_search(&right_index).is_ok())
+        })
+    }
+}
+
+fn detect_thin_wall_barriers(
+    faces: &[MeshFace],
+    face_edges: &HashMap<u32, Vec<MeshEdge>>,
+    detected: &mut BTreeMap<MeshEdge, MeshFeatureMask>,
+    distance_limit: f64,
+) -> Result<(), FeatureGraphError> {
+    let adjacency = ThinWallAdjacency::from_faces(faces);
+    let mut cells = BTreeMap::<ThinWallCell, Vec<usize>>::new();
+    for (index, face) in faces.iter().enumerate() {
+        let cell = thin_wall_cell(face.centroid, distance_limit)?;
+        cells.entry(cell).or_default().push(index);
+    }
+
+    let mut candidates = 0usize;
+    for (left_index, left) in faces.iter().enumerate() {
+        let base = thin_wall_cell(left.centroid, distance_limit)?;
+        for dx in -1_i64..=1 {
+            for dy in -1_i64..=1 {
+                for dz in -1_i64..=1 {
+                    let cell = ThinWallCell([
+                        base.0[0].saturating_add(dx),
+                        base.0[1].saturating_add(dy),
+                        base.0[2].saturating_add(dz),
+                    ]);
+                    let Some(indices) = cells.get(&cell) else {
+                        continue;
+                    };
+                    for &right_index in indices {
+                        if right_index <= left_index {
+                            continue;
+                        }
+                        candidates = candidates.saturating_add(1);
+                        if candidates > MAX_THIN_WALL_CANDIDATES {
+                            return Err(FeatureGraphError::ThinWallBudgetExceeded);
+                        }
+                        let right = &faces[right_index];
+                        if adjacency.share_vertex(left, right_index)
+                            || normals_dot(left.normal, right.normal) > -0.5
+                            || distance(left.centroid, right.centroid) > distance_limit
+                        {
+                            continue;
+                        }
+                        for face in [left, right] {
+                            if let Some(edges) = face_edges.get(&face.id) {
+                                for edge in edges {
+                                    let feature = detected.entry(*edge).or_default();
+                                    feature.bits |= ConstraintBits::REPAIR_BARRIER.bits();
+                                    feature.kinds.insert(FeatureKind::RepairBarrier);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn thin_wall_cell(point: [f64; 3], cell_size: f64) -> Result<ThinWallCell, FeatureGraphError> {
+    let mut cell = [0_i64; 3];
+    for (axis, value) in point.into_iter().enumerate() {
+        let coordinate = (value / cell_size).floor();
+        if !coordinate.is_finite() || coordinate < i64::MIN as f64 || coordinate > i64::MAX as f64 {
+            return Err(FeatureGraphError::ThinWallSpatialOverflow);
+        }
+        cell[axis] = coordinate as i64;
+    }
+    Ok(ThinWallCell(cell))
+}
+
+fn selected_faces(
+    mesh: &Mesh,
+    selection: Option<&FrozenSelection>,
+) -> Result<Vec<bool>, FeatureGraphError> {
+    let face_count = mesh.columns().corner_vertices.len() / 3;
+    let mut selected = vec![false; face_count];
+    let Some(selection) = selection else {
+        for face in mesh.faces().iter().map_err(FeatureGraphError::Storage)? {
+            if let Some(value) = selected.get_mut(face as usize) {
+                *value = true;
+            }
+        }
+        return Ok(selected);
+    };
+    if !selection.matches_mesh(mesh) {
+        return Err(FeatureGraphError::StaleSelection);
+    }
+    match selection.binding().domain {
+        Domain::Face => {
+            for face in selection.members().iter() {
+                let Some(value) = selected.get_mut(face as usize) else {
+                    return Err(FeatureGraphError::InvalidSelectionRow(face));
+                };
+                if *value
+                    || !mesh
+                        .faces()
+                        .is_active(face)
+                        .map_err(FeatureGraphError::Storage)?
+                {
+                    return Err(FeatureGraphError::InvalidSelectionRow(face));
+                }
+                *value = true;
+            }
+        }
+        Domain::Vertex => {
+            let vertices: HashSet<_> = selection.members().iter().collect();
+            for face in mesh.faces().iter().map_err(FeatureGraphError::Storage)? {
+                let triangle = mesh.triangle(face).map_err(FeatureGraphError::Storage)?;
+                if triangle.iter().all(|vertex| vertices.contains(vertex)) {
+                    selected[face as usize] = true;
+                }
+            }
+        }
+        _ => return Err(FeatureGraphError::InvalidSelectionDomain),
+    }
+    Ok(selected)
+}
+
+fn mesh_faces(mesh: &Mesh, selected: &[bool]) -> Result<Vec<MeshFace>, FeatureGraphError> {
+    let mut faces = Vec::new();
+    let columns = mesh.columns();
+    for face in mesh.faces().iter().map_err(FeatureGraphError::Storage)? {
+        let vertices = mesh.triangle(face).map_err(FeatureGraphError::Storage)?;
+        let points = vertices.map(|vertex| {
+            mesh.position(vertex)
+                .map(|point| point.map(f64::from))
+                .map_err(FeatureGraphError::Storage)
+        });
+        let [p0, p1, p2] = points;
+        let points = [p0?, p1?, p2?];
+        let normal = cross3(sub3(points[1], points[0]), sub3(points[2], points[0]));
+        let normal_length = length3(normal);
+        if !normal_length.is_finite() || normal_length == 0. {
+            return Err(FeatureGraphError::InvalidFace(face));
+        }
+        let material = columns
+            .face_materials
+            .as_ref()
+            .map(|column| column.get(face as usize))
+            .transpose()
+            .map_err(FeatureGraphError::Storage)?;
+        let group = columns
+            .face_groups
+            .as_ref()
+            .map(|column| column.get(face as usize))
+            .transpose()
+            .map_err(FeatureGraphError::Storage)?;
+        let selected_value = selected
+            .get(face as usize)
+            .copied()
+            .ok_or(FeatureGraphError::InvalidSelectionRow(face))?;
+        faces.push(MeshFace {
+            id: face,
+            vertices,
+            selected: selected_value,
+            normal: scale3(normal, 1. / normal_length),
+            centroid: scale3(add3(add3(points[0], points[1]), points[2]), 1. / 3.),
+            material,
+            group,
+        });
+    }
+    Ok(faces)
+}
+
+fn corners_match(
+    mesh: &Mesh,
+    left: &MeshFace,
+    right: &MeshFace,
+    left_local: usize,
+    right_local: usize,
+) -> Result<bool, FeatureGraphError> {
+    let left_corners = [left_local, (left_local + 1) % 3];
+    let right_corners = [(right_local + 1) % 3, right_local];
+    for (left_corner, right_corner) in left_corners.into_iter().zip(right_corners) {
+        let left_row = left.id * 3 + left_corner as u32;
+        let right_row = right.id * 3 + right_corner as u32;
+        for set in 0..mesh.columns().uv_sets.len() {
+            if mesh
+                .corner_uv(set, left_row)
+                .map_err(FeatureGraphError::Storage)?
+                != mesh
+                    .corner_uv(set, right_row)
+                    .map_err(FeatureGraphError::Storage)?
+            {
+                return Ok(false);
+            }
+        }
+        let Some(normals) = &mesh.columns().corner_normals else {
+            continue;
+        };
+        let left_normal = [
+            normals[0]
+                .get(left_row as usize)
+                .map_err(FeatureGraphError::Storage)?,
+            normals[1]
+                .get(left_row as usize)
+                .map_err(FeatureGraphError::Storage)?,
+            normals[2]
+                .get(left_row as usize)
+                .map_err(FeatureGraphError::Storage)?,
+        ];
+        let right_normal = [
+            normals[0]
+                .get(right_row as usize)
+                .map_err(FeatureGraphError::Storage)?,
+            normals[1]
+                .get(right_row as usize)
+                .map_err(FeatureGraphError::Storage)?,
+            normals[2]
+                .get(right_row as usize)
+                .map_err(FeatureGraphError::Storage)?,
+        ];
+        if left_normal != right_normal {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn mesh_feature_id(kind: FeatureKind, edge: MeshEdge) -> StableId {
+    (u128::from(kind.rank()) << 120)
+        | (u128::from(edge.vertices[0]) << 64)
+        | u128::from(edge.vertices[1])
+}
+
+fn mesh_corner_id(kind: FeatureKind, vertex: u32) -> StableId {
+    (u128::from(kind.rank()) << 120) | (1_u128 << 119) | u128::from(vertex)
+}
+
+fn relation_id(from: StableId, to: StableId, relation: FeatureRelation) -> StableId {
+    from.rotate_left(17) ^ to.rotate_right(11) ^ u128::from(relation.rank())
+}
+
+fn add_chain_relations(
+    edge_nodes: &BTreeMap<(FeatureKind, MeshEdge), StableId>,
+    nodes: &mut Vec<FeatureNode>,
+    relations: &mut Vec<FeatureEdge>,
+) {
+    let kinds: HashSet<_> = edge_nodes.keys().map(|(kind, _)| *kind).collect();
+    for kind in kinds {
+        let entries: Vec<_> = edge_nodes
+            .iter()
+            .filter_map(|((entry_kind, edge), id)| (*entry_kind == kind).then_some((*edge, *id)))
+            .collect();
+        let mut by_vertex = BTreeMap::<u32, Vec<(MeshEdge, StableId)>>::new();
+        for (edge, id) in &entries {
+            for vertex in edge.vertices {
+                by_vertex.entry(vertex).or_default().push((*edge, *id));
+            }
+        }
+        for (vertex, incident) in by_vertex {
+            if incident.len() == 2 {
+                let [left, right] = [incident[0].1, incident[1].1];
+                relations.push(FeatureEdge::detected(
+                    relation_id(left, right, FeatureRelation::Adjacent),
+                    left,
+                    right,
+                    FeatureRelation::Adjacent,
+                    ConstraintBits::empty(),
+                ));
+            } else if incident.len() > 2 {
+                let corner = mesh_corner_id(kind, vertex);
+                nodes.push(FeatureNode::detected(
+                    corner,
+                    FeatureKind::Corner,
+                    vec![vertex],
+                    ConstraintBits::empty(),
+                ));
+                for (_, id) in incident {
+                    relations.push(FeatureEdge::detected(
+                        relation_id(corner, id, FeatureRelation::Contains),
+                        corner,
+                        id,
+                        FeatureRelation::Contains,
+                        ConstraintBits::empty(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ChainSignature {
+    kind: FeatureKind,
+    constraint_bits: ConstraintBits,
+    user_mark: Option<UserMark>,
+}
+
+type ChainEntry = (StableId, [u32; 2], ChainSignature);
+
+fn build_feature_chains(
+    kind: FeatureKind,
+    edges: Vec<ChainEntry>,
+) -> Result<Vec<FeatureChain>, FeatureGraphError> {
+    let mut entries = Vec::with_capacity(edges.len());
+    for (id, edge, signature) in edges {
+        if edge[0] == edge[1] {
+            return Err(FeatureGraphError::InvalidMeshEdge(edge));
+        }
+        let normalized = [edge[0].min(edge[1]), edge[0].max(edge[1])];
+        entries.push((id, normalized, signature));
+    }
+    entries.sort_by(|left, right| {
+        left.1
+            .cmp(&right.1)
+            .then_with(|| left.0.cmp(&right.0))
+            .then_with(|| left.2.cmp(&right.2))
+    });
+
+    let mut by_vertex = BTreeMap::<u32, Vec<usize>>::new();
+    for (index, (_, edge, _)) in entries.iter().enumerate() {
+        for vertex in edge {
+            by_vertex.entry(*vertex).or_default().push(index);
+        }
+    }
+    for incident in by_vertex.values_mut() {
+        incident.sort_by(|left, right| {
+            entries[*left]
+                .1
+                .cmp(&entries[*right].1)
+                .then_with(|| entries[*left].0.cmp(&entries[*right].0))
+        });
+    }
+
+    let mut used = vec![false; entries.len()];
+    let mut chains = Vec::new();
+    for start in 0..entries.len() {
+        if used[start] {
+            continue;
+        }
+        let signature = entries[start].2;
+        let endpoints = entries[start].1;
+        let start_vertex = endpoints.into_iter().find(|vertex| {
+            same_signature_incident(*vertex, signature, &entries, &by_vertex).len() != 2
+        });
+        let oriented = if let Some(vertex) = start_vertex {
+            walk_chain(start, vertex, &entries, &by_vertex, &mut used)
+        } else {
+            let forward = walk_chain_preview(start, endpoints[0], &entries, &by_vertex);
+            let reverse = walk_chain_preview(start, endpoints[1], &entries, &by_vertex);
+            let forward_key = chain_walk_key(&forward, &entries);
+            let reverse_key = chain_walk_key(&reverse, &entries);
+            let chosen = if forward_key <= reverse_key {
+                forward
+            } else {
+                reverse
+            };
+            for (index, _) in &chosen {
+                used[*index] = true;
+            }
+            chosen
+        };
+
+        let chain_edges: Vec<[u32; 2]> = oriented.iter().map(|(_, edge)| *edge).collect();
+        let node_ids: Vec<StableId> = oriented
+            .iter()
+            .map(|(index, _)| entries[*index].0)
+            .collect();
+        let mut junctions = chain_edges
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|vertex| {
+                by_vertex
+                    .get(vertex)
+                    .is_some_and(|incident| incident.len() > 2)
+            })
+            .collect::<Vec<_>>();
+        junctions.sort_unstable();
+        junctions.dedup();
+        chains.push(FeatureChain {
+            kind,
+            node_ids,
+            edges: chain_edges,
+            junctions,
+        });
+    }
+    chains.sort_by(|left, right| {
+        left.edges
+            .cmp(&right.edges)
+            .then_with(|| left.node_ids.cmp(&right.node_ids))
+    });
+    Ok(chains)
+}
+
+fn same_signature_incident(
+    vertex: u32,
+    signature: ChainSignature,
+    entries: &[ChainEntry],
+    by_vertex: &BTreeMap<u32, Vec<usize>>,
+) -> Vec<usize> {
+    by_vertex
+        .get(&vertex)
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|index| entries[*index].2 == signature)
+        .collect()
+}
+
+fn walk_chain(
+    start: usize,
+    start_vertex: u32,
+    entries: &[ChainEntry],
+    by_vertex: &BTreeMap<u32, Vec<usize>>,
+    used: &mut [bool],
+) -> Vec<(usize, [u32; 2])> {
+    let mut current = start;
+    let mut from = start_vertex;
+    let mut walked = Vec::new();
+    loop {
+        if used[current] {
+            break;
+        }
+        used[current] = true;
+        let edge = entries[current].1;
+        let to = if edge[0] == from { edge[1] } else { edge[0] };
+        walked.push((current, [from, to]));
+        let candidates = same_signature_incident(to, entries[current].2, entries, by_vertex)
+            .into_iter()
+            .filter(|index| !used[*index])
+            .collect::<Vec<_>>();
+        if candidates.len() != 1 {
+            break;
+        }
+        from = to;
+        current = candidates[0];
+    }
+    walked
+}
+
+fn walk_chain_preview(
+    start: usize,
+    start_vertex: u32,
+    entries: &[ChainEntry],
+    by_vertex: &BTreeMap<u32, Vec<usize>>,
+) -> Vec<(usize, [u32; 2])> {
+    let mut current = start;
+    let mut from = start_vertex;
+    let mut visited = HashSet::new();
+    let mut walked = Vec::new();
+    loop {
+        if !visited.insert(current) {
+            break;
+        }
+        let edge = entries[current].1;
+        let to = if edge[0] == from { edge[1] } else { edge[0] };
+        walked.push((current, [from, to]));
+        let candidates = same_signature_incident(to, entries[current].2, entries, by_vertex)
+            .into_iter()
+            .filter(|index| !visited.contains(index))
+            .collect::<Vec<_>>();
+        if candidates.len() != 1 {
+            break;
+        }
+        from = to;
+        current = candidates[0];
+    }
+    walked
+}
+
+fn chain_walk_key(walk: &[(usize, [u32; 2])], entries: &[ChainEntry]) -> Vec<(u32, u32, StableId)> {
+    walk.iter()
+        .map(|(index, edge)| (edge[0], edge[1], entries[*index].0))
+        .collect()
+}
+
+fn derived_user_mark(revision: Revision, edge: MeshEdge) -> UserMark {
+    let mark_id = mesh_feature_id(FeatureKind::UserMark, edge);
+    let mut hash = [0_u8; 32];
+    hash[..16].copy_from_slice(&mark_id.to_le_bytes());
+    hash[16..24].copy_from_slice(&revision.to_le_bytes());
+    hash[24..].copy_from_slice(&u64::from(edge.vertices[0]).to_le_bytes());
+    UserMark::new(mark_id, revision, hash)
+}
+
+fn merge_user_mark(
+    marks: &mut BTreeMap<MeshEdge, UserMark>,
+    edge: MeshEdge,
+    mark: UserMark,
+) -> Result<(), FeatureGraphError> {
+    mark.validate()?;
+    if let Some(existing) = marks.get(&edge)
+        && existing != &mark
+    {
+        return Err(FeatureGraphError::MultipleUserMarks);
+    }
+    marks.insert(edge, mark);
+    Ok(())
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale3(a: [f64; 3], scale: f64) -> [f64; 3] {
+    [a[0] * scale, a[1] * scale, a[2] * scale]
+}
+
+fn length3(a: [f64; 3]) -> f64 {
+    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+}
+
+fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    length3(sub3(a, b))
+}
+
+fn normals_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum FeatureGraphError {
+    Storage(energon_core::StorageError),
+    StaleSelection,
+    InvalidSelectionDomain,
+    InvalidSelectionRow(u32),
+    InvalidFace(u32),
+    InvalidMeshEdge([u32; 2]),
+    InvalidSharpAngle { degrees: f64 },
+    InvalidThinWallDistance { distance_m: f64 },
+    ThinWallSpatialOverflow,
+    ThinWallBudgetExceeded,
     UnknownConstraintBits { bits: u64 },
     InvalidUserMarkPriority { mark_id: StableId, priority: u8 },
     EmptyUserMarkHash(StableId),
@@ -626,6 +1591,22 @@ pub enum FeatureGraphError {
 impl fmt::Display for FeatureGraphError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Storage(error) => write!(f, "mesh storage error: {error:?}"),
+            Self::StaleSelection => f.write_str("selection does not match mesh"),
+            Self::InvalidSelectionDomain => f.write_str("selection domain is not face or vertex"),
+            Self::InvalidSelectionRow(row) => write!(f, "invalid selection row {row}"),
+            Self::InvalidFace(row) => write!(f, "invalid or degenerate face {row}"),
+            Self::InvalidMeshEdge(edge) => {
+                write!(f, "invalid mesh edge [{}, {}]", edge[0], edge[1])
+            }
+            Self::InvalidSharpAngle { degrees } => {
+                write!(f, "invalid sharp angle threshold {degrees}")
+            }
+            Self::InvalidThinWallDistance { distance_m } => {
+                write!(f, "invalid thin-wall distance {distance_m}")
+            }
+            Self::ThinWallSpatialOverflow => f.write_str("thin-wall spatial index overflow"),
+            Self::ThinWallBudgetExceeded => f.write_str("thin-wall detection budget exceeded"),
             Self::UnknownConstraintBits { bits } => {
                 write!(f, "unknown constraint bits 0x{bits:016x}")
             }
@@ -669,6 +1650,12 @@ impl fmt::Display for FeatureGraphError {
 }
 
 impl std::error::Error for FeatureGraphError {}
+
+impl From<energon_core::StorageError> for FeatureGraphError {
+    fn from(error: energon_core::StorageError) -> Self {
+        Self::Storage(error)
+    }
+}
 
 impl ConstraintBits {
     fn validate(self) -> Result<(), FeatureGraphError> {
@@ -1098,6 +2085,7 @@ fn sha256_block(state: &mut [u32; 8], block: &[u8; 64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use energon_core::Column;
 
     fn mark(id: StableId) -> UserMark {
         UserMark::new(id, 9, [id as u8 + 1; 32])
@@ -1318,6 +2306,308 @@ mod tests {
                 },
                 FeatureComponent { node_ids: vec![3] }
             ]
+        );
+    }
+
+    #[test]
+    fn mesh_builder_detects_boundary_selection_and_user_mark_layers() {
+        let mesh = Mesh::new(crate::MeshColumns {
+            positions: std::array::from_fn(|axis| {
+                Column::from_slice(match axis {
+                    0 => &[0., 1., 1., 0.],
+                    1 => &[0., 0., 1., 1.],
+                    _ => &[0., 0., 0., 0.],
+                })
+            }),
+            corner_vertices: Column::from_slice(&[0, 1, 2, 0, 2, 3]),
+            ..Default::default()
+        })
+        .expect("mesh");
+        let mark = MeshUserMark::edge(mark(88), [0, 2]);
+        let graph = FeatureGraph::from_mesh(&mesh, None, &[mark]).expect("graph");
+        let boundaries = graph
+            .nodes
+            .iter()
+            .filter(|node| node.kind == FeatureKind::Boundary)
+            .count();
+        assert_eq!(boundaries, 4);
+        assert!(graph.nodes.iter().any(|node| {
+            node.kind == FeatureKind::UserMark
+                && node.source_rows == vec![0, 2]
+                && node.constraint_bits.contains(ConstraintBits::USER_MARK)
+        }));
+        assert_eq!(
+            graph.chains(FeatureKind::Boundary).expect("chains").len(),
+            1
+        );
+
+        let selected = [true, false];
+        let graph = FeatureGraph::from_mesh_face_mask(
+            &mesh,
+            &selected,
+            &[],
+            FeatureGraphBuildOptions::default(),
+        )
+        .expect("selection graph");
+        assert!(graph.nodes.iter().any(|node| {
+            node.kind == FeatureKind::Patch
+                && node.source_rows == vec![0, 2]
+                && node.constraint_bits.contains(ConstraintBits::PATCH_LIMIT)
+        }));
+    }
+
+    #[test]
+    fn mesh_builder_applies_configured_sharp_threshold() {
+        let mesh = Mesh::new(crate::MeshColumns {
+            positions: std::array::from_fn(|axis| {
+                Column::from_slice(match axis {
+                    0 => &[0., 1., 0., 0.],
+                    1 => &[0., 0., 1., 0.],
+                    _ => &[0., 0., 0., 1.],
+                })
+            }),
+            corner_vertices: Column::from_slice(&[0, 1, 2, 0, 3, 1]),
+            ..Default::default()
+        })
+        .expect("mesh");
+        let graph = FeatureGraph::from_mesh_with_options(
+            &mesh,
+            None,
+            &[],
+            FeatureGraphBuildOptions::default().with_sharp_angle_degrees(10.),
+        )
+        .expect("graph");
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == FeatureKind::SharpEdge)
+        );
+        let graph = FeatureGraph::from_mesh_with_options(
+            &mesh,
+            None,
+            &[],
+            FeatureGraphBuildOptions::default().with_sharp_angle_degrees(180.),
+        )
+        .expect("graph");
+        assert!(
+            !graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == FeatureKind::SharpEdge)
+        );
+    }
+
+    #[test]
+    fn feature_chains_extend_both_directions_and_canonicalize_closed_loops() {
+        let signature = ChainSignature {
+            kind: FeatureKind::Boundary,
+            constraint_bits: ConstraintBits::BOUNDARY,
+            user_mark: None,
+        };
+        let path = build_feature_chains(
+            FeatureKind::Boundary,
+            vec![
+                (3, [2, 3], signature),
+                (1, [0, 1], signature),
+                (2, [0, 2], signature),
+            ],
+        )
+        .expect("path chain");
+        assert_eq!(path.len(), 1);
+        assert_eq!(path[0].edges, vec![[1, 0], [0, 2], [2, 3]]);
+
+        let looped = build_feature_chains(
+            FeatureKind::Boundary,
+            vec![
+                (12, [2, 0], signature),
+                (10, [1, 2], signature),
+                (11, [0, 1], signature),
+            ],
+        )
+        .expect("closed chain");
+        assert_eq!(looped.len(), 1);
+        assert_eq!(looped[0].edges, vec![[0, 1], [1, 2], [2, 0]]);
+    }
+
+    #[test]
+    fn feature_chain_signature_splits_on_kind_bits_and_user_mark_identity() {
+        let plain = ChainSignature {
+            kind: FeatureKind::Boundary,
+            constraint_bits: ConstraintBits::BOUNDARY,
+            user_mark: None,
+        };
+        let sharp = ChainSignature {
+            kind: FeatureKind::Boundary,
+            constraint_bits: ConstraintBits::BOUNDARY.union(ConstraintBits::SHARP),
+            user_mark: None,
+        };
+        let marked = ChainSignature {
+            kind: FeatureKind::Boundary,
+            constraint_bits: ConstraintBits::BOUNDARY.union(ConstraintBits::USER_MARK),
+            user_mark: Some(mark(91)),
+        };
+        let chains = build_feature_chains(
+            FeatureKind::Boundary,
+            vec![(1, [0, 1], plain), (2, [1, 2], sharp), (3, [2, 3], marked)],
+        )
+        .expect("signature chains");
+        assert_eq!(chains.len(), 3);
+        assert_eq!(chains[0].edges, vec![[0, 1]]);
+        assert_eq!(chains[1].edges, vec![[1, 2]]);
+        assert_eq!(chains[2].edges, vec![[2, 3]]);
+    }
+
+    #[test]
+    fn feature_chain_signature_splits_same_mark_id_on_revision_and_hash() {
+        let first_mark = UserMark::new(77, 1, [1; 32]);
+        let revision_mark = UserMark::new(77, 2, [1; 32]);
+        let hash_mark = UserMark::new(77, 1, [2; 32]);
+        let signature = |user_mark| ChainSignature {
+            kind: FeatureKind::Boundary,
+            constraint_bits: ConstraintBits::BOUNDARY.union(ConstraintBits::USER_MARK),
+            user_mark: Some(user_mark),
+        };
+
+        let revision_result = build_feature_chains(
+            FeatureKind::Boundary,
+            vec![
+                (1, [0, 1], signature(first_mark)),
+                (2, [1, 2], signature(revision_mark)),
+            ],
+        );
+        assert!(revision_result.is_ok());
+        let Ok(revision_chains) = revision_result else {
+            return;
+        };
+        assert_eq!(revision_chains.len(), 2);
+        assert_eq!(revision_chains[0].edges, vec![[0, 1]]);
+        assert_eq!(revision_chains[1].edges, vec![[1, 2]]);
+
+        let hash_result = build_feature_chains(
+            FeatureKind::Boundary,
+            vec![
+                (1, [0, 1], signature(first_mark)),
+                (2, [1, 2], signature(hash_mark)),
+            ],
+        );
+        assert!(hash_result.is_ok());
+        let Ok(hash_chains) = hash_result else {
+            return;
+        };
+        assert_eq!(hash_chains.len(), 2);
+        assert_eq!(hash_chains[0].edges, vec![[0, 1]]);
+        assert_eq!(hash_chains[1].edges, vec![[1, 2]]);
+    }
+
+    #[test]
+    fn legacy_and_explicit_user_marks_merge_idempotently_and_reject_conflicts() {
+        let mut mesh = Mesh::new(crate::MeshColumns {
+            positions: std::array::from_fn(|axis| {
+                Column::from_slice(match axis {
+                    0 => &[0., 1., 0.],
+                    1 => &[0., 0., 1.],
+                    _ => &[0., 0., 0.],
+                })
+            }),
+            corner_vertices: Column::from_slice(&[0, 1, 2]),
+            ..Default::default()
+        })
+        .expect("mesh");
+        mesh.mark_seam(0).expect("legacy mark");
+        let edge = MeshEdge::new(0, 1).expect("edge");
+        let same = MeshUserMark::edge(derived_user_mark(0, edge), [0, 1]);
+        let graph = FeatureGraph::from_mesh(&mesh, None, &[same]).expect("merged mark");
+        assert!(graph.nodes.iter().any(|node| {
+            node.kind == FeatureKind::UserMark && node.user_mark == Some(derived_user_mark(0, edge))
+        }));
+
+        let conflict = MeshUserMark::edge(mark(92), [0, 1]);
+        assert!(matches!(
+            FeatureGraph::from_mesh(&mesh, None, &[conflict]),
+            Err(FeatureGraphError::MultipleUserMarks)
+        ));
+    }
+
+    #[test]
+    fn thin_wall_detection_excludes_faces_sharing_only_a_vertex() {
+        let mesh = Mesh::new(crate::MeshColumns {
+            positions: std::array::from_fn(|axis| {
+                Column::from_slice(match axis {
+                    0 => &[0., 1., 0., 0., 1.],
+                    1 => &[0., 0., 1., 1., 0.],
+                    _ => &[0., 0., 0., 0.01, 0.01],
+                })
+            }),
+            corner_vertices: Column::from_slice(&[0, 1, 2, 0, 4, 3]),
+            ..Default::default()
+        })
+        .expect("mesh");
+        let graph = FeatureGraph::from_mesh_with_options(
+            &mesh,
+            None,
+            &[],
+            FeatureGraphBuildOptions::default().with_thin_wall_distance_m(1.),
+        )
+        .expect("graph");
+        assert!(
+            !graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == FeatureKind::RepairBarrier)
+        );
+    }
+
+    #[test]
+    fn thin_wall_broad_phase_handles_more_than_four_thousand_faces_in_release() {
+        let side = 64_u32;
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        let mut z = Vec::new();
+        for row in 0..=side {
+            for column in 0..=side {
+                x.push(column as f32);
+                y.push(row as f32);
+                z.push(0.);
+            }
+        }
+        let stride = side + 1;
+        let mut corners = Vec::new();
+        for row in 0..side {
+            for column in 0..side {
+                let a = row * stride + column;
+                let b = a + 1;
+                let c = a + stride + 1;
+                let d = a + stride;
+                corners.extend_from_slice(&[a, b, c, a, c, d]);
+            }
+        }
+        let mesh = Mesh::new(crate::MeshColumns {
+            positions: [
+                Column::from_slice(&x),
+                Column::from_slice(&y),
+                Column::from_slice(&z),
+            ],
+            corner_vertices: Column::from_slice(&corners),
+            ..Default::default()
+        })
+        .expect("grid mesh");
+        let started = std::time::Instant::now();
+        let graph = FeatureGraph::from_mesh_with_options(
+            &mesh,
+            None,
+            &[],
+            FeatureGraphBuildOptions::default().with_thin_wall_distance_m(0.5),
+        )
+        .expect("grid graph");
+        let elapsed = started.elapsed();
+        println!("thin-wall 8192 faces elapsed {elapsed:?}");
+        assert!(elapsed.as_secs() < 5);
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .any(|node| node.kind == FeatureKind::Boundary)
         );
     }
 

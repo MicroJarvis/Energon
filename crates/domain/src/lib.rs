@@ -66,9 +66,9 @@ pub use glb::{
     write_mesh_glb_writer,
 };
 pub use mesh::features::{
-    ConstraintBits, FeatureComponent, FeatureEdge, FeatureGraph, FeatureGraphBuilder,
-    FeatureGraphError, FeatureKind, FeatureNode, FeatureRelation, Hash256, Revision, StableId,
-    UserMark,
+    ConstraintBits, FeatureChain, FeatureComponent, FeatureEdge, FeatureGraph,
+    FeatureGraphBuildOptions, FeatureGraphBuilder, FeatureGraphError, FeatureKind, FeatureNode,
+    FeatureRelation, Hash256, MeshUserMark, Revision, StableId, UserMark,
 };
 pub use mesh::{
     Material, MaterialLibrary, Mesh, MeshColumns, MeshNode, MeshNodes, NO_MATERIAL, TextureRef,

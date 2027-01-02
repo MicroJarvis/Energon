@@ -8,6 +8,7 @@ mod reference;
 use super::{Mesh, MeshSource};
 use crate::{
     Fault,
+    mesh::features::{ConstraintBits, FeatureGraph, FeatureGraphBuildOptions, FeatureGraphError},
     mesh_diagnostics::{self, intersection},
     selection::{Domain, FrozenSelection},
 };
@@ -242,46 +243,57 @@ impl Patch {
         sides.iter().all(|(_, f)| f.selected).then_some(sides)
     }
     fn features(&mut self, mesh: &Mesh) -> Result<(), Fault> {
-        let c = mesh.columns();
-        for (i, &f) in self.faces.iter().enumerate().filter(|(_, f)| f.live) {
+        let selected: Vec<bool> = self.faces.iter().map(|face| face.selected).collect();
+        let options = FeatureGraphBuildOptions::default().without_thin_walls();
+        let graph =
+            FeatureGraph::from_mesh_face_mask(mesh, &selected, &[], options).map_err(|error| {
+                match error {
+                    FeatureGraphError::Storage(error) => Fault::Storage(error),
+                    _ => Fault::InvalidField,
+                }
+            })?;
+        for node in &graph.nodes {
+            if node.source_rows.len() != 2 || node.constraint_bits.is_empty() {
+                continue;
+            }
+            let [a, b] = [node.source_rows[0] as usize, node.source_rows[1] as usize];
+            if a >= self.vertices.len() || b >= self.vertices.len() {
+                return Err(Fault::InvalidField);
+            }
+            let mut flags = 0;
+            if node.constraint_bits.intersects(ConstraintBits::USER_MARK) {
+                flags |= 1;
+            }
+            if node
+                .constraint_bits
+                .intersects(ConstraintBits::REPAIR_BARRIER)
+            {
+                flags |= 2;
+            }
+            if node.constraint_bits.intersects(
+                ConstraintBits::BOUNDARY
+                    .union(ConstraintBits::SHARP)
+                    .union(ConstraintBits::UV_SEAM)
+                    .union(ConstraintBits::MATERIAL_SEAM)
+                    .union(ConstraintBits::PATCH_LIMIT),
+            ) {
+                flags |= FEATURE;
+            }
+            if flags != 0 {
+                self.vertices[a].fixed = true;
+                self.vertices[b].fixed = true;
+                *self.marks.entry([a, b]).or_default() |= flags;
+            }
+        }
+        for (_, &f) in self.faces.iter().enumerate().filter(|(_, f)| f.live) {
             for k in 0..3 {
                 let [a, b, _] = f.rotate(k).ids;
-                let mut flags = 0;
-                for (bit, marks) in [(1, &mesh.marked), (2, &mesh.repair_marked)] {
-                    if let Some(col) = marks
-                        && col.get(i)? & (1 << k) != 0
-                    {
-                        flags |= bit;
-                    }
-                }
-                let feature = if let Some((j, g)) = self.side(b, a) {
-                    let mut partition = false;
-                    for col in [&c.face_groups, &c.face_materials].into_iter().flatten() {
-                        partition |= col.get(i)? != col.get(j)?;
-                    }
-                    partition
-                        || f.selected != g.selected
-                        || dot(self.normals[i], self.normals[j]) < 35_f64.to_radians().cos()
-                        || self.corners[f.corners[k]] != self.corners[g.corners[1]]
-                        || self.corners[f.corners[(k + 1) % 3]] != self.corners[g.corners[0]]
-                } else {
-                    true
-                };
-                if !feature
+                if self.cover.is_none()
                     && f.selected
-                    && self.cover.is_none()
                     && let Some((_, g)) = self.side(b, a)
                     && !self.planar(f, self.point(g.ids[2]))
                 {
                     self.cover = Some(self.surface.cover(self.faces.len()));
-                }
-                if feature {
-                    flags |= FEATURE;
-                }
-                if flags != 0 {
-                    self.vertices[a].fixed = true;
-                    self.vertices[b].fixed = true;
-                    self.marks.insert([a, b], flags);
                 }
                 if !f.selected {
                     self.vertices[a].fixed = true;
