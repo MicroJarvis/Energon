@@ -12,6 +12,7 @@
 - [Botsch–Kobbelt 局部增量等向重网格](#botschkobbelt-局部增量等向重网格)
 - [QuadWild 的公开算法契约](#quadwild-的公开算法契约)
 - [Bi-MDF 双向图最小偏差流](#bi-mdf-双向图最小偏差流)
+- [全局最优流与二级字典序 tie-break](#全局最优流与二级字典序-tie-break)
 - [Clean-room Rust 实现规范](#clean-room-rust-实现规范)
 - [Hard Denylist](#hard-denylist)
 - [纯 Rust 稀疏线性代数候选准入](#纯-rust-稀疏线性代数候选准入)
@@ -75,7 +76,7 @@
 | \(y_a^+\) | 超过 \(k_a+1\) 后的非负增量 | \(y_a^+\in\mathbb{N}_0\) |
 | \(x_a^-\) | 低于 \(k_a\) 的非负减量 | \(x_a^-\in\{0,\ldots,k_a\}\)，保证 \(x_a\in\mathbb{N}_0\) |
 | \(b_n\) | 节点 \(n\) 的固定整数右端项 | \(b_n\in\mathbb{Z}\)，正值代表净流入需求，负值代表净流出供给 |
-| \(v_i(a),\sigma_i(a)\) | 弧 \(a\) 的第 \(i\) 个端点及其入射方向符号 | \(v_i(a)\in V\)，\(\sigma_i(a)\in\{+1,-1\}\)，正号为正端点/流入，负号为负端点/流出 |
+| \(v_i(a),\sigma_i(a)\) | 弧 \(a\) 的第 \(i\) 个端点及其入射方向符号 | \(v_i(a)\in N\)，\(\sigma_i(a)\in\{+1,-1\}\)，正号为正端点/流入，负号为负端点/流出 |
 | \(Q=(V_Q,E_Q,F_Q)\) | 输出纯四边形网格 | 每个面有四个角，保留 lineage 和属性隔离 |
 | \(L_Q\) | 输出 lineage | 每个 quad 记录源三角形 ID、源 revision 和选择来源 |
 | \(H_X\) | FeatureGraph 或选择 provenance hash | 采用 RFC 的版本前缀和规范字节序列 |
@@ -165,7 +166,7 @@ x_a=k_a+u_a+y_a^+-x_a^-,\qquad
 u_a\in\{0,1\},\quad y_a^+\in\mathbb{N}_0,\quad x_a^-\in\{0,\ldots,k_a\}.
 \]
 
-对每个 \(x_a\in\mathbb{N}_0\) 取下述规范代表元时，实数绝对偏差的精确等价线性目标为；在允许全部辅助变量的线性模型中，最小化该表达式会选出同一规范代表元
+对每个 \(x_a\in\mathbb{N}_0\) 取下述规范代表元时，实数绝对偏差的精确等价线性目标为。在允许全部辅助变量的线性模型中，当 \(f_a\in(0,1)\) 时，最小化该表达式会选出同一规范代表元；当 \(f_a=0\) 时按下文固定的等价类规范化处理。
 
 \[
 \sum_{a\in\mathcal A}|x_a-\ell_a|
@@ -198,6 +199,65 @@ u_a\in\{0,1\},\quad y_a^+\in\mathbb{N}_0,\quad x_a^-\in\{0,\ldots,k_a\}.
 \]
 
 这些单调不减的边际斜率可以映射为单位容量的平行弧或半弧代价，从而为 E3-03 的最小图 oracle 提供确定性、无近似的离散代价表示。
+
+### 全局最优流与二级字典序 tie-break
+
+为冻结并列最优的原始弧流，先按 RFC 第 2.3 节的 canonical ordering 规则为每条弧构造 `canonical arc_id`。该 ID 是不截断的规范元组，不使用哈希摘要作为比较键：
+
+\[
+\operatorname{arc\_id}(a)=
+(\operatorname{min}_{\mathrm{lex}}(H_1,H_2),
+ \operatorname{max}_{\mathrm{lex}}(H_1,H_2),
+ \operatorname{source\_arc\_lineage\_bytes}),
+\]
+
+其中每个 half-edge key
+\[
+H_i=(\operatorname{node\_stable\_id\_bytes}(v_i(a)),
+     \operatorname{patch\_id\_bytes},
+     \operatorname{path\_id\_bytes},
+     \operatorname{source\_half\_edge\_bytes},
+     \sigma_i(a))
+\]
+按字节字典序比较，整数按 RFC 第 2.3 节的规范无符号小端编码比较。`source_arc_lineage_bytes` 必须是非空且稳定的来源弧 lineage 字节串，用于区分同端点的平行弧；缺失或导致两个弧生成相同 `canonical arc_id` 时，图直接拒绝为非 canonical。自环也保留两个 half-edge key，不能先按节点去重。按该完整元组的字典序严格全序排列所有弧
+\[
+a_1<a_2<\cdots<a_m.
+\]
+
+令
+\[
+\mathcal F=\left\{x\in\mathbb{N}_0^m:
+L_a\le x_a\le U_a\ \text{for all }a,
+\quad \sum_{a\in\mathcal A}I(n,a)x_a=b_n\ \text{for all }n\in N\right\},
+\]
+并定义
+\[
+J(x)=\sum_{a\in\mathcal A}|x_a-\ell_a|,
+\qquad J^*=\min_{x\in\mathcal F}J(x),
+\]
+\[
+X^*=\{x\in\mathcal F:J(x)=J^*\}.
+\]
+只要 \(X^*\ne\varnothing\)，规范唯一最优原始流冻结为
+\[
+x^*=\operatorname{lex\_min}_{a_1<a_2<\cdots<a_m}
+(x_{a_1},x_{a_2},\ldots,x_{a_m})\quad\text{over }X^*.
+\]
+
+该最小值存在且唯一。每条弧都满足 \(x_a\ge L_a\ge0\)，所以可行流是有限维非负整数向量。即使某些 \(U_a=+\infty\)，按 \(i=1,\ldots,m\) 逐坐标从非空的非负整数投影集中取最小值，仍得到字典序下的最小向量；字典序在 \(\mathbb{N}_0^m\) 上是严格全序且良序。因此只要 \(X^*\) 非空，\(x^*\) 必然存在且唯一。确定 \(x^*\) 后，再按前文的三段规范映射唯一得到每条弧的 \((u_a,y_a^+,x_a^-)\)。
+
+该二级规则的标识固定为 `lex_min_canonical_arc_id`。比较顺序、完整 `canonical arc_id` 序列、(x^*)、(J^*) 和规范辅助变量代表元都进入 provenance hash，作为 E3-03 最小图 oracle 的唯一解判定硬契约。该 tie-break 只在全局目标达到 (J^*) 后生效，不改变原始目标值。
+
+单弧例中，若 (\ell_a=0.5)、(L_a=0)、(U_a\ge1)，则 (k_a=0)，(x_a=0) 与 (x_a=1) 的目标均为 (0.5)。字典序最小选择 (x_a^*=0)，其规范代表元为
+\[
+(u_a,y_a^+,x_a^-)=(0,0,0).
+\]
+
+多弧或对称并列例中，若 (a_1<a_2)、(\ell_{a_1}=\ell_{a_2}=0.5)，且约束为 (x_{a_1}+x_{a_2}=1)，则 ((0,1)) 与 ((1,0)) 的目标都为 (1.0)。按 `canonical arc_id` 字典序先比较 (a_1) 的流量，唯一选择
+\[
+(x_{a_1}^*,x_{a_2}^*)=(0,1).
+\]
+零代价对称环或自环造成的其他并列最优向量使用完全相同的规则。
 
 ### 容量边界与辅助变量约束
 
@@ -246,21 +306,21 @@ I(n,a)=\sum_{i\in\{1,2\}:v_i(a)=n}\sigma_i(a)
 \sum_{a\in\mathcal A}I(n,a)x_a=b_n.
 \]
 
-每个节点 \(n\in V\) 的右端项 \(b_n\in\mathbb{Z}\) 是固定的净需求。按上述符号约定，\(b_n>0\) 表示节点需要净流入，\(b_n<0\) 表示节点提供净流出，\(b_n=0\) 表示内部 patch 守恒节点或对边匹配等式。外部需求、边界固定细分数和源/汇节点可以产生 \(b_n\ne0\)，其正负必须分别遵循净流入和净流出语义。右端项、端点符号、弧容量、目标长度和 tie-break 都进入 provenance hash。
+每个节点 \(n\in N\) 的右端项 \(b_n\in\mathbb{Z}\) 是固定的净需求。按上述符号约定，\(b_n>0\) 表示节点需要净流入，\(b_n<0\) 表示节点提供净流出，\(b_n=0\) 表示内部 patch 守恒节点或对边匹配等式。外部需求、边界固定细分数和源/汇节点可以产生 \(b_n\ne0\)，其正负必须分别遵循净流入和净流出语义。右端项、端点符号、弧容量、目标长度和 tie-break 都进入 provenance hash。
 
 对全域求和时，令 \(\mathcal A_{++}\) 为端点符号 \((+,+)\) 的弧集合，令 \(\mathcal A_{--}\) 为 \((-,-)\) 的弧集合。每条常规 \((+,-)\) 弧的两个端点贡献相消，因此
 
 \[
-\sum_{n\in V}b_n
+\sum_{n\in N}b_n
 =2\sum_{a\in\mathcal A_{++}}x_a
 -2\sum_{a\in\mathcal A_{--}}x_a.
 \]
 
 所以全域可行性的必要条件是偶性守恒
 \[
-\sum_{n\in V}b_n\equiv0\pmod 2.
+\sum_{n\in N}b_n\equiv0\pmod 2.
 \]
-仅在纯有向子情形 \(\mathcal A_{++}=\mathcal A_{--}=\varnothing\) 时，才退化为 \(\sum_{n\in V}b_n=0\)。下游 E3-03 不得无条件加入更强的零和断言。
+仅在纯有向子情形 \(\mathcal A_{++}=\mathcal A_{--}=\varnothing\) 时，才退化为 \(\sum_{n\in N}b_n=0\)。下游 E3-03 不得无条件加入更强的零和断言。
 
 若弧 \(a\) 是自环，即 \(v_1(a)=v_2(a)=n\)，不可按节点去重，必须保留两个 half-edge 的端点符号并聚合为
 \[
