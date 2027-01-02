@@ -649,7 +649,7 @@ pub trait TriangleQuadSelector {
 
 ## 5. 四工具低 token 契约
 
-四工具继续是 `inspect`、`eval`、`tx`、`output`。请求字段封闭，未知字段一律 fail-closed。工具入口只返回短状态和 delta-first 结构化回执，完整解释通过按需 inspect 主题获取。
+四工具继续是 `inspect`、`eval`、`tx`、`output`。请求字段封闭，未知字段一律 fail-closed。v1.1 `mesh.quad_remesh` 使用下方的 delta-first 极简成功回执，legacy `mesh.remesh` 使用第 7.1 节冻结的 v1.0.1 兼容成功回执。工具入口只返回短状态，完整解释通过按需 inspect 主题获取。
 
 ### 5.1 inspect
 
@@ -932,9 +932,9 @@ pub trait TriangleQuadSelector {
 
 ### 5.8 delta-first receipt
 
-成功或失败的结构化回执都把 `delta` 放在第一个键。常规成功回执固定为 `delta`、`ok`、`scene`、`certificate_id` 四个字段，不复制完整资产、预算计数或质量指标。`delta` 保留 `asset`、`from_rev`、`to_rev`、`geometry` 和最小 `counts`。`geometry` 只能是 `triangle` 或 `quad`，并且必须与 `MeshGeometry` 的输出变体一致。`certificate_id` 是按需调用 `inspect({"topic":"receipt","id":...})` 获取预算、质量和证据详单的句柄。`mesh.remesh` 返回 `geometry=triangle`，`mesh.quad_remesh` 返回 `geometry=quad`。
+v1.1 `mesh.quad_remesh` 的常规成功回执严格只有 `delta`、`ok`、`scene`、`certificate_id` 四个字段。该四字段回执的 `delta` 保留 `asset`、`from_rev`、`to_rev`、`geometry` 和最小 `counts`，`geometry` 固定为 `quad`，四个字段之外的 legacy 字段全部省略。`certificate_id` 是按需调用 `inspect({"topic":"receipt","id":...})` 获取预算、质量和证据详单的句柄。
 
-失败回执仍然把 `delta` 放在第一个键，只保留 `asset`、`from_rev` 和 `geometry`，然后是 `ok=false`、`scene`、`error` 和 `recovery`。失败时不得出现 `to_rev` 或 `certificate_id`。质量、预算和 lineage 详单均通过 `inspect` 查询，不能塞回常规成功线缆。
+v1.1 `mesh.quad_remesh` 失败回执把 `delta` 放在第一个键，只保留 `asset`、`from_rev` 和 `geometry`，然后是 `ok=false`、`scene`、`error` 和 `recovery`。失败时不得出现 `to_rev` 或 `certificate_id`。质量、预算和 lineage 详单均通过 `inspect` 查询，不能塞回常规成功线缆。legacy `mesh.remesh` 的失败回执继续遵守 v1.0.1 既有错误回执契约。
 
 ```json
 {
@@ -1080,12 +1080,45 @@ v1.0.1 客户端继续使用四工具、旧的三角形 `mesh.remesh`、旧的 `
 
 兼容规则如下。
 
-1. 旧 `mesh.remesh` 请求不得生成四边形，也不得在成功回执中伪造 `quads` 字段。
+1. 旧 `mesh.remesh` 请求只能生成三角形，成功回执的 `geometry` 只能是 `triangle`，且不得出现 `quads` 字段。
 2. 旧目标长度、选择消费、12 轮上限、边界与缝锁定、无变化版本语义保持不变。
-3. 旧回执字段保持可读取。新字段只能追加在结构化 delta 中，不能改变旧字段含义。
+3. legacy `mesh.remesh` 成功回执单独沿用 v1.0.1 schema，保留 `tx`、`rev`、`changed`、`revisions`、`remeshes` 及既有可选冷历史扩展字段 `source`、`cold_pages`、`verified_pages`。v1.1 只增量附加 `delta.geometry="triangle"` 和 `certificate_id`，不改变旧字段含义，也不转换为四字段极简回执。
 4. 旧 key 的 fingerprint 不包含 adapter 注入的默认字段，因此升级 adapter 不会把同一旧请求视为新请求。
 5. 旧对象只能在显式迁移事务中成为 quad source。自动把 triangle asset 标记为 quad asset 是禁止行为。
 6. 旧错误码继续按[迁移手册](09-migration.md)解释。新 quad 约束不能重用旧 `mesh.remesh` 的成功状态。
+
+legacy `mesh.remesh` 的成功回执示例如下。`source`、`cold_pages` 和 `verified_pages` 在 v1.0.1 中按冷历史路径需要出现，其他可选冷历史扩展字段也按原语义保留。`revisions` 继续承担对象版本映射，新增 `delta` 只声明三角形几何，`certificate_id` 指向按需查询的证书详单。
+
+```json
+{
+  "ok": true,
+  "scene": "committed",
+  "tx": "t1",
+  "rev": 1,
+  "changed": 1,
+  "revisions": {"m1": 2},
+  "remeshes": [
+    {
+      "step": 2,
+      "status": "in_range",
+      "rounds": 1,
+      "splits": 1,
+      "collapses": 0,
+      "flips": 0,
+      "moves": 0,
+      "in_range": 1,
+      "editable": 1,
+      "blocked_features": 0,
+      "selected_faces": 2
+    }
+  ],
+  "source": "cold",
+  "cold_pages": 2,
+  "verified_pages": 2,
+  "delta": {"geometry": "triangle"},
+  "certificate_id": "c19"
+}
+```
 
 ### 7.2 triangle 到 quad 迁移
 
