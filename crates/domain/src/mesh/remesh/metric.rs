@@ -166,12 +166,9 @@ impl Metric2 {
         }
         self.validate()?;
         let (lo, hi) = self.eigenvalues()?;
-        let tolerance = 1.0e-12 * hi.abs().max(lo.abs()).max(1.0);
-        if cond_max == 1.0 {
-            if (hi - lo).abs() > tolerance {
-                return Err(MetricError::ConditionNumberExceeded);
-            }
-        } else if hi / lo > cond_max * (1.0 + 1.0e-12) {
+        let ratio = hi / lo;
+        let tolerance = 8.0 * f64::EPSILON * cond_max.abs().max(1.0);
+        if !ratio.is_finite() || ratio > cond_max + tolerance {
             return Err(MetricError::ConditionNumberExceeded);
         }
         Ok(())
@@ -360,6 +357,7 @@ impl CurvatureMetricField {
         mesh.verify_pages()?;
         reference.validate()?;
         graph.validate()?;
+        validate_reference_mesh_binding(mesh, reference)?;
         if config.reference_hash != [0; 32] && config.reference_hash != reference.hash() {
             return Err(MetricError::ReferenceHashMismatch {
                 expected: config.reference_hash,
@@ -458,6 +456,9 @@ impl CurvatureMetricField {
         }
         mark_nonmanifold_barriers(&mut neighbors, &faces);
         for edge in &feature_edges {
+            mark_blocked(&mut neighbors, edge[0], edge[1]);
+        }
+        for edge in &repair_edges {
             mark_blocked(&mut neighbors, edge[0], edge[1]);
         }
         let is_feature_vertex = feature_vertices(&neighbors);
@@ -723,7 +724,29 @@ impl CurvatureMetricField {
             .ok()
             .and_then(|index| self.faces.get(index))
             .ok_or(MetricError::OutOfBounds(face))?;
-        self.interpolate(item.vertices, [1.0 / 3.0; 3], [0.0; 3])
+        let vertices = item.vertices;
+        let p0 = self.sample(vertices[0])?.position;
+        let p1 = self.sample(vertices[1])?.position;
+        let p2 = self.sample(vertices[2])?.position;
+        if !p0
+            .iter()
+            .chain(p1.iter())
+            .chain(p2.iter())
+            .all(|value| value.is_finite())
+        {
+            return Err(MetricError::NonFiniteInput("face position"));
+        }
+        let normal = unit(cross(sub(p1, p0), sub(p2, p0)))
+            .ok_or(MetricError::InvalidMesh("degenerate query face"))?;
+        let point = [
+            (p0[0] + p1[0] + p2[0]) / 3.0,
+            (p0[1] + p1[1] + p2[1]) / 3.0,
+            (p0[2] + p1[2] + p2[2]) / 3.0,
+        ];
+        if !point.iter().all(|value| value.is_finite()) {
+            return Err(MetricError::NonFiniteInput("face centroid"));
+        }
+        self.interpolate(vertices, [1.0 / 3.0; 3], point, Some(normal))
     }
     pub fn query_face(&self, face: u32) -> Result<MetricQuery, MetricError> {
         self.face(face)
@@ -735,15 +758,42 @@ impl CurvatureMetricField {
         point: [f64; 3],
         expected_hash: Hash256,
     ) -> Result<MetricQuery, MetricError> {
-        let _ = mesh;
+        validate_reference_mesh_binding(mesh, reference)?;
+        if reference.hash() != self.reference_hash {
+            return Err(MetricError::ReferenceHashMismatch {
+                expected: self.reference_hash,
+                actual: reference.hash(),
+            });
+        }
+        if expected_hash != self.reference_hash {
+            return Err(MetricError::ReferenceHashMismatch {
+                expected: self.reference_hash,
+                actual: expected_hash,
+            });
+        }
         let projection = reference.project(point, expected_hash)?;
+        if projection.reference_hash != self.reference_hash
+            || !projection.point.iter().all(|value| value.is_finite())
+            || !projection.barycentric.iter().all(|value| value.is_finite())
+            || projection.barycentric.iter().any(|value| *value < -EPS)
+            || (projection.barycentric.iter().sum::<f64>() - 1.0).abs() > 32.0 * EPS
+        {
+            return Err(MetricError::InvalidMesh("invalid reference projection"));
+        }
         let face = self
             .faces
             .binary_search_by_key(&projection.face, |entry| entry.face)
             .ok()
             .and_then(|index| self.faces.get(index))
             .ok_or(MetricError::OutOfBounds(projection.face))?;
-        self.interpolate(face.vertices, projection.barycentric, projection.point)
+        let normal =
+            unit(projection.normal).ok_or(MetricError::InvalidMesh("invalid projection normal"))?;
+        self.interpolate(
+            face.vertices,
+            projection.barycentric,
+            projection.point,
+            Some(normal),
+        )
     }
     pub fn scalar_target_at_point(
         &self,
@@ -752,7 +802,6 @@ impl CurvatureMetricField {
         point: [f64; 3],
         expected_hash: Hash256,
     ) -> Result<f64, MetricError> {
-        let _ = mesh;
         Ok(self
             .query_point(mesh, reference, point, expected_hash)?
             .target_h)
@@ -763,21 +812,22 @@ impl CurvatureMetricField {
         vertices: [u32; 3],
         weights: [f64; 3],
         point: [f64; 3],
+        normal_hint: Option<[f64; 3]>,
     ) -> Result<MetricQuery, MetricError> {
         if !weights.iter().all(|value| value.is_finite())
             || !point.iter().all(|value| value.is_finite())
+            || weights.iter().any(|value| *value < -EPS)
+            || (weights.iter().sum::<f64>() - 1.0).abs() > 32.0 * EPS
         {
             return Err(MetricError::NonFiniteInput("query"));
         }
-        let first = self.sample(vertices[0])?;
-        let n = first.normal;
-        let t1 = first.tangent1;
-        let t2 = first.tangent2;
         let mut h = 0.0;
+        let mut normal_sum = [0.0; 3];
         let mut world = [[0.0; 3]; 3];
         for (vertex, weight) in vertices.into_iter().zip(weights) {
             let sample = self.sample(vertex)?;
             h += weight * sample.target_h;
+            normal_sum = add(normal_sum, scale(sample.normal, weight));
             let tensor = world_tensor(sample);
             for i in 0..3 {
                 for j in 0..3 {
@@ -785,6 +835,11 @@ impl CurvatureMetricField {
                 }
             }
         }
+        let n = normal_hint
+            .and_then(unit)
+            .or_else(|| unit(normal_sum))
+            .ok_or(MetricError::InvalidMesh("invalid query normal"))?;
+        let (t1, t2) = tangent_basis(n);
         let m = Metric2::new(
             dot(t1, mat_vec(world, t1)),
             dot(t1, mat_vec(world, t2)),
@@ -808,6 +863,23 @@ impl CurvatureMetricField {
         bytes.extend_from_slice(&self.reference_hash);
         bytes.extend_from_slice(&self.feature_graph_hash);
         encode_config(&mut bytes, &self.config);
+        for face in &self.faces {
+            bytes.extend_from_slice(&face.face.to_le_bytes());
+            for vertex in face.vertices {
+                bytes.extend_from_slice(&vertex.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(&(self.statistics.sample_count as u64).to_le_bytes());
+        bytes.extend_from_slice(&(self.statistics.valid_count as u64).to_le_bytes());
+        for value in [
+            self.statistics.coverage,
+            self.statistics.min_h,
+            self.statistics.max_h,
+            self.statistics.mean_h,
+            self.statistics.max_abs_curvature,
+        ] {
+            bytes.extend_from_slice(&canonical_bits(value).to_le_bytes());
+        }
         for sample in &self.samples {
             bytes.extend_from_slice(&sample.vertex.to_le_bytes());
             for vector in [
@@ -839,6 +911,33 @@ impl CurvatureMetricField {
     }
 }
 
+fn validate_reference_mesh_binding(
+    mesh: &Mesh,
+    reference: &FrozenReference,
+) -> Result<(), MetricError> {
+    mesh.verify_pages()?;
+    let vertices: Vec<u32> = mesh.vertices().iter()?.collect();
+    let faces: Vec<u32> = mesh.faces().iter()?.collect();
+    if vertices.is_empty() || faces.is_empty() {
+        return Err(MetricError::EmptyMesh);
+    }
+    if vertices.len() != reference.referenced_vertex_count() {
+        return Err(MetricError::InvalidMesh("reference vertex count mismatch"));
+    }
+    if faces.len() != reference.face_count() {
+        return Err(MetricError::InvalidMesh("reference face count mismatch"));
+    }
+    let geometry_hash = FrozenReference::geometry_hash(mesh)?;
+    if geometry_hash != reference.geometry_hash {
+        return Err(MetricError::InvalidMesh("reference geometry hash mismatch"));
+    }
+    let topology_hash = FrozenReference::topology_hash(mesh)?;
+    if topology_hash != reference.topology_hash {
+        return Err(MetricError::InvalidMesh("reference topology hash mismatch"));
+    }
+    Ok(())
+}
+
 fn collect_feature_edges(
     graph: &FeatureGraph,
     present: &[bool],
@@ -851,14 +950,25 @@ fn collect_feature_edges(
             || node
                 .constraint_bits
                 .contains(ConstraintBits::REPAIR_BARRIER);
-        let is_feature = node.constraint_bits.intersects(
+        let ordinary_bits = node.constraint_bits.intersects(
             ConstraintBits::BOUNDARY
                 .union(ConstraintBits::SHARP)
                 .union(ConstraintBits::UV_SEAM)
                 .union(ConstraintBits::MATERIAL_SEAM)
-                .union(ConstraintBits::REPAIR_BARRIER)
+                .union(ConstraintBits::PATCH_LIMIT)
                 .union(ConstraintBits::USER_MARK),
         );
+        let ordinary_kind = matches!(
+            node.kind,
+            FeatureKind::Boundary
+                | FeatureKind::SharpEdge
+                | FeatureKind::Corner
+                | FeatureKind::MaterialSeam
+                | FeatureKind::UvSeam
+                | FeatureKind::Patch
+                | FeatureKind::UserMark
+        );
+        let is_feature = ordinary_bits || ordinary_kind;
         if node.source_rows.len() == 2 && (repair_only && is_repair || !repair_only && is_feature) {
             let a = node.source_rows[0];
             let b = node.source_rows[1];
@@ -978,6 +1088,60 @@ fn mark_nonmanifold_barriers(neighbors: &mut [Vec<Neighbor>], faces: &[MetricFac
         }
         i = j;
     }
+
+    let mut incident = vec![Vec::<usize>::new(); neighbors.len()];
+    for (face_index, face) in faces.iter().enumerate() {
+        for &vertex in &face.vertices {
+            if let Some(list) = incident.get_mut(vertex as usize) {
+                list.push(face_index);
+            }
+        }
+    }
+    for (vertex, face_indices) in incident.iter().enumerate() {
+        if face_indices.len() < 2 {
+            continue;
+        }
+        let mut visited = vec![false; face_indices.len()];
+        let mut components = 0usize;
+        for seed in 0..face_indices.len() {
+            if visited[seed] {
+                continue;
+            }
+            components += 1;
+            let mut stack = vec![seed];
+            visited[seed] = true;
+            while let Some(current) = stack.pop() {
+                let current_face = faces[face_indices[current]].vertices;
+                for next in 0..face_indices.len() {
+                    if visited[next] {
+                        continue;
+                    }
+                    let next_face = faces[face_indices[next]].vertices;
+                    let shares_edge_at_vertex = current_face
+                        .iter()
+                        .filter(|&&id| id != vertex as u32)
+                        .any(|&id| {
+                            next_face
+                                .iter()
+                                .any(|&candidate| candidate == id && candidate != vertex as u32)
+                        });
+                    if shares_edge_at_vertex {
+                        visited[next] = true;
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+        if components > 1 {
+            for &face_index in face_indices {
+                for &other in &faces[face_index].vertices {
+                    if other != vertex as u32 {
+                        mark_blocked(neighbors, vertex as u32, other);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn feature_tangents(
@@ -1030,6 +1194,9 @@ fn feature_distances(
             continue;
         }
         for neighbor in &neighbors[state.vertex as usize] {
+            if neighbor.blocked {
+                continue;
+            }
             let candidate = state.distance + neighbor.length;
             if candidate < distances[neighbor.vertex as usize] {
                 distances[neighbor.vertex as usize] = candidate;
@@ -1065,6 +1232,9 @@ fn fit_shape_operator(
     let mut rhs = [0.0; 3];
     let p = points[vertex as usize];
     for neighbor in &neighbors[vertex as usize] {
+        if neighbor.blocked {
+            continue;
+        }
         let dp = sub(points[neighbor.vertex as usize], p);
         let x = dot(dp, t1);
         let y = dot(dp, t2);
@@ -1318,6 +1488,18 @@ mod tests {
         }))
     }
 
+    fn two_face_plane() -> Result<Mesh, String> {
+        error(Mesh::new(MeshColumns {
+            positions: [
+                Column::from_slice(&[0.0, 1.0, 0.0, 1.0]),
+                Column::from_slice(&[0.0, 0.0, 1.0, 1.0]),
+                Column::filled(4, 0.0),
+            ],
+            corner_vertices: Column::from_slice(&[0, 1, 2, 1, 3, 2]),
+            ..Default::default()
+        }))
+    }
+
     fn empty_graph() -> Result<FeatureGraph, String> {
         error(FeatureGraph::new(0, Vec::new(), Vec::new()))
     }
@@ -1437,11 +1619,175 @@ mod tests {
         ))
     }
 
+    fn ordinary_sharp_graph(edge: [u32; 2]) -> Result<FeatureGraph, String> {
+        error(FeatureGraph::new(
+            0,
+            vec![FeatureNode::detected(
+                1,
+                FeatureKind::SharpEdge,
+                edge.to_vec(),
+                ConstraintBits::SHARP,
+            )],
+            Vec::new(),
+        ))
+    }
+
     #[test]
     fn spd_validation_rejects_non_positive_tensor() {
         assert!(Metric2::new(1.0, 0.0, 1.0).validate().is_ok());
         assert!(Metric2::new(1.0, 1.0, 1.0).validate().is_err());
         assert!(Metric2::new(f64::NAN, 0.0, 1.0).validate().is_err());
+    }
+
+    #[test]
+    fn blocked_neighbors_are_excluded_from_curvature_fit_and_distance() -> Result<(), String> {
+        let points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [-1.0, -1.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ];
+        let normals = vec![
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+        ];
+        let neighbors = vec![
+            vec![
+                Neighbor {
+                    vertex: 1,
+                    blocked: false,
+                    length: 1.0,
+                },
+                Neighbor {
+                    vertex: 2,
+                    blocked: false,
+                    length: 1.0,
+                },
+                Neighbor {
+                    vertex: 3,
+                    blocked: false,
+                    length: 2.0_f64.sqrt(),
+                },
+                Neighbor {
+                    vertex: 4,
+                    blocked: true,
+                    length: 1.0,
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ];
+        let (matrix, fallback) = fit_shape_operator(
+            0,
+            &neighbors,
+            &points,
+            &normals,
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        );
+        assert!(!fallback);
+        assert!(matrix.iter().flatten().all(|value| value.abs() <= EPS));
+
+        let distance_neighbors = vec![
+            vec![Neighbor {
+                vertex: 1,
+                blocked: false,
+                length: 1.0,
+            }],
+            vec![
+                Neighbor {
+                    vertex: 0,
+                    blocked: false,
+                    length: 1.0,
+                },
+                Neighbor {
+                    vertex: 2,
+                    blocked: true,
+                    length: 1.0,
+                },
+            ],
+            vec![Neighbor {
+                vertex: 1,
+                blocked: true,
+                length: 1.0,
+            }],
+        ];
+        let distances =
+            feature_distances(&distance_neighbors, &[[0, 1]], &[0, 1, 2], &[[0.0; 3]; 3])
+                .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(distances[0], 0.0);
+        assert_eq!(distances[1], 0.0);
+        assert!(distances[2].is_finite() && distances[2] > 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn bow_tie_vertex_is_marked_as_a_non_manifold_barrier() -> Result<(), String> {
+        let mut neighbors = vec![
+            vec![
+                Neighbor {
+                    vertex: 1,
+                    blocked: false,
+                    length: 1.0,
+                },
+                Neighbor {
+                    vertex: 2,
+                    blocked: false,
+                    length: 1.0,
+                },
+                Neighbor {
+                    vertex: 3,
+                    blocked: false,
+                    length: 1.0,
+                },
+                Neighbor {
+                    vertex: 4,
+                    blocked: false,
+                    length: 1.0,
+                },
+            ],
+            vec![Neighbor {
+                vertex: 0,
+                blocked: false,
+                length: 1.0,
+            }],
+            vec![Neighbor {
+                vertex: 0,
+                blocked: false,
+                length: 1.0,
+            }],
+            vec![Neighbor {
+                vertex: 0,
+                blocked: false,
+                length: 1.0,
+            }],
+            vec![Neighbor {
+                vertex: 0,
+                blocked: false,
+                length: 1.0,
+            }],
+        ];
+        let faces = vec![
+            MetricFace {
+                face: 0,
+                vertices: [0, 1, 2],
+            },
+            MetricFace {
+                face: 1,
+                vertices: [0, 3, 4],
+            },
+        ];
+        mark_nonmanifold_barriers(&mut neighbors, &faces);
+        assert!(neighbors[0].iter().all(|neighbor| neighbor.blocked));
+        assert!(neighbors[1][0].blocked);
+        assert!(neighbors[3][0].blocked);
+        Ok(())
     }
 
     #[test]
@@ -1518,8 +1864,18 @@ mod tests {
         }
         assert!(Metric2::new(1.0, 1.0, 1.0).validate().is_err());
         assert!(Metric2::new(f64::NAN, 0.0, 1.0).validate().is_err());
+        assert!(
+            Metric2::new(1.0 + 1.0e-9, 0.0, 1.0)
+                .validate_with_condition(1.0)
+                .is_err()
+        );
         assert!(field.sample(99).is_err());
         assert!(field.query_face(99).is_err());
+        let face = field.query_face(0).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(face.point, [1.0 / 3.0, 1.0 / 3.0, 0.0]);
+        let mut degenerate = field.clone();
+        degenerate.samples[2].position = degenerate.samples[1].position;
+        assert!(degenerate.query_face(0).is_err());
         Ok(())
     }
 
@@ -1652,6 +2008,50 @@ mod tests {
         assert!(repair_sample.thin_wall_distance_m <= 2.0);
         assert!(ordinary_sample.thin_wall_distance_m > 2.0);
         assert!(repair_sample.target_h < ordinary_sample.target_h);
+
+        let sharp_graph = ordinary_sharp_graph([0, 1])?;
+        let sharp_field = build(
+            &mesh,
+            &sharp_graph,
+            MetricConfig {
+                h_base: 1.0,
+                feature_distance_factor: 0.5,
+                feature_protection_radius_m: 2.0,
+                feature_tangent_scale: 1.0,
+                feature_normal_scale: 0.25,
+                thin_wall_distance_m: 2.0,
+                thin_wall_factor: 2.0,
+                ..Default::default()
+            },
+        )?;
+        let sharp_sample = sharp_field.sample(0).map_err(|e| format!("{e:?}"))?;
+        assert!(sharp_sample.feature_distance_m <= EPS);
+        assert!(sharp_sample.thin_wall_distance_m > 2.0);
+        let (sharp_lo, sharp_hi) = sharp_sample
+            .metric
+            .eigenvalues()
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(sharp_hi > sharp_lo);
+        let repair_isolated = build(
+            &mesh,
+            &repair_graph([0, 1])?,
+            MetricConfig {
+                h_base: 1.0,
+                feature_distance_factor: 0.5,
+                feature_protection_radius_m: 2.0,
+                feature_tangent_scale: 0.25,
+                feature_normal_scale: 0.25,
+                thin_wall_distance_m: 2.0,
+                thin_wall_factor: 2.0,
+                ..Default::default()
+            },
+        )?;
+        let repair_isolated_sample = repair_isolated.sample(0).map_err(|e| format!("{e:?}"))?;
+        assert!(repair_isolated_sample.feature_distance_m > 2.0);
+        assert_eq!(
+            repair_isolated_sample.metric.m00.to_bits(),
+            repair_isolated_sample.metric.m11.to_bits()
+        );
         Ok(())
     }
 
@@ -1775,6 +2175,55 @@ mod tests {
     }
 
     #[test]
+    fn reference_mesh_binding_is_enforced_for_build_and_queries() -> Result<(), String> {
+        let mesh = plane()?;
+        let graph = empty_graph()?;
+        let reference_value = reference(&mesh, &graph)?;
+        let field = error(CurvatureMetricField::build(
+            &mesh,
+            &reference_value,
+            &graph,
+            MetricConfig::default(),
+        ))?;
+        let other = Mesh::new(MeshColumns {
+            positions: [
+                Column::from_slice(&[10.0, 11.0, 10.0]),
+                Column::from_slice(&[0.0, 0.0, 1.0]),
+                Column::filled(3, 0.0),
+            ],
+            corner_vertices: Column::from_slice(&[0, 1, 2]),
+            ..Default::default()
+        })
+        .map_err(|e| format!("{e:?}"))?;
+        let other_reference = reference(&other, &graph)?;
+        assert!(
+            CurvatureMetricField::build(&mesh, &other_reference, &graph, MetricConfig::default(),)
+                .is_err()
+        );
+        assert!(
+            field
+                .query_point(
+                    &mesh,
+                    &other_reference,
+                    [0.2, 0.2, 0.0],
+                    other_reference.hash()
+                )
+                .is_err()
+        );
+        assert!(
+            field
+                .scalar_target_at_point(
+                    &other,
+                    &reference_value,
+                    [10.2, 0.2, 0.0],
+                    reference_value.hash()
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn repeated_builds_have_identical_hash_and_certificate_binding() -> Result<(), String> {
         let mesh = plane()?;
         let graph = empty_graph()?;
@@ -1798,6 +2247,25 @@ mod tests {
         assert!(
             CurvatureMetricField::build(&mesh, &reference_value, &bad_graph, bad_config).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_hash_covers_faces_and_statistics() -> Result<(), String> {
+        let mesh = two_face_plane()?;
+        let graph = empty_graph()?;
+        let field = build(&mesh, &graph, MetricConfig::default())?;
+        let original = field.hash();
+        let mut reordered = field.clone();
+        reordered.faces.reverse();
+        reordered.canonical_hash = reordered.compute_hash();
+        assert_ne!(reordered.hash(), original);
+        reordered.faces.sort_by_key(|face| face.face);
+        reordered.canonical_hash = reordered.compute_hash();
+        assert_eq!(reordered.hash(), original);
+        reordered.statistics.mean_h += 1.0e-6;
+        reordered.canonical_hash = reordered.compute_hash();
+        assert_ne!(reordered.hash(), original);
         Ok(())
     }
 
