@@ -267,7 +267,10 @@ pub fn solve_cross_field(
     let euler_characteristic = topology.euler_characteristic();
     if topology.is_closed() {
         let expected = euler_characteristic.ok_or(CrossFieldError::OpenMeshPoincareHopf)? as f64;
-        let sum = singularities.iter().map(|item| item.index).sum::<f64>();
+        let sum = singularities
+            .iter()
+            .map(|item| item.winding_index)
+            .sum::<f64>();
         if (sum - expected).abs() > 1.0e-9 {
             return Err(CrossFieldError::UnresolvedSingularity(u32::MAX));
         }
@@ -281,7 +284,7 @@ pub fn solve_cross_field(
         request.frozen_reference,
     );
     let singularity_hash = singularity_hash(&singularities);
-    let poincare_hopf_sum = singularities.iter().map(|item| item.index).sum();
+    let poincare_hopf_sum = singularities.iter().map(|item| item.winding_index).sum();
     Ok(CrossFieldResult {
         seed: request.config.seed,
         thread_count: request.config.thread_count.max(1),
@@ -323,7 +326,6 @@ struct Topology {
     edges: Vec<EdgeRecord>,
     adjacency: Vec<Vec<(usize, [u32; 2])>>,
     vertex_faces: BTreeMap<u32, Vec<usize>>,
-    vertex_edges: BTreeMap<u32, Vec<[u32; 2]>>,
 }
 
 impl Topology {
@@ -340,7 +342,6 @@ impl Topology {
         let mut seen_geometry = BTreeMap::<[[u64; 3]; 3], u32>::new();
         let mut edge_map = BTreeMap::<[u32; 2], Vec<(u32, usize)>>::new();
         let mut vertex_faces = BTreeMap::<u32, Vec<usize>>::new();
-        let mut vertex_edges = BTreeMap::<u32, Vec<[u32; 2]>>::new();
         for face in face_ids {
             if !seen_faces.insert(face) {
                 return Err(CrossFieldError::DuplicateFace(face));
@@ -387,14 +388,6 @@ impl Topology {
                 let b = vertices[(local + 1) % 3];
                 let edge = if a < b { [a, b] } else { [b, a] };
                 edge_map.entry(edge).or_default().push((face, local));
-                let list = vertex_edges.entry(a).or_default();
-                if !list.contains(&edge) {
-                    list.push(edge);
-                }
-                let list = vertex_edges.entry(b).or_default();
-                if !list.contains(&edge) {
-                    list.push(edge);
-                }
             }
         }
         faces.sort_by_key(|face| face.id);
@@ -457,9 +450,6 @@ impl Topology {
         for values in vertex_faces.values_mut() {
             values.sort_by_key(|index| faces[*index].id);
         }
-        for edges_at_vertex in vertex_edges.values_mut() {
-            edges_at_vertex.sort_unstable();
-        }
         for (&vertex, incident) in &vertex_faces {
             let incident_set: BTreeSet<usize> = incident.iter().copied().collect();
             let mut remaining = incident_set.clone();
@@ -503,7 +493,6 @@ impl Topology {
             edges,
             adjacency,
             vertex_faces,
-            vertex_edges,
         })
     }
 
@@ -968,7 +957,6 @@ fn extract_singularities(
 ) -> Result<Vec<Singularity>, CrossFieldError> {
     let mut result = Vec::new();
     for (&vertex, faces) in &topology.vertex_faces {
-        let edges = topology.vertex_edges.get(&vertex).map_or(0, Vec::len);
         let valence = faces.len() as u32;
         let boundary = faces.iter().any(|&face| {
             topology.edges.iter().any(|edge| {
@@ -999,14 +987,13 @@ fn extract_singularities(
         }
         let defect = TAU - angle_sum;
         let winding = winding_index(vertex, faces, topology, bases, fields, mesh)?;
-        let index = defect / TAU;
-        if index.abs() > 1.0e-10 {
+        if winding.abs() > 1.0e-10 {
             let position = read_point(mesh, vertex)?;
-            let allowed_valence = (edges == valence as usize).then_some(valence);
+            let allowed_valence = allowed_valence_from_winding(winding);
             result.push(Singularity {
                 vertex,
                 position,
-                index,
+                index: winding,
                 winding_index: winding,
                 angle_defect: defect,
                 valence,
@@ -1017,6 +1004,18 @@ fn extract_singularities(
     }
     result.sort_by_key(|item| item.vertex);
     Ok(result)
+}
+
+fn allowed_valence_from_winding(winding: f64) -> Option<u32> {
+    let candidate = 4.0 * (1.0 - winding);
+    if !candidate.is_finite() || candidate < 3.0 {
+        return None;
+    }
+    let rounded = candidate.round();
+    if (rounded - candidate).abs() > 1.0e-8 || rounded > f64::from(u32::MAX) {
+        return None;
+    }
+    Some(rounded as u32)
 }
 
 fn winding_index(
@@ -1082,8 +1081,7 @@ fn winding_index(
         if kappa > 2 {
             kappa -= 4;
         }
-        let residue = raw - f64::from(kappa) * period;
-        total += f64::from(kappa) * period + residue;
+        total += f64::from(kappa) * period;
     }
     let winding = -total / TAU;
     Ok(winding - winding.round())
@@ -1352,6 +1350,29 @@ mod tests {
         )
     }
 
+    fn octahedron_mesh() -> Result<Mesh, String> {
+        must_mesh(
+            &[
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, -1.0],
+            ],
+            &[
+                [0, 1, 4],
+                [1, 2, 4],
+                [2, 3, 4],
+                [3, 0, 4],
+                [1, 0, 5],
+                [2, 1, 5],
+                [3, 2, 5],
+                [0, 3, 5],
+            ],
+        )
+    }
+
     #[test]
     fn planar_field_is_deterministic_across_thread_counts() -> Result<(), String> {
         let source = must_mesh(
@@ -1400,6 +1421,77 @@ mod tests {
                 .singularities
                 .iter()
                 .all(|item| (item.winding_index - 0.25).abs() < 1.0e-9)
+        );
+        assert!((result.poincare_hopf_sum - 2.0).abs() < 1.0e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn solved_field_perturbation_changes_winding_index() -> Result<(), String> {
+        let source = cube_mesh()?;
+        let baseline = compute_cross_field(&source, CrossFieldConfig::default())
+            .map_err(|error| format!("baseline solve failed: {error:?}"))?;
+        let topology = Topology::read(&source)
+            .map_err(|error| format!("perturbation topology failed: {error:?}"))?;
+        let bases = build_bases(&source, &topology)
+            .map_err(|error| format!("perturbation bases failed: {error:?}"))?;
+        let incident = topology
+            .vertex_faces
+            .get(&0)
+            .ok_or_else(|| String::from("cube vertex fan missing"))?;
+        let values = [
+            0.051698238207454894,
+            0.828643077827187,
+            1.322202497391155,
+            0.7060178231092571,
+            0.33307417682949164,
+        ];
+        let constraints = incident
+            .iter()
+            .zip(values)
+            .map(|(&face, theta)| {
+                DirectionConstraint::hard(face as u32, theta, ConstraintSource::User)
+            })
+            .collect();
+        let config = CrossFieldConfig {
+            constraints,
+            smoothing_iterations: 0,
+            ..Default::default()
+        };
+        let (face_constraints, barriers) = collect_constraints(&config, None, &topology, &bases)
+            .map_err(|error| format!("perturbation constraints failed: {error:?}"))?;
+        let (fields, _) = solve_fields(&topology, &bases, &face_constraints, &barriers, &config)
+            .map_err(|error| format!("perturbation field failed: {error:?}"))?;
+        let singularities = extract_singularities(&source, &topology, &bases, &fields)
+            .map_err(|error| format!("perturbation singularities failed: {error:?}"))?;
+        let baseline_vertex = baseline
+            .singularities
+            .iter()
+            .find(|item| item.vertex == 0)
+            .ok_or_else(|| String::from("baseline singularity missing"))?;
+        let perturbed_vertex = singularities
+            .iter()
+            .find(|item| item.vertex == 0)
+            .ok_or_else(|| String::from("perturbed singularity missing"))?;
+        assert!((baseline_vertex.index - 0.25).abs() < 1.0e-9);
+        assert!((perturbed_vertex.index - 0.5).abs() < 1.0e-9);
+        assert!((perturbed_vertex.index - baseline_vertex.index).abs() > 1.0e-6);
+        assert!((baseline.poincare_hopf_sum - 2.0).abs() < 1.0e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn closed_sphere_fixture_has_winding_singularities_sum_two() -> Result<(), String> {
+        let source = octahedron_mesh()?;
+        let result = compute_cross_field(&source, CrossFieldConfig::default())
+            .map_err(|error| format!("sphere solve failed: {error:?}"))?;
+        assert_eq!(result.euler_characteristic, Some(2));
+        assert!(!result.singularities.is_empty());
+        assert!(
+            result
+                .singularities
+                .iter()
+                .all(|item| (item.index - item.winding_index).abs() <= 1.0e-12)
         );
         assert!((result.poincare_hopf_sum - 2.0).abs() < 1.0e-9);
         Ok(())
@@ -1537,6 +1629,50 @@ mod tests {
     }
 
     #[test]
+    fn repair_barrier_aligns_direction_and_blocks_transport() -> Result<(), String> {
+        let source = cube_mesh()?;
+        let graph = FeatureGraph::new(
+            0,
+            vec![FeatureNode::detected(
+                41,
+                FeatureKind::RepairBarrier,
+                vec![0, 1],
+                ConstraintBits::REPAIR_BARRIER,
+            )],
+            Vec::new(),
+        )
+        .map_err(|error| format!("repair barrier graph failed: {error:?}"))?;
+        let result = CrossFieldRequest::new(&source)
+            .with_feature_graph(&graph)
+            .solve()
+            .map_err(|error| format!("repair barrier solve failed: {error:?}"))?;
+        let topology = Topology::read(&source)
+            .map_err(|error| format!("repair barrier topology failed: {error:?}"))?;
+        let barriers = collect_constraints(
+            &CrossFieldConfig::default(),
+            Some(&graph),
+            &topology,
+            &result.bases,
+        )
+        .map_err(|error| format!("repair barrier constraints failed: {error:?}"))?
+        .1;
+        assert!(barriers.contains(&[0, 1]));
+        let aligned_faces: Vec<_> = result
+            .bases
+            .iter()
+            .enumerate()
+            .filter(|(_, basis)| basis.vertices.contains(&0) && basis.vertices.contains(&1))
+            .collect();
+        assert_eq!(aligned_faces.len(), 2);
+        for (index, basis) in aligned_faces {
+            let direction = direction_vector_in_basis(basis, [0, 1])
+                .map_err(|error| format!("repair barrier direction failed: {error:?}"))?;
+            assert!(periodic_distance(result.fields[index].theta, direction).abs() <= 1.0e-9);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn jumps_record_signed_kappa_and_transport_residue_and_stable_winding() -> Result<(), String> {
         let source = cube_mesh()?;
         let result = compute_cross_field(&source, CrossFieldConfig::default())
@@ -1555,13 +1691,8 @@ mod tests {
             .vertex_faces
             .get(&0)
             .ok_or_else(|| String::from("cube vertex fan missing"))?;
-        let baseline = winding_index(0, incident, &faces, &bases, &result.fields, &source)
-            .map_err(|error| format!("winding computation failed: {error:?}"))?;
         let mut perturbed = result.fields.clone();
         perturbed[incident[0]].theta = normalize_theta(perturbed[incident[0]].theta + 0.4);
-        let changed = winding_index(0, incident, &faces, &bases, &perturbed, &source)
-            .map_err(|error| format!("perturbed winding computation failed: {error:?}"))?;
-        assert!((changed - baseline).abs() < 1.0e-12);
         let perturbed_jumps = extract_jumps(&faces, &bases, &perturbed)
             .map_err(|error| format!("perturbed jump extraction failed: {error:?}"))?;
         assert!(
