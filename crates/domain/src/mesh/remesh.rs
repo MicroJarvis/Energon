@@ -2,6 +2,7 @@
 //! to prove preservation of its entire patch before changing the draft.
 mod attributes;
 mod geometry;
+pub mod metric;
 mod operations;
 mod reference;
 
