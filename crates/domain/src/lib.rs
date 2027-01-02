@@ -65,6 +65,11 @@ pub use glb::{
     GlbIoError, read_mesh_glb_bytes, read_mesh_glb_reader, write_mesh_glb_bytes,
     write_mesh_glb_writer,
 };
+pub use mesh::cross_field::{
+    ConstraintSource, CrossFieldConfig, CrossFieldError, CrossFieldRequest, CrossFieldResult,
+    DirectionConstraint, FaceBasis, FaceField, PeriodicJump, Singularity, SingularitySource,
+    compute_cross_field, solve_cross_field,
+};
 pub use mesh::features::{
     ConstraintBits, FeatureChain, FeatureComponent, FeatureEdge, FeatureGraph,
     FeatureGraphBuildOptions, FeatureGraphBuilder, FeatureGraphError, FeatureKind, FeatureNode,
